@@ -9,7 +9,7 @@ use std::{
 };
 
 fn command(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_notist"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_notist-ssg"));
     command.current_dir(root);
     command
 }
@@ -26,9 +26,9 @@ fn verbose_build_reports_nested_stages_without_changing_stdout() {
         let root = temp.path();
         write(
             root,
-            "Notist.toml",
+            "notist-ssg.toml",
             &format!(
-                "[package]\nname='test'\n[site]\noutput='public'\n{}",
+                "output='public'\n{}",
                 if kind == "book" {
                     "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}"
                 } else {
@@ -50,7 +50,7 @@ fn verbose_build_reports_nested_stages_without_changing_stdout() {
             assert!(result.status.success(), "{log}");
             assert_eq!(result.stdout, normal.stdout);
             for stage in [
-                "Build test",
+                "Build ",
                 "├─",
                 "Load configuration",
                 "Discover documents",
@@ -67,7 +67,7 @@ fn verbose_build_reports_nested_stages_without_changing_stdout() {
         let result = command(root).args(["build", "-v"]).output().unwrap();
         let log = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success());
-        assert!(log.contains("✗ Build test"), "{log}");
+        assert!(log.contains("✗ Build "), "{log}");
         assert!(!log.contains('\x1b'), "{log}");
     }
 }
@@ -78,21 +78,21 @@ fn verbose_serve_reports_initial_build_and_watcher_rebuild() {
     let root = temp.path();
     write(
         root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
+        "notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
     );
     write(root, "README.md", "# Home");
     let server = Server::with_options(root, &["-v"]);
     let mut events = server.events();
     let ready = update(&mut events, |event| event["report"]["status"] == "ready");
-    let initial = server.wait_for_log("✓ Rebuild test");
+    let initial = server.wait_for_log("✓ Rebuild ");
     assert!(initial.contains("Analyze modules and 1 documents"));
     write(root, "README.md", "# Updated");
     update(&mut events, |event| {
         event["revision"].as_u64() > ready["revision"].as_u64()
     });
     let log = server.wait_for_log("Updated");
-    assert_eq!(log.matches("✓ Rebuild test").count(), 2, "{log}");
+    assert_eq!(log.matches("✓ Rebuild ").count(), 2, "{log}");
     assert_eq!(
         log.matches("… Analyze modules and 1 documents").count(),
         2,
@@ -107,8 +107,8 @@ fn build_replaces_owned_sites_prunes_stale_pages_and_preserves_output_on_errors(
     let root = temp.path();
     write(
         root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\ntitle='Book'\noutput='public'",
+        "notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\ntitle='Book'\noutput='public'",
     );
     write(root, "README.md", "# Home\n\n[Guide](guide/README.md)");
     write(root, "guide/README.md", "# Guide\n\nContent");
@@ -156,15 +156,15 @@ fn build_replaces_owned_sites_prunes_stale_pages_and_preserves_output_on_errors(
 #[test]
 fn book_build_defaults_output_and_resolves_cli_output_from_working_directory() {
     for config in [
-        "[package]\nname='manual'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}",
-        "[package]\nname='manual'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\ntitle='Handbook'",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\ntitle='Handbook'",
     ] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         write(root, "vault/README.md", "# Home");
-        write(root, "vault/Notist.toml", config);
+        write(root, "vault/notist-ssg.toml", config);
         let result = command(root)
-            .args(["build", "--config", "vault/Notist.toml"])
+            .args(["build", "--config", "vault/notist-ssg.toml"])
             .output()
             .unwrap();
         assert!(
@@ -172,13 +172,13 @@ fn book_build_defaults_output_and_resolves_cli_output_from_working_directory() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(root.join("vault/notist-output/manual/index.html").is_file());
+        assert!(root.join("vault/public/index.html").is_file());
 
         let result = command(root)
             .args([
                 "build",
                 "--config",
-                "vault/Notist.toml",
+                "vault/notist-ssg.toml",
                 "--out-dir",
                 "published",
             ])
@@ -200,8 +200,8 @@ fn book_build_publishes_mounted_assets_and_prunes_unreferenced_files() {
     let root = temp.path();
     write(
         root,
-        "docs/Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='../public'\n[[site.mounts]]\nsource='../art'\npath='art'",
+        "docs/notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='../public'\n[[mounts]]\nsource='../art'\npath='art'",
     );
     write(
         root,
@@ -217,7 +217,7 @@ fn book_build_publishes_mounted_assets_and_prunes_unreferenced_files() {
     write(root, "art/drill/model.glb", "model bytes");
     write(root, "art/drill/private.blend", "unused");
     let result = command(root)
-        .args(["build", "--config", "docs/Notist.toml"])
+        .args(["build", "--config", "docs/notist-ssg.toml"])
         .output()
         .unwrap();
     assert!(
@@ -233,7 +233,7 @@ fn book_build_publishes_mounted_assets_and_prunes_unreferenced_files() {
     assert!(!root.join("public/art/drill/private.blend").exists());
     write(root, "art/drill/README.md", "# Drill updated");
     let result = command(root)
-        .args(["build", "--config", "docs/Notist.toml"])
+        .args(["build", "--config", "docs/notist-ssg.toml"])
         .output()
         .unwrap();
     assert!(
@@ -256,13 +256,13 @@ fn book_mounts_reject_symlink_sources_and_resources() {
     let root = temp.path();
     write(
         root,
-        "docs/Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='../public'\n[[site.mounts]]\nsource='../art'\npath='art'",
+        "docs/notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='../public'\n[[mounts]]\nsource='../art'\npath='art'",
     );
     write(root, "real/README.md", "# Art");
     std::os::unix::fs::symlink(root.join("real"), root.join("art")).unwrap();
     let result = command(root)
-        .args(["build", "--config", "docs/Notist.toml"])
+        .args(["build", "--config", "docs/notist-ssg.toml"])
         .output()
         .unwrap();
     assert!(!result.status.success());
@@ -272,7 +272,7 @@ fn book_mounts_reject_symlink_sources_and_resources() {
     write(root, "outside.png", "image");
     std::os::unix::fs::symlink(root.join("outside.png"), root.join("art/image.png")).unwrap();
     let result = command(root)
-        .args(["build", "--config", "docs/Notist.toml"])
+        .args(["build", "--config", "docs/notist-ssg.toml"])
         .output()
         .unwrap();
     assert!(!result.status.success());
@@ -286,8 +286,8 @@ fn site_publication_rejects_symlink_component_resources() {
     let root = temp.path();
     write(
         root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}",
+        "notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}",
     );
     write(
         root,
@@ -308,34 +308,6 @@ fn site_publication_rejects_symlink_component_resources() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("regular files or directories"));
     assert!(!root.join("published").exists());
-}
-
-#[test]
-fn html_export_is_independent_of_book_structure_and_theme() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    write(
-        root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='missing-theme'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\nstyles=['missing.css']",
-    );
-    write(root, "README.md", "# Standalone\n\nBody");
-    write(root, "SUMMARY.md", "Not a valid book structure.");
-    let exported = command(root)
-        .args(["html", "README.md", "--out-dir", "document"])
-        .output()
-        .unwrap();
-    assert!(
-        exported.status.success(),
-        "{}",
-        String::from_utf8_lossy(&exported.stderr)
-    );
-    let page = std::fs::read_to_string(root.join("document/index.html")).unwrap();
-    assert!(page.contains("<h1>Standalone</h1>"));
-    assert!(!page.contains("book-nav"));
-    assert!(!root.join("document/_notist/theme").exists());
-    let built = command(root).args(["build"]).output().unwrap();
-    assert!(!built.status.success());
 }
 
 struct Server {
@@ -463,8 +435,8 @@ fn serve_watches_mounted_pages_resources_and_new_subdirectories() {
     let root = temp.path();
     write(
         root,
-        "docs/Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='../public'\n[[site.mounts]]\nsource='../art'\npath='art'",
+        "docs/notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='../public'\n[[mounts]]\nsource='../art'\npath='art'",
     );
     write(root, "docs/README.md", "# Home");
     write(root, "art/README.md", "# Art\n\n![Image](image.png)");
@@ -502,8 +474,8 @@ fn serve_exposes_clean_urls_reload_events_and_last_successful_build() {
     let root = temp.path();
     write(
         root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
+        "notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
     );
     write(root, "README.md", "# Home");
     write(root, "guide/README.md", "# Guide");
@@ -552,8 +524,8 @@ fn serve_recovers_when_target_configuration_is_repaired() {
     write(root, "README.md", "# Home");
     write(
         root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\nunknown=true",
+        "notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\nunknown=true",
     );
     let server = Server::start(root);
     assert!(server.get("/").starts_with("HTTP/1.1 503"));
@@ -568,8 +540,8 @@ fn serve_recovers_when_target_configuration_is_repaired() {
     );
     write(
         root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='published'",
+        "notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='published'",
     );
     update(&mut events, |event| event["revision"].as_u64().unwrap() > 0);
     assert!(server.get("/").contains("Home"));
@@ -582,8 +554,8 @@ fn serve_replaces_diagnostics_and_distinguishes_errors_from_warnings() {
     let root = temp.path();
     write(
         root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
+        "notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
     );
     write(
         root,
@@ -667,9 +639,9 @@ fn book_and_site_rebuilds_refresh_runtime_data_and_missing_results() {
         let root = temp.path();
         write(
             root,
-            "Notist.toml",
+            "notist-ssg.toml",
             &format!(
-                "[package]\nname='test'\n[site]\noutput='public'\n{}",
+                "output='public'\n{}",
                 if target == "book" {
                     "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}"
                 } else {
@@ -727,8 +699,8 @@ fn serve_no_clear_screen_keeps_failed_and_resolved_build_output() {
     let root = temp.path();
     write(
         root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
+        "notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
     );
     write(root, "README.md", "# Home");
     let server = Server::with_options(root, &["--no-clear-screen"]);
@@ -761,8 +733,8 @@ fn summary_limits_build_output_and_served_pages() {
         let root = temp.path();
         write(
             root,
-            "Notist.toml",
-            "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
+            "notist-ssg.toml",
+            "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
         );
         write(root, "README.md", "# Home");
         write(root, "README.md", "# Unlisted route collision");
@@ -812,8 +784,8 @@ fn broken_hyperlinks_warn_without_failing_build_or_live_reload() {
     let root = temp.path();
     write(
         root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
+        "notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
     );
     write(
         root,
@@ -862,8 +834,8 @@ fn outside_hyperlinks_warn_and_stay_out_of_build_and_serve() {
     let root = parent.join("docs");
     write(
         &root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
+        "notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'",
     );
     write(
         &root,
@@ -915,8 +887,8 @@ fn serve_recovers_from_initial_template_errors_and_watches_external_modules() {
     let root = temp.path().join("vault");
     write(
         &root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'\ntemplates='theme'",
+        "notist-ssg.toml",
+        "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\noutput='public'\ntemplates='theme'",
     );
     write(
         &root,
@@ -954,70 +926,33 @@ fn serve_recovers_from_initial_template_errors_and_watches_external_modules() {
 }
 
 #[test]
-fn serve_reloads_the_package_manifest_and_preserves_preview_on_identity_errors() {
+fn serve_reloads_manifest_and_preserves_preview_on_config_errors() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let config = "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\ntitle='Original title'";
-    write(root, "Notist.toml", config);
+    let config = "content='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}\ntitle='Original title'";
+    write(root, "notist-ssg.toml", config);
     write(root, "README.md", "# Home");
     let server = Server::start(root);
     let mut events = server.events();
     let initial = update(&mut events, |event| event["report"]["status"] == "ready");
     let updated = config.replace("Original title", "Updated title");
-    write(root, "Notist.toml", &updated);
+    write(root, "notist-ssg.toml", &updated);
     let ready = update(&mut events, |event| {
         event["revision"].as_u64() > initial["revision"].as_u64()
     });
     assert!(server.get("/").contains("Updated title"));
-    write(
-        root,
-        "Notist.toml",
-        &updated.replace("name='test'", "name='other'"),
-    );
+    write(root, "notist-ssg.toml", "output = ''\n");
     let failed = update(&mut events, |event| event["report"]["status"] == "failed");
     assert!(
         failed["report"]
             .to_string()
-            .contains("package name changed")
+            .contains("site output must not be empty")
     );
     assert!(server.get("/").contains("Updated title"));
-    write(root, "Notist.toml", config);
+    write(root, "notist-ssg.toml", config);
     update(&mut events, |event| {
         event["revision"].as_u64() > ready["revision"].as_u64()
     });
     assert!(server.get("/").contains("Original title"));
     assert!(!root.join("public").exists());
-}
-
-#[test]
-fn member_preview_watches_workspace_configuration_and_recovers_without_disk_outputs() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    write(root, "Notist.toml", "[workspace]\nmembers=['a']");
-    write(
-        root,
-        "a/Notist.toml",
-        "[package]\nname='test'\n[site]\ncontent='.'\ntheme='builtins.book'\ndirectory_urls=true\ncopy_content_assets=false\nextensions.builtins.book={select=true}",
-    );
-    write(root, "a/README.md", "# Member");
-    let server = Server::with_options(root, &["-p", "test"]);
-    let mut events = server.events();
-    let initial = update(&mut events, |event| event["report"]["status"] == "ready");
-    write(
-        root,
-        "Notist.toml",
-        "[workspace]\nmembers=['a']\noutput='artifacts'",
-    );
-    let ready = update(&mut events, |event| {
-        event["revision"].as_u64() > initial["revision"].as_u64()
-    });
-    write(root, "Notist.toml", "[workspace]\nmembers=['a']\noutput=''");
-    update(&mut events, |event| event["report"]["status"] == "failed");
-    assert!(server.get("/").contains("Member"));
-    write(root, "Notist.toml", "[workspace]\nmembers=['a']");
-    update(&mut events, |event| {
-        event["revision"].as_u64() > ready["revision"].as_u64()
-    });
-    assert!(!root.join("notist-output").exists());
-    assert!(!root.join("artifacts").exists());
 }

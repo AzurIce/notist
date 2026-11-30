@@ -962,7 +962,6 @@ dependencies = [
  "libc",
  "notist-core",
  "notist-observe",
- "percent-encoding",
  "rayon",
  "serde",
  "tempfile",
@@ -974,18 +973,13 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "codespan-reporting",
- "globset",
  "indicatif",
- "notify",
  "notist",
  "notist-core",
  "notist-html",
- "notist-ssg",
- "percent-encoding",
  "serde",
  "serde_json",
  "tempfile",
- "tiny_http",
  "tokio",
  "toml",
  "tower-lsp",
@@ -1011,6 +1005,8 @@ dependencies = [
 name = "notist-html"
 version = "0.1.0"
 dependencies = [
+ "notist-core",
+ "serde_json",
  "syntect",
  "two-face",
 ]
@@ -1029,8 +1025,12 @@ name = "notist-ssg"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "clap",
+ "codespan-reporting",
  "globset",
  "grass",
+ "indicatif",
+ "notify",
  "notist",
  "notist-core",
  "notist-html",
@@ -1040,6 +1040,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tera",
+ "tiny_http",
  "toml",
  "url",
 ]

@@ -1,5 +1,6 @@
 #![cfg(unix)]
-use notist::{FsResources, Vault};
+use notist::FsResources;
+use notist_ssg::Vault;
 use notist_ssg::{
     Builder, Error, SiteConfig,
     extensions::{CompileInput, SiteContext, SiteExtension, TemplateInput},

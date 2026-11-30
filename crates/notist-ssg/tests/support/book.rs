@@ -1,5 +1,6 @@
 //! Book scenarios use ordinary site options and the shared builder.
-use notist::{Resources, Vault};
+use notist::Resources;
+use notist_ssg::Vault;
 use notist_ssg::{BuildOutput, Builder, Error, SiteConfig};
 use std::{
     collections::BTreeMap,

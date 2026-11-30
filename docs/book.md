@@ -6,14 +6,15 @@
 
 ## 启用方式
 
+在 `notist-ssg.toml` 中配置：
+
 ```toml
-[site]
 title = "My Docs"
 content = "docs"
 theme = "builtins.book"
 directory_urls = true
 
-[site.extensions.builtins.book]
+[extensions.builtins.book]
 select = true
 ```
 

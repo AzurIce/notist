@@ -1,5 +1,5 @@
-//! Resource-backed document vault for site builds and host tooling.
-use crate::resources::{ResourceError, Resources};
+//! Resource-backed document vault for site builds.
+use notist::resources::{ResourceError, Resources};
 use std::{fmt, path::Path};
 
 #[derive(Debug)]

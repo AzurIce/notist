@@ -1,12 +1,19 @@
-//! Shared HTML escaping, URL safety checks, status stylesheet, and optional
-//! build-time syntax highlighting for Notist HTML backends.
+//! Shared `notist_core::Block`/`Inline` HTML renderer, HTML escaping, URL safety
+//! checks, status stylesheet, and optional build-time syntax highlighting for Notist
+//! HTML backends.
 
 mod escape;
 #[cfg(feature = "highlight")]
 pub mod highlight;
+pub mod render;
 mod url;
 
 pub use escape::{escape_attribute, escape_text};
+pub use render::{
+    DefaultRenderHooks, RenderHooks, collect_custom_nodes, has_html_wrapper_attrs, render_block,
+    render_block_to, render_document, render_document_with_components, render_inline,
+    render_inline_to, write_common_attrs,
+};
 pub use url::is_safe_url;
 
 /// Optional CSS for draft, staged and outdate status annotations.

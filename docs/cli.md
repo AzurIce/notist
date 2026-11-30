@@ -2,34 +2,42 @@
 
 # CLI 与 LSP
 
-`notist` 是 Notist 的统一命令行入口，覆盖构建、本地热重载预览、静态检查、单页 HTML 导出和 LSP 语言服务：
+Notist 核心工具 `notist`（`notist-cli`）与静态站点生成器 `notist-ssg`（`notist-ssg`）各自提供独立的可执行入口。
+
+## `notist`（核心工具链与 LSP）
 
 | 命令 | 说明 |
 | --- | --- |
-| `notist build` | 构建当前包或工作区静态站点（支持 `--out-dir`、`-j <N>`、`-D KEY=VALUE`、`--timings`） |
-| `notist serve` | 启动本地 HTTP 预览服务，监听 `.md` / `.not` / 模板 / 资源变化并热重载；支持 Range 与 `--mount URL=DIR` |
-| `notist check [file\|dir]` | 不带参数时按 `Notist.toml` 做全站干跑校验（含 `SUMMARY.md`、跨页链接/锚点、图片与模板，不写产物；支持 `--workspace`/`-p`）；带路径时仅做 `notist-core` 语言级静态检查 |
+| `notist check <file\|dir>` | 对文档、`.not` 模块或目录执行 `notist-core` 语言级静态检查 |
 | `notist cst <file>` | 打印由 `notist-core` 解析出的 `Module` AST |
 | `notist core <file>` | 输出静态分析诊断与声明；加 `--eval` 对文档或 `.not` 的 `main` 求值 |
 | `notist json <file>` | 输出包含诊断、符号与求值内容树的机器可读 JSON |
 | `notist query <file> <selector>` | 按 `id:` / `tag:` / `ctor:` / `function:` / `level:` 查询求值后的 `notist-core` 内容节点 |
-| `notist html <file>` | 将单个 `.md` 文档求值导出为独立 HTML 并复制引用的安全本地图片 |
+| `notist html <file>` | 将单个 `.md` 文档求值导出为独立 HTML 并复制引用的安全本地图片与 Web Components |
 | `notist lsp` | 通过 stdio 启动基于 `notist_core::ide` 的 Language Server（支持 `.md` / `.markdown` / `.not`） |
+
+## `notist-ssg`（静态站点生成器）
+
+| 命令 | 说明 |
+| --- | --- |
+| `notist-ssg build` | 按 `notist-ssg.toml` 构建静态站点（支持 `--config`、`--out-dir`、`-j <N>`、`-D KEY=VALUE`、`--timings`） |
+| `notist-ssg serve` | 启动本地 HTTP 预览服务，监听 `.md` / `.not` / 模板 / 资源变化并热重载；支持 Range 与 `--mount URL=DIR` |
+| `notist-ssg check` | 按 `notist-ssg.toml` 做全站干跑校验（含 `SUMMARY.md`、跨页链接/锚点、图片与模板，不写产物） |
 
 ## 构建期参数
 
-`-D KEY=VALUE` 可重复，写入站点配置的 `params` 表，模板通过 `site.params` 读取；同名 `-D` 覆盖 `Notist.toml` 中的 `[site.params]` 项：
+`-D KEY=VALUE` 可重复，写入站点配置的 `params` 表，模板通过 `site.params` 读取；同名 `-D` 覆盖 `notist-ssg.toml` 中的 `[params]` 项：
 
 ```sh
-notist build -D target=cn -D region=domestic
-notist serve -D target=pages
+notist-ssg build -D target=cn -D region=domestic
+notist-ssg serve -D target=pages
 ```
 
 值按字符串处理；`VALUE` 包含 `=` 时以第一个 `=` 分隔。
 
 ## 本地预览
 
-`notist serve` 以单进程托管构建预览，并支持：
+`notist-ssg serve` 以单进程托管构建预览，并支持：
 
 - `Range: bytes=...`：`200` / `206 Partial Content` / 超范围 `416`，用于音视频拖动与分段读取。
 - `--mount /game-assets=./game-assets`：把一个目录按 URL 前缀直接提供给预览（可重复）。挂载只属于 `serve`，不参与 `build`、不复制、不监听，适合几十 GB 的外部媒体目录。

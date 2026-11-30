@@ -1,9 +1,9 @@
 use notist::{
-    DiagnosticCode, MemoryResources, Resources, Vault,
+    MemoryResources, Resources,
     resources::{ResourceError, ResourceKind},
 };
 mod support;
-use notist_ssg::{BuildOutput, Error, SiteConfig};
+use notist_ssg::{BuildOutput, DiagnosticCode, Error, SiteConfig, Vault};
 use std::path::{Path, PathBuf};
 use support::book::{book_config, build, overlay, serve};
 

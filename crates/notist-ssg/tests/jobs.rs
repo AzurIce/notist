@@ -1,4 +1,5 @@
-use notist::{Executor, MemoryResources, Vault};
+use notist::{Executor, MemoryResources};
+use notist_ssg::Vault;
 use notist_ssg::{Builder, SiteConfig};
 use std::{num::NonZeroUsize, sync::Arc};
 

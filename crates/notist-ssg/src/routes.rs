@@ -1,5 +1,5 @@
 use crate::Error;
-use notist::publication::url::encode_path;
+use crate::publication::url::encode_path;
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
 

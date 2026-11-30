@@ -1,6 +1,5 @@
 use notist::{
     FsResources, MemoryResources, Resources,
-    publication::Assets,
     resources::{ResourceEntry, ResourceError, ResourceKind},
 };
 use std::{
@@ -100,41 +99,6 @@ fn reference_adapter_forwards_capture_and_typed_enumeration() {
         Some(ResourceKind::File)
     );
     assert_eq!(*resources.0.borrow(), 1);
-}
-
-#[test]
-fn file_copy_captures_once_and_preserves_deduplication_and_collision_order() {
-    let resources = CaptureOnly(RefCell::new(0));
-    let mut assets = Assets::new(PathBuf::from("/output"));
-    let source = Path::new("/input/file");
-    assets
-        .copy_file(&resources, source, Path::new("file"))
-        .unwrap();
-    assets
-        .copy_file(&resources, source, Path::new("file"))
-        .unwrap();
-    assert_eq!(*resources.0.borrow(), 1);
-    assert!(
-        assets
-            .copy_file(&resources, Path::new("/other/file"), Path::new("file"))
-            .is_err()
-    );
-    assert!(
-        assets
-            .copy_file(&resources, Path::new("/output/file"), Path::new("other"))
-            .is_err()
-    );
-    assert_eq!(*resources.0.borrow(), 1);
-    // As with ordinary copy, an output collision is checked after the read.
-    assets.generated("generated".into(), vec![]).unwrap();
-    assert!(
-        assets
-            .copy_file(&resources, source, Path::new("generated"))
-            .is_err()
-    );
-    assert_eq!(*resources.0.borrow(), 2);
-    let files = assets.finish().unwrap();
-    assert_eq!(files[Path::new("file")], b"captured");
 }
 
 #[test]

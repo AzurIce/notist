@@ -22,11 +22,11 @@ struct BuildOutput {
     files: BTreeMap<PathBuf, Vec<u8>>,
     pages: usize,
     home: Option<String>,
-    diagnostics: Vec<notist::SourceDiagnostic>,
-    warnings: Vec<notist::SourceDiagnostic>,
+    diagnostics: Vec<notist_ssg::SourceDiagnostic>,
+    warnings: Vec<notist_ssg::SourceDiagnostic>,
 }
 enum Error {
-    Diagnostics(Vec<notist::SourceDiagnostic>),
+    Diagnostics(Vec<notist_ssg::SourceDiagnostic>),
     Message(String),
 }
 impl std::fmt::Display for Error {
@@ -104,10 +104,10 @@ fn parse_mounts(specs: &[String]) -> Result<Vec<Mount>, Error> {
     Ok(mounts)
 }
 fn assemble(
-    target: &crate::package::Package,
+    target: &crate::cli::site::Site,
     executor: &Arc<notist::Executor>,
 ) -> Result<Build, (Error, BTreeSet<PathBuf>)> {
-    crate::ssg::assemble(target, true, executor)
+    crate::cli::host::assemble(target, true, executor)
         .map(|b| Build {
             artifact: BuildOutput {
                 pages: b.artifact.pages.len(),
@@ -146,8 +146,8 @@ struct Published {
 type State = Arc<RwLock<Published>>;
 const CLIENT: &str = include_str!("serve.js");
 
-pub(crate) fn serve_package(
-    target: crate::package::Package,
+pub(crate) fn serve_site(
+    target: crate::cli::site::Site,
     listen: &crate::ListenOptions,
     mounts: &[String],
     no_clear_screen: bool,
@@ -324,7 +324,7 @@ mod listen_tests {
 }
 
 fn run(
-    target: crate::package::Package,
+    target: crate::cli::site::Site,
     listen: &crate::ListenOptions,
     mounts: Vec<Mount>,
     no_clear_screen: bool,
@@ -334,7 +334,7 @@ fn run(
 ) -> Result<(), Error> {
     let mounts = Arc::new(mounts);
     // One pool for the initial build and every subsequent watcher rebuild.
-    let executor = crate::ssg::executor(jobs).map_err(Error::Message)?;
+    let executor = crate::cli::host::executor(jobs).map_err(Error::Message)?;
     // Keep the bound listener: probing and then rebinding would race other processes.
     let listener = bind(listen).map_err(|error| Error::Message(error.to_string()))?;
     let server =
@@ -405,7 +405,7 @@ fn run(
                     Err(_) => break,
                 }
             }
-            crate::progress::observe(verbose, || {
+            crate::cli::progress::observe(verbose, || {
                 rebuild(
                     &shared,
                     &mut observed,
@@ -438,7 +438,7 @@ fn rebuild(
     observed: &mut BTreeSet<PathBuf>,
     output: &mut Option<PathBuf>,
     terminal: &Terminal,
-    target: &crate::package::Package,
+    target: &crate::cli::site::Site,
     executor: &Arc<notist::Executor>,
     trigger: Option<(Instant, BTreeSet<PathBuf>)>,
 ) {
@@ -657,7 +657,7 @@ fn respond_mount(request: Request, mount: &Mount, relative: &Path, directory_req
     if relative.as_os_str().is_empty() && !directory_request {
         redirect(
             request,
-            &format!("/{}/", notist::publication::url::encode_path(&mount.prefix)),
+            &format!("/{}/", notist_ssg::publication::url::encode_path(&mount.prefix)),
         );
         return;
     }
@@ -695,7 +695,7 @@ fn respond_mount(request: Request, mount: &Mount, relative: &Path, directory_req
                 request,
                 &format!(
                     "/{}/",
-                    notist::publication::url::encode_path(&mount.prefix.join(relative))
+                    notist_ssg::publication::url::encode_path(&mount.prefix.join(relative))
                 ),
             );
             return;
@@ -885,7 +885,7 @@ fn respond(request: Request, state: State, mounts: Arc<Vec<Mount>>) {
     if decoded.ends_with('/') {
         file.push("index.html");
     } else if site.files.contains_key(&file.join("index.html")) {
-        let url = format!("/{}/", notist::publication::url::encode_path(&file));
+        let url = format!("/{}/", notist_ssg::publication::url::encode_path(&file));
         let _ = request.respond(Response::empty(308).with_header(header("Location", &url)));
         return;
     }

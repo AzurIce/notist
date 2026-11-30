@@ -1,11 +1,11 @@
-//! Filesystem resources and safe publication shared by HTML export and sites.
+//! Filesystem resources and safe publication for static sites.
 use notist::{
     FsResources, InputError, InputRead, Resources,
-    publication::{Error, OutputEntry, OutputPlan},
     resources::{
         ResolvedPath, ResourceEntry, ResourceError, ResourceKind, ResourceReader, normalize,
     },
 };
+use notist_ssg::publication::{Error, OutputEntry, OutputPlan};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},

@@ -1,4 +1,5 @@
-use notist::{Executor, FsResources, Vault};
+use notist::{Executor, FsResources};
+use notist_ssg::Vault;
 use notist_ssg::{
     Builder, Error, SiteConfig,
     builtins::book::BookConfig,

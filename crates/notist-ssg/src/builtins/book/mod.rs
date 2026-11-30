@@ -10,7 +10,8 @@ use crate::{
     mounts::Mounts,
 };
 pub use layout::{Navigation, PageLink};
-use notist::{Diagnostic, Phase, SourceDiagnostic, TextRange, resources::ResourceKind};
+use crate::{Diagnostic, Phase, SourceDiagnostic, TextRange};
+use notist::resources::ResourceKind;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},

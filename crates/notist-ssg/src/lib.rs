@@ -5,22 +5,24 @@ pub mod builtins;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod command;
 mod config;
+pub mod diag;
 mod document;
 pub mod extensions;
 mod mounts;
 mod prepared;
+pub mod publication;
 mod routes;
 mod templates;
 mod themes;
+pub mod vault;
 
 pub use build::BuildOutput;
 pub use config::{Mount, SiteConfig};
+pub use diag::{Diagnostic, DiagnosticCode, Phase, SourceDiagnostic, TextRange, TextSize};
 pub use document::{Heading, Page};
 pub use notist::Executor;
-pub use prepared::{
-    collect_block_custom_nodes, render_standalone_html, render_standalone_html_with_components,
-};
 pub use routes::Route;
+pub use vault::{Vault, VaultError};
 use std::{path::PathBuf, sync::Arc};
 
 /// A declaration replacement rule applied by `notist-core` during site compilation.
@@ -83,7 +85,7 @@ impl Builder {
     }
     pub fn build<R: notist::Resources + Send>(
         &self,
-        vault: &mut notist::Vault<R>,
+        vault: &mut Vault<R>,
         config: &SiteConfig,
     ) -> Result<BuildOutput, Error> {
         let executor = self.executor()?;
@@ -100,7 +102,7 @@ impl Builder {
     /// Preview retains recoverable content errors, but never publishes fatal failures.
     pub fn serve<R: notist::Resources + Send>(
         &self,
-        vault: &mut notist::Vault<R>,
+        vault: &mut Vault<R>,
         config: &SiteConfig,
     ) -> Result<BuildOutput, Error> {
         let executor = self.executor()?;
@@ -117,7 +119,7 @@ impl Builder {
 
 #[derive(Debug)]
 pub enum Error {
-    Diagnostics(Vec<notist::SourceDiagnostic>),
+    Diagnostics(Vec<SourceDiagnostic>),
     Message(String),
     Resource(notist::resources::ResourceError),
 }
@@ -141,18 +143,18 @@ impl From<notist::resources::ResourceError> for Error {
         Self::Resource(error)
     }
 }
-impl From<notist::VaultError> for Error {
-    fn from(error: notist::VaultError) -> Self {
+impl From<VaultError> for Error {
+    fn from(error: VaultError) -> Self {
         match error {
-            notist::VaultError::Resource(error) => Self::Resource(error),
-            notist::VaultError::Message(message) => Self::Message(message),
+            VaultError::Resource(error) => Self::Resource(error),
+            VaultError::Message(message) => Self::Message(message),
         }
     }
 }
-impl From<notist::publication::Error> for Error {
-    fn from(error: notist::publication::Error) -> Self {
+impl From<publication::Error> for Error {
+    fn from(error: publication::Error) -> Self {
         match error {
-            notist::publication::Error::Resource(error) => Self::Resource(error),
+            publication::Error::Resource(error) => Self::Resource(error),
             error => Self::Message(error.to_string()),
         }
     }

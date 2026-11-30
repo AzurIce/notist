@@ -18,7 +18,7 @@
 每个页面渲染时提供：
 
 - `page`：当前页面（`route`、`title`、`attrs`、`headings`、`html`、`directory`、`ancestors`、`root`）。`page.root` 是当前输出文件到输出根目录的相对前缀（根页面 `./`，`items/a.html` 为 `../`）。
-- `site`：`title`、`base_url`、`pages`、`directories`、`params`、`data`。`site.params` 来自 `[site.params]` 与 `-D KEY=VALUE`。
+- `site`：`title`、`base_url`、`pages`、`directories`、`params`、`data`。`site.params` 来自 `notist-ssg.toml` 中的 `[params]` 与 `-D KEY=VALUE`。
 - `url(path=..., relative_to=...)`：生成站点 URL。省略 `relative_to` 时按 `base_url` 拼接；`base_url = "relative"` 时按当前页面生成相对 URL。
 - `to_json` / `json_encode`：把值编码为 JSON，并把 `</` 转义为 `<\/`，可直接嵌入 `<script type="application/json">`。
 

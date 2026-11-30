@@ -1,5 +1,6 @@
 use crate::{Error, SiteConfig, templates::files};
-use notist::{Resources, publication::Assets, resources::ResourceKind};
+use crate::publication::Assets;
+use notist::{Resources, resources::ResourceKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},

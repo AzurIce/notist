@@ -22,7 +22,7 @@ pub(super) struct Plan {
 
 impl Plan {
     pub fn new(
-        target: &crate::package::Package,
+        target: &crate::cli::site::Site,
         observed: &BTreeSet<PathBuf>,
         previous_output: Option<&Path>,
     ) -> Self {
@@ -301,15 +301,14 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, source).unwrap();
     }
-    fn package(root: &Path, site: &str) -> crate::package::Package {
+    fn site(root: &Path, config: &str) -> crate::cli::site::Site {
         write(
             root,
-            "Notist.toml",
-            &format!("[package]\nname='watch'\n[site]\noutput='public'\n{site}"),
+            "notist-ssg.toml",
+            &format!("output='public'\n{config}"),
         );
-        crate::package::Package::load(
-            Some(&root.join("Notist.toml")),
-            None,
+        crate::cli::site::Site::load(
+            Some(&root.join("notist-ssg.toml")),
             None,
             &Default::default(),
         )
@@ -320,7 +319,7 @@ mod tests {
     fn content_exclusions_prune_registration_and_events_not_just_publication() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let target = package(root, "exclude=['excluded/**', 'private', '**/cache/**']");
+        let target = site(root, "exclude=['excluded/**', 'private', '**/cache/**']");
         for path in [
             "content/visible/nested/page.md",
             "content/excluded/deep/a.md",
@@ -360,7 +359,7 @@ mod tests {
             assert!(!plan.relevant(&root.join(path).join("new.md")), "{path}");
         }
         assert!(plan.relevant(&root.join("content/visible/new.md")));
-        assert!(plan.relevant(&root.join("Notist.toml")));
+        assert!(plan.relevant(&root.join("notist-ssg.toml")));
     }
 
     #[test]
@@ -371,8 +370,8 @@ mod tests {
         write(temp.path(), "models/private/deep/page.md", "# Private");
         write(temp.path(), "models/public/page.md", "# Public");
         let settings =
-            "exclude=['art/private/**']\n[[site.mounts]]\nsource='../models'\npath='art'";
-        let target = package(&root, settings);
+            "exclude=['art/private/**']\n[[mounts]]\nsource='../models'\npath='art'";
+        let target = site(&root, settings);
         let plan = Plan::new(&target, &BTreeSet::new(), None);
         assert!(
             plan.directories
@@ -387,8 +386,8 @@ mod tests {
         assert!(plan.relevant(&temp.path().join("models/public/page.md")));
         write(
             &root,
-            "Notist.toml",
-            "[package]\nname='watch'\n[site]\noutput='public'\nexclude=['art/**']\n[[site.mounts]]\nsource='../models'\npath='art'",
+            "notist-ssg.toml",
+            "output='public'\nexclude=['art/**']\n[[mounts]]\nsource='../models'\npath='art'",
         );
         let plan = Plan::new(&target, &BTreeSet::new(), None);
         assert!(!plan.directories.contains(&temp.path().join("models")));
@@ -399,7 +398,7 @@ mod tests {
     fn explicit_dependencies_keep_narrow_watches_without_reopening_ignored_trees() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let target = package(
+        let target = site(
             root,
             "exclude=['templates/**', 'excluded/**']\ncontent='.'\ntemplates='templates'",
         );
@@ -430,7 +429,7 @@ mod tests {
     fn missing_roots_watch_only_the_nearest_existing_parent() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("site");
-        let target = package(&root, "content='missing/deep'");
+        let target = site(&root, "content='missing/deep'");
         let plan = Plan::new(&target, &BTreeSet::new(), None);
         assert!(plan.directories.contains(&root));
         assert!(plan.relevant(&root.join("missing")));
@@ -446,7 +445,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("site");
-        let target = package(&root, "content='.'");
+        let target = site(&root, "content='.'");
         write(&root, "index.md", "# Ready");
         write(temp.path(), "outside/many/deep/value.txt", "outside");
         std::fs::create_dir_all(root.join(".ci/pfx/dosdevices")).unwrap();

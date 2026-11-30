@@ -26,12 +26,12 @@ input.documents.insert(
 
 ## 外部命令扩展配置
 
-在 `Notist.toml` 中通过 `[site.extensions.<name>]` 声明命令扩展：
+在 `notist-ssg.toml` 中通过 `[extensions.<name>]` 声明命令扩展：
 
 ```toml
-[site.extensions.my_ext]
+[extensions.my_ext]
 command = ["python3", "scripts/ext.py"]
 watch = ["scripts/ext.py"]
 ```
 
-多个扩展按 `extension_order`（默认按名称字典序）顺序执行；`notist serve` 会自动监听 `watch` 声明的文件变化并触发增量重建。
+多个扩展按 `extension_order`（默认按名称字典序）顺序执行；`notist-ssg serve` 会自动监听 `watch` 声明的文件变化并触发增量重建。

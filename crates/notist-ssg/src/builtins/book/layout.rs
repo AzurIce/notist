@@ -1,6 +1,6 @@
 use super::structure::{self, Entry, NavigationKind};
 use crate::Page;
-use notist::publication::url::relative_url;
+use crate::publication::url::relative_url;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,

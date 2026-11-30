@@ -1,7 +1,7 @@
 //! One build's diagnostics, shared by the terminal and live preview.
 use super::{BuildOutput, Error};
 use codespan_reporting::{diagnostic::Severity, term::termcolor::Buffer};
-use notist::SourceDiagnostic;
+use notist_ssg::SourceDiagnostic;
 use serde::Serialize;
 use std::time::Duration;
 

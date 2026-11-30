@@ -1,16 +1,10 @@
+#[cfg(not(target_arch = "wasm32"))]
+mod config;
 #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
 mod lsp;
 #[cfg(not(target_arch = "wasm32"))]
-mod package;
-#[cfg(not(target_arch = "wasm32"))]
 mod progress;
-#[cfg(not(target_arch = "wasm32"))]
-mod publication;
 mod query;
-#[cfg(not(target_arch = "wasm32"))]
-mod serve;
-#[cfg(not(target_arch = "wasm32"))]
-mod ssg;
 mod timings;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,8 +12,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
-use codespan_reporting::diagnostic::{Diagnostic, Label, Severity};
+use clap::{Parser, Subcommand};
+use codespan_reporting::diagnostic::{Diagnostic, Label};
 use codespan_reporting::files::SimpleFile;
 use codespan_reporting::term::termcolor::{ColorChoice, StandardStream};
 use codespan_reporting::term::{self, Config};
@@ -31,12 +25,9 @@ struct Cli {
     #[arg(long, global = true, num_args = 0..=1, require_equals = true,
         default_missing_value = "html", value_delimiter = ',', value_enum)]
     timings: Vec<timings::Format>,
-    /// Show detailed, tree-shaped build progress on stderr
+    /// Show detailed, tree-shaped progress on stderr
     #[arg(short, long, global = true)]
     verbose: bool,
-    /// Maximum build workers shared by all stages (default: available CPUs)
-    #[arg(short = 'j', long, global = true, value_name = "N")]
-    jobs: Option<std::num::NonZeroUsize>,
     #[command(subcommand)]
     command: Command,
     /// Use this Notist.toml instead of automatic configuration discovery
@@ -45,48 +36,14 @@ struct Cli {
     /// Inspect the representation tree after Code evaluation and extensions
     #[arg(long, global = true)]
     eval: bool,
-    /// Define a site template parameter, exposed as site.params.KEY
-    #[arg(short = 'D', long = "define", global = true, value_name = "KEY=VALUE")]
-    defines: Vec<String>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build the current package's site
-    Build {
-        /// Build every workspace package that declares a site
-        #[arg(long)]
-        workspace: bool,
-        /// Select workspace packages by name (repeatable)
-        #[arg(short = 'p', long = "package", conflicts_with = "workspace")]
-        packages: Vec<String>,
-        /// Override site output (relative to cwd)
-        #[arg(long)]
-        out_dir: Option<PathBuf>,
-    },
-    /// Preview the current package's site
-    Serve {
-        /// Select a workspace package by name
-        #[arg(short = 'p', long = "package")]
-        package: Option<String>,
-        /// Serve an extra directory at a URL prefix (dev preview only, repeatable)
-        #[arg(long = "mount", value_name = "URL=DIR")]
-        mounts: Vec<String>,
-        #[command(flatten)]
-        listen: ListenOptions,
-        #[arg(long)]
-        no_clear_screen: bool,
-    },
-    /// Check a document/directory, or dry-run check the current Notist.toml site
+    /// Statically check a document, module, or directory
     Check {
-        /// File or directory to check (omit to dry-run check the current package/workspace site)
-        file: Option<PathBuf>,
-        /// Check every workspace package that declares a site
-        #[arg(long, conflicts_with = "file")]
-        workspace: bool,
-        /// Select workspace packages by name (repeatable)
-        #[arg(short = 'p', long = "package", conflicts_with = "file")]
-        packages: Vec<String>,
+        /// File or directory to check
+        file: PathBuf,
     },
     /// Print the lossless CST
     Cst { file: PathBuf },
@@ -107,50 +64,11 @@ enum Command {
     Lsp,
 }
 
-#[derive(Args)]
-struct ListenOptions {
-    /// Host or IP address to listen on
-    #[arg(long, default_value = "127.0.0.1")]
-    host: String,
-    /// Listen port; tries 8000, 8001, ... by default (0 selects any free port)
-    #[arg(long)]
-    port: Option<u16>,
-    /// Legacy host:port syntax; cannot be combined with --host or --port
-    #[arg(long, conflicts_with_all = ["host", "port"])]
-    address: Option<String>,
-}
-
-#[cfg(test)]
-mod jobs_tests {
-    use super::*;
-
-    #[test]
-    fn jobs_is_global_and_uses_one_positive_value() {
-        for args in [
-            vec!["notist", "-j", "3", "build"],
-            vec!["notist", "build", "--jobs", "3"],
-            vec!["notist", "serve", "-j3"],
-            vec!["notist", "-j3", "build", "--workspace"],
-        ] {
-            assert_eq!(Cli::try_parse_from(args).unwrap().jobs.unwrap().get(), 3);
-        }
-        assert!(
-            Cli::try_parse_from(["notist", "build"])
-                .unwrap()
-                .jobs
-                .is_none()
-        );
-        for value in ["0", "-1", "invalid"] {
-            assert!(Cli::try_parse_from(["notist", "build", "--jobs", value]).is_err());
-        }
-    }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> ExitCode {
     let cli = Cli::parse();
     progress::observe(cli.verbose, || {
-        if cli.timings.is_empty() || matches!(&cli.command, Command::Serve { .. }) {
+        if cli.timings.is_empty() {
             return run(cli);
         }
         #[cfg(feature = "lsp")]
@@ -178,72 +96,11 @@ fn main() -> ExitCode {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn definitions(values: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut params = std::collections::BTreeMap::new();
-    for value in values {
-        let Some((key, value)) = value.split_once('=') else {
-            return Err(format!("invalid -D `{value}`: expected KEY=VALUE"));
-        };
-        if key.is_empty() || key.contains('\0') {
-            return Err(format!("invalid -D key `{key}`"));
-        }
-        params.insert(key.to_owned(), value.to_owned());
-    }
-    Ok(params)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn run(cli: Cli) -> ExitCode {
     let config = cli.config.as_deref();
     let evaluate = cli.eval;
-    let params = match definitions(&cli.defines) {
-        Ok(params) => params,
-        Err(error) => {
-            eprintln!("{error}");
-            return ExitCode::FAILURE;
-        }
-    };
     match cli.command {
-        Command::Build {
-            out_dir,
-            workspace,
-            packages,
-        } => package::build(
-            config,
-            out_dir.as_deref(),
-            workspace,
-            &packages,
-            cli.jobs,
-            &params,
-        ),
-        Command::Serve {
-            package,
-            listen,
-            mounts,
-            no_clear_screen,
-        } => match package::Package::load(config, None, package.as_deref(), &params) {
-            Ok(package) => serve::serve_package(
-                package,
-                &listen,
-                &mounts,
-                no_clear_screen,
-                cli.verbose,
-                cli.jobs,
-                !cli.timings.is_empty(),
-            ),
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        },
-        Command::Check {
-            file,
-            workspace,
-            packages,
-        } => match file {
-            Some(file) => check(&file, config),
-            None => package::check(config, workspace, &packages, cli.jobs, &params),
-        },
+        Command::Check { file } => check(&file, config),
         Command::Cst { file } => cmd_cst(&file),
         Command::Core { file } => cmd_core(&file, config, evaluate),
         Command::Json { file } => cmd_json(&file, config, evaluate),
@@ -331,8 +188,8 @@ fn canonical_or_norm(path: &Path) -> PathBuf {
 fn load_replacements_for_file(
     file: &Path,
     config: Option<&Path>,
-) -> Result<Vec<notist_ssg::ReplacementRule>, ExitCode> {
-    package::load_document_replacements(file, config).map_err(|err| {
+) -> Result<Vec<config::ReplacementRule>, ExitCode> {
+    config::load_document_replacements(file, config).map_err(|err| {
         eprintln!("{err}");
         ExitCode::FAILURE
     })
@@ -341,7 +198,7 @@ fn load_replacements_for_file(
 #[cfg(not(target_arch = "wasm32"))]
 fn load_notc_graph(
     entry: &Path,
-    replacements: &[notist_ssg::ReplacementRule],
+    replacements: &[config::ReplacementRule],
 ) -> Result<LoadedGraph, ExitCode> {
     use std::collections::{HashSet, VecDeque};
     let abs = std::fs::canonicalize(entry).unwrap_or_else(|_| {
@@ -538,7 +395,7 @@ fn check_notc_project(
 fn apply_notc_replacements(
     project: notist_core::CheckedProject,
     vroot: &Path,
-    replacements: &[notist_ssg::ReplacementRule],
+    replacements: &[config::ReplacementRule],
 ) -> Result<notist_core::CheckedProject, ExitCode> {
     if replacements.is_empty() {
         return Ok(project);
@@ -1044,7 +901,7 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
     }
 
     // Discover Web Component JS modules by convention (`<dir>/<name>.js` or `<dir>/<name>/index.js`).
-    let custom_nodes = notist_ssg::collect_block_custom_nodes(&block);
+    let custom_nodes = notist_html::collect_custom_nodes(&block);
     let mut web_components = std::collections::BTreeMap::new();
     let mut component_files_to_copy: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     let mut page_registrations = String::new();
@@ -1077,7 +934,7 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
             sanitize_tag_part(&mod_rel_dir.to_string_lossy()),
             sanitize_tag_part(name)
         );
-        let import_rel = notist::publication::url::relative_url(&page_script_path, &entry_out, false);
+        let import_rel = to_virtual_path(Path::new("_notist"), &entry_out);
         let _ = std::fmt::Write::write_fmt(
             &mut page_registrations,
             format_args!(
@@ -1094,7 +951,7 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
         web_components.insert((module_rel.clone(), name.clone()), tag);
     }
 
-    let body = notist_ssg::render_standalone_html_with_components(&block, &web_components);
+    let body = notist_html::render_document_with_components(&block, &web_components);
     let script_tag = if page_registrations.is_empty() {
         ""
     } else {
@@ -1169,50 +1026,11 @@ fn is_module(file: &Path) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn emit_source_diagnostics(diagnostics: &[notist::SourceDiagnostic], severity: Severity) {
-    for diagnostic in diagnostics {
-        emit_source(
-            &diagnostic.path,
-            &diagnostic.source,
-            std::slice::from_ref(&diagnostic.diagnostic),
-            severity,
-        );
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn emit_source(path: &Path, source: &str, diagnostics: &[notist::Diagnostic], severity: Severity) {
-    let writer = StandardStream::stderr(stderr_color_choice());
-    write_source(&mut writer.lock(), path, source, diagnostics, severity);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn stderr_color_choice() -> ColorChoice {
     use std::io::IsTerminal;
     if std::io::stderr().is_terminal() {
         ColorChoice::Auto
     } else {
         ColorChoice::Never
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn write_source(
-    writer: &mut impl codespan_reporting::term::termcolor::WriteColor,
-    path: &Path,
-    source: &str,
-    diagnostics: &[notist::Diagnostic],
-    severity: Severity,
-) {
-    let files = SimpleFile::new(path.display().to_string(), source);
-    for error in diagnostics {
-        let diagnostic = Diagnostic::new(severity)
-            .with_code(error.phase.to_string())
-            .with_message(&error.message)
-            .with_labels(vec![Label::primary(
-                (),
-                usize::from(error.span.start())..usize::from(error.span.end()),
-            )]);
-        let _ = term::emit(writer, &Config::default(), &files, &diagnostic);
     }
 }

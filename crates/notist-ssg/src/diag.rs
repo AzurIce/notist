@@ -1,4 +1,4 @@
-//! Host diagnostic primitives shared across `notist-ssg` and `notist-cli`.
+//! Site diagnostic primitives for `notist-ssg`.
 use std::{
     fmt,
     path::{Path, PathBuf},

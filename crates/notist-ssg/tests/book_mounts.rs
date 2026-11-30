@@ -1,4 +1,5 @@
-use notist::{MemoryResources, Vault};
+use notist::MemoryResources;
+use notist_ssg::Vault;
 mod support;
 use notist_ssg::{BuildOutput, Mount, SiteConfig};
 use std::path::Path;

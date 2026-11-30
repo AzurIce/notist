@@ -1,7 +1,6 @@
-//! Site assembly for one package manifest.
-use crate::{package::Package, publication::publish};
-use notist::Vault;
-use notist_ssg::{BuildOutput, Builder, Error};
+//! Site assembly for one `notist-ssg.toml` manifest.
+use crate::cli::{publish::publish, site::Site};
+use notist_ssg::{BuildOutput, Builder, Error, Vault};
 use std::{collections::BTreeSet, num::NonZeroUsize, path::PathBuf, process::ExitCode, sync::Arc};
 
 pub(crate) fn executor(jobs: Option<NonZeroUsize>) -> Result<Arc<notist::Executor>, String> {
@@ -19,8 +18,9 @@ pub(crate) struct Build {
     pub output: PathBuf,
     pub observed: BTreeSet<PathBuf>,
 }
+
 pub(crate) fn assemble(
-    target: &Package,
+    target: &Site,
     preview: bool,
     executor: &Arc<notist::Executor>,
 ) -> Result<Build, (Error, BTreeSet<PathBuf>)> {
@@ -52,7 +52,8 @@ pub(crate) fn assemble(
         })
         .map_err(|e| (e, observed))
 }
-pub(crate) fn check_package(target: &Package, executor: &Arc<notist::Executor>) -> ExitCode {
+
+pub(crate) fn check_site(target: &Site, executor: &Arc<notist::Executor>) -> ExitCode {
     let result = notist::progress::run_stage(
         "host.check",
         || format!("Check {}", target.name),
@@ -64,11 +65,7 @@ pub(crate) fn check_package(target: &Package, executor: &Arc<notist::Executor>) 
                 &result.artifact.warnings,
                 codespan_reporting::diagnostic::Severity::Warning,
             );
-            println!(
-                "checked {} pages ({})",
-                result.artifact.pages.len(),
-                target.name
-            );
+            println!("checked {} pages", result.artifact.pages.len());
             ExitCode::SUCCESS
         }
         Err(Error::Diagnostics(errors)) => {
@@ -85,7 +82,7 @@ pub(crate) fn check_package(target: &Package, executor: &Arc<notist::Executor>) 
     }
 }
 
-pub(crate) fn build_package(target: &Package, executor: &Arc<notist::Executor>) -> ExitCode {
+pub(crate) fn build_site(target: &Site, executor: &Arc<notist::Executor>) -> ExitCode {
     let result = notist::progress::run_stage(
         "host.build",
         || format!("Build {}", target.name),

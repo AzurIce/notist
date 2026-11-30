@@ -5,7 +5,8 @@
 //! and separators follow mdBook's SUMMARY structure. Directory discovery,
 //! unlinked chapters and collapsed branches extend the chapter-list syntax.
 use notist_core::{AttrValue, Block, BlockKind, Inline, InlineKind};
-use notist::{Diagnostic, Phase, Resources, TextRange, resources::ResourceKind};
+use crate::{Diagnostic, Phase, TextRange};
+use notist::{Resources, resources::ResourceKind};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},

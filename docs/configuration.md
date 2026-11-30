@@ -1,10 +1,12 @@
 @!(title: "配置参考")
 
-# 配置参考（`Notist.toml`）
+# 配置参考
 
-`Notist.toml` 描述包、工作区与静态站点配置。
+静态站点配置使用独立的扁平文件 **`notist-ssg.toml`**；核心语言级声明替换（`[[extensions]]`）位于 **`Notist.toml`**。
 
-## `[site]` 常用字段
+## `notist-ssg.toml` 顶层字段
+
+`notist-ssg.toml` 采用扁平的单站点结构，所有字段直接写在顶层，相对路径以 `notist-ssg.toml` 所在目录为基准：
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -20,8 +22,9 @@
 | `directory_urls` | `false` | 将 `README.md` / `index.md` 映射为目录 URL |
 | `copy_content_assets` | `true` | 是否全量复制内容目录中的非文档资源；设为 `false` 时仅复制被显式引用的资源 |
 | `include` / `exclude` | `["**"]` / `[]` | 内容目录相对路径 glob 过滤 |
-| `mounts` | `[]` | 将外部目录挂载到站点内容路径下 |
-| `params` | `{}` | 构建期模板参数，模板中通过 `site.params` 读取；`-D KEY=VALUE` 可覆盖同名项 |
+| `mounts` | `[]` | 通过 `[[mounts]]` 将外部目录挂载到站点内容路径下 |
+| `extensions` | `{}` | 通过 `[extensions.<name>]` 或 `[extensions.builtins.book]` 配置站点扩展 |
+| `params` | `{}` | 通过 `[params]` 声明构建期模板参数，模板中通过 `site.params` 读取；`-D KEY=VALUE` 可覆盖同名项 |
 
 ## 相对 URL
 
@@ -35,9 +38,9 @@
 
 该模式适合同时发布到不同域名/子路径、且希望构建产物不携带绝对根路径的站点。
 
-## `[[extensions]]` 声明替换
+## `Notist.toml`：`[[extensions]]` 声明替换
 
-包级 `Notist.toml` 支持在顶层声明同契约函数映射（`kind = "replace"`），将内置 `notist.*` 或任意模块的组件函数重绑定到目标实现，同时作用于站点命令（`build` / `serve` / `check`）与单文件命令（`check` / `html` / `core` / `json` / `query`）：
+核心配置文件 `Notist.toml` 支持在顶层声明同契约函数映射（`kind = "replace"`），将内置 `notist.*` 或任意模块的组件函数重绑定到目标实现。它作用于 `notist` 核心命令（`check` / `html` / `core` / `json` / `query`），并在同目录存在 `notist-ssg.toml` 时自动被 `notist-ssg`（`build` / `serve` / `check`）读取：
 
 ```toml
 [[extensions]]

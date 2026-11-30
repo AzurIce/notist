@@ -1,6 +1,6 @@
-//! Resource planning shared by HTML document exports and site publication.
+//! Resource planning for site publication.
 //! This module returns owned files; filesystem mutation belongs to the host.
-use crate::{Resources, resources::ResourceError};
+use notist::{Resources, resources::ResourceError};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -153,7 +153,7 @@ impl Assets {
             return Ok(());
         }
         match resources.kind(source)? {
-            Some(crate::resources::ResourceKind::Directory) => {
+            Some(notist::resources::ResourceKind::Directory) => {
                 for entry in resources.entries(source)? {
                     self.copy(
                         resources,
@@ -162,7 +162,7 @@ impl Assets {
                     )?;
                 }
             }
-            Some(crate::resources::ResourceKind::File) => {
+            Some(notist::resources::ResourceKind::File) => {
                 let bytes = resources.read(source)?;
                 self.insert_copy(source, destination, bytes)?;
             }
@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn copy_reuses_source_identity_without_reordering_probes_or_collision_errors() {
-        use crate::{ResourceError, Resources, resources::ResourceKind};
+        use notist::{ResourceError, Resources, resources::ResourceKind};
         use std::{
             cell::RefCell,
             path::{Path, PathBuf},
@@ -379,5 +379,72 @@ mod tests {
             assets.finish().unwrap_err().to_string(),
             "unwritten reserved output `a/file`"
         );
+    }
+
+    #[test]
+    fn file_copy_captures_once_and_preserves_deduplication_and_collision_order() {
+        use notist::{
+            ResourceError, Resources,
+            resources::{ResourceEntry, ResourceKind},
+        };
+        use std::{
+            cell::RefCell,
+            path::{Path, PathBuf},
+        };
+        struct CaptureOnly(RefCell<usize>);
+        impl Resources for CaptureOnly {
+            fn root(&self) -> &Path {
+                Path::new("/capture")
+            }
+            fn read(&self, _: &Path) -> Result<Vec<u8>, ResourceError> {
+                panic!("legacy read")
+            }
+            fn kind(&self, _: &Path) -> Result<Option<ResourceKind>, ResourceError> {
+                panic!("legacy kind")
+            }
+            fn entries(&self, _: &Path) -> Result<Vec<PathBuf>, ResourceError> {
+                panic!("legacy entries")
+            }
+            fn capture_file(&self, _: &Path) -> Result<Vec<u8>, ResourceError> {
+                *self.0.borrow_mut() += 1;
+                Ok(b"captured".to_vec())
+            }
+            fn entries_with_kind(&self, _: &Path) -> Result<Vec<ResourceEntry>, ResourceError> {
+                Ok(vec![ResourceEntry {
+                    path: "file".into(),
+                    kind_hint: Some(ResourceKind::File),
+                }])
+            }
+        }
+        let resources = CaptureOnly(RefCell::new(0));
+        let mut assets = Assets::new(PathBuf::from("/output"));
+        let source = Path::new("/input/file");
+        assets
+            .copy_file(&resources, source, Path::new("file"))
+            .unwrap();
+        assets
+            .copy_file(&resources, source, Path::new("file"))
+            .unwrap();
+        assert_eq!(*resources.0.borrow(), 1);
+        assert!(
+            assets
+                .copy_file(&resources, Path::new("/other/file"), Path::new("file"))
+                .is_err()
+        );
+        assert!(
+            assets
+                .copy_file(&resources, Path::new("/output/file"), Path::new("other"))
+                .is_err()
+        );
+        assert_eq!(*resources.0.borrow(), 1);
+        assets.generated("generated".into(), vec![]).unwrap();
+        assert!(
+            assets
+                .copy_file(&resources, source, Path::new("generated"))
+                .is_err()
+        );
+        assert_eq!(*resources.0.borrow(), 2);
+        let files = assets.finish().unwrap();
+        assert_eq!(files[Path::new("file")], b"captured");
     }
 }

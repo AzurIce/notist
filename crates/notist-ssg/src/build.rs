@@ -1,7 +1,12 @@
 use crate::{
-    Error, Page, SiteConfig, assets,
+    Diagnostic, DiagnosticCode, Error, Page, Phase, SiteConfig, SourceDiagnostic, TextRange, Vault,
+    assets,
     document::diagnostic,
     prepared::{PreparedPage, Reference},
+    publication::{
+        Assets,
+        url::{fragment, relative_url},
+    },
     templates,
 };
 use notist_core::{
@@ -9,11 +14,7 @@ use notist_core::{
     check_parsed_modules, format_replacement_error, format_type_error, parse, parse_file,
 };
 use notist::{
-    Diagnostic, DiagnosticCode, InputRead, Phase, Resources, SourceDiagnostic, TextRange, Vault,
-    publication::{
-        Assets,
-        url::{fragment, relative_url},
-    },
+    InputRead, Resources,
     resources::{ResourceKind, ResourceReader, normalize},
 };
 use serde::Serialize;

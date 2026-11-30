@@ -1,4 +1,5 @@
-use notist::{MemoryResources, Resources, Vault};
+use notist::{MemoryResources, Resources};
+use notist_ssg::Vault;
 use notist_ssg::{
     Builder, Error, SiteConfig,
     extensions::{CompileInput, SiteContext, SiteExtension, TemplateInput},

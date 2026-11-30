@@ -37,7 +37,7 @@ pub(crate) fn files(resources: &impl Resources, root: &Path) -> Result<Vec<PathB
 
 /// Relative prefix from a page's output file to the output root.
 pub(crate) fn page_root(output: &Path) -> String {
-    notist::publication::url::relative_url(output, Path::new(""), true)
+    crate::publication::url::relative_url(output, Path::new(""), true)
 }
 
 fn external(path: &str) -> bool {
@@ -120,7 +120,7 @@ pub(crate) fn load(resources: &impl Resources, config: &SiteConfig) -> Result<Te
                     let target = percent_encoding::percent_decode_str(path.trim_start_matches('/'))
                         .decode_utf8()
                         .map_err(|_| tera::Error::message("invalid UTF-8 in site URL"))?;
-                    return Ok(notist::publication::url::relative_url(
+                    return Ok(crate::publication::url::relative_url(
                         Path::new(from),
                         Path::new(target.as_ref()),
                         path.ends_with('/'),

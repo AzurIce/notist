@@ -1,6 +1,7 @@
 //! Build-scoped site extensions, called at compilation and template boundaries.
 use crate::{Error, Route, SiteConfig};
-use notist::{Resources, Vault};
+use crate::Vault;
+use notist::Resources;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -273,7 +274,7 @@ pub(crate) fn before_template(
     config: &SiteConfig,
     extensions: &mut [Box<dyn SiteExtension>],
     input: &mut TemplateInput<'_>,
-    assets: &notist::publication::Assets,
+    assets: &crate::publication::Assets,
 ) -> Result<(), Error> {
     let context = SiteContext { resources, config };
     for extension in extensions {

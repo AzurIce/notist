@@ -19,7 +19,7 @@
   - [HTML 渲染](html.md)
   - [Web Components 约定](components/README.md)
 - [配置参考](configuration.md)
-- [包与工作区](packages.md)
+- [独立站点组织](packages.md)
 - [CLI 与 LSP](cli.md)
 - [实用配方](cookbook/README.md)
   - [编写 SSG 扩展](cookbook/ssg-extensions.md)

@@ -1,16 +1,10 @@
-[workspace]
-members = ["examples/site", "examples/ssg-extensions"]
-
-[package]
-name = "notist"
-
-[site]
 title = "Notist"
 content = "docs"
+output = "notist-output/notist"
 theme = "builtins.book"
 directory_urls = true
 copy_content_assets = false
 exclude = ["**/AGENTS.md", "_logs/**"]
 
-[site.extensions.builtins.book]
+[extensions.builtins.book]
 select = true

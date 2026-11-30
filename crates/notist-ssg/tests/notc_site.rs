@@ -1,4 +1,5 @@
-use notist::{MemoryResources, Vault};
+use notist::MemoryResources;
+use notist_ssg::Vault;
 use notist_ssg::{Builder, Error, ReplacementRule, SiteConfig};
 use std::path::Path;
 

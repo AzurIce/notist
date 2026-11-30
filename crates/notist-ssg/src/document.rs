@@ -1,6 +1,5 @@
-use crate::{Error, Route};
+use crate::{Diagnostic, Error, Route, SourceDiagnostic};
 use notist_core::{AttrValue, Block, BlockKind};
-use notist::{Diagnostic, SourceDiagnostic};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -102,7 +101,7 @@ fn collect_headings(
             heading_ids.push(id.clone());
             out.push(Heading {
                 title: title_text,
-                anchor: notist::publication::url::fragment(&id),
+                anchor: crate::publication::url::fragment(&id),
                 id,
                 level: i64::from(*level),
             });
@@ -133,7 +132,7 @@ fn collect_headings(
                 heading_ids.push(id.clone());
                 out.push(Heading {
                     title: title_text,
-                    anchor: notist::publication::url::fragment(&id),
+                    anchor: crate::publication::url::fragment(&id),
                     id,
                     level: i64::from(*level),
                 });

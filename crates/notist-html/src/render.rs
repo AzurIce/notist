@@ -1,0 +1,709 @@
+//! Shared `notist_core::Block` / `Inline` to HTML renderer with host hooks.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
+
+use notist_core::{
+    AttrValue, Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind, TableAlign,
+};
+
+use crate::{code_language, escape_attribute, escape_text, is_safe_url};
+
+/// Customization hooks for host-specific HTML rendering (SSG routing, deferred link slots,
+/// Web Component tag resolution, editor math/asset handling, etc.).
+pub trait RenderHooks {
+    /// Return the next heading/section `id` attribute (consumed in pre-order for `Section`
+    /// and standalone `Heading` nodes). Defaults to `None`.
+    fn next_heading_id(&mut self) -> Option<&str> {
+        None
+    }
+
+    /// Resolve an optional Web Component custom element tag for a `CustomNode`.
+    /// When `None`, falls back to `<div/span class="notist-component notist-{name}" ...>`.
+    fn web_component_tag(&self, _custom: &CustomNode) -> Option<&str> {
+        None
+    }
+
+    /// Render a `Link` inline node. Implementations may call [`render_inline_to`] to render `label`.
+    fn render_link(&mut self, target: &str, label: &Inline, attrs: &Attrs, out: &mut String)
+    where
+        Self: Sized,
+    {
+        if is_safe_url(target) {
+            let _ = write!(out, "<a href=\"{}\"", escape_attribute(target));
+            write_common_attrs(attrs, false, out);
+            out.push('>');
+            render_inline_to(label, self, out);
+            out.push_str("</a>");
+        } else {
+            render_inline_to(label, self, out);
+        }
+    }
+
+    /// Render an `Image` inline node.
+    fn render_image(&mut self, target: &str, alt: &str, attrs: &Attrs, out: &mut String) {
+        if is_safe_url(target) {
+            let _ = write!(
+                out,
+                "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"",
+                escape_attribute(target),
+                escape_attribute(alt)
+            );
+            write_common_attrs(attrs, false, out);
+            out.push('>');
+        }
+    }
+
+    /// Render a `BlockKind::Math` or `InlineKind::Math` node.
+    fn render_math(&mut self, expr: &str, is_block: bool, attrs: &Attrs, out: &mut String) {
+        let tag = if is_block { "div" } else { "span" };
+        let _ = write!(out, "<{tag} class=\"notist-math\"");
+        write_common_attrs(attrs, false, out);
+        out.push('>');
+        out.push_str(&escape_text(expr));
+        let _ = write!(out, "</{tag}>");
+    }
+
+    /// Highlight a fenced code block for `lang`. Defaults to `notist_html::highlight::highlight_str`
+    /// when the `highlight` feature is enabled, or `None` otherwise.
+    fn highlight_code(&mut self, lang: &str, text: &str) -> Option<String> {
+        #[cfg(feature = "highlight")]
+        {
+            crate::highlight::highlight_str(lang, text)
+        }
+        #[cfg(not(feature = "highlight"))]
+        {
+            let _ = (lang, text);
+            None
+        }
+    }
+}
+
+/// Default no-op hooks for standalone `Block` / `Inline` HTML rendering.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultRenderHooks;
+
+impl RenderHooks for DefaultRenderHooks {}
+
+/// Render a [`Block`] to an HTML string using [`DefaultRenderHooks`].
+pub fn render_block(block: &Block) -> String {
+    let mut out = String::new();
+    let mut hooks = DefaultRenderHooks;
+    render_block_to(block, &mut hooks, &mut out);
+    out
+}
+
+/// Render an [`Inline`] to an HTML string using [`DefaultRenderHooks`].
+pub fn render_inline(inline: &Inline) -> String {
+    let mut out = String::new();
+    let mut hooks = DefaultRenderHooks;
+    render_inline_to(inline, &mut hooks, &mut out);
+    out
+}
+
+/// Collect unique `(module_virtual_path, name)` custom component nodes used in `block`.
+pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
+    fn walk_inline(inline: &Inline, out: &mut BTreeSet<(String, String)>) {
+        match &inline.node().kind {
+            InlineKind::Fragment(children) => {
+                for child in children.iter() {
+                    walk_inline(child, out);
+                }
+            }
+            InlineKind::Strong(inner)
+            | InlineKind::Emph(inner)
+            | InlineKind::Strike(inner)
+            | InlineKind::Underline(inner)
+            | InlineKind::Link { label: inner, .. } => walk_inline(inner, out),
+            InlineKind::Custom(custom) => {
+                out.insert((custom.module.to_string(), custom.name.to_string()));
+                for (_, val) in custom.props.iter() {
+                    match val {
+                        CustomValue::Inline(i) => walk_inline(i, out),
+                        CustomValue::Block(b) => walk_block(b, out),
+                        _ => {}
+                    }
+                }
+            }
+            InlineKind::Text(_)
+            | InlineKind::Raw(_)
+            | InlineKind::Math(_)
+            | InlineKind::Image { .. } => {}
+        }
+    }
+
+    fn walk_block(block: &Block, out: &mut BTreeSet<(String, String)>) {
+        match &block.node().kind {
+            BlockKind::Fragment(children) | BlockKind::List { items: children, .. } => {
+                for child in children.iter() {
+                    walk_block(child, out);
+                }
+            }
+            BlockKind::Paragraph(inline) | BlockKind::Heading { title: inline, .. } => {
+                walk_inline(inline, out);
+            }
+            BlockKind::Section { heading, body } => {
+                walk_block(heading, out);
+                walk_block(body, out);
+            }
+            BlockKind::Callout { body, .. }
+            | BlockKind::Quote(body)
+            | BlockKind::Div(body)
+            | BlockKind::SectionBox(body) => walk_block(body, out),
+            BlockKind::Table { headers, rows, .. } => {
+                for cell in headers.iter() {
+                    walk_inline(cell, out);
+                }
+                for row in rows.iter() {
+                    for cell in row.iter() {
+                        walk_inline(cell, out);
+                    }
+                }
+            }
+            BlockKind::Custom(custom) => {
+                out.insert((custom.module.to_string(), custom.name.to_string()));
+                for (_, val) in custom.props.iter() {
+                    match val {
+                        CustomValue::Inline(i) => walk_inline(i, out),
+                        CustomValue::Block(b) => walk_block(b, out),
+                        _ => {}
+                    }
+                }
+            }
+            BlockKind::Math(_) | BlockKind::CodeBlock { .. } | BlockKind::Divider => {}
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    walk_block(block, &mut out);
+    out
+}
+
+fn heading_slug(text: &str) -> String {
+    let mut result = String::new();
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() || ch == '_' {
+            result.push(ch);
+        } else if !result.is_empty() && !result.ends_with('-') {
+            result.push('-');
+        }
+    }
+    let result = result.trim_end_matches('-');
+    if result.is_empty() {
+        "section".into()
+    } else {
+        result.into()
+    }
+}
+
+fn collect_heading_ids(block: &Block, used: &mut BTreeSet<String>, out: &mut Vec<String>) {
+    match &block.node().kind {
+        BlockKind::Fragment(children) | BlockKind::List { items: children, .. } => {
+            for child in children.iter() {
+                collect_heading_ids(child, used, out);
+            }
+        }
+        BlockKind::Heading { title, .. } => {
+            let explicit = match block.node().attrs.get("id") {
+                Some(AttrValue::String(id)) => Some(id.to_string()),
+                _ => None,
+            };
+            let id = explicit.unwrap_or_else(|| {
+                let base = heading_slug(&title.plain_text());
+                let mut candidate = base.clone();
+                let mut n = 2;
+                while !used.insert(candidate.clone()) {
+                    candidate = format!("{base}-{n}");
+                    n += 1;
+                }
+                candidate
+            });
+            used.insert(id.clone());
+            out.push(id);
+        }
+        BlockKind::Section { heading, body } => {
+            if let BlockKind::Heading { title, .. } = &heading.node().kind {
+                let explicit = match block
+                    .node()
+                    .attrs
+                    .get("id")
+                    .or_else(|| heading.node().attrs.get("id"))
+                {
+                    Some(AttrValue::String(id)) => Some(id.to_string()),
+                    _ => None,
+                };
+                let id = explicit.unwrap_or_else(|| {
+                    let base = heading_slug(&title.plain_text());
+                    let mut candidate = base.clone();
+                    let mut n = 2;
+                    while !used.insert(candidate.clone()) {
+                        candidate = format!("{base}-{n}");
+                        n += 1;
+                    }
+                    candidate
+                });
+                used.insert(id.clone());
+                out.push(id);
+            } else {
+                collect_heading_ids(heading, used, out);
+            }
+            collect_heading_ids(body, used, out);
+        }
+        BlockKind::Callout { body, .. }
+        | BlockKind::Quote(body)
+        | BlockKind::Div(body)
+        | BlockKind::SectionBox(body) => collect_heading_ids(body, used, out),
+        BlockKind::Custom(custom) => {
+            for (_, val) in custom.props.iter() {
+                if let CustomValue::Block(b) = val {
+                    collect_heading_ids(b, used, out);
+                }
+            }
+        }
+        BlockKind::Paragraph(_)
+        | BlockKind::CodeBlock { .. }
+        | BlockKind::Table { .. }
+        | BlockKind::Math(_)
+        | BlockKind::Divider => {}
+    }
+}
+
+struct DocumentRenderHooks<'a> {
+    heading_ids: &'a [String],
+    cursor: usize,
+    web_components: &'a BTreeMap<(String, String), String>,
+}
+
+impl RenderHooks for DocumentRenderHooks<'_> {
+    fn next_heading_id(&mut self) -> Option<&str> {
+        let id = self.heading_ids.get(self.cursor).map(String::as_str);
+        self.cursor += 1;
+        id
+    }
+
+    fn web_component_tag(&self, custom: &CustomNode) -> Option<&str> {
+        self.web_components
+            .get(&(custom.module.to_string(), custom.name.to_string()))
+            .map(String::as_str)
+    }
+}
+
+/// Render an evaluated document [`Block`] to standalone HTML (sectionized, with
+/// auto-generated heading IDs).
+pub fn render_document(block: &Block) -> String {
+    render_document_with_components(block, &BTreeMap::new())
+}
+
+/// Render an evaluated document [`Block`] to standalone HTML with an optional
+/// `(module_virtual_path, name) -> custom_element_tag` map for Web Components.
+pub fn render_document_with_components(
+    block: &Block,
+    web_components: &BTreeMap<(String, String), String>,
+) -> String {
+    let sectioned = block.sectionize();
+    let mut used: BTreeSet<String> = sectioned
+        .ids()
+        .into_iter()
+        .map(|(id, _)| id.to_string())
+        .collect();
+    let mut heading_ids = Vec::new();
+    collect_heading_ids(&sectioned, &mut used, &mut heading_ids);
+
+    let mut hooks = DocumentRenderHooks {
+        heading_ids: &heading_ids,
+        cursor: 0,
+        web_components,
+    };
+    let mut out = String::new();
+    render_block_to(&sectioned, &mut hooks, &mut out);
+    out
+}
+
+/// Returns true if `attrs` contains any HTML-renderable wrapper attribute (`id`, `class`, `aria-*`, `data-*`).
+pub fn has_html_wrapper_attrs(attrs: &Attrs) -> bool {
+    attrs.entries().iter().any(|(k, v)| {
+        matches!(v, AttrValue::String(_))
+            && (k.as_ref() == "id"
+                || k.as_ref() == "class"
+                || k.starts_with("aria-")
+                || k.starts_with("data-"))
+    })
+}
+
+/// Append common HTML attributes (`id`, `class`, `aria-*`, `data-*`) from `attrs` into `out`.
+pub fn write_common_attrs(attrs: &Attrs, skip_id: bool, out: &mut String) {
+    if !skip_id
+        && let Some(AttrValue::String(id)) = attrs.get("id")
+    {
+        let _ = write!(out, " id=\"{}\"", escape_attribute(id));
+    }
+    if let Some(AttrValue::String(class)) = attrs.get("class") {
+        let _ = write!(out, " class=\"{}\"", escape_attribute(class));
+    }
+    for (k, v) in attrs.entries() {
+        if (k.starts_with("aria-") || k.starts_with("data-"))
+            && let AttrValue::String(s) = v
+        {
+            let _ = write!(out, " {k}=\"{}\"", escape_attribute(s));
+        }
+    }
+}
+
+/// Render a [`Block`] into `out` using custom [`RenderHooks`].
+pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut String) {
+    let node = block.node();
+    match &node.kind {
+        BlockKind::Fragment(children) => {
+            let has_wrapper_attr = has_html_wrapper_attrs(&node.attrs);
+            if has_wrapper_attr {
+                out.push_str("<div");
+                write_common_attrs(&node.attrs, false, out);
+                out.push('>');
+            }
+            for child in children.iter() {
+                render_block_to(child, hooks, out);
+            }
+            if has_wrapper_attr {
+                out.push_str("</div>");
+            }
+        }
+        BlockKind::Section { heading, body } => {
+            let id = hooks.next_heading_id().unwrap_or("").to_owned();
+            out.push_str("<section");
+            if !id.is_empty() {
+                let _ = write!(out, " id=\"{}\"", escape_attribute(&id));
+            }
+            write_common_attrs(&node.attrs, true, out);
+            out.push('>');
+            if let BlockKind::Heading { level, title } = &heading.node().kind {
+                let _ = write!(out, "<h{level}");
+                write_common_attrs(&heading.node().attrs, true, out);
+                out.push('>');
+                render_inline_to(title, hooks, out);
+                let _ = write!(out, "</h{level}>");
+            } else {
+                render_block_to(heading, hooks, out);
+            }
+            render_block_to(body, hooks, out);
+            out.push_str("</section>");
+        }
+        BlockKind::Heading { level, title } => {
+            let id = hooks.next_heading_id().unwrap_or("").to_owned();
+            let _ = write!(out, "<h{level}");
+            if !id.is_empty() {
+                let _ = write!(out, " id=\"{}\"", escape_attribute(&id));
+            }
+            write_common_attrs(&node.attrs, !id.is_empty(), out);
+            out.push('>');
+            render_inline_to(title, hooks, out);
+            let _ = write!(out, "</h{level}>");
+        }
+        BlockKind::Paragraph(inline) => {
+            out.push_str("<p");
+            write_common_attrs(&node.attrs, false, out);
+            out.push('>');
+            render_inline_to(inline, hooks, out);
+            out.push_str("</p>");
+        }
+        BlockKind::List {
+            ordered,
+            start,
+            items,
+        } => {
+            let tag = if *ordered { "ol" } else { "ul" };
+            let _ = write!(out, "<{tag}");
+            if *ordered && *start != 1 {
+                let _ = write!(out, " start=\"{start}\"");
+            }
+            write_common_attrs(&node.attrs, false, out);
+            out.push('>');
+            for item in items.iter() {
+                out.push_str("<li>");
+                if let BlockKind::Paragraph(inline) = &item.node().kind {
+                    render_inline_to(inline, hooks, out);
+                } else {
+                    render_block_to(item, hooks, out);
+                }
+                out.push_str("</li>");
+            }
+            let _ = write!(out, "</{tag}>");
+        }
+        BlockKind::Quote(body) => {
+            out.push_str("<blockquote");
+            write_common_attrs(&node.attrs, false, out);
+            out.push('>');
+            render_block_to(body, hooks, out);
+            out.push_str("</blockquote>");
+        }
+        BlockKind::Div(body) => {
+            out.push_str("<div");
+            write_common_attrs(&node.attrs, false, out);
+            out.push('>');
+            render_block_to(body, hooks, out);
+            out.push_str("</div>");
+        }
+        BlockKind::SectionBox(body) => {
+            out.push_str("<section");
+            write_common_attrs(&node.attrs, false, out);
+            out.push('>');
+            render_block_to(body, hooks, out);
+            out.push_str("</section>");
+        }
+        BlockKind::Divider => {
+            out.push_str("<hr>");
+        }
+        BlockKind::Table {
+            headers,
+            alignments,
+            rows,
+        } => {
+            out.push_str("<table");
+            write_common_attrs(&node.attrs, false, out);
+            out.push_str("><thead><tr>");
+            for (idx, cell) in headers.iter().enumerate() {
+                let align = alignments.get(idx).copied().unwrap_or(TableAlign::None);
+                render_table_cell("th", cell, align, hooks, out);
+            }
+            out.push_str("</tr></thead><tbody>");
+            for row in rows.iter() {
+                out.push_str("<tr>");
+                for (idx, cell) in row.iter().enumerate() {
+                    let align = alignments.get(idx).copied().unwrap_or(TableAlign::None);
+                    render_table_cell("td", cell, align, hooks, out);
+                }
+                out.push_str("</tr>");
+            }
+            out.push_str("</tbody></table>");
+        }
+        BlockKind::Math(expr) => {
+            hooks.render_math(expr, true, &node.attrs, out);
+        }
+        BlockKind::Custom(custom) => {
+            render_custom_node(custom, true, &node.attrs, hooks, out);
+        }
+        BlockKind::Callout { kind, body } => {
+            let escaped_kind = escape_attribute(kind);
+            let _ = write!(out, "<aside class=\"callout callout-{escaped_kind}\"");
+            if let Some(AttrValue::String(id)) = node.attrs.get("id") {
+                let _ = write!(out, " id=\"{}\"", escape_attribute(id));
+            }
+            out.push('>');
+            render_block_to(body, hooks, out);
+            out.push_str("</aside>");
+        }
+        BlockKind::CodeBlock { lang, text } => {
+            let language = code_language(lang);
+            out.push_str("<pre><code");
+            if let Some(l) = language {
+                let _ = write!(out, " class=\"language-{}\"", escape_attribute(l));
+            }
+            out.push('>');
+            if let Some(highlighted) = language.and_then(|l| hooks.highlight_code(l, text)) {
+                out.push_str(&highlighted);
+            } else {
+                out.push_str(&escape_text(text));
+            }
+            out.push_str("</code></pre>");
+        }
+    }
+}
+
+/// Render an [`Inline`] into `out` using custom [`RenderHooks`].
+pub fn render_inline_to<H: RenderHooks>(inline: &Inline, hooks: &mut H, out: &mut String) {
+    let node = inline.node();
+    match &node.kind {
+        InlineKind::Fragment(children) => {
+            let has_wrapper_attr = has_html_wrapper_attrs(&node.attrs);
+            if has_wrapper_attr {
+                out.push_str("<span");
+                write_common_attrs(&node.attrs, false, out);
+                out.push('>');
+            }
+            for child in children.iter() {
+                render_inline_to(child, hooks, out);
+            }
+            if has_wrapper_attr {
+                out.push_str("</span>");
+            }
+        }
+        InlineKind::Text(text) => {
+            let has_wrapper_attr = has_html_wrapper_attrs(&node.attrs);
+            if has_wrapper_attr {
+                out.push_str("<span");
+                write_common_attrs(&node.attrs, false, out);
+                out.push('>');
+            }
+            out.push_str(&escape_text(text));
+            if has_wrapper_attr {
+                out.push_str("</span>");
+            }
+        }
+        InlineKind::Strong(inner) => {
+            out.push_str("<strong");
+            write_common_attrs(&node.attrs, false, out);
+            out.push('>');
+            render_inline_to(inner, hooks, out);
+            out.push_str("</strong>");
+        }
+        InlineKind::Emph(inner) => {
+            out.push_str("<em");
+            write_common_attrs(&node.attrs, false, out);
+            out.push('>');
+            render_inline_to(inner, hooks, out);
+            out.push_str("</em>");
+        }
+        InlineKind::Strike(inner) => {
+            out.push_str("<del");
+            write_common_attrs(&node.attrs, false, out);
+            out.push('>');
+            render_inline_to(inner, hooks, out);
+            out.push_str("</del>");
+        }
+        InlineKind::Underline(inner) => {
+            out.push_str("<u");
+            write_common_attrs(&node.attrs, false, out);
+            out.push('>');
+            render_inline_to(inner, hooks, out);
+            out.push_str("</u>");
+        }
+        InlineKind::Raw(code) => {
+            out.push_str("<code");
+            write_common_attrs(&node.attrs, false, out);
+            out.push('>');
+            out.push_str(&escape_text(code));
+            out.push_str("</code>");
+        }
+        InlineKind::Math(expr) => {
+            hooks.render_math(expr, false, &node.attrs, out);
+        }
+        InlineKind::Link { target, label } => {
+            hooks.render_link(target, label, &node.attrs, out);
+        }
+        InlineKind::Image { target, alt } => {
+            hooks.render_image(target, alt, &node.attrs, out);
+        }
+        InlineKind::Custom(custom) => {
+            render_custom_node(custom, false, &node.attrs, hooks, out);
+        }
+    }
+}
+
+fn render_table_cell<H: RenderHooks>(
+    tag: &str,
+    cell: &Inline,
+    align: TableAlign,
+    hooks: &mut H,
+    out: &mut String,
+) {
+    let node = cell.node();
+    let _ = write!(out, "<{tag}");
+    match align {
+        TableAlign::None => {}
+        TableAlign::Left => out.push_str(" style=\"text-align:left\""),
+        TableAlign::Center => out.push_str(" style=\"text-align:center\""),
+        TableAlign::Right => out.push_str(" style=\"text-align:right\""),
+    }
+    let lift_attrs = matches!(node.kind, InlineKind::Text(_) | InlineKind::Fragment(_))
+        && has_html_wrapper_attrs(&node.attrs);
+    if lift_attrs {
+        write_common_attrs(&node.attrs, false, out);
+    }
+    out.push('>');
+    if lift_attrs {
+        match &node.kind {
+            InlineKind::Text(text) => out.push_str(&escape_text(text)),
+            InlineKind::Fragment(children) => {
+                for child in children.iter() {
+                    render_inline_to(child, hooks, out);
+                }
+            }
+            _ => unreachable!(),
+        }
+    } else {
+        render_inline_to(cell, hooks, out);
+    }
+    let _ = write!(out, "</{tag}>");
+}
+
+fn render_custom_node<H: RenderHooks>(
+    custom: &CustomNode,
+    is_block: bool,
+    attrs: &Attrs,
+    hooks: &mut H,
+    out: &mut String,
+) {
+    let mut scalar_props = serde_json::Map::new();
+    let mut html_prop_attrs: Vec<(String, String)> = Vec::new();
+    for (k, v) in custom.props.iter() {
+        match v {
+            CustomValue::Unit => {
+                scalar_props.insert(k.to_string(), serde_json::Value::Null);
+            }
+            CustomValue::Bool(b) => {
+                scalar_props.insert(k.to_string(), serde_json::Value::Bool(*b));
+                html_prop_attrs.push((format!("notist-{k}"), b.to_string()));
+            }
+            CustomValue::Int(n) => {
+                scalar_props.insert(k.to_string(), serde_json::Value::Number((*n).into()));
+                html_prop_attrs.push((format!("notist-{k}"), n.to_string()));
+            }
+            CustomValue::Float(f) => {
+                if let Some(num) = serde_json::Number::from_f64(*f) {
+                    scalar_props.insert(k.to_string(), serde_json::Value::Number(num));
+                }
+                html_prop_attrs.push((format!("notist-{k}"), f.to_string()));
+            }
+            CustomValue::String(s) => {
+                scalar_props.insert(k.to_string(), serde_json::Value::String(s.to_string()));
+                html_prop_attrs.push((format!("notist-{k}"), s.to_string()));
+            }
+            CustomValue::Inline(_) | CustomValue::Block(_) => {}
+        }
+    }
+
+    let props_json = serde_json::to_string(&scalar_props).unwrap_or_else(|_| "{}".into());
+    let content_mode = if is_block { "block" } else { "inline" };
+    let tag_opt = hooks.web_component_tag(custom).map(str::to_owned);
+    if let Some(tag) = tag_opt {
+        let _ = write!(
+            out,
+            "<{tag} notist-content=\"{content_mode}\" data-props=\"{}\"",
+            escape_attribute(&props_json)
+        );
+        for (attr_name, attr_val) in &html_prop_attrs {
+            let _ = write!(out, " {attr_name}=\"{}\"", escape_attribute(attr_val));
+        }
+        write_common_attrs(attrs, false, out);
+        out.push('>');
+        for (_, v) in custom.props.iter() {
+            match v {
+                CustomValue::Inline(i) => render_inline_to(i, hooks, out),
+                CustomValue::Block(b) => render_block_to(b, hooks, out),
+                _ => {}
+            }
+        }
+        let _ = write!(out, "</{tag}>");
+    } else {
+        let fallback_tag = if is_block { "div" } else { "span" };
+        let _ = write!(
+            out,
+            "<{fallback_tag} class=\"notist-component notist-{}\" data-component=\"{}::{}\" data-props=\"{}\"",
+            escape_attribute(&custom.name),
+            escape_attribute(&custom.module),
+            escape_attribute(&custom.name),
+            escape_attribute(&props_json)
+        );
+        write_common_attrs(attrs, false, out);
+        out.push('>');
+        for (_, v) in custom.props.iter() {
+            match v {
+                CustomValue::Inline(i) => render_inline_to(i, hooks, out),
+                CustomValue::Block(b) => render_block_to(b, hooks, out),
+                _ => {}
+            }
+        }
+        let _ = write!(out, "</{fallback_tag}>");
+    }
+}

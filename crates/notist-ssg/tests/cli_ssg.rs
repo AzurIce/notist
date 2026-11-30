@@ -12,7 +12,7 @@ fn write(root: &Path, path: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 fn command(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_notist"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_notist-ssg"));
     command.current_dir(root);
     command
 }
@@ -59,8 +59,8 @@ for line in sys.stdin:
 "#);
     write(
         root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\noutput='public'\n[site.extensions.first]\ncommand=['python3','edit.py','first-request.json','first-response.json']\n[site.extensions.second]\ncommand=['python3','edit.py','second-request.json','second-response.json']",
+        "notist-ssg.toml",
+        "output='public'\n[extensions.first]\ncommand=['python3','edit.py','first-request.json','first-response.json']\n[extensions.second]\ncommand=['python3','edit.py','second-request.json','second-response.json']",
     );
     write(
         root,
@@ -147,8 +147,8 @@ for line in sys.stdin:
     );
     write(
         &root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\noutput='public'\n[site.extensions.edit]\ncommand=['python3','edit.py']\nwatch=['../external']",
+        "notist-ssg.toml",
+        "output='public'\n[extensions.edit]\ncommand=['python3','edit.py']\nwatch=['../external']",
     );
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -225,11 +225,7 @@ for line in sys.stdin:
 fn preview_watches_concrete_hidden_data_inputs() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    write(
-        root,
-        "Notist.toml",
-        "[package]\nname='hidden'\n[site]\noutput='public'",
-    );
+    write(root, "notist-ssg.toml", "output='public'");
     write(
         root,
         "content/index.md",
@@ -284,11 +280,7 @@ fn preview_watches_concrete_hidden_data_inputs() {
 fn site_publication_prunes_stale_files_and_keeps_last_success_on_failure() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    write(
-        root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\noutput='public'",
-    );
+    write(root, "notist-ssg.toml", "output='public'");
     write(root, "content/index.md", "# Home");
     write(root, "content/sub/page.md", "# Page");
     write(root, "static/extra.txt", "asset");
@@ -348,7 +340,7 @@ fn site_publication_prunes_stale_files_and_keeps_last_success_on_failure() {
 fn preview_serves_byte_ranges_and_dev_only_mounts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("site");
-    write(&root, "Notist.toml", "[package]\nname='test'\n[site]");
+    write(&root, "notist-ssg.toml", "");
     write(&root, "content/index.md", "# Home");
     write(&root, "static/media.bin", "0123456789");
     let mounted = temp.path().join("game-assets");
@@ -424,8 +416,8 @@ fn site_preview_uses_local_urls_watches_templates_and_retains_failed_build() {
     let root = temp.path();
     write(
         root,
-        "Notist.toml",
-        "[package]\nname='test'\n[site]\nbase_url='https://example.com/project/'",
+        "notist-ssg.toml",
+        "base_url='https://example.com/project/'",
     );
     write(root, "content/index.md", "# Home");
     write(

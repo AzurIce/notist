@@ -35,6 +35,26 @@ pub struct ProjectDiagnostic {
     pub kind: ProjectDiagnosticKind,
 }
 
+impl ProjectDiagnostic {
+    pub fn span(&self) -> Span {
+        match &self.kind {
+            ProjectDiagnosticKind::Parse(p) => p.span,
+            ProjectDiagnosticKind::Type { span, .. } => *span,
+        }
+    }
+
+    pub fn is_parse(&self) -> bool {
+        matches!(self.kind, ProjectDiagnosticKind::Parse(_))
+    }
+
+    pub fn message(&self) -> String {
+        match &self.kind {
+            ProjectDiagnosticKind::Parse(p) => p.message.clone(),
+            ProjectDiagnosticKind::Type { error, .. } => format_type_error(error),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectDiagnosticKind {
     Parse(ParseDiagnostic),
@@ -497,6 +517,30 @@ impl CheckedProject {
             .run_with_host(entry, &normalized, host)
     }
 
+    /// Lower the reachable subgraph for `(module_path, entry)` and invoke it with explicit arguments.
+    pub fn call(
+        &self,
+        module_path: &str,
+        entry: &str,
+        args: &[Value],
+    ) -> Result<Value, ExecutionError> {
+        self.lower_entry(module_path, entry)?.call(entry, args)
+    }
+
+    /// Lower and invoke `(module_path, entry)` with explicit arguments and a read-only external `DataHost`.
+    pub fn call_with_host(
+        &self,
+        module_path: &str,
+        entry: &str,
+        args: &[Value],
+        host: &dyn crate::json::DataHost,
+    ) -> Result<Value, ExecutionError> {
+        let normalized = normalize_path(module_path)
+            .ok_or_else(|| ExecutionError::UnknownEntry(format!("{module_path}::{entry}")))?;
+        self.lower_entry(module_path, entry)?
+            .call_with_host(entry, args, &normalized, host)
+    }
+
     /// Evaluate a `.not` document entry in this checked project and return its root `Block`.
     pub fn eval_document(&self, document_path: &str) -> Result<Block, ExecutionError> {
         match self.run(document_path, DOC_ENTRY)? {
@@ -549,151 +593,48 @@ impl CheckedProject {
             });
         }
 
-        let mut bindings = interface.bindings;
-        let mut methods = interface.methods.clone();
-        let mut imported_method_sources: HashMap<(Type, String), ModuleId> = HashMap::new();
-
+        let mut resolved_edges: Vec<(&Import, ModuleId)> = Vec::new();
         for decl in &doc_module.declarations {
             let Decl::Import(import) = decl else {
                 continue;
             };
-            let target_id = match resolve_import_path(&doc_path_norm, &import.path) {
+            match resolve_import_path(&doc_path_norm, &import.path) {
                 Ok(target_path) => match inner.module_ids.get(&target_path) {
-                    Some(&id) => id,
-                    None => {
-                        diagnostics.push(ProjectDiagnostic {
-                            module: doc_path_norm.clone(),
-                            kind: ProjectDiagnosticKind::Type {
-                                declaration: format!("import \"{}\"", import.path),
-                                span: import.path_span,
-                                error: TypeError::MissingModule(target_path),
-                            },
-                        });
-                        continue;
-                    }
-                },
-                Err(error) => {
-                    diagnostics.push(ProjectDiagnostic {
+                    Some(&id) => resolved_edges.push((import, id)),
+                    None => diagnostics.push(ProjectDiagnostic {
                         module: doc_path_norm.clone(),
                         kind: ProjectDiagnosticKind::Type {
                             declaration: format!("import \"{}\"", import.path),
                             span: import.path_span,
-                            error,
-                        },
-                    });
-                    continue;
-                }
-            };
-
-            let target_exports = &inner.exports[target_id.0];
-            match &import.kind {
-                ImportKind::Default => match default_import_alias(&import.path) {
-                    Ok(alias) => insert_binding(
-                        &mut bindings,
-                        alias,
-                        Binding::Namespace(target_id),
-                        import.path_span,
-                        &doc_path_norm,
-                        import,
-                        &mut diagnostics,
-                    ),
-                    Err(error) => diagnostics.push(ProjectDiagnostic {
-                        module: doc_path_norm.clone(),
-                        kind: ProjectDiagnosticKind::Type {
-                            declaration: format!("import \"{}\"", import.path),
-                            span: import.path_span,
-                            error,
+                            error: TypeError::MissingModule(target_path),
                         },
                     }),
                 },
-                ImportKind::Alias { alias, span } => insert_binding(
-                    &mut bindings,
-                    alias.clone(),
-                    Binding::Namespace(target_id),
-                    *span,
-                    &doc_path_norm,
-                    import,
-                    &mut diagnostics,
-                ),
-                ImportKind::Members(members) => {
-                    for member in members {
-                        match target_exports.get(&member.name) {
-                            Some(&binding) => insert_binding(
-                                &mut bindings,
-                                member.alias.clone(),
-                                binding,
-                                member.alias_span,
-                                &doc_path_norm,
-                                import,
-                                &mut diagnostics,
-                            ),
-                            None => diagnostics.push(ProjectDiagnostic {
-                                module: doc_path_norm.clone(),
-                                kind: ProjectDiagnosticKind::Type {
-                                    declaration: format!("import \"{}\"", import.path),
-                                    span: member.name_span,
-                                    error: TypeError::UnknownExport {
-                                        module: inner.module_paths[target_id.0].clone(),
-                                        name: member.name.clone(),
-                                    },
-                                },
-                            }),
-                        }
-                    }
-                }
-                ImportKind::Wildcard { span } => {
-                    let mut entries: Vec<(&String, &Binding)> = target_exports
-                        .iter()
-                        .filter(|(name, _)| name.as_str() != DOC_ENTRY)
-                        .collect();
-                    entries.sort_by_key(|(a, _)| *a);
-                    for (name, &binding) in entries {
-                        insert_binding(
-                            &mut bindings,
-                            name.clone(),
-                            binding,
-                            *span,
-                            &doc_path_norm,
-                            import,
-                            &mut diagnostics,
-                        );
-                    }
-                }
-            }
-
-            let mut target_methods: Vec<(&(Type, String), &MethodSig)> =
-                inner.local_methods[target_id.0].iter().collect();
-            target_methods.sort_by(|((_, a), _), ((_, b), _)| a.cmp(b));
-            for (key, sig) in target_methods {
-                if interface.methods.contains_key(key) {
-                    continue;
-                }
-                if let Some(&prev_module) = imported_method_sources.get(key) {
-                    if prev_module != target_id {
-                        diagnostics.push(ProjectDiagnostic {
-                            module: doc_path_norm.clone(),
-                            kind: ProjectDiagnosticKind::Type {
-                                declaration: format!("import \"{}\"", import.path),
-                                span: import.span,
-                                error: TypeError::AmbiguousMethod {
-                                    receiver: key.0.clone(),
-                                    method: key.1.clone(),
-                                },
-                            },
-                        });
-                    }
-                    continue;
-                }
-                imported_method_sources.insert(key.clone(), target_id);
-                methods.insert(key.clone(), sig.clone());
+                Err(error) => diagnostics.push(ProjectDiagnostic {
+                    module: doc_path_norm.clone(),
+                    kind: ProjectDiagnosticKind::Type {
+                        declaration: format!("import \"{}\"", import.path),
+                        span: import.path_span,
+                        error,
+                    },
+                }),
             }
         }
+
+        let scope = bind_module_imports(
+            &doc_path_norm,
+            interface.bindings,
+            &interface.methods,
+            &resolved_edges,
+            &inner.module_paths,
+            &inner.exports,
+            &inner.local_methods,
+            &mut diagnostics,
+        );
 
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
-
-        let scope = ModuleScope { bindings, methods };
         let view = InterfaceView {
             module_paths: &inner.module_paths,
             exports: &inner.exports,
@@ -837,41 +778,35 @@ pub fn check_project(files: &[(&str, &str)]) -> Result<CheckedProject, Vec<Proje
     }
 }
 
-/// Statically check a set of already-parsed modules (entry point designed for
-/// future per-file parse caching).
-pub fn check_parsed_modules(
-    modules: &[(&str, &Module)],
-) -> Result<CheckedProject, Vec<ProjectDiagnostic>> {
-    let mut module_paths = Vec::with_capacity(modules.len());
-    let mut module_ids = HashMap::with_capacity(modules.len());
+/// Shared Layer-1 result of resilient module interface extraction, import
+/// resolution, topological ordering, and scope construction.
+/// Used by both `check_parsed_modules` (strict) and `ide::WorkspaceAnalysis` (error-tolerant).
+pub(crate) struct ResolvedModuleGraph<'a> {
+    pub(crate) module_paths: Vec<String>,
+    pub(crate) module_ids: HashMap<String, ModuleId>,
+    pub(crate) exports: Vec<HashMap<String, Binding>>,
+    pub(crate) signatures: Vec<Vec<FunctionSig>>,
+    pub(crate) local_methods: Vec<HashMap<(Type, String), MethodSig>>,
+    pub(crate) scopes: Vec<ModuleScope>,
+    pub(crate) resolved_imports: Vec<Vec<(&'a Import, ModuleId)>>,
+    pub(crate) diagnostics: Vec<ProjectDiagnostic>,
+}
+
+/// Resilient Layer-1 pass over a deduplicated slice of `(normalized_path, module)` pairs.
+/// Never aborts early on missing imports, cycles, or ambiguous methods.
+pub(crate) fn resolve_module_graph<'a>(
+    module_paths: Vec<String>,
+    module_ids: HashMap<String, ModuleId>,
+    modules: &[&'a Module],
+) -> ResolvedModuleGraph<'a> {
+    let count = modules.len();
     let mut diagnostics = Vec::new();
+    let mut signatures: Vec<Vec<FunctionSig>> = Vec::with_capacity(count);
+    let mut local_bindings: Vec<HashMap<String, Binding>> = Vec::with_capacity(count);
+    let mut local_methods: Vec<HashMap<(Type, String), MethodSig>> = Vec::with_capacity(count);
+    let mut resolved_imports: Vec<Vec<(&'a Import, ModuleId)>> = Vec::with_capacity(count);
 
-    for (index, &(raw_path, _)) in modules.iter().enumerate() {
-        let path = normalize_path(raw_path).unwrap_or_else(|| raw_path.to_owned());
-        if module_ids.insert(path.clone(), ModuleId(index)).is_some() {
-            diagnostics.push(ProjectDiagnostic {
-                module: path.clone(),
-                kind: ProjectDiagnosticKind::Type {
-                    declaration: path.clone(),
-                    span: Span::DUMMY,
-                    error: TypeError::DuplicateBinding(path.clone()),
-                },
-            });
-        }
-        module_paths.push(path);
-    }
-    if !diagnostics.is_empty() {
-        return Err(diagnostics);
-    }
-
-    // Layer 1a: per-module local declarations & resolved import edges (no body inspection).
-    let mut signatures: Vec<Vec<FunctionSig>> = Vec::with_capacity(modules.len());
-    let mut local_bindings: Vec<HashMap<String, Binding>> = Vec::with_capacity(modules.len());
-    let mut local_methods: Vec<HashMap<(Type, String), MethodSig>> =
-        Vec::with_capacity(modules.len());
-    let mut resolved_imports: Vec<Vec<(&Import, ModuleId)>> = Vec::with_capacity(modules.len());
-
-    for (index, &(_, module)) in modules.iter().enumerate() {
+    for (index, &module) in modules.iter().enumerate() {
         let module_id = ModuleId(index);
         let interface = collect_module_interface(module_id, module, true);
         for diag in interface.diagnostics {
@@ -916,159 +851,98 @@ pub fn check_parsed_modules(
         }
         resolved_imports.push(edges);
     }
-    if !diagnostics.is_empty() {
-        return Err(diagnostics);
-    }
 
-    // Layer 1b: static import DAG topological order & deterministic cycle detection.
-    let topo_order = topological_order(&module_paths, &resolved_imports)?;
+    let topo_order =
+        resilient_topological_order(&module_paths, &resolved_imports, &mut diagnostics);
 
-    // Layer 1c: compute per-module ExportTable and ModuleScope in topological order.
-    let mut exports: Vec<HashMap<String, Binding>> = vec![HashMap::new(); modules.len()];
-    let mut scopes: Vec<Option<ModuleScope>> = (0..modules.len()).map(|_| None).collect();
+    let mut exports: Vec<HashMap<String, Binding>> = vec![HashMap::new(); count];
+    let mut scopes: Vec<Option<ModuleScope>> = (0..count).map(|_| None).collect();
 
     for module_id in topo_order {
         let idx = module_id.0;
-        let mut bindings = std::mem::take(&mut local_bindings[idx]);
-        let mut methods = local_methods[idx].clone();
-        let mut imported_method_sources: HashMap<(Type, String), ModuleId> = HashMap::new();
-
-        for &(import, target_id) in &resolved_imports[idx] {
-            let target_exports = &exports[target_id.0];
-            match &import.kind {
-                ImportKind::Default => match default_import_alias(&import.path) {
-                    Ok(alias) => {
-                        insert_binding(
-                            &mut bindings,
-                            alias,
-                            Binding::Namespace(target_id),
-                            import.path_span,
-                            &module_paths[idx],
-                            import,
-                            &mut diagnostics,
-                        );
-                    }
-                    Err(error) => diagnostics.push(ProjectDiagnostic {
-                        module: module_paths[idx].clone(),
-                        kind: ProjectDiagnosticKind::Type {
-                            declaration: format!("import \"{}\"", import.path),
-                            span: import.path_span,
-                            error,
-                        },
-                    }),
-                },
-                ImportKind::Alias { alias, span } => {
-                    insert_binding(
-                        &mut bindings,
-                        alias.clone(),
-                        Binding::Namespace(target_id),
-                        *span,
-                        &module_paths[idx],
-                        import,
-                        &mut diagnostics,
-                    );
-                }
-                ImportKind::Members(members) => {
-                    for member in members {
-                        match target_exports.get(&member.name) {
-                            Some(&binding) => {
-                                insert_binding(
-                                    &mut bindings,
-                                    member.alias.clone(),
-                                    binding,
-                                    member.alias_span,
-                                    &module_paths[idx],
-                                    import,
-                                    &mut diagnostics,
-                                );
-                            }
-                            None => diagnostics.push(ProjectDiagnostic {
-                                module: module_paths[idx].clone(),
-                                kind: ProjectDiagnosticKind::Type {
-                                    declaration: format!("import \"{}\"", import.path),
-                                    span: member.name_span,
-                                    error: TypeError::UnknownExport {
-                                        module: module_paths[target_id.0].clone(),
-                                        name: member.name.clone(),
-                                    },
-                                },
-                            }),
-                        }
-                    }
-                }
-                ImportKind::Wildcard { span } => {
-                    let mut entries: Vec<(&String, &Binding)> = target_exports
-                        .iter()
-                        .filter(|(name, _)| name.as_str() != DOC_ENTRY)
-                        .collect();
-                    entries.sort_by_key(|(a, _)| *a);
-                    for (name, &binding) in entries {
-                        insert_binding(
-                            &mut bindings,
-                            name.clone(),
-                            binding,
-                            *span,
-                            &module_paths[idx],
-                            import,
-                            &mut diagnostics,
-                        );
-                    }
-                }
-            }
-
-            let mut target_methods: Vec<(&(Type, String), &MethodSig)> =
-                local_methods[target_id.0].iter().collect();
-            target_methods.sort_by(|((_, a), _), ((_, b), _)| a.cmp(b));
-            for (key, sig) in target_methods {
-                if local_methods[idx].contains_key(key) {
-                    continue;
-                }
-                if let Some(&prev_module) = imported_method_sources.get(key) {
-                    if prev_module != target_id {
-                        diagnostics.push(ProjectDiagnostic {
-                            module: module_paths[idx].clone(),
-                            kind: ProjectDiagnosticKind::Type {
-                                declaration: format!("import \"{}\"", import.path),
-                                span: import.span,
-                                error: TypeError::AmbiguousMethod {
-                                    receiver: key.0.clone(),
-                                    method: key.1.clone(),
-                                },
-                            },
-                        });
-                    }
-                    continue;
-                }
-                imported_method_sources.insert(key.clone(), target_id);
-                methods.insert(key.clone(), sig.clone());
-            }
-        }
-
-        exports[idx] = bindings.clone();
-        scopes[idx] = Some(ModuleScope { bindings, methods });
+        let scope = bind_module_imports(
+            &module_paths[idx],
+            std::mem::take(&mut local_bindings[idx]),
+            &local_methods[idx],
+            &resolved_imports[idx],
+            &module_paths,
+            &exports,
+            &local_methods,
+            &mut diagnostics,
+        );
+        exports[idx] = scope.bindings.clone();
+        scopes[idx] = Some(scope);
     }
 
+    let scopes = scopes
+        .into_iter()
+        .map(|s| s.expect("topological pass initialized every module scope"))
+        .collect();
+
+    ResolvedModuleGraph {
+        module_paths,
+        module_ids,
+        exports,
+        signatures,
+        local_methods,
+        scopes,
+        resolved_imports,
+        diagnostics,
+    }
+}
+
+/// Statically check a set of already-parsed modules (entry point designed for
+/// future per-file parse caching).
+pub fn check_parsed_modules(
+    modules: &[(&str, &Module)],
+) -> Result<CheckedProject, Vec<ProjectDiagnostic>> {
+    let mut module_paths = Vec::with_capacity(modules.len());
+    let mut module_ids = HashMap::with_capacity(modules.len());
+    let mut diagnostics = Vec::new();
+    let mut module_refs = Vec::with_capacity(modules.len());
+
+    for (index, &(raw_path, module)) in modules.iter().enumerate() {
+        let path = normalize_path(raw_path).unwrap_or_else(|| raw_path.to_owned());
+        if module_ids.insert(path.clone(), ModuleId(index)).is_some() {
+            diagnostics.push(ProjectDiagnostic {
+                module: path.clone(),
+                kind: ProjectDiagnosticKind::Type {
+                    declaration: path.clone(),
+                    span: Span::DUMMY,
+                    error: TypeError::DuplicateBinding(path.clone()),
+                },
+            });
+        }
+        module_paths.push(path);
+        module_refs.push(module);
+    }
     if !diagnostics.is_empty() {
         return Err(diagnostics);
+    }
+
+    let graph = resolve_module_graph(module_paths, module_ids, &module_refs);
+    if !graph.diagnostics.is_empty() {
+        return Err(graph.diagnostics);
     }
 
     // Layer 2: check every module's function/method bodies independently.
     let view = InterfaceView {
-        module_paths: &module_paths,
-        exports: &exports,
-        signatures: &signatures,
+        module_paths: &graph.module_paths,
+        exports: &graph.exports,
+        signatures: &graph.signatures,
         extra_signatures: None,
     };
     let mut decls = Vec::with_capacity(modules.len());
-    for (index, &(_, module)) in modules.iter().enumerate() {
-        let scope = scopes[index]
-            .as_ref()
-            .expect("topological pass initialized every module scope");
-        let (checked_decls, body_diags) =
-            check_module_bodies(&module_paths[index], module, scope, &view);
+    for (index, &module) in module_refs.iter().enumerate() {
+        let (checked_decls, body_diags) = check_module_bodies(
+            &graph.module_paths[index],
+            module,
+            &graph.scopes[index],
+            &view,
+        );
         for diag in body_diags {
             diagnostics.push(ProjectDiagnostic {
-                module: module_paths[index].clone(),
+                module: graph.module_paths[index].clone(),
                 kind: ProjectDiagnosticKind::Type {
                     declaration: diag.declaration,
                     span: diag.span,
@@ -1094,7 +968,7 @@ pub fn check_parsed_modules(
             Err(spec_errors) => {
                 for (module_id, diag) in spec_errors {
                     diagnostics.push(ProjectDiagnostic {
-                        module: module_label(&module_paths, module_id),
+                        module: module_label(&graph.module_paths, module_id),
                         kind: ProjectDiagnosticKind::Type {
                             declaration: diag.declaration,
                             span: diag.span,
@@ -1108,16 +982,138 @@ pub fn check_parsed_modules(
 
     Ok(CheckedProject {
         inner: Arc::new(CheckedProjectInner {
-            module_paths,
-            module_ids,
-            exports,
-            signatures,
-            local_methods,
+            module_paths: graph.module_paths,
+            module_ids: graph.module_ids,
+            exports: graph.exports,
+            signatures: graph.signatures,
+            local_methods: graph.local_methods,
             decls,
         }),
         replacements: empty_replacements,
         shared_lowered,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_module_imports(
+    module_path: &str,
+    mut bindings: HashMap<String, Binding>,
+    local_methods: &HashMap<(Type, String), MethodSig>,
+    resolved_imports: &[(&Import, ModuleId)],
+    all_module_paths: &[String],
+    all_exports: &[HashMap<String, Binding>],
+    all_local_methods: &[HashMap<(Type, String), MethodSig>],
+    diagnostics: &mut Vec<ProjectDiagnostic>,
+) -> ModuleScope {
+    let mut methods = local_methods.clone();
+    let mut imported_method_sources: HashMap<(Type, String), ModuleId> = HashMap::new();
+
+    for &(import, target_id) in resolved_imports {
+        let target_exports = &all_exports[target_id.0];
+        match &import.kind {
+            ImportKind::Default => match default_import_alias(&import.path) {
+                Ok(alias) => insert_binding(
+                    &mut bindings,
+                    alias,
+                    Binding::Namespace(target_id),
+                    import.path_span,
+                    module_path,
+                    import,
+                    diagnostics,
+                ),
+                Err(error) => diagnostics.push(ProjectDiagnostic {
+                    module: module_path.to_owned(),
+                    kind: ProjectDiagnosticKind::Type {
+                        declaration: format!("import \"{}\"", import.path),
+                        span: import.path_span,
+                        error,
+                    },
+                }),
+            },
+            ImportKind::Alias { alias, span } => insert_binding(
+                &mut bindings,
+                alias.clone(),
+                Binding::Namespace(target_id),
+                *span,
+                module_path,
+                import,
+                diagnostics,
+            ),
+            ImportKind::Members(members) => {
+                for member in members {
+                    match target_exports.get(&member.name) {
+                        Some(&binding) => insert_binding(
+                            &mut bindings,
+                            member.alias.clone(),
+                            binding,
+                            member.alias_span,
+                            module_path,
+                            import,
+                            diagnostics,
+                        ),
+                        None => diagnostics.push(ProjectDiagnostic {
+                            module: module_path.to_owned(),
+                            kind: ProjectDiagnosticKind::Type {
+                                declaration: format!("import \"{}\"", import.path),
+                                span: member.name_span,
+                                error: TypeError::UnknownExport {
+                                    module: all_module_paths[target_id.0].clone(),
+                                    name: member.name.clone(),
+                                },
+                            },
+                        }),
+                    }
+                }
+            }
+            ImportKind::Wildcard { span } => {
+                let mut entries: Vec<(&String, &Binding)> = target_exports
+                    .iter()
+                    .filter(|(name, _)| name.as_str() != DOC_ENTRY)
+                    .collect();
+                entries.sort_by_key(|(a, _)| *a);
+                for (name, &binding) in entries {
+                    insert_binding(
+                        &mut bindings,
+                        name.clone(),
+                        binding,
+                        *span,
+                        module_path,
+                        import,
+                        diagnostics,
+                    );
+                }
+            }
+        }
+
+        let mut target_methods: Vec<(&(Type, String), &MethodSig)> =
+            all_local_methods[target_id.0].iter().collect();
+        target_methods.sort_by(|((_, a), _), ((_, b), _)| a.cmp(b));
+        for (key, sig) in target_methods {
+            if local_methods.contains_key(key) {
+                continue;
+            }
+            if let Some(&prev_module) = imported_method_sources.get(key) {
+                if prev_module != target_id {
+                    diagnostics.push(ProjectDiagnostic {
+                        module: module_path.to_owned(),
+                        kind: ProjectDiagnosticKind::Type {
+                            declaration: format!("import \"{}\"", import.path),
+                            span: import.span,
+                            error: TypeError::AmbiguousMethod {
+                                receiver: key.0.clone(),
+                                method: key.1.clone(),
+                            },
+                        },
+                    });
+                }
+                continue;
+            }
+            imported_method_sources.insert(key.clone(), target_id);
+            methods.insert(key.clone(), sig.clone());
+        }
+    }
+
+    ModuleScope { bindings, methods }
 }
 
 fn insert_binding(
@@ -1146,10 +1142,11 @@ fn insert_binding(
     }
 }
 
-fn topological_order(
+fn resilient_topological_order(
     module_paths: &[String],
     edges: &[Vec<(&Import, ModuleId)>],
-) -> Result<Vec<ModuleId>, Vec<ProjectDiagnostic>> {
+    diagnostics: &mut Vec<ProjectDiagnostic>,
+) -> Vec<ModuleId> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         Unvisited,
@@ -1160,7 +1157,6 @@ fn topological_order(
     let mut state = vec![State::Unvisited; module_paths.len()];
     let mut stack: Vec<ModuleId> = Vec::new();
     let mut order = Vec::with_capacity(module_paths.len());
-    let mut diagnostics = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
     fn visit(
@@ -1223,16 +1219,12 @@ fn topological_order(
                 &mut state,
                 &mut stack,
                 &mut order,
-                &mut diagnostics,
+                diagnostics,
             );
         }
     }
 
-    if diagnostics.is_empty() {
-        Ok(order)
-    } else {
-        Err(diagnostics)
-    }
+    order
 }
 
 /// Normalize a relative POSIX-style virtual module path (collapsing `.` and `..`).

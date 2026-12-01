@@ -1,13 +1,11 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Component, Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use notist_core::Span;
 use notist_core::ide::{
     CompletionKind, DiagnosticPhase, DocumentSymbol as NotcSymbol, SymbolKind as NotcSymbolKind,
     WorkspaceAnalysis,
-};
-use notist_core::{
-    BlockPiece, Decl, Expr, ExprKind, InlinePiece, Span, parse_file, resolve_import_path,
 };
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::{
@@ -336,227 +334,57 @@ fn build_snapshot(
     workspace_root: Option<&Path>,
     documents: &HashMap<Url, OpenDocument>,
 ) -> WorkspaceSnapshot {
-    let mut fs_paths: Vec<PathBuf> = documents
-        .keys()
-        .filter_map(|uri| uri.to_file_path().ok())
-        .collect();
-    if let Some(root) = workspace_root {
-        fs_paths.push(root.to_path_buf());
-    }
-    let root = common_root(&fs_paths);
+    let mut overlays: Vec<(PathBuf, String)> = Vec::new();
+    let mut extra_virtual: Vec<(String, String)> = Vec::new();
+    let mut uri_by_fs: HashMap<PathBuf, Url> = HashMap::new();
+    let mut uri_by_virtual: HashMap<String, Url> = HashMap::new();
 
-    let mut files: HashMap<String, LoadedFile> = HashMap::new();
-    let mut uri_to_rel: HashMap<Url, String> = HashMap::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    let mut visited: HashSet<String> = HashSet::new();
-
-    // 1. Seed with all open editor documents (unsaved overlays take precedence over disk).
     for (uri, doc) in documents {
-        let rel = match uri.to_file_path() {
-            Ok(path) => to_virtual_path(&root, &path),
-            Err(()) => uri.path().trim_start_matches('/').to_owned(),
-        };
-        if rel.is_empty() {
-            continue;
+        match uri.to_file_path() {
+            Ok(path) => {
+                uri_by_fs.insert(path.clone(), uri.clone());
+                overlays.push((path, doc.source.clone()));
+            }
+            Err(()) => {
+                let rel = uri.path().trim_start_matches('/').to_owned();
+                if !rel.is_empty() {
+                    uri_by_virtual.insert(rel.clone(), uri.clone());
+                    extra_virtual.push((rel, doc.source.clone()));
+                }
+            }
         }
-        uri_to_rel.insert(uri.clone(), rel.clone());
-        visited.insert(rel.clone());
-        queue.push_back(rel.clone());
+    }
+
+    let graph =
+        notist::SourceGraph::load_with_overlays(workspace_root, &overlays, &extra_virtual, true);
+    let analysis = graph.analyze_ide();
+
+    let mut files: HashMap<String, LoadedFile> = HashMap::with_capacity(graph.files().len());
+    let mut uri_to_rel: HashMap<Url, String> = HashMap::with_capacity(graph.files().len());
+
+    for loaded in graph.files() {
+        let uri = uri_by_fs
+            .get(&loaded.path)
+            .cloned()
+            .or_else(|| uri_by_virtual.get(&loaded.virtual_path).cloned())
+            .or_else(|| Url::from_file_path(&loaded.path).ok());
+        let Some(uri) = uri else {
+            continue;
+        };
+        uri_to_rel.insert(uri.clone(), loaded.virtual_path.clone());
+        let source = loaded.source.to_string();
+        let lines = LineIndex::new(&source);
         files.insert(
-            rel,
-            LoadedFile {
-                uri: uri.clone(),
-                lines: LineIndex::new(&doc.source),
-                source: doc.source.clone(),
-            },
+            loaded.virtual_path.clone(),
+            LoadedFile { uri, source, lines },
         );
     }
-
-    // 2. Transitively discover imported `.not` modules and linked Markdown documents from disk.
-    while let Some(rel) = queue.pop_front() {
-        let Some(source) = files.get(&rel).map(|f| f.source.clone()) else {
-            continue;
-        };
-        let parsed = parse_file(&rel, &source);
-        let mut refs: Vec<String> = Vec::new();
-        for decl in &parsed.program.root.declarations {
-            match decl {
-                Decl::Import(import) => refs.push(import.path.clone()),
-                Decl::Function(func) if !rel.ends_with(".not") => {
-                    if let Some(body) = &func.body {
-                        collect_link_paths(body, &mut refs);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for target_raw in refs {
-            let Ok(target_rel) = resolve_import_path(&rel, &target_raw) else {
-                continue;
-            };
-            if !visited.insert(target_rel.clone()) {
-                continue;
-            }
-            let target_fs = root.join(&target_rel);
-            let Ok(text) = std::fs::read_to_string(&target_fs) else {
-                continue;
-            };
-            let Ok(target_uri) = Url::from_file_path(&target_fs) else {
-                continue;
-            };
-            uri_to_rel.insert(target_uri.clone(), target_rel.clone());
-            queue.push_back(target_rel.clone());
-            files.insert(
-                target_rel,
-                LoadedFile {
-                    uri: target_uri,
-                    lines: LineIndex::new(&text),
-                    source: text,
-                },
-            );
-        }
-    }
-
-    // 3. Run pure in-memory `notist_core::ide::WorkspaceAnalysis`.
-    let mut pairs: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(rel, file)| (rel.as_str(), file.source.as_str()))
-        .collect();
-    pairs.sort_by_key(|(rel, _)| *rel);
-    let analysis = WorkspaceAnalysis::analyze(&pairs);
 
     WorkspaceSnapshot {
         analysis,
         files,
         uri_to_rel,
     }
-}
-
-fn collect_link_paths(expr: &Expr, out: &mut Vec<String>) {
-    match &expr.kind {
-        ExprKind::BlockLiteral(blocks) => {
-            for b in blocks {
-                collect_block_link_paths(b, out);
-            }
-        }
-        ExprKind::AttachAttrs(_, inner) => collect_link_paths(inner, out),
-        _ => {}
-    }
-}
-
-fn collect_block_link_paths(block: &BlockPiece, out: &mut Vec<String>) {
-    match block {
-        BlockPiece::Paragraph { inlines, .. } | BlockPiece::Heading { title: inlines, .. } => {
-            for inl in inlines {
-                collect_inline_link_paths(inl, out);
-            }
-        }
-        BlockPiece::List { items, .. } => {
-            for item in items {
-                for b in item {
-                    collect_block_link_paths(b, out);
-                }
-            }
-        }
-        BlockPiece::Quote { body, .. } => {
-            for b in body {
-                collect_block_link_paths(b, out);
-            }
-        }
-        BlockPiece::Table { headers, rows, .. } => {
-            for cell in headers {
-                for inl in cell {
-                    collect_inline_link_paths(inl, out);
-                }
-            }
-            for row in rows {
-                for cell in row {
-                    for inl in cell {
-                        collect_inline_link_paths(inl, out);
-                    }
-                }
-            }
-        }
-        BlockPiece::Attr { .. }
-        | BlockPiece::CodeBlock { .. }
-        | BlockPiece::Math { .. }
-        | BlockPiece::Divider { .. }
-        | BlockPiece::Expr { .. } => {}
-    }
-}
-
-fn collect_inline_link_paths(inline: &InlinePiece, out: &mut Vec<String>) {
-    match inline {
-        InlinePiece::Strong(xs, _)
-        | InlinePiece::Emph(xs, _)
-        | InlinePiece::Strike(xs, _) => {
-            for x in xs {
-                collect_inline_link_paths(x, out);
-            }
-        }
-        InlinePiece::Link { target, label, .. } => {
-            if !target.starts_with("http://") && !target.starts_with("https://") {
-                let path_part = target.split_once('#').map_or(target.as_str(), |(p, _)| p);
-                if !path_part.is_empty()
-                    && (path_part.ends_with(".md") || path_part.ends_with(".markdown"))
-                {
-                    out.push(path_part.to_owned());
-                }
-            }
-            for x in label {
-                collect_inline_link_paths(x, out);
-            }
-        }
-        InlinePiece::Attributed { target, .. } => collect_inline_link_paths(target, out),
-        InlinePiece::Attr { .. }
-        | InlinePiece::Text(_, _)
-        | InlinePiece::Raw(_, _)
-        | InlinePiece::Math(_, _)
-        | InlinePiece::Image { .. }
-        | InlinePiece::Expr(_, _) => {}
-    }
-}
-
-fn common_root(paths: &[PathBuf]) -> PathBuf {
-    let dirs: Vec<PathBuf> = paths
-        .iter()
-        .map(|p| {
-            if p.is_dir() {
-                p.clone()
-            } else {
-                p.parent().unwrap_or(p).to_path_buf()
-            }
-        })
-        .collect();
-    let Some(first) = dirs.first() else {
-        return PathBuf::from("/");
-    };
-    let mut prefix: Vec<Component<'_>> = first.components().collect();
-    for dir in &dirs[1..] {
-        let comps: Vec<Component<'_>> = dir.components().collect();
-        let common = prefix
-            .iter()
-            .zip(&comps)
-            .take_while(|(a, b)| a == b)
-            .count();
-        prefix.truncate(common);
-    }
-    if prefix.is_empty() {
-        PathBuf::from("/")
-    } else {
-        prefix.into_iter().collect()
-    }
-}
-
-fn to_virtual_path(root: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    let mut parts = Vec::new();
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
-            parts.push(seg.to_string_lossy().into_owned());
-        }
-    }
-    parts.join("/")
 }
 
 fn to_lsp_symbol(sym: &NotcSymbol, source: &str, lines: &LineIndex) -> DocumentSymbol {

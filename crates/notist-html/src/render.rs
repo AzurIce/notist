@@ -105,6 +105,19 @@ pub fn render_inline(inline: &Inline) -> String {
 
 /// Collect unique `(module_virtual_path, name)` custom component nodes used in `block`.
 pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
+    fn walk_custom_value(val: &CustomValue, out: &mut BTreeSet<(String, String)>) {
+        match val {
+            CustomValue::Inline(i) => walk_inline(i, out),
+            CustomValue::Block(b) => walk_block(b, out),
+            CustomValue::List(items) => {
+                for item in items.iter() {
+                    walk_custom_value(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn walk_inline(inline: &Inline, out: &mut BTreeSet<(String, String)>) {
         match &inline.node().kind {
             InlineKind::Fragment(children) => {
@@ -120,11 +133,7 @@ pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
             InlineKind::Custom(custom) => {
                 out.insert((custom.module.to_string(), custom.name.to_string()));
                 for (_, val) in custom.props.iter() {
-                    match val {
-                        CustomValue::Inline(i) => walk_inline(i, out),
-                        CustomValue::Block(b) => walk_block(b, out),
-                        _ => {}
-                    }
+                    walk_custom_value(val, out);
                 }
             }
             InlineKind::Text(_)
@@ -165,11 +174,7 @@ pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
             BlockKind::Custom(custom) => {
                 out.insert((custom.module.to_string(), custom.name.to_string()));
                 for (_, val) in custom.props.iter() {
-                    match val {
-                        CustomValue::Inline(i) => walk_inline(i, out),
-                        CustomValue::Block(b) => walk_block(b, out),
-                        _ => {}
-                    }
+                    walk_custom_value(val, out);
                 }
             }
             BlockKind::Math(_) | BlockKind::CodeBlock { .. } | BlockKind::Divider => {}
@@ -256,10 +261,19 @@ fn collect_heading_ids(block: &Block, used: &mut BTreeSet<String>, out: &mut Vec
         | BlockKind::Div(body)
         | BlockKind::SectionBox(body) => collect_heading_ids(body, used, out),
         BlockKind::Custom(custom) => {
-            for (_, val) in custom.props.iter() {
-                if let CustomValue::Block(b) = val {
-                    collect_heading_ids(b, used, out);
+            fn walk_val(val: &CustomValue, used: &mut BTreeSet<String>, out: &mut Vec<String>) {
+                match val {
+                    CustomValue::Block(b) => collect_heading_ids(b, used, out),
+                    CustomValue::List(items) => {
+                        for item in items.iter() {
+                            walk_val(item, used, out);
+                        }
+                    }
+                    _ => {}
                 }
+            }
+            for (_, val) in custom.props.iter() {
+                walk_val(val, used, out);
             }
         }
         BlockKind::Paragraph(_)
@@ -627,6 +641,34 @@ fn render_table_cell<H: RenderHooks>(
     let _ = write!(out, "</{tag}>");
 }
 
+fn custom_value_to_scalar_json(val: &CustomValue) -> Option<serde_json::Value> {
+    match val {
+        CustomValue::Unit => Some(serde_json::Value::Null),
+        CustomValue::Bool(b) => Some(serde_json::Value::Bool(*b)),
+        CustomValue::Int(n) => Some(serde_json::Value::Number((*n).into())),
+        CustomValue::Float(f) => serde_json::Number::from_f64(*f).map(serde_json::Value::Number),
+        CustomValue::String(s) => Some(serde_json::Value::String(s.to_string())),
+        CustomValue::List(items) => {
+            let arr: Option<Vec<_>> = items.iter().map(custom_value_to_scalar_json).collect();
+            arr.map(serde_json::Value::Array)
+        }
+        CustomValue::Inline(_) | CustomValue::Block(_) => None,
+    }
+}
+
+fn render_custom_value_content<H: RenderHooks>(val: &CustomValue, hooks: &mut H, out: &mut String) {
+    match val {
+        CustomValue::Inline(i) => render_inline_to(i, hooks, out),
+        CustomValue::Block(b) => render_block_to(b, hooks, out),
+        CustomValue::List(items) => {
+            for item in items.iter() {
+                render_custom_value_content(item, hooks, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn render_custom_node<H: RenderHooks>(
     custom: &CustomNode,
     is_block: bool,
@@ -637,29 +679,18 @@ fn render_custom_node<H: RenderHooks>(
     let mut scalar_props = serde_json::Map::new();
     let mut html_prop_attrs: Vec<(String, String)> = Vec::new();
     for (k, v) in custom.props.iter() {
+        if let Some(json_val) = custom_value_to_scalar_json(v) {
+            scalar_props.insert(k.to_string(), json_val);
+        }
         match v {
-            CustomValue::Unit => {
-                scalar_props.insert(k.to_string(), serde_json::Value::Null);
-            }
-            CustomValue::Bool(b) => {
-                scalar_props.insert(k.to_string(), serde_json::Value::Bool(*b));
-                html_prop_attrs.push((format!("notist-{k}"), b.to_string()));
-            }
-            CustomValue::Int(n) => {
-                scalar_props.insert(k.to_string(), serde_json::Value::Number((*n).into()));
-                html_prop_attrs.push((format!("notist-{k}"), n.to_string()));
-            }
-            CustomValue::Float(f) => {
-                if let Some(num) = serde_json::Number::from_f64(*f) {
-                    scalar_props.insert(k.to_string(), serde_json::Value::Number(num));
-                }
-                html_prop_attrs.push((format!("notist-{k}"), f.to_string()));
-            }
-            CustomValue::String(s) => {
-                scalar_props.insert(k.to_string(), serde_json::Value::String(s.to_string()));
-                html_prop_attrs.push((format!("notist-{k}"), s.to_string()));
-            }
-            CustomValue::Inline(_) | CustomValue::Block(_) => {}
+            CustomValue::Bool(b) => html_prop_attrs.push((format!("notist-{k}"), b.to_string())),
+            CustomValue::Int(n) => html_prop_attrs.push((format!("notist-{k}"), n.to_string())),
+            CustomValue::Float(f) => html_prop_attrs.push((format!("notist-{k}"), f.to_string())),
+            CustomValue::String(s) => html_prop_attrs.push((format!("notist-{k}"), s.to_string())),
+            CustomValue::Unit
+            | CustomValue::Inline(_)
+            | CustomValue::Block(_)
+            | CustomValue::List(_) => {}
         }
     }
 
@@ -678,11 +709,7 @@ fn render_custom_node<H: RenderHooks>(
         write_common_attrs(attrs, false, out);
         out.push('>');
         for (_, v) in custom.props.iter() {
-            match v {
-                CustomValue::Inline(i) => render_inline_to(i, hooks, out),
-                CustomValue::Block(b) => render_block_to(b, hooks, out),
-                _ => {}
-            }
+            render_custom_value_content(v, hooks, out);
         }
         let _ = write!(out, "</{tag}>");
     } else {
@@ -698,11 +725,7 @@ fn render_custom_node<H: RenderHooks>(
         write_common_attrs(attrs, false, out);
         out.push('>');
         for (_, v) in custom.props.iter() {
-            match v {
-                CustomValue::Inline(i) => render_inline_to(i, hooks, out),
-                CustomValue::Block(b) => render_block_to(b, hooks, out),
-                _ => {}
-            }
+            render_custom_value_content(v, hooks, out);
         }
         let _ = write!(out, "</{fallback_tag}>");
     }

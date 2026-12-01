@@ -49,6 +49,10 @@ impl CheckedProgram {
 
 #[derive(Debug)]
 pub(crate) struct CheckedFunction {
+    /// Concrete parameter types after specialization.
+    pub(crate) params: Vec<Type>,
+    /// Concrete return type after specialization.
+    pub(crate) returns: Type,
     /// Number of leading parameters that must be supplied at a call site.
     pub(crate) required: usize,
     /// Default expressions aligned with the full parameter list. Entries for
@@ -122,7 +126,7 @@ pub(crate) enum ModuleExpr {
         return_ty: Type,
         module: Arc<str>,
         name: Arc<str>,
-        props: Vec<(Arc<str>, Self)>,
+        props: Vec<(Arc<str>, Type, Self)>,
         span: Span,
     },
     AttachAttrs(Box<Self>, Attrs),
@@ -147,6 +151,8 @@ pub(crate) enum ModuleExpr {
 pub(crate) struct CheckedDecl {
     pub(crate) name: String,
     pub(crate) type_params: Vec<String>,
+    pub(crate) params: Vec<Type>,
+    pub(crate) returns: Type,
     pub(crate) where_clause: Option<WhereExpr>,
     pub(crate) required: usize,
     pub(crate) defaults: Vec<Option<ModuleExpr>>,
@@ -457,7 +463,15 @@ impl<'a> LowerCtx<'a> {
                         None => None,
                     });
                 }
+                let params = decl
+                    .params
+                    .iter()
+                    .map(|p| substitute_type(p, &decl.type_params, &instance.type_args))
+                    .collect();
+                let returns = substitute_type(&decl.returns, &decl.type_params, &instance.type_args);
                 Ok(CheckedFunction {
+                    params,
+                    returns,
                     required: decl.required,
                     defaults,
                     body,
@@ -780,7 +794,11 @@ fn lower_specialized_expr(
                 other => return Err((*span, TypeError::InvalidExternReturn(other))),
             };
             let mut lowered_props = Vec::with_capacity(props.len());
-            for (k, v) in props {
+            for (k, prop_ty, v) in props {
+                let concrete_prop_ty = substitute_type(prop_ty, type_params, type_args);
+                if contains_function_type(&concrete_prop_ty) {
+                    return Err((*span, TypeError::InvalidExternParam(concrete_prop_ty)));
+                }
                 let lv = lower_specialized_expr(ctx, current_owner, v, type_params, type_args)?;
                 lowered_props.push((Arc::clone(k), lv));
             }
@@ -1267,6 +1285,14 @@ fn contains_param(ty: &Type) -> bool {
     }
 }
 
+fn contains_function_type(ty: &Type) -> bool {
+    match ty {
+        Type::Function(_, _) => true,
+        Type::List(elem) => contains_function_type(elem),
+        _ => false,
+    }
+}
+
 fn unify_type(
     pattern: &Type,
     actual: &Type,
@@ -1303,6 +1329,21 @@ fn unify_type(
     }
 }
 
+/// Semantic side-table populated during a single `check_module_bodies_with_sink`
+/// pass so IDE features (hover, go-to-definition, type-aware completions) share
+/// the exact type checker rather than maintaining a parallel inferencer.
+#[derive(Debug, Default)]
+pub(crate) struct SemanticSink {
+    pub(crate) expr_types: Vec<(Span, Type)>,
+    pub(crate) local_scopes: Vec<(Span, String, Type)>,
+    pub(crate) local_defs: Vec<(Span, String, Type, bool)>,
+    pub(crate) local_refs: Vec<(Span, String, Type, Span)>,
+    pub(crate) binding_refs: Vec<(Span, Binding)>,
+    pub(crate) method_refs: Vec<(Span, DeclId)>,
+    pub(crate) builtin_method_refs: Vec<(Span, Type, String, Vec<Type>, Type)>,
+    pub(crate) doc_links: Vec<(Span, String)>,
+}
+
 /// Layer 2: check every function and method body in a single module using only
 /// its resolved `ModuleScope` and project `InterfaceView` (never reading other
 /// modules' bodies).
@@ -1311,6 +1352,39 @@ pub(crate) fn check_module_bodies(
     module: &Module,
     scope: &ModuleScope,
     view: &InterfaceView<'_>,
+) -> (Vec<CheckedDecl>, Vec<Diagnostic>) {
+    check_module_bodies_inner(module_path, None, module, scope, view, None)
+}
+
+/// Layer 2 with IDE semantic recording: runs the exact same type checker while
+/// populating `SemanticSink` in a single pass (continuing past sibling errors
+/// inside bodies so partial/broken files retain semantic indexing).
+pub(crate) fn check_module_bodies_with_sink(
+    module_path: &str,
+    source: &str,
+    module: &Module,
+    scope: &ModuleScope,
+    view: &InterfaceView<'_>,
+) -> (Vec<CheckedDecl>, Vec<Diagnostic>, SemanticSink) {
+    let mut sink = SemanticSink::default();
+    let (checked, diagnostics) = check_module_bodies_inner(
+        module_path,
+        Some(source),
+        module,
+        scope,
+        view,
+        Some(&mut sink),
+    );
+    (checked, diagnostics, sink)
+}
+
+fn check_module_bodies_inner(
+    module_path: &str,
+    source: Option<&str>,
+    module: &Module,
+    scope: &ModuleScope,
+    view: &InterfaceView<'_>,
+    mut sink: Option<&mut SemanticSink>,
 ) -> (Vec<CheckedDecl>, Vec<Diagnostic>) {
     let mut checked = Vec::new();
     let mut diagnostics = Vec::new();
@@ -1326,24 +1400,28 @@ pub(crate) fn check_module_bodies(
                     .collect();
                 let mut checker = Checker {
                     module_path,
+                    source,
                     scope,
                     view,
                     type_params: &tparams,
                     type_subst: HashMap::new(),
                     locals: HashMap::new(),
                     depth: 0,
+                    sink: sink.as_deref_mut(),
                 };
                 (function.name.clone(), checker.function(function))
             }
             Decl::Method(method) => {
                 let mut checker = Checker {
                     module_path,
+                    source,
                     scope,
                     view,
                     type_params: &[],
                     type_subst: HashMap::new(),
                     locals: HashMap::new(),
                     depth: 0,
+                    sink: sink.as_deref_mut(),
                 };
                 (method_declaration_name(method), checker.method(method))
             }
@@ -1487,12 +1565,14 @@ pub fn format_type_error(error: &TypeError) -> String {
 
 struct Checker<'a> {
     module_path: &'a str,
+    source: Option<&'a str>,
     scope: &'a ModuleScope,
     view: &'a InterfaceView<'a>,
     type_params: &'a [String],
     type_subst: HashMap<String, Type>,
-    locals: HashMap<&'a str, (usize, Type)>,
+    locals: HashMap<&'a str, (usize, Type, Span)>,
     depth: usize,
+    sink: Option<&'a mut SemanticSink>,
 }
 
 impl<'a> Checker<'a> {
@@ -1500,26 +1580,130 @@ impl<'a> Checker<'a> {
         substitute_map(ty, &self.type_subst)
     }
 
+    fn is_recording(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    fn member_span(&self, after_offset: u32, member: &str, fallback: Span) -> Span {
+        self.source
+            .and_then(|src| find_member_span(src, after_offset, member))
+            .unwrap_or(fallback)
+    }
+
+    fn let_name_span(&self, let_start: u32, name: &str, fallback: Span) -> Span {
+        self.source
+            .and_then(|src| find_let_name_span(src, let_start, name))
+            .unwrap_or(fallback)
+    }
+
+    fn record_namespace_chain(&mut self, expr: &Expr) {
+        if self.sink.is_none() {
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Name(name) => {
+                if self.locals.contains_key(name.as_str()) {
+                    return;
+                }
+                let binding = match self.scope.bindings.get(name) {
+                    Some(&b @ Binding::Namespace(_)) => Some(b),
+                    None if name == "notist" => Some(Binding::Namespace(ModuleId::NOTIST)),
+                    _ => None,
+                };
+                if let Some(binding) = binding
+                    && let Some(sink) = self.sink.as_deref_mut()
+                {
+                    sink.binding_refs.push((expr.span, binding));
+                }
+            }
+            ExprKind::Member(base, member) => {
+                self.record_namespace_chain(base);
+                if let Ok(Some(module_id)) = self.resolve_namespace(base)
+                    && let Some(&binding) = self.view.module_exports(module_id).get(member)
+                {
+                    let span = self.member_span(base.span.end, member, expr.span);
+                    if let Some(sink) = self.sink.as_deref_mut() {
+                        sink.binding_refs.push((span, binding));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_function_target_chain(&mut self, expr: &Expr, decl_id: DeclId) {
+        if self.sink.is_none() {
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Name(_) => {
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.binding_refs.push((expr.span, Binding::Function(decl_id)));
+                }
+            }
+            ExprKind::Member(base, member) => {
+                self.record_namespace_chain(base);
+                let span = self.member_span(base.span.end, member, expr.span);
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.binding_refs.push((span, Binding::Function(decl_id)));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn function(&mut self, function: &'a Function) -> Result<CheckedDecl, (Span, TypeError)> {
         let mut defaults = Vec::with_capacity(function.parameters.len());
+        let mut first_err: Option<(Span, TypeError)> = None;
         for param in &function.parameters {
             if self.locals.contains_key(param.name.as_str()) {
-                return Err((param.span, TypeError::DuplicateParameter(param.name.clone())));
+                if !self.is_recording() {
+                    return Err((param.span, TypeError::DuplicateParameter(param.name.clone())));
+                }
+                if first_err.is_none() {
+                    first_err = Some((param.span, TypeError::DuplicateParameter(param.name.clone())));
+                }
+                continue;
             }
             // Check the default before binding this parameter, so a default can
             // only refer to parameters declared before it.
             let default = match &param.default {
-                Some(expr) => Some(self.expect_expr(expr, &param.ty)?),
+                Some(expr) => match self.expect_expr(expr, &param.ty) {
+                    Ok(checked) => Some(checked),
+                    Err(err) => {
+                        if !self.is_recording() {
+                            return Err(err);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        None
+                    }
+                },
                 None => None,
             };
             defaults.push(default);
-            self.locals
-                .insert(param.name.as_str(), (self.depth, param.ty.clone()));
+            if let Some(sink) = self.sink.as_deref_mut() {
+                sink.local_scopes
+                    .push((function.span, param.name.clone(), param.ty.clone()));
+                sink.local_defs
+                    .push((param.span, param.name.clone(), param.ty.clone(), false));
+            }
+            self.locals.insert(
+                param.name.as_str(),
+                (self.depth, param.ty.clone(), param.span),
+            );
             self.depth += 1;
         }
         let body = match &function.body {
-            Some(expr) => self.expect_expr(expr, &function.returns)?,
+            Some(expr) => match self.expect_expr(expr, &function.returns) {
+                Ok(checked) => checked,
+                Err(err) => return Err(first_err.unwrap_or(err)),
+            },
             None => {
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
                 if !matches!(function.returns, Type::Inline | Type::Block | Type::Param(_)) {
                     return Err((
                         function.name_span,
@@ -1528,13 +1712,17 @@ impl<'a> Checker<'a> {
                 }
                 let mut props = Vec::with_capacity(function.parameters.len());
                 for (slot, param) in function.parameters.iter().enumerate() {
-                    if matches!(param.ty, Type::Function(_, _)) {
+                    if contains_function_type(&param.ty) {
                         return Err((
                             param.span,
                             TypeError::InvalidExternParam(param.ty.clone()),
                         ));
                     }
-                    props.push((Arc::from(param.name.as_str()), ModuleExpr::Local(slot)));
+                    props.push((
+                        Arc::from(param.name.as_str()),
+                        param.ty.clone(),
+                        ModuleExpr::Local(slot),
+                    ));
                 }
                 ModuleExpr::CustomNode {
                     return_ty: function.returns.clone(),
@@ -1545,9 +1733,14 @@ impl<'a> Checker<'a> {
                 }
             }
         };
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(CheckedDecl {
             name: function.name.clone(),
             type_params: self.type_params.to_vec(),
+            params: function.parameters.iter().map(|p| p.ty.clone()).collect(),
+            returns: function.returns.clone(),
             where_clause: function.where_clause.clone(),
             required: required_param_count(&function.parameters),
             defaults,
@@ -1556,30 +1749,80 @@ impl<'a> Checker<'a> {
     }
 
     fn method(&mut self, method: &'a Method) -> Result<CheckedDecl, (Span, TypeError)> {
+        if let Some(sink) = self.sink.as_deref_mut() {
+            sink.local_scopes.push((
+                method.span,
+                method.receiver_name.clone(),
+                method.receiver_type.clone(),
+            ));
+            sink.local_defs.push((
+                method.receiver_span,
+                method.receiver_name.clone(),
+                method.receiver_type.clone(),
+                false,
+            ));
+        }
         self.locals.insert(
             method.receiver_name.as_str(),
-            (self.depth, method.receiver_type.clone()),
+            (self.depth, method.receiver_type.clone(), method.receiver_span),
         );
         self.depth += 1;
         let mut defaults = Vec::with_capacity(1 + method.parameters.len());
         defaults.push(None);
+        let mut first_err: Option<(Span, TypeError)> = None;
         for param in &method.parameters {
             if self.locals.contains_key(param.name.as_str()) {
-                return Err((param.span, TypeError::DuplicateParameter(param.name.clone())));
+                if !self.is_recording() {
+                    return Err((param.span, TypeError::DuplicateParameter(param.name.clone())));
+                }
+                if first_err.is_none() {
+                    first_err = Some((param.span, TypeError::DuplicateParameter(param.name.clone())));
+                }
+                continue;
             }
             let default = match &param.default {
-                Some(expr) => Some(self.expect_expr(expr, &param.ty)?),
+                Some(expr) => match self.expect_expr(expr, &param.ty) {
+                    Ok(checked) => Some(checked),
+                    Err(err) => {
+                        if !self.is_recording() {
+                            return Err(err);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        None
+                    }
+                },
                 None => None,
             };
             defaults.push(default);
-            self.locals
-                .insert(param.name.as_str(), (self.depth, param.ty.clone()));
+            if let Some(sink) = self.sink.as_deref_mut() {
+                sink.local_scopes
+                    .push((method.span, param.name.clone(), param.ty.clone()));
+                sink.local_defs
+                    .push((param.span, param.name.clone(), param.ty.clone(), false));
+            }
+            self.locals.insert(
+                param.name.as_str(),
+                (self.depth, param.ty.clone(), param.span),
+            );
             self.depth += 1;
         }
-        let body = self.expect_expr(&method.body, &method.returns)?;
+        let body = match self.expect_expr(&method.body, &method.returns) {
+            Ok(checked) => checked,
+            Err(err) => return Err(first_err.unwrap_or(err)),
+        };
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        let mut full_params = Vec::with_capacity(1 + method.parameters.len());
+        full_params.push(method.receiver_type.clone());
+        full_params.extend(method.parameters.iter().map(|p| p.ty.clone()));
         Ok(CheckedDecl {
             name: method_declaration_name(method),
             type_params: Vec::new(),
+            params: full_params,
+            returns: method.returns.clone(),
             where_clause: None,
             required: 1 + required_param_count(&method.parameters),
             defaults,
@@ -1748,6 +1991,14 @@ impl<'a> Checker<'a> {
         ))
     }
 
+    fn visit_args_for_sink(&mut self, arguments: &'a [Expr]) {
+        if self.is_recording() {
+            for arg in arguments {
+                let _ = self.expression(arg, None);
+            }
+        }
+    }
+
     fn call_instantiated_function(
         &mut self,
         decl_id: DeclId,
@@ -1756,8 +2007,15 @@ impl<'a> Checker<'a> {
         call_span: Span,
     ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
         let sig = self.view.signature(decl_id).clone();
-        let type_args = self.resolve_type_args(&sig, raw_type_args, call_span)?;
+        let type_args = match self.resolve_type_args(&sig, raw_type_args, call_span) {
+            Ok(args) => args,
+            Err(err) => {
+                self.visit_args_for_sink(arguments);
+                return Err(err);
+            }
+        };
         if arguments.len() < sig.required || arguments.len() > sig.parameters.len() {
+            self.visit_args_for_sink(arguments);
             return Err(arity_mismatch(
                 sig.required,
                 sig.parameters.len(),
@@ -1765,14 +2023,25 @@ impl<'a> Checker<'a> {
                 call_span,
             ));
         }
-        let checked_args = arguments
-            .iter()
-            .zip(&sig.parameters)
-            .map(|(arg, param)| {
-                let expected = substitute_type(param, &sig.type_params, &type_args);
-                self.expect_expr(arg, &expected)
-            })
-            .collect::<Result<_, _>>()?;
+        let mut checked_args = Vec::with_capacity(arguments.len());
+        let mut first_err: Option<(Span, TypeError)> = None;
+        for (arg, param) in arguments.iter().zip(&sig.parameters) {
+            let expected = substitute_type(param, &sig.type_params, &type_args);
+            match self.expect_expr(arg, &expected) {
+                Ok(checked) => checked_args.push(checked),
+                Err(err) => {
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         let returns = substitute_type(&sig.returns, &sig.type_params, &type_args);
         Ok((
             ModuleExpr::Call(
@@ -1798,6 +2067,7 @@ impl<'a> Checker<'a> {
     ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
         let sig = self.view.signature(decl_id).clone();
         if arguments.len() < sig.required || arguments.len() > sig.parameters.len() {
+            self.visit_args_for_sink(arguments);
             return Err(arity_mismatch(
                 sig.required,
                 sig.parameters.len(),
@@ -1808,6 +2078,7 @@ impl<'a> Checker<'a> {
         if let Some(where_expr) = &sig.where_clause
             && eval_where(where_expr, &[], &[]) == Some(false)
         {
+            self.visit_args_for_sink(arguments);
             return Err((
                 call_span,
                 TypeError::WhereUnsatisfied {
@@ -1815,11 +2086,24 @@ impl<'a> Checker<'a> {
                 },
             ));
         }
-        let checked_args = arguments
-            .iter()
-            .zip(&sig.parameters)
-            .map(|(arg, ty)| self.expect_expr(arg, ty))
-            .collect::<Result<_, _>>()?;
+        let mut checked_args = Vec::with_capacity(arguments.len());
+        let mut first_err: Option<(Span, TypeError)> = None;
+        for (arg, ty) in arguments.iter().zip(&sig.parameters) {
+            match self.expect_expr(arg, ty) {
+                Ok(checked) => checked_args.push(checked),
+                Err(err) => {
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok((
             ModuleExpr::Call(
                 Box::new(ModuleExpr::Function(
@@ -1844,6 +2128,7 @@ impl<'a> Checker<'a> {
     ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
         let sig = self.view.signature(decl_id).clone();
         if arguments.len() < sig.required || arguments.len() > sig.parameters.len() {
+            self.visit_args_for_sink(arguments);
             return Err(arity_mismatch(
                 sig.required,
                 sig.parameters.len(),
@@ -1854,10 +2139,25 @@ impl<'a> Checker<'a> {
 
         let mut checked_args = Vec::with_capacity(arguments.len());
         let mut arg_types = Vec::with_capacity(arguments.len());
+        let mut first_err: Option<(Span, TypeError)> = None;
         for arg in arguments {
-            let (checked, ty) = self.expression(arg, None)?;
-            checked_args.push(checked);
-            arg_types.push(ty);
+            match self.expression(arg, None) {
+                Ok((checked, ty)) => {
+                    checked_args.push(checked);
+                    arg_types.push(ty);
+                }
+                Err(err) => {
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         let mut inferred: Vec<Option<Type>> = vec![None; sig.type_params.len()];
@@ -1933,7 +2233,7 @@ impl<'a> Checker<'a> {
         expected: Option<&Type>,
     ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
         use ModuleExpr as M;
-        Ok(match &expr.kind {
+        let (checked, ty) = match &expr.kind {
             ExprKind::Unit => (M::Unit, Type::Unit),
             ExprKind::EmptyParen => {
                 if let Some(ty) = expected
@@ -1961,38 +2261,91 @@ impl<'a> Checker<'a> {
                 });
                 if let Some(elem_ty) = expected_elem {
                     let mut checked = Vec::with_capacity(items.len());
+                    let mut first_err: Option<(Span, TypeError)> = None;
                     for item in items {
-                        checked.push(self.expect_expr(item, &elem_ty)?);
+                        match self.expect_expr(item, &elem_ty) {
+                            Ok(c) => checked.push(c),
+                            Err(err) => {
+                                if !self.is_recording() {
+                                    return Err(err);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
                     }
                     (M::List(checked), Type::List(Box::new(elem_ty)))
                 } else {
                     let Some((first, rest)) = items.split_first() else {
                         return Err((expr.span, TypeError::CannotInferEmptyList));
                     };
-                    let (checked_first, elem_ty) = self.expression(first, None)?;
+                    let (checked_first, elem_ty) = match self.expression(first, None) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            self.visit_args_for_sink(rest);
+                            return Err(err);
+                        }
+                    };
                     let mut checked = Vec::with_capacity(items.len());
                     checked.push(checked_first);
+                    let mut first_err: Option<(Span, TypeError)> = None;
                     for item in rest {
-                        checked.push(self.expect_expr(item, &elem_ty)?);
+                        match self.expect_expr(item, &elem_ty) {
+                            Ok(c) => checked.push(c),
+                            Err(err) => {
+                                if !self.is_recording() {
+                                    return Err(err);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
                     }
                     (M::List(checked), Type::List(Box::new(elem_ty)))
                 }
             }
             ExprKind::For {
                 binding,
+                binding_span,
                 iterable,
                 body,
-                ..
             } => {
-                let (checked_iter, iter_ty) = self.expression(iterable, None)?;
+                let (checked_iter, iter_ty) = match self.expression(iterable, None) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if self.is_recording() {
+                            let _ = self.expression(body, None);
+                        }
+                        return Err(err);
+                    }
+                };
                 let Type::List(elem_ty) = iter_ty else {
+                    if self.is_recording() {
+                        let _ = self.expression(body, None);
+                    }
                     return Err((iterable.span, TypeError::NotIterable(iter_ty)));
                 };
                 let expected_body = expected.and_then(|ty| match self.resolve_ty(ty) {
                     Type::List(elem) => Some(*elem),
                     _ => None,
                 });
-                let previous = self.locals.insert(binding.as_str(), (self.depth, *elem_ty));
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.local_scopes
+                        .push((body.span, binding.clone(), (*elem_ty).clone()));
+                    sink.local_defs
+                        .push((*binding_span, binding.clone(), (*elem_ty).clone(), false));
+                }
+                let previous = self
+                    .locals
+                    .insert(binding.as_str(), (self.depth, *elem_ty, *binding_span));
                 self.depth += 1;
                 let result = self.expression(body, expected_body.as_ref());
                 self.depth -= 1;
@@ -2024,8 +2377,13 @@ impl<'a> Checker<'a> {
                 Type::Never,
             ),
             ExprKind::Name(name) => {
-                if let Some((slot, ty)) = self.locals.get(name.as_str()) {
-                    (M::Local(*slot), self.resolve_ty(ty))
+                if let Some(&(slot, ref ty, def_span)) = self.locals.get(name.as_str()) {
+                    let resolved = self.resolve_ty(ty);
+                    if let Some(sink) = self.sink.as_deref_mut() {
+                        sink.local_refs
+                            .push((expr.span, name.clone(), resolved.clone(), def_span));
+                    }
+                    (M::Local(slot), resolved)
                 } else if let Some(binding) = self
                     .scope
                     .bindings
@@ -2033,6 +2391,9 @@ impl<'a> Checker<'a> {
                     .copied()
                     .or_else(|| notist_builtins().exports.get(name).copied())
                 {
+                    if let Some(sink) = self.sink.as_deref_mut() {
+                        sink.binding_refs.push((expr.span, binding));
+                    }
                     match binding {
                         Binding::Function(id) => {
                             let sig = self.view.signature(id);
@@ -2064,6 +2425,10 @@ impl<'a> Checker<'a> {
                         }
                     }
                 } else if name == "notist" {
+                    if let Some(sink) = self.sink.as_deref_mut() {
+                        sink.binding_refs
+                            .push((expr.span, Binding::Namespace(ModuleId::NOTIST)));
+                    }
                     return Err((expr.span, TypeError::NamespaceAsValue(name.clone())));
                 } else {
                     return Err((expr.span, TypeError::UnknownName(name.clone())));
@@ -2071,8 +2436,13 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Member(base, member) => {
                 if let Some(module_id) = self.resolve_namespace(base)? {
-                    match self.view.module_exports(module_id).get(member) {
-                        Some(&Binding::Function(id)) => {
+                    self.record_namespace_chain(base);
+                    let member_span = self.member_span(base.span.end, member, expr.span);
+                    match self.view.module_exports(module_id).get(member).copied() {
+                        Some(binding @ Binding::Function(id)) => {
+                            if let Some(sink) = self.sink.as_deref_mut() {
+                                sink.binding_refs.push((member_span, binding));
+                            }
                             let sig = self.view.signature(id);
                             if !sig.type_params.is_empty() {
                                 return Err((
@@ -2097,7 +2467,10 @@ impl<'a> Checker<'a> {
                                 ),
                             )
                         }
-                        Some(Binding::Namespace(_)) => {
+                        Some(binding @ Binding::Namespace(_)) => {
+                            if let Some(sink) = self.sink.as_deref_mut() {
+                                sink.binding_refs.push((member_span, binding));
+                            }
                             return Err((expr.span, TypeError::NamespaceAsValue(member.clone())));
                         }
                         None => {
@@ -2116,15 +2489,38 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Instantiate(target, raw_type_args) => {
-                let Some(decl_id) = self.resolve_function_target(target)? else {
+                let target_res = self.resolve_function_target(target);
+                let Some(decl_id) = (match target_res {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        self.record_namespace_chain(target);
+                        return Err(err);
+                    }
+                }) else {
                     let (_, ty) = self.expression(target, None)?;
                     return Err((target.span, TypeError::NotCallable(ty)));
                 };
+                self.record_function_target_chain(target, decl_id);
                 self.instantiate_function(decl_id, raw_type_args, expr.span)?
             }
             ExprKind::Let(name, initializer, body) => {
-                let (initializer, ty) = self.expression(initializer, None)?;
-                let previous = self.locals.insert(name, (self.depth, ty));
+                let (initializer, ty) = match self.expression(initializer, None) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if self.is_recording() {
+                            let _ = self.expression(body, expected);
+                        }
+                        return Err(err);
+                    }
+                };
+                let name_span = self.let_name_span(expr.span.start, name, expr.span);
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.local_defs
+                        .push((name_span, name.clone(), ty.clone(), true));
+                    sink.local_scopes
+                        .push((body.span, name.clone(), ty.clone()));
+                }
+                let previous = self.locals.insert(name, (self.depth, ty, name_span));
                 self.depth += 1;
                 let result = self.expression(body, expected);
                 self.depth -= 1;
@@ -2137,9 +2533,19 @@ impl<'a> Checker<'a> {
                 (M::Let(Box::new(initializer), Box::new(body)), ty)
             }
             ExprKind::Seq(first, second) => {
-                let (first, _) = self.expression(first, None)?;
-                let (second, ty) = self.expression(second, expected)?;
-                (M::Seq(Box::new(first), Box::new(second)), ty)
+                let first_res = self.expression(first, None);
+                match first_res {
+                    Ok((first, _)) => {
+                        let (second, ty) = self.expression(second, expected)?;
+                        (M::Seq(Box::new(first), Box::new(second)), ty)
+                    }
+                    Err(err) => {
+                        if self.is_recording() {
+                            let _ = self.expression(second, expected);
+                        }
+                        return Err(err);
+                    }
+                }
             }
             ExprKind::Unary(op, operand) => match op {
                 UnaryOp::Not => {
@@ -2171,12 +2577,35 @@ impl<'a> Checker<'a> {
                 )
             }
             ExprKind::If(condition, yes, no) => {
-                let condition = self.expect_expr(condition, &Type::Bool)?;
+                let cond_res = self.expect_expr(condition, &Type::Bool);
+                let condition = match cond_res {
+                    Ok(c) => c,
+                    Err(err) => {
+                        if self.is_recording() {
+                            let _ = self.expression(yes, expected);
+                            let _ = self.expression(no, expected);
+                        }
+                        return Err(err);
+                    }
+                };
                 let yes_span = yes.span;
-                let (yes, yes_ty) = self.expression(yes, expected)?;
+                let (yes, yes_ty) = match self.expression(yes, expected) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if self.is_recording() {
+                            let _ = self.expression(no, expected);
+                        }
+                        return Err(err);
+                    }
+                };
                 let (no, ty) = if let Some(exp) = expected {
                     let resolved = self.resolve_ty(exp);
-                    expect(&resolved, yes_ty, yes_span)?;
+                    if let Err(err) = expect(&resolved, yes_ty, yes_span) {
+                        if self.is_recording() {
+                            let _ = self.expect_expr(no, &resolved);
+                        }
+                        return Err(err);
+                    }
                     let no = self.expect_expr(no, &resolved)?;
                     (no, resolved)
                 } else if yes_ty == Type::Never {
@@ -2200,16 +2629,29 @@ impl<'a> Checker<'a> {
                 let mut checked_arms: Vec<(Type, ModuleExpr)> = Vec::new();
                 let mut wildcard_body: Option<ModuleExpr> = None;
                 let mut inferred_ty: Option<Type> = None;
+                let mut first_err: Option<(Span, TypeError)> = None;
 
                 for arm in arms {
                     match &arm.pattern {
                         TypePattern::Type(raw_pat_ty) => {
                             if let Err(unknown) = validate_type(raw_pat_ty, self.type_params) {
-                                return Err((arm.span, TypeError::UnknownType(unknown)));
+                                if !self.is_recording() {
+                                    return Err((arm.span, TypeError::UnknownType(unknown)));
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some((arm.span, TypeError::UnknownType(unknown)));
+                                }
+                                continue;
                             }
                             let pat_ty = self.resolve_ty(raw_pat_ty);
                             if !seen_patterns.insert(pat_ty.clone()) {
-                                return Err((arm.span, TypeError::DuplicateMatchPattern(pat_ty)));
+                                if !self.is_recording() {
+                                    return Err((arm.span, TypeError::DuplicateMatchPattern(pat_ty)));
+                                }
+                                if first_err.is_none() {
+                                    first_err =
+                                        Some((arm.span, TypeError::DuplicateMatchPattern(pat_ty.clone())));
+                                }
                             }
                             let prev = self.type_subst.insert(param.clone(), pat_ty.clone());
                             let arm_result = if let Some(exp) = expected {
@@ -2224,10 +2666,28 @@ impl<'a> Checker<'a> {
                             } else {
                                 self.type_subst.remove(param);
                             }
-                            let (checked_body, arm_ty) = arm_result?;
+                            let (checked_body, arm_ty) = match arm_result {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    if !self.is_recording() {
+                                        return Err(err);
+                                    }
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                    continue;
+                                }
+                            };
                             if expected.is_none() && arm_ty != Type::Never {
                                 if let Some(prev_ty) = &inferred_ty {
-                                    expect(prev_ty, arm_ty, arm.body.span)?;
+                                    if let Err(err) = expect(prev_ty, arm_ty, arm.body.span) {
+                                        if !self.is_recording() {
+                                            return Err(err);
+                                        }
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
                                 } else {
                                     inferred_ty = Some(arm_ty);
                                 }
@@ -2236,18 +2696,42 @@ impl<'a> Checker<'a> {
                         }
                         TypePattern::Wildcard => {
                             if wildcard_body.is_some() {
-                                return Err((arm.span, TypeError::DuplicateWildcardArm));
+                                if !self.is_recording() {
+                                    return Err((arm.span, TypeError::DuplicateWildcardArm));
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some((arm.span, TypeError::DuplicateWildcardArm));
+                                }
                             }
-                            let (checked_body, arm_ty) = if let Some(exp) = expected {
+                            let arm_res = if let Some(exp) = expected {
                                 let resolved_exp = self.resolve_ty(exp);
-                                let body = self.expect_expr(&arm.body, &resolved_exp)?;
-                                (body, resolved_exp)
+                                self.expect_expr(&arm.body, &resolved_exp)
+                                    .map(|body| (body, resolved_exp))
                             } else {
-                                self.expression(&arm.body, None)?
+                                self.expression(&arm.body, None)
+                            };
+                            let (checked_body, arm_ty) = match arm_res {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    if !self.is_recording() {
+                                        return Err(err);
+                                    }
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                    continue;
+                                }
                             };
                             if expected.is_none() && arm_ty != Type::Never {
                                 if let Some(prev_ty) = &inferred_ty {
-                                    expect(prev_ty, arm_ty, arm.body.span)?;
+                                    if let Err(err) = expect(prev_ty, arm_ty, arm.body.span) {
+                                        if !self.is_recording() {
+                                            return Err(err);
+                                        }
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
                                 } else {
                                     inferred_ty = Some(arm_ty);
                                 }
@@ -2257,6 +2741,9 @@ impl<'a> Checker<'a> {
                     }
                 }
 
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
                 let Some(wildcard) = wildcard_body else {
                     return Err((expr.span, TypeError::MissingWildcardArm));
                 };
@@ -2275,138 +2762,293 @@ impl<'a> Checker<'a> {
                 )
             }
             ExprKind::Call(callee, arguments) => {
-                if let Some(decl_id) = self.resolve_function_target(callee)? {
-                    let sig = self.view.signature(decl_id);
-                    if !sig.type_params.is_empty() {
-                        return self.call_generic_function(decl_id, arguments, expr.span);
+                let target_res = self.resolve_function_target(callee);
+                match target_res {
+                    Ok(Some(decl_id)) => {
+                        self.record_function_target_chain(callee, decl_id);
+                        let has_tparams = !self.view.signature(decl_id).type_params.is_empty();
+                        if has_tparams {
+                            self.call_generic_function(decl_id, arguments, expr.span)?
+                        } else {
+                            self.call_plain_function(decl_id, arguments, expr.span)?
+                        }
                     }
-                    return self.call_plain_function(decl_id, arguments, expr.span);
+                    Err(err) => {
+                        self.record_namespace_chain(callee);
+                        self.visit_args_for_sink(arguments);
+                        return Err(err);
+                    }
+                    Ok(None) => {
+                        if let ExprKind::Instantiate(target, raw_type_args) = &callee.kind {
+                            match self.resolve_function_target(target) {
+                                Ok(Some(decl_id)) => {
+                                    self.record_function_target_chain(target, decl_id);
+                                    self.call_instantiated_function(
+                                        decl_id,
+                                        raw_type_args,
+                                        arguments,
+                                        expr.span,
+                                    )?
+                                }
+                                Err(err) => {
+                                    self.record_namespace_chain(target);
+                                    self.visit_args_for_sink(arguments);
+                                    return Err(err);
+                                }
+                                Ok(None) => {
+                                    let (checked_callee, ty) = match self.expression(callee, None) {
+                                        Ok(res) => res,
+                                        Err(err) => {
+                                            self.visit_args_for_sink(arguments);
+                                            return Err(err);
+                                        }
+                                    };
+                                    let Type::Function(parameters, returns) = ty else {
+                                        self.visit_args_for_sink(arguments);
+                                        return Err((callee.span, TypeError::NotCallable(ty)));
+                                    };
+                                    if parameters.len() != arguments.len() {
+                                        self.visit_args_for_sink(arguments);
+                                        return Err((
+                                            expr.span,
+                                            TypeError::Arity {
+                                                expected: parameters.len(),
+                                                actual: arguments.len(),
+                                            },
+                                        ));
+                                    }
+                                    let arguments = arguments
+                                        .iter()
+                                        .zip(&parameters)
+                                        .map(|(arg, ty)| self.expect_expr(arg, ty))
+                                        .collect::<Result<_, _>>()?;
+                                    (
+                                        M::Call(Box::new(checked_callee), arguments, expr.span),
+                                        *returns,
+                                    )
+                                }
+                            }
+                        } else {
+                            let (checked_callee, ty) = match self.expression(callee, None) {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    self.visit_args_for_sink(arguments);
+                                    return Err(err);
+                                }
+                            };
+                            let Type::Function(parameters, returns) = ty else {
+                                self.visit_args_for_sink(arguments);
+                                return Err((callee.span, TypeError::NotCallable(ty)));
+                            };
+                            if parameters.len() != arguments.len() {
+                                self.visit_args_for_sink(arguments);
+                                return Err((
+                                    expr.span,
+                                    TypeError::Arity {
+                                        expected: parameters.len(),
+                                        actual: arguments.len(),
+                                    },
+                                ));
+                            }
+                            let mut checked_args = Vec::with_capacity(arguments.len());
+                            let mut first_err: Option<(Span, TypeError)> = None;
+                            for (arg, ty) in arguments.iter().zip(&parameters) {
+                                match self.expect_expr(arg, ty) {
+                                    Ok(c) => checked_args.push(c),
+                                    Err(err) => {
+                                        if !self.is_recording() {
+                                            return Err(err);
+                                        }
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(err) = first_err {
+                                return Err(err);
+                            }
+                            (
+                                M::Call(Box::new(checked_callee), checked_args, expr.span),
+                                *returns,
+                            )
+                        }
+                    }
                 }
-                if let ExprKind::Instantiate(target, raw_type_args) = &callee.kind
-                    && let Some(decl_id) = self.resolve_function_target(target)?
-                {
-                    return self.call_instantiated_function(
-                        decl_id,
-                        raw_type_args,
-                        arguments,
-                        expr.span,
-                    );
-                }
-                let (checked_callee, ty) = self.expression(callee, None)?;
-                let Type::Function(parameters, returns) = ty else {
-                    return Err((callee.span, TypeError::NotCallable(ty)));
-                };
-                if parameters.len() != arguments.len() {
-                    return Err((
-                        expr.span,
-                        TypeError::Arity {
-                            expected: parameters.len(),
-                            actual: arguments.len(),
-                        },
-                    ));
-                }
-                let arguments = arguments
-                    .iter()
-                    .zip(&parameters)
-                    .map(|(arg, ty)| self.expect_expr(arg, ty))
-                    .collect::<Result<_, _>>()?;
-                (M::Call(Box::new(checked_callee), arguments, expr.span), *returns)
             }
             ExprKind::MethodCall(receiver, method_name, arguments) => {
-                if let Some(module_id) = self.resolve_namespace(receiver)? {
-                    match self.view.module_exports(module_id).get(method_name) {
-                        Some(&Binding::Function(id)) => {
-                            let sig = self.view.signature(id);
-                            if !sig.type_params.is_empty() {
-                                return self.call_generic_function(id, arguments, expr.span);
+                let method_span = self.member_span(receiver.span.end, method_name, expr.span);
+                let ns_res = self.resolve_namespace(receiver);
+                match ns_res {
+                    Ok(Some(module_id)) => {
+                        self.record_namespace_chain(receiver);
+                        match self.view.module_exports(module_id).get(method_name).copied() {
+                            Some(binding @ Binding::Function(id)) => {
+                                if let Some(sink) = self.sink.as_deref_mut() {
+                                    sink.binding_refs.push((method_span, binding));
+                                }
+                                let has_tparams = !self.view.signature(id).type_params.is_empty();
+                                if has_tparams {
+                                    self.call_generic_function(id, arguments, expr.span)?
+                                } else {
+                                    self.call_plain_function(id, arguments, expr.span)?
+                                }
                             }
-                            return self.call_plain_function(id, arguments, expr.span);
+                            Some(binding @ Binding::Namespace(_)) => {
+                                if let Some(sink) = self.sink.as_deref_mut() {
+                                    sink.binding_refs.push((method_span, binding));
+                                }
+                                self.visit_args_for_sink(arguments);
+                                return Err((
+                                    expr.span,
+                                    TypeError::NamespaceAsValue(method_name.clone()),
+                                ));
+                            }
+                            None => {
+                                self.visit_args_for_sink(arguments);
+                                return Err((
+                                    expr.span,
+                                    TypeError::UnknownExport {
+                                        module: self.view.module_path(module_id).to_owned(),
+                                        name: method_name.clone(),
+                                    },
+                                ));
+                            }
                         }
-                        Some(Binding::Namespace(_)) => {
+                    }
+                    Err(err) => {
+                        self.record_namespace_chain(receiver);
+                        self.visit_args_for_sink(arguments);
+                        return Err(err);
+                    }
+                    Ok(None) => {
+                        let (receiver_expr, receiver_ty) = match self.expression(receiver, None) {
+                            Ok(res) => res,
+                            Err(err) => {
+                                self.visit_args_for_sink(arguments);
+                                return Err(err);
+                            }
+                        };
+                        if let Some(entry) = self
+                            .scope
+                            .methods
+                            .get(&(receiver_ty.clone(), method_name.clone()))
+                            .cloned()
+                        {
+                            if let Some(sink) = self.sink.as_deref_mut() {
+                                sink.method_refs.push((method_span, entry.id));
+                            }
+                            if arguments.len() < entry.required
+                                || arguments.len() > entry.parameters.len()
+                            {
+                                self.visit_args_for_sink(arguments);
+                                return Err(arity_mismatch(
+                                    entry.required,
+                                    entry.parameters.len(),
+                                    arguments.len(),
+                                    expr.span,
+                                ));
+                            }
+                            let mut call_args = Vec::with_capacity(1 + arguments.len());
+                            call_args.push(receiver_expr);
+                            let mut first_err: Option<(Span, TypeError)> = None;
+                            for (arg, ty) in arguments.iter().zip(&entry.parameters) {
+                                match self.expect_expr(arg, ty) {
+                                    Ok(c) => call_args.push(c),
+                                    Err(err) => {
+                                        if !self.is_recording() {
+                                            return Err(err);
+                                        }
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(err) = first_err {
+                                return Err(err);
+                            }
+                            (
+                                M::Call(
+                                    Box::new(M::Function(
+                                        InstanceKey {
+                                            decl: entry.id,
+                                            type_args: Vec::new(),
+                                        },
+                                        expr.span,
+                                    )),
+                                    call_args,
+                                    expr.span,
+                                ),
+                                entry.returns,
+                            )
+                        } else if let Some((builtin, params, returns)) =
+                            lookup_builtin_method(&receiver_ty, method_name)
+                        {
+                            if let Some(sink) = self.sink.as_deref_mut() {
+                                sink.builtin_method_refs.push((
+                                    method_span,
+                                    receiver_ty.clone(),
+                                    method_name.clone(),
+                                    params.clone(),
+                                    returns.clone(),
+                                ));
+                            }
+                            if params.len() != arguments.len() {
+                                self.visit_args_for_sink(arguments);
+                                return Err((
+                                    expr.span,
+                                    TypeError::Arity {
+                                        expected: params.len(),
+                                        actual: arguments.len(),
+                                    },
+                                ));
+                            }
+                            let mut call_args = Vec::with_capacity(1 + arguments.len());
+                            call_args.push(receiver_expr);
+                            let mut first_err: Option<(Span, TypeError)> = None;
+                            for (arg, ty) in arguments.iter().zip(&params) {
+                                match self.expect_expr(arg, ty) {
+                                    Ok(c) => call_args.push(c),
+                                    Err(err) => {
+                                        if !self.is_recording() {
+                                            return Err(err);
+                                        }
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(err) = first_err {
+                                return Err(err);
+                            }
+                            (
+                                M::Call(
+                                    Box::new(M::Builtin(builtin, expr.span)),
+                                    call_args,
+                                    expr.span,
+                                ),
+                                returns,
+                            )
+                        } else {
+                            self.visit_args_for_sink(arguments);
                             return Err((
                                 expr.span,
-                                TypeError::NamespaceAsValue(method_name.clone()),
-                            ));
-                        }
-                        None => {
-                            return Err((
-                                expr.span,
-                                TypeError::UnknownExport {
-                                    module: self.view.module_path(module_id).to_owned(),
-                                    name: method_name.clone(),
+                                TypeError::UnknownMethod {
+                                    receiver: receiver_ty,
+                                    method: method_name.clone(),
                                 },
                             ));
                         }
                     }
-                }
-
-                let (receiver_expr, receiver_ty) = self.expression(receiver, None)?;
-                if let Some(entry) = self
-                    .scope
-                    .methods
-                    .get(&(receiver_ty.clone(), method_name.clone()))
-                {
-                    if arguments.len() < entry.required
-                        || arguments.len() > entry.parameters.len()
-                    {
-                        return Err(arity_mismatch(
-                            entry.required,
-                            entry.parameters.len(),
-                            arguments.len(),
-                            expr.span,
-                        ));
-                    }
-                    let mut call_args = Vec::with_capacity(1 + arguments.len());
-                    call_args.push(receiver_expr);
-                    for (arg, ty) in arguments.iter().zip(&entry.parameters) {
-                        call_args.push(self.expect_expr(arg, ty)?);
-                    }
-                    (
-                        M::Call(
-                            Box::new(M::Function(
-                                InstanceKey {
-                                    decl: entry.id,
-                                    type_args: Vec::new(),
-                                },
-                                expr.span,
-                            )),
-                            call_args,
-                            expr.span,
-                        ),
-                        entry.returns.clone(),
-                    )
-                } else if let Some((builtin, params, returns)) =
-                    lookup_builtin_method(&receiver_ty, method_name)
-                {
-                    if params.len() != arguments.len() {
-                        return Err((
-                            expr.span,
-                            TypeError::Arity {
-                                expected: params.len(),
-                                actual: arguments.len(),
-                            },
-                        ));
-                    }
-                    let mut call_args = Vec::with_capacity(1 + arguments.len());
-                    call_args.push(receiver_expr);
-                    for (arg, ty) in arguments.iter().zip(&params) {
-                        call_args.push(self.expect_expr(arg, ty)?);
-                    }
-                    (
-                        M::Call(Box::new(M::Builtin(builtin, expr.span)), call_args, expr.span),
-                        returns,
-                    )
-                } else {
-                    return Err((
-                        expr.span,
-                        TypeError::UnknownMethod {
-                            receiver: receiver_ty,
-                            method: method_name.clone(),
-                        },
-                    ));
                 }
             }
-        })
+        };
+        if let Some(sink) = self.sink.as_deref_mut() {
+            sink.expr_types.push((expr.span, ty.clone()));
+        }
+        Ok((checked, ty))
     }
 
     fn call_notist(
@@ -2428,8 +3070,22 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Result<ModuleExpr, (Span, TypeError)> {
         let mut items = Vec::with_capacity(pieces.len());
+        let mut first_err: Option<(Span, TypeError)> = None;
         for piece in pieces {
-            items.push(self.check_inline_piece(piece)?);
+            match self.check_inline_piece(piece) {
+                Ok(checked) => items.push(checked),
+                Err(err) => {
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(ModuleExpr::InlineFragment(items, Attrs::empty(), span))
     }
@@ -2470,6 +3126,9 @@ impl<'a> Checker<'a> {
                 label,
                 span,
             } => {
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.doc_links.push((*span, target.clone()));
+                }
                 let checked_label = self.check_inline_pieces(label, *span)?;
                 Ok(Self::call_notist(
                     DeclId::NOTIST_LINK,
@@ -2512,8 +3171,22 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Result<ModuleExpr, (Span, TypeError)> {
         let mut items = Vec::with_capacity(pieces.len());
+        let mut first_err: Option<(Span, TypeError)> = None;
         for piece in pieces {
-            items.push(self.check_block_piece(piece)?);
+            match self.check_block_piece(piece) {
+                Ok(checked) => items.push(checked),
+                Err(err) => {
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(ModuleExpr::BlockFragment(items, Attrs::empty(), span))
     }
@@ -3006,4 +3679,38 @@ pub(crate) fn validate_replacement_signatures(
     }
 
     Ok(())
+}
+
+fn find_member_span(source: &str, after_offset: u32, member: &str) -> Option<Span> {
+    let start_search = (after_offset as usize).min(source.len());
+    let rest = &source[start_search..];
+    let dot_rel = rest.find('.')?;
+    let after_dot = &rest[dot_rel + 1..];
+    let ws = after_dot
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .count();
+    if after_dot[ws..].starts_with(member) {
+        let start = start_search + dot_rel + 1 + ws;
+        let end = start + member.len();
+        Some(Span::new(start as u32, end as u32))
+    } else {
+        None
+    }
+}
+
+fn find_let_name_span(source: &str, let_start: u32, name: &str) -> Option<Span> {
+    let start_search = (let_start as usize).min(source.len());
+    let rest = source[start_search..].strip_prefix("let")?;
+    let ws = rest
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .count();
+    if rest[ws..].starts_with(name) {
+        let start = start_search + 3 + ws;
+        let end = start + name.len();
+        Some(Span::new(start as u32, end as u32))
+    } else {
+        None
+    }
 }

@@ -153,10 +153,26 @@ fn collect_headings(
             }
         }
         BlockKind::Custom(custom) => {
-            for (_, val) in custom.props.iter() {
-                if let notist_core::CustomValue::Block(b) = val {
-                    collect_headings(b, ids, heading_ids, out);
+            fn walk_cv(
+                val: &notist_core::CustomValue,
+                ids: &mut BTreeSet<String>,
+                heading_ids: &mut Vec<String>,
+                out: &mut Vec<Heading>,
+            ) {
+                match val {
+                    notist_core::CustomValue::Block(b) => {
+                        collect_headings(b, ids, heading_ids, out);
+                    }
+                    notist_core::CustomValue::List(items) => {
+                        for item in items.iter() {
+                            walk_cv(item, ids, heading_ids, out);
+                        }
+                    }
+                    _ => {}
                 }
+            }
+            for (_, val) in custom.props.iter() {
+                walk_cv(val, ids, heading_ids, out);
             }
         }
         BlockKind::Paragraph(_)

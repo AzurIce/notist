@@ -44,6 +44,12 @@ fn custom_value_json(value: &CustomValue, source: &str) -> Value {
         CustomValue::String(s) => Value::String(s.to_string()),
         CustomValue::Inline(inline) => serialize_inline(inline, source),
         CustomValue::Block(block) => serialize_block(block, source),
+        CustomValue::List(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| custom_value_json(item, source))
+                .collect(),
+        ),
     }
 }
 
@@ -287,15 +293,7 @@ fn collect_inline_matches(
         }
         InlineKind::Custom(custom) => {
             for (_, v) in custom.props.iter() {
-                match v {
-                    CustomValue::Inline(inl) => {
-                        collect_inline_matches(inl, kind, needle, source, out)
-                    }
-                    CustomValue::Block(blk) => {
-                        collect_block_matches(blk, kind, needle, source, out)
-                    }
-                    _ => {}
-                }
+                collect_custom_value_matches(v, kind, needle, source, out);
             }
         }
         InlineKind::Text(_) | InlineKind::Raw(_) | InlineKind::Math(_) | InlineKind::Image { .. } => {}
@@ -355,18 +353,29 @@ fn collect_block_matches(
         }
         BlockKind::Custom(custom) => {
             for (_, v) in custom.props.iter() {
-                match v {
-                    CustomValue::Inline(inl) => {
-                        collect_inline_matches(inl, kind, needle, source, out)
-                    }
-                    CustomValue::Block(blk) => {
-                        collect_block_matches(blk, kind, needle, source, out)
-                    }
-                    _ => {}
-                }
+                collect_custom_value_matches(v, kind, needle, source, out);
             }
         }
         BlockKind::CodeBlock { .. } | BlockKind::Math(_) | BlockKind::Divider => {}
+    }
+}
+
+fn collect_custom_value_matches(
+    value: &CustomValue,
+    kind: &str,
+    needle: &str,
+    source: &str,
+    out: &mut Vec<Value>,
+) {
+    match value {
+        CustomValue::Inline(inl) => collect_inline_matches(inl, kind, needle, source, out),
+        CustomValue::Block(blk) => collect_block_matches(blk, kind, needle, source, out),
+        CustomValue::List(items) => {
+            for item in items.iter() {
+                collect_custom_value_matches(item, kind, needle, source, out);
+            }
+        }
+        _ => {}
     }
 }
 

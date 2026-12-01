@@ -7,15 +7,15 @@
 
 use crate::ast::{
     AttrLiteral, BinaryOp, BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Function, Import, ImportKind,
-    InlinePiece, Method, Module, Span, Type, TypePattern, UnaryOp, WhereExpr, WhereExprKind,
+    InlinePiece, Method, Module, Span, Type, UnaryOp, WhereExpr, WhereExprKind,
 };
-use crate::builtin::{builtin_methods_for_type, lookup_builtin_method, notist_builtins};
+use crate::builtin::{builtin_methods_for_type, notist_builtins};
 use crate::check::{
     Binding, DeclId, FunctionSig, InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleScope,
-    TypeError, check_module_bodies, collect_module_interface, format_type, format_type_error,
-    specialize_roots, substitute_type,
+    SemanticSink, check_module_bodies_with_sink, format_type, format_type_error, specialize_roots,
+    substitute_type,
 };
-use crate::module::{default_import_alias, normalize_path, resolve_import_path};
+use crate::module::{normalize_path, resolve_import_path, resolve_module_graph};
 use crate::parser::parse_file_with_frontends;
 use std::collections::{HashMap, HashSet};
 
@@ -171,58 +171,49 @@ impl WorkspaceAnalysis {
 
         let count = parsed_modules.len();
 
-        // Layer 1a: collect per-module interfaces, declaration locations, symbols, and doc IDs.
-        let mut signatures: Vec<Vec<FunctionSig>> = Vec::with_capacity(count);
-        let mut local_bindings: Vec<HashMap<String, Binding>> = Vec::with_capacity(count);
-        let mut local_methods: Vec<HashMap<(Type, String), MethodSig>> = Vec::with_capacity(count);
+        // Layer 1 (shared with `module::check_parsed_modules`): interface extraction,
+        // import resolution, resilient topological ordering, and scope construction.
+        let module_ids: HashMap<String, ModuleId> = module_indices
+            .iter()
+            .map(|(path, &idx)| (path.clone(), ModuleId(idx)))
+            .collect();
+        let module_refs: Vec<&Module> = parsed_modules.iter().collect();
+        let graph = resolve_module_graph(module_paths, module_ids, &module_refs);
+        let module_paths = graph.module_paths;
+        let exports = graph.exports;
+        let signatures = graph.signatures;
+        let resolved_imports = graph.resolved_imports;
+        let mut scopes: Vec<Option<ModuleScope>> = graph.scopes.into_iter().map(Some).collect();
+        for diag in &graph.diagnostics {
+            diagnostics.push(IdeDiagnostic {
+                module: diag.module.clone(),
+                span: diag.span(),
+                message: diag.message(),
+                phase: if diag.is_parse() {
+                    DiagnosticPhase::Parse
+                } else {
+                    DiagnosticPhase::Type
+                },
+            });
+        }
+
+        // IDE-only pass: extract declaration locations, document outlines, and anchor IDs.
         let mut decl_locations: Vec<Vec<DeclLocation>> = Vec::with_capacity(count);
-        let mut resolved_imports: Vec<Vec<(&Import, ModuleId)>> = Vec::with_capacity(count);
         let mut doc_ids: HashMap<String, HashMap<String, Span>> = HashMap::new();
         let mut module_symbols: Vec<Vec<DocumentSymbol>> = Vec::with_capacity(count);
 
         for idx in 0..count {
-            let module_id = ModuleId(idx);
             let module = &parsed_modules[idx];
             let path = &module_paths[idx];
             let is_doc = !path.ends_with(".not");
 
-            let interface = collect_module_interface(module_id, module, true);
-            for diag in interface.diagnostics {
-                diagnostics.push(IdeDiagnostic {
-                    module: path.clone(),
-                    span: diag.span,
-                    message: format_type_error(&diag.error),
-                    phase: DiagnosticPhase::Type,
-                });
-            }
-            signatures.push(interface.signatures);
-            local_bindings.push(interface.bindings);
-            local_methods.push(interface.methods);
-
             let mut locs = Vec::new();
             let mut syms = Vec::new();
-            let mut edges = Vec::new();
             let mut ids_for_doc = HashMap::new();
 
             for decl in &module.declarations {
                 match decl {
-                    Decl::Import(import) => match resolve_import_path(path, &import.path) {
-                        Ok(target_path) => match module_indices.get(&target_path) {
-                            Some(&target_idx) => edges.push((import, ModuleId(target_idx))),
-                            None => diagnostics.push(IdeDiagnostic {
-                                module: path.clone(),
-                                span: import.path_span,
-                                message: format_type_error(&TypeError::MissingModule(target_path)),
-                                phase: DiagnosticPhase::Type,
-                            }),
-                        },
-                        Err(error) => diagnostics.push(IdeDiagnostic {
-                            module: path.clone(),
-                            span: import.path_span,
-                            message: format_type_error(&error),
-                            phase: DiagnosticPhase::Type,
-                        }),
-                    },
+                    Decl::Import(_) => {}
                     Decl::Function(func) => {
                         let sig = format_function_signature(func);
                         locs.push(DeclLocation {
@@ -269,132 +260,9 @@ impl WorkspaceAnalysis {
             }
             decl_locations.push(locs);
             module_symbols.push(syms);
-            resolved_imports.push(edges);
         }
 
-        // Layer 1b: resilient topological order (records cycle diagnostics, continues).
-        let topo_order = resilient_topological_order(
-            &module_paths,
-            &resolved_imports,
-            &mut diagnostics,
-        );
-
-        // Layer 1c: compute ExportTable and ModuleScope in topological order.
-        let mut exports: Vec<HashMap<String, Binding>> = vec![HashMap::new(); count];
-        let mut scopes: Vec<Option<ModuleScope>> = (0..count).map(|_| None).collect();
-
-        for module_id in topo_order {
-            let idx = module_id.0;
-            let mut bindings = std::mem::take(&mut local_bindings[idx]);
-            let mut methods = local_methods[idx].clone();
-            let mut imported_method_sources: HashMap<(Type, String), ModuleId> = HashMap::new();
-
-            for &(import, target_id) in &resolved_imports[idx] {
-                let target_exports = &exports[target_id.0];
-                match &import.kind {
-                    ImportKind::Default => match default_import_alias(&import.path) {
-                        Ok(alias) => {
-                            insert_ide_binding(
-                                &mut bindings,
-                                alias,
-                                Binding::Namespace(target_id),
-                                import.path_span,
-                                &module_paths[idx],
-                                &mut diagnostics,
-                            );
-                        }
-                        Err(error) => diagnostics.push(IdeDiagnostic {
-                            module: module_paths[idx].clone(),
-                            span: import.path_span,
-                            message: format_type_error(&error),
-                            phase: DiagnosticPhase::Type,
-                        }),
-                    },
-                    ImportKind::Alias { alias, span } => {
-                        insert_ide_binding(
-                            &mut bindings,
-                            alias.clone(),
-                            Binding::Namespace(target_id),
-                            *span,
-                            &module_paths[idx],
-                            &mut diagnostics,
-                        );
-                    }
-                    ImportKind::Members(members) => {
-                        for member in members {
-                            match target_exports.get(&member.name) {
-                                Some(&binding) => {
-                                    insert_ide_binding(
-                                        &mut bindings,
-                                        member.alias.clone(),
-                                        binding,
-                                        member.alias_span,
-                                        &module_paths[idx],
-                                        &mut diagnostics,
-                                    );
-                                }
-                                None => diagnostics.push(IdeDiagnostic {
-                                    module: module_paths[idx].clone(),
-                                    span: member.name_span,
-                                    message: format_type_error(&TypeError::UnknownExport {
-                                        module: module_paths[target_id.0].clone(),
-                                        name: member.name.clone(),
-                                    }),
-                                    phase: DiagnosticPhase::Type,
-                                }),
-                            }
-                        }
-                    }
-                    ImportKind::Wildcard { span } => {
-                        let mut entries: Vec<(&String, &Binding)> = target_exports
-                            .iter()
-                            .filter(|(name, _)| name.as_str() != DOC_ENTRY)
-                            .collect();
-                        entries.sort_by_key(|(a, _)| *a);
-                        for (name, &binding) in entries {
-                            insert_ide_binding(
-                                &mut bindings,
-                                name.clone(),
-                                binding,
-                                *span,
-                                &module_paths[idx],
-                                &mut diagnostics,
-                            );
-                        }
-                    }
-                }
-
-                let mut target_methods: Vec<(&(Type, String), &MethodSig)> =
-                    local_methods[target_id.0].iter().collect();
-                target_methods.sort_by(|((_, a), _), ((_, b), _)| a.cmp(b));
-                for (key, sig) in target_methods {
-                    if local_methods[idx].contains_key(key) {
-                        continue;
-                    }
-                    if let Some(&prev_module) = imported_method_sources.get(key) {
-                        if prev_module != target_id {
-                            diagnostics.push(IdeDiagnostic {
-                                module: module_paths[idx].clone(),
-                                span: import.span,
-                                message: format_type_error(&TypeError::AmbiguousMethod {
-                                    receiver: key.0.clone(),
-                                    method: key.1.clone(),
-                                }),
-                                phase: DiagnosticPhase::Type,
-                            });
-                        }
-                        continue;
-                    }
-                    imported_method_sources.insert(key.clone(), target_id);
-                    methods.insert(key.clone(), sig.clone());
-                }
-            }
-
-            exports[idx] = bindings.clone();
-            scopes[idx] = Some(ModuleScope { bindings, methods });
-        }
-
-        // Layer 2: full body type checking (for exact diagnostics) + error-tolerant semantic indexing.
+        // Layer 2: single-pass body type checking + semantic sink recording.
         let view = InterfaceView {
             module_paths: &module_paths,
             exports: &exports,
@@ -402,11 +270,17 @@ impl WorkspaceAnalysis {
             extra_signatures: None,
         };
         let mut checked_decls = Vec::with_capacity(count);
+        let mut sinks = Vec::with_capacity(count);
         let mut all_bodies_clean = true;
         for idx in 0..count {
             let scope = scopes[idx].as_ref().expect("every module has a scope");
-            let (decls, body_diags) =
-                check_module_bodies(&module_paths[idx], &parsed_modules[idx], scope, &view);
+            let (decls, body_diags, sink) = check_module_bodies_with_sink(
+                &module_paths[idx],
+                &sources[idx],
+                &parsed_modules[idx],
+                scope,
+                &view,
+            );
             if !body_diags.is_empty() {
                 all_bodies_clean = false;
             }
@@ -419,6 +293,7 @@ impl WorkspaceAnalysis {
                 });
             }
             checked_decls.push(decls);
+            sinks.push(sink);
         }
 
         // Check specialization-time `compile_error` / deferred `where` when bodies are clean.
@@ -459,32 +334,20 @@ impl WorkspaceAnalysis {
             }
         }
 
-        // Build per-module IDE index (hovers, definitions, local scopes, expr types).
+        // Materialize per-module IDE indices directly from the checker's `SemanticSink`.
         let mut modules = Vec::with_capacity(count);
-        for idx in 0..count {
+        for (idx, sink) in sinks.into_iter().enumerate() {
             let scope = scopes[idx].take().expect("scope present");
-            let mut hovers = Vec::new();
-            let mut definitions = Vec::new();
-            let mut local_scopes = Vec::new();
-            let mut expr_types = Vec::new();
-
-            let mut indexer = SemanticIndexer {
-                module_path: &module_paths[idx],
-                source: &sources[idx],
-                scope: &scope,
-                view: &view,
-                decl_locations: &decl_locations,
-                doc_ids: &doc_ids,
-                module_indices: &module_indices,
-                type_params: Vec::new(),
-                type_subst: HashMap::new(),
-                locals: HashMap::new(),
-                hovers: &mut hovers,
-                definitions: &mut definitions,
-                local_scopes: &mut local_scopes,
-                expr_types: &mut expr_types,
-            };
-            indexer.index_module(&parsed_modules[idx], &resolved_imports[idx]);
+            let (hovers, definitions, local_scopes, expr_types) = build_module_semantic_index(
+                &module_paths[idx],
+                &parsed_modules[idx],
+                &resolved_imports[idx],
+                sink,
+                &view,
+                &decl_locations,
+                &doc_ids,
+                &module_indices,
+            );
 
             modules.push(ModuleIndex {
                 source: sources[idx].clone(),
@@ -1021,757 +884,277 @@ fn inside_hash_parens(prefix: &str) -> bool {
     false
 }
 
-struct SemanticIndexer<'a> {
-    module_path: &'a str,
-    source: &'a str,
-    scope: &'a ModuleScope,
-    view: &'a InterfaceView<'a>,
-    decl_locations: &'a [Vec<DeclLocation>],
-    doc_ids: &'a HashMap<String, HashMap<String, Span>>,
-    module_indices: &'a HashMap<String, usize>,
-    type_params: Vec<String>,
-    type_subst: HashMap<String, Type>,
-    locals: HashMap<String, (Type, Span)>,
-    hovers: &'a mut Vec<HoverInfo>,
-    definitions: &'a mut Vec<DefinitionLink>,
-    local_scopes: &'a mut Vec<LocalScopeEntry>,
-    expr_types: &'a mut Vec<(Span, Type)>,
-}
+#[allow(clippy::too_many_arguments)]
+fn build_module_semantic_index(
+    module_path: &str,
+    module: &Module,
+    imports: &[(&Import, ModuleId)],
+    sink: SemanticSink,
+    view: &InterfaceView<'_>,
+    decl_locations: &[Vec<DeclLocation>],
+    doc_ids: &HashMap<String, HashMap<String, Span>>,
+    module_indices: &HashMap<String, usize>,
+) -> (
+    Vec<HoverInfo>,
+    Vec<DefinitionLink>,
+    Vec<LocalScopeEntry>,
+    Vec<(Span, Type)>,
+) {
+    let mut hovers = Vec::new();
+    let mut definitions = Vec::new();
 
-impl<'a> SemanticIndexer<'a> {
-    fn index_module(&mut self, module: &Module, imports: &[(&Import, ModuleId)]) {
-        for &(import, target_id) in imports {
-            let target_path = &self.view.module_paths[target_id.0];
-            self.definitions.push(DefinitionLink {
-                origin_span: import.path_span,
-                target_module: target_path.clone(),
-                target_span: Span::new(0, 0),
-            });
-            self.hovers.push(HoverInfo {
-                span: import.path_span,
-                contents: format!("```notc\nmodule \"{target_path}\"\n```"),
-            });
-            match &import.kind {
-                ImportKind::Alias { alias, span } => {
-                    self.definitions.push(DefinitionLink {
-                        origin_span: *span,
-                        target_module: target_path.clone(),
-                        target_span: Span::new(0, 0),
-                    });
-                    self.hovers.push(HoverInfo {
-                        span: *span,
-                        contents: format!("```notc\nmodule {alias} = \"{target_path}\"\n```"),
-                    });
-                }
-                ImportKind::Members(members) => {
-                    let target_exports = &self.view.exports[target_id.0];
-                    for member in members {
-                        if let Some(&binding) = target_exports.get(&member.name) {
-                            self.record_binding_info(member.name_span, binding);
-                            if member.alias_span != member.name_span {
-                                self.record_binding_info(member.alias_span, binding);
-                            }
+    // 1. Imports
+    for &(import, target_id) in imports {
+        let target_path = &view.module_paths[target_id.0];
+        definitions.push(DefinitionLink {
+            origin_span: import.path_span,
+            target_module: target_path.clone(),
+            target_span: Span::new(0, 0),
+        });
+        hovers.push(HoverInfo {
+            span: import.path_span,
+            contents: format!("```not\nmodule \"{target_path}\"\n```"),
+        });
+        match &import.kind {
+            ImportKind::Alias { alias, span } => {
+                definitions.push(DefinitionLink {
+                    origin_span: *span,
+                    target_module: target_path.clone(),
+                    target_span: Span::new(0, 0),
+                });
+                hovers.push(HoverInfo {
+                    span: *span,
+                    contents: format!("```not\nmodule {alias} = \"{target_path}\"\n```"),
+                });
+            }
+            ImportKind::Members(members) => {
+                let target_exports = &view.exports[target_id.0];
+                for member in members {
+                    if let Some(&binding) = target_exports.get(&member.name) {
+                        push_binding_info(
+                            member.name_span,
+                            binding,
+                            view,
+                            decl_locations,
+                            &mut hovers,
+                            &mut definitions,
+                        );
+                        if member.alias_span != member.name_span {
+                            push_binding_info(
+                                member.alias_span,
+                                binding,
+                                view,
+                                decl_locations,
+                                &mut hovers,
+                                &mut definitions,
+                            );
                         }
                     }
                 }
-                ImportKind::Default | ImportKind::Wildcard { .. } => {}
             }
+            ImportKind::Default | ImportKind::Wildcard { .. } => {}
         }
+    }
 
-        for decl in &module.declarations {
-            match decl {
-                Decl::Import(_) => {}
-                Decl::Function(func) => self.index_function(func),
-                Decl::Method(method) => self.index_method(method),
+    // 2. Declaration header hovers
+    for decl in &module.declarations {
+        match decl {
+            Decl::Import(_) => {}
+            Decl::Function(func) => {
+                if !func.name_span.is_empty() {
+                    hovers.push(HoverInfo {
+                        span: func.name_span,
+                        contents: format!("```not\n{}\n```", format_function_signature(func)),
+                    });
+                }
+            }
+            Decl::Method(method) => {
+                hovers.push(HoverInfo {
+                    span: method.name_span,
+                    contents: format!("```not\n{}\n```", format_method_signature(method)),
+                });
             }
         }
     }
 
-    fn index_function(&mut self, func: &Function) {
-        self.locals.clear();
-        self.type_subst.clear();
-        self.type_params = func.type_params.iter().map(|tp| tp.name.clone()).collect();
-
-        if !func.name_span.is_empty() {
-            self.hovers.push(HoverInfo {
-                span: func.name_span,
-                contents: format!("```notc\n{}\n```", format_function_signature(func)),
-            });
-        }
-        for param in &func.parameters {
-            self.locals
-                .insert(param.name.clone(), (param.ty.clone(), param.span));
-            self.local_scopes.push(LocalScopeEntry {
-                scope_span: func.span,
-                name: param.name.clone(),
-                ty: param.ty.clone(),
-            });
-            self.hovers.push(HoverInfo {
-                span: param.span,
-                contents: format!("```notc\n{}: {}\n```", param.name, format_type(&param.ty)),
-            });
-        }
-        if let Some(body) = &func.body {
-            self.index_expr(body);
-        }
-    }
-
-    fn index_method(&mut self, method: &Method) {
-        self.locals.clear();
-        self.type_subst.clear();
-        self.type_params.clear();
-
-        self.hovers.push(HoverInfo {
-            span: method.name_span,
-            contents: format!("```notc\n{}\n```", format_method_signature(method)),
+    // 3. Semantic events recorded directly by `check::Checker`
+    for (span, name, ty, is_let) in sink.local_defs {
+        let prefix = if is_let { "let " } else { "" };
+        hovers.push(HoverInfo {
+            span,
+            contents: format!("```not\n{prefix}{name}: {}\n```", format_type(&ty)),
         });
-        self.locals.insert(
-            method.receiver_name.clone(),
-            (method.receiver_type.clone(), method.receiver_span),
+    }
+
+    for (origin_span, name, ty, def_span) in sink.local_refs {
+        definitions.push(DefinitionLink {
+            origin_span,
+            target_module: module_path.to_owned(),
+            target_span: def_span,
+        });
+        hovers.push(HoverInfo {
+            span: origin_span,
+            contents: format!("```not\n{name}: {}\n```", format_type(&ty)),
+        });
+    }
+
+    for (span, binding) in sink.binding_refs {
+        push_binding_info(
+            span,
+            binding,
+            view,
+            decl_locations,
+            &mut hovers,
+            &mut definitions,
         );
-        self.local_scopes.push(LocalScopeEntry {
-            scope_span: method.span,
-            name: method.receiver_name.clone(),
-            ty: method.receiver_type.clone(),
-        });
-        self.hovers.push(HoverInfo {
-            span: method.receiver_span,
-            contents: format!(
-                "```notc\n{}: {}\n```",
-                method.receiver_name,
-                format_type(&method.receiver_type)
-            ),
-        });
-        for param in &method.parameters {
-            self.locals
-                .insert(param.name.clone(), (param.ty.clone(), param.span));
-            self.local_scopes.push(LocalScopeEntry {
-                scope_span: method.span,
-                name: param.name.clone(),
-                ty: param.ty.clone(),
-            });
-            self.hovers.push(HoverInfo {
-                span: param.span,
-                contents: format!("```notc\n{}: {}\n```", param.name, format_type(&param.ty)),
-            });
-        }
-        self.index_expr(&method.body);
     }
 
-    fn resolve_ty(&self, ty: &Type) -> Type {
-        if self.type_subst.is_empty() {
-            return ty.clone();
-        }
-        match ty {
-            Type::Param(name) => self
-                .type_subst
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| ty.clone()),
-            Type::Function(ps, ret) => Type::Function(
-                ps.iter().map(|p| self.resolve_ty(p)).collect(),
-                Box::new(self.resolve_ty(ret)),
-            ),
-            _ => ty.clone(),
-        }
-    }
-
-    fn resolve_namespace(&self, expr: &Expr) -> Option<ModuleId> {
-        match &expr.kind {
-            ExprKind::Name(name) => {
-                if self.locals.contains_key(name) {
-                    return None;
-                }
-                match self.scope.bindings.get(name) {
-                    Some(&Binding::Namespace(id)) => Some(id),
-                    Some(_) => None,
-                    None if name == "notist" => Some(ModuleId::NOTIST),
-                    None => None,
-                }
-            }
-            ExprKind::Member(base, member) => {
-                let module_id = self.resolve_namespace(base)?;
-                match self.view.module_exports(module_id).get(member) {
-                    Some(&Binding::Namespace(next)) => Some(next),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn record_binding_info(&mut self, span: Span, binding: Binding) {
-        match binding {
-            Binding::Function(decl_id) => {
-                if decl_id.module == ModuleId::NOTIST {
-                    let sig = &notist_builtins().display_signatures[decl_id.index];
-                    self.hovers.push(HoverInfo {
-                        span,
-                        contents: format!("```notc\n{sig}\n```"),
-                    });
-                } else {
-                    let loc = &self.decl_locations[decl_id.module.0][decl_id.index];
-                    self.definitions.push(DefinitionLink {
-                        origin_span: span,
-                        target_module: loc.module.clone(),
-                        target_span: loc.name_span,
-                    });
-                    self.hovers.push(HoverInfo {
-                        span,
-                        contents: format!("```notc\n{}\n```", loc.signature),
-                    });
-                }
-            }
-            Binding::Namespace(module_id) => {
-                if module_id == ModuleId::NOTIST {
-                    self.hovers.push(HoverInfo {
-                        span,
-                        contents: "```notc\nmodule \"notist\"\n```".to_owned(),
-                    });
-                } else {
-                    let target_path = self.view.module_path(module_id);
-                    self.definitions.push(DefinitionLink {
-                        origin_span: span,
-                        target_module: target_path.to_owned(),
-                        target_span: Span::new(0, 0),
-                    });
-                    self.hovers.push(HoverInfo {
-                        span,
-                        contents: format!("```notc\nmodule \"{target_path}\"\n```"),
-                    });
-                }
-            }
-        }
-    }
-
-    fn index_expr(&mut self, expr: &Expr) -> Option<Type> {
-        let inferred = match &expr.kind {
-            ExprKind::Unit | ExprKind::EmptyParen => Some(Type::Unit),
-            ExprKind::Bool(_) => Some(Type::Bool),
-            ExprKind::Int(_) => Some(Type::Int),
-            ExprKind::Float(_) => Some(Type::Float),
-            ExprKind::String(_) => Some(Type::String),
-            ExprKind::CompileError(_) => Some(Type::Never),
-            ExprKind::InlineLiteral(pieces) => {
-                for p in pieces {
-                    self.index_inline_piece(p);
-                }
-                Some(Type::Inline)
-            }
-            ExprKind::BlockLiteral(pieces) => {
-                for p in pieces {
-                    self.index_block_piece(p);
-                }
-                Some(Type::Block)
-            }
-            ExprKind::ListLiteral(items) => {
-                let mut elem_ty = None;
-                for item in items {
-                    let ty = self.index_expr(item);
-                    if elem_ty.is_none() {
-                        elem_ty = ty;
-                    }
-                }
-                elem_ty.map(|t| Type::List(Box::new(t)))
-            }
-            ExprKind::For {
-                binding,
-                binding_span,
-                iterable,
-                body,
-            } => {
-                let iter_ty = self.index_expr(iterable);
-                let elem_ty = match iter_ty {
-                    Some(Type::List(inner)) => *inner,
-                    _ => Type::Unit,
-                };
-                let prev = self
-                    .locals
-                    .insert(binding.clone(), (elem_ty, *binding_span));
-                let body_ty = self.index_expr(body);
-                if let Some(prev) = prev {
-                    self.locals.insert(binding.clone(), prev);
-                } else {
-                    self.locals.remove(binding);
-                }
-                body_ty.map(|t| Type::List(Box::new(t)))
-            }
-            ExprKind::AttachAttrs(_, target) => self.index_expr(target),
-            ExprKind::Name(name) => {
-                if let Some((ty, def_span)) = self.locals.get(name).cloned() {
-                    let resolved = self.resolve_ty(&ty);
-                    self.definitions.push(DefinitionLink {
-                        origin_span: expr.span,
-                        target_module: self.module_path.to_owned(),
-                        target_span: def_span,
-                    });
-                    self.hovers.push(HoverInfo {
-                        span: expr.span,
-                        contents: format!("```notc\n{name}: {}\n```", format_type(&resolved)),
-                    });
-                    Some(resolved)
-                } else if let Some(&binding) = self.scope.bindings.get(name) {
-                    self.record_binding_info(expr.span, binding);
-                    match binding {
-                        Binding::Function(id) => {
-                            let sig = self.view.signature(id);
-                            Some(Type::Function(
-                                sig.parameters.clone(),
-                                Box::new(sig.returns.clone()),
-                            ))
-                        }
-                        Binding::Namespace(_) => None,
-                    }
-                } else if name == "notist" {
-                    self.record_binding_info(expr.span, Binding::Namespace(ModuleId::NOTIST));
-                    None
-                } else if let Some(&binding) = notist_builtins().exports.get(name) {
-                    self.record_binding_info(expr.span, binding);
-                    match binding {
-                        Binding::Function(id) => {
-                            let sig = self.view.signature(id);
-                            Some(Type::Function(
-                                sig.parameters.clone(),
-                                Box::new(sig.returns.clone()),
-                            ))
-                        }
-                        Binding::Namespace(_) => None,
-                    }
-                } else {
-                    None
-                }
-            }
-            ExprKind::Member(base, member) => {
-                self.index_expr(base);
-                let member_span = find_member_span(self.source, base.span.end, member)
-                    .unwrap_or(expr.span);
-                if let Some(module_id) = self.resolve_namespace(base)
-                    && let Some(&binding) = self.view.module_exports(module_id).get(member)
-                {
-                    self.record_binding_info(member_span, binding);
-                    match binding {
-                        Binding::Function(id) => {
-                            let sig = self.view.signature(id);
-                            Some(Type::Function(
-                                sig.parameters.clone(),
-                                Box::new(sig.returns.clone()),
-                            ))
-                        }
-                        Binding::Namespace(_) => None,
-                    }
-                } else {
-                    None
-                }
-            }
-            ExprKind::Instantiate(target, raw_type_args) => {
-                self.index_expr(target);
-                let decl_id = match &target.kind {
-                    ExprKind::Name(name) if !self.locals.contains_key(name) => {
-                        match self.scope.bindings.get(name) {
-                            Some(&Binding::Function(id)) => Some(id),
-                            Some(_) => None,
-                            None => match notist_builtins().exports.get(name) {
-                                Some(&Binding::Function(id)) => Some(id),
-                                _ => None,
-                            },
-                        }
-                    }
-                    ExprKind::Member(base, member) => self.resolve_namespace(base).and_then(|m| {
-                        match self.view.module_exports(m).get(member) {
-                            Some(&Binding::Function(id)) => Some(id),
-                            _ => None,
-                        }
-                    }),
-                    _ => None,
-                };
-                if let Some(id) = decl_id {
-                    let sig = self.view.signature(id);
-                    if raw_type_args.len() <= sig.type_params.len() {
-                        let mut resolved_args: Vec<Type> =
-                            raw_type_args.iter().map(|t| self.resolve_ty(t)).collect();
-                        let mut ok = true;
-                        for default in &sig.type_param_defaults[resolved_args.len()..] {
-                            if let Some(def_ty) = default {
-                                resolved_args.push(def_ty.clone());
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
-                            let params = sig
-                                .parameters
-                                .iter()
-                                .map(|p| substitute_type(p, &sig.type_params, &resolved_args))
-                                .collect();
-                            let ret =
-                                substitute_type(&sig.returns, &sig.type_params, &resolved_args);
-                            Some(Type::Function(params, Box::new(ret)))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            ExprKind::Let(name, init, body) => {
-                let init_ty = self.index_expr(init);
-                let name_span = find_let_name_span(self.source, expr.span.start, name)
-                    .unwrap_or(expr.span);
-                let prev = if let Some(ty) = &init_ty {
-                    self.hovers.push(HoverInfo {
-                        span: name_span,
-                        contents: format!("```notc\nlet {name}: {}\n```", format_type(ty)),
-                    });
-                    self.local_scopes.push(LocalScopeEntry {
-                        scope_span: body.span,
-                        name: name.clone(),
-                        ty: ty.clone(),
-                    });
-                    self.locals.insert(name.clone(), (ty.clone(), name_span))
-                } else {
-                    None
-                };
-                let body_ty = self.index_expr(body);
-                if let Some(prev) = prev {
-                    self.locals.insert(name.clone(), prev);
-                } else if init_ty.is_some() {
-                    self.locals.remove(name);
-                }
-                body_ty
-            }
-            ExprKind::Seq(first, second) => {
-                self.index_expr(first);
-                self.index_expr(second)
-            }
-            ExprKind::Unary(op, operand) => {
-                let ty = self.index_expr(operand);
-                match op {
-                    crate::ast::UnaryOp::Not => Some(Type::Bool),
-                    crate::ast::UnaryOp::Neg => ty,
-                }
-            }
-            ExprKind::Binary(op, left, right) => {
-                let lt = self.index_expr(left);
-                let _rt = self.index_expr(right);
-                use crate::ast::BinaryOp as Op;
-                match op {
-                    Op::Or | Op::And | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
-                        Some(Type::Bool)
-                    }
-                    Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => lt,
-                }
-            }
-            ExprKind::If(cond, yes, no) => {
-                self.index_expr(cond);
-                let yt = self.index_expr(yes);
-                let nt = self.index_expr(no);
-                yt.or(nt)
-            }
-            ExprKind::TypeMatch { param, arms, .. } => {
-                let mut result = None;
-                for arm in arms {
-                    match &arm.pattern {
-                        TypePattern::Type(pat_ty) => {
-                            let resolved = self.resolve_ty(pat_ty);
-                            let prev = self.type_subst.insert(param.clone(), resolved);
-                            let arm_ty = self.index_expr(&arm.body);
-                            if let Some(prev) = prev {
-                                self.type_subst.insert(param.clone(), prev);
-                            } else {
-                                self.type_subst.remove(param);
-                            }
-                            if result.is_none() && arm_ty != Some(Type::Never) {
-                                result = arm_ty;
-                            }
-                        }
-                        TypePattern::Wildcard => {
-                            let arm_ty = self.index_expr(&arm.body);
-                            if result.is_none() && arm_ty != Some(Type::Never) {
-                                result = arm_ty;
-                            }
-                        }
-                    }
-                }
-                result
-            }
-            ExprKind::Call(callee, args) => {
-                let callee_ty = self.index_expr(callee);
-                let arg_tys: Vec<Option<Type>> =
-                    args.iter().map(|a| self.index_expr(a)).collect();
-                // Generic return inference if calling a generic function directly.
-                if let ExprKind::Name(name) = &callee.kind
-                    && !self.locals.contains_key(name)
-                {
-                    let decl_id = match self.scope.bindings.get(name) {
-                        Some(&Binding::Function(id)) => Some(id),
-                        Some(_) => None,
-                        None => match notist_builtins().exports.get(name) {
-                            Some(&Binding::Function(id)) => Some(id),
-                            _ => None,
-                        },
-                    };
-                    if let Some(id) = decl_id {
-                        let sig = self.view.signature(id);
-                        if !sig.type_params.is_empty() {
-                            return self.infer_generic_call_return(sig, &arg_tys);
-                        }
-                    }
-                }
-                match callee_ty {
-                    Some(Type::Function(_, ret)) => Some(*ret),
-                    _ => None,
-                }
-            }
-            ExprKind::MethodCall(receiver, method_name, args) => {
-                let method_span = find_member_span(self.source, receiver.span.end, method_name)
-                    .unwrap_or(expr.span);
-                if let Some(module_id) = self.resolve_namespace(receiver) {
-                    self.index_expr(receiver);
-                    let arg_tys: Vec<Option<Type>> =
-                        args.iter().map(|a| self.index_expr(a)).collect();
-                    if let Some(&binding) = self.view.module_exports(module_id).get(method_name) {
-                        self.record_binding_info(method_span, binding);
-                        if let Binding::Function(id) = binding {
-                            let sig = self.view.signature(id);
-                            if !sig.type_params.is_empty() {
-                                return self.infer_generic_call_return(sig, &arg_tys);
-                            }
-                            return Some(sig.returns.clone());
-                        }
-                    }
-                    None
-                } else {
-                    let recv_ty = self.index_expr(receiver);
-                    for arg in args {
-                        self.index_expr(arg);
-                    }
-                    let recv_ty = recv_ty?;
-                    if let Some(entry) = self
-                        .scope
-                        .methods
-                        .get(&(recv_ty.clone(), method_name.clone()))
-                    {
-                        let loc = &self.decl_locations[entry.id.module.0][entry.id.index];
-                        self.definitions.push(DefinitionLink {
-                            origin_span: method_span,
-                            target_module: loc.module.clone(),
-                            target_span: loc.name_span,
-                        });
-                        self.hovers.push(HoverInfo {
-                            span: method_span,
-                            contents: format!("```notc\n{}\n```", loc.signature),
-                        });
-                        Some(entry.returns.clone())
-                    } else if let Some((_, params, ret)) =
-                        lookup_builtin_method(&recv_ty, method_name)
-                    {
-                        let params_str = params
-                            .iter()
-                            .map(format_type)
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        self.hovers.push(HoverInfo {
-                            span: method_span,
-                            contents: format!(
-                                "```notc\nfn {}.{method_name}(self{}) -> {}\n```",
-                                format_type(&recv_ty),
-                                if params_str.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(", {params_str}")
-                                },
-                                format_type(&ret)
-                            ),
-                        });
-                        Some(ret)
-                    } else {
-                        None
-                    }
-                }
-            }
-        };
-
-        if let Some(ty) = &inferred {
-            self.expr_types.push((expr.span, ty.clone()));
-        }
-        inferred
-    }
-
-    fn infer_generic_call_return(
-        &self,
-        sig: &FunctionSig,
-        arg_tys: &[Option<Type>],
-    ) -> Option<Type> {
-        let mut inferred: Vec<Option<Type>> = vec![None; sig.type_params.len()];
-        for (pat, act) in sig.parameters.iter().zip(arg_tys) {
-            if let Some(act) = act
-                && let Type::Param(p) = pat
-                && let Some(idx) = sig.type_params.iter().position(|tp| tp == p)
-            {
-                inferred[idx] = Some(act.clone());
-            }
-        }
-        for (slot, default) in inferred.iter_mut().zip(&sig.type_param_defaults) {
-            if slot.is_none()
-                && let Some(def_ty) = default
-            {
-                *slot = Some(def_ty.clone());
-            }
-        }
-        let concrete: Vec<Type> = inferred.into_iter().collect::<Option<_>>()?;
-        Some(substitute_type(&sig.returns, &sig.type_params, &concrete))
-    }
-
-    fn index_inline_piece(&mut self, piece: &InlinePiece) {
-        match piece {
-            InlinePiece::Attr { .. }
-            | InlinePiece::Text(_, _)
-            | InlinePiece::Raw(_, _)
-            | InlinePiece::Math(_, _)
-            | InlinePiece::Image { .. } => {}
-            InlinePiece::Strong(items, _)
-            | InlinePiece::Emph(items, _)
-            | InlinePiece::Strike(items, _) => {
-                for item in items {
-                    self.index_inline_piece(item);
-                }
-            }
-            InlinePiece::Link {
-                target,
-                label,
-                span,
-            } => {
-                for item in label {
-                    self.index_inline_piece(item);
-                }
-                self.index_doc_link(target, *span);
-            }
-            InlinePiece::Expr(expr, _) => {
-                self.index_expr(expr);
-            }
-            InlinePiece::Attributed { target, .. } => {
-                self.index_inline_piece(target);
-            }
-        }
-    }
-
-    fn index_block_piece(&mut self, piece: &BlockPiece) {
-        match piece {
-            BlockPiece::Paragraph { inlines, .. } => {
-                for item in inlines {
-                    self.index_inline_piece(item);
-                }
-            }
-            BlockPiece::Heading { title, .. } => {
-                for item in title {
-                    self.index_inline_piece(item);
-                }
-            }
-            BlockPiece::List { items, .. } => {
-                for item in items {
-                    for b in item {
-                        self.index_block_piece(b);
-                    }
-                }
-            }
-            BlockPiece::Quote { body, .. } => {
-                for b in body {
-                    self.index_block_piece(b);
-                }
-            }
-            BlockPiece::Expr { expr, .. } => {
-                self.index_expr(expr);
-            }
-            BlockPiece::Table { headers, rows, .. } => {
-                for cell in headers {
-                    for item in cell {
-                        self.index_inline_piece(item);
-                    }
-                }
-                for row in rows {
-                    for cell in row {
-                        for item in cell {
-                            self.index_inline_piece(item);
-                        }
-                    }
-                }
-            }
-            BlockPiece::Attr { .. }
-            | BlockPiece::CodeBlock { .. }
-            | BlockPiece::Math { .. }
-            | BlockPiece::Divider { .. } => {}
-        }
-    }
-
-    fn index_doc_link(&mut self, target: &str, span: Span) {
-        if target.starts_with("http://") || target.starts_with("https://") {
-            return;
-        }
-        let (path_part, anchor) = match target.split_once('#') {
-            Some((p, a)) => (p, Some(a)),
-            None => (target, None),
-        };
-        let target_module = if path_part.is_empty() {
-            self.module_path.to_owned()
-        } else {
-            match resolve_import_path(self.module_path, path_part) {
-                Ok(resolved) if self.module_indices.contains_key(&resolved) => resolved,
-                _ => return,
-            }
-        };
-        let target_span = if let Some(anchor) = anchor.filter(|a| !a.is_empty()) {
-            self.doc_ids
-                .get(&target_module)
-                .and_then(|ids| ids.get(anchor))
-                .copied()
-                .unwrap_or(Span::new(0, 0))
-        } else {
-            Span::new(0, 0)
-        };
-        self.definitions.push(DefinitionLink {
+    for (span, decl_id) in sink.method_refs {
+        let loc = &decl_locations[decl_id.module.0][decl_id.index];
+        definitions.push(DefinitionLink {
             origin_span: span,
-            target_module,
-            target_span,
+            target_module: loc.module.clone(),
+            target_span: loc.name_span,
+        });
+        hovers.push(HoverInfo {
+            span,
+            contents: format!("```not\n{}\n```", loc.signature),
         });
     }
+
+    for (span, recv_ty, method_name, params, ret) in sink.builtin_method_refs {
+        let params_str = params
+            .iter()
+            .map(format_type)
+            .collect::<Vec<_>>()
+            .join(", ");
+        hovers.push(HoverInfo {
+            span,
+            contents: format!(
+                "```not\nfn {}.{method_name}(self{}) -> {}\n```",
+                format_type(&recv_ty),
+                if params_str.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {params_str}")
+                },
+                format_type(&ret)
+            ),
+        });
+    }
+
+    for (span, target) in sink.doc_links {
+        push_doc_link(
+            module_path,
+            &target,
+            span,
+            doc_ids,
+            module_indices,
+            &mut definitions,
+        );
+    }
+
+    let local_scopes = sink
+        .local_scopes
+        .into_iter()
+        .map(|(scope_span, name, ty)| LocalScopeEntry {
+            scope_span,
+            name,
+            ty,
+        })
+        .collect();
+
+    (hovers, definitions, local_scopes, sink.expr_types)
 }
 
-fn find_member_span(source: &str, after_offset: u32, member: &str) -> Option<Span> {
-    let start_search = (after_offset as usize).min(source.len());
-    let rest = &source[start_search..];
-    let dot_rel = rest.find('.')?;
-    let after_dot = &rest[dot_rel + 1..];
-    let ws = after_dot
-        .bytes()
-        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        .count();
-    if after_dot[ws..].starts_with(member) {
-        let start = start_search + dot_rel + 1 + ws;
-        let end = start + member.len();
-        Some(Span::new(start as u32, end as u32))
-    } else {
-        None
+fn push_binding_info(
+    span: Span,
+    binding: Binding,
+    view: &InterfaceView<'_>,
+    decl_locations: &[Vec<DeclLocation>],
+    hovers: &mut Vec<HoverInfo>,
+    definitions: &mut Vec<DefinitionLink>,
+) {
+    match binding {
+        Binding::Function(decl_id) => {
+            if decl_id.module == ModuleId::NOTIST {
+                let sig = &notist_builtins().display_signatures[decl_id.index];
+                hovers.push(HoverInfo {
+                    span,
+                    contents: format!("```not\n{sig}\n```"),
+                });
+            } else {
+                let loc = &decl_locations[decl_id.module.0][decl_id.index];
+                definitions.push(DefinitionLink {
+                    origin_span: span,
+                    target_module: loc.module.clone(),
+                    target_span: loc.name_span,
+                });
+                hovers.push(HoverInfo {
+                    span,
+                    contents: format!("```not\n{}\n```", loc.signature),
+                });
+            }
+        }
+        Binding::Namespace(module_id) => {
+            if module_id == ModuleId::NOTIST {
+                hovers.push(HoverInfo {
+                    span,
+                    contents: "```not\nmodule \"notist\"\n```".to_owned(),
+                });
+            } else {
+                let target_path = view.module_path(module_id);
+                definitions.push(DefinitionLink {
+                    origin_span: span,
+                    target_module: target_path.to_owned(),
+                    target_span: Span::new(0, 0),
+                });
+                hovers.push(HoverInfo {
+                    span,
+                    contents: format!("```not\nmodule \"{target_path}\"\n```"),
+                });
+            }
+        }
     }
 }
 
-fn find_let_name_span(source: &str, let_start: u32, name: &str) -> Option<Span> {
-    let start_search = (let_start as usize).min(source.len());
-    let rest = source[start_search..].strip_prefix("let")?;
-    let ws = rest
-        .bytes()
-        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        .count();
-    if rest[ws..].starts_with(name) {
-        let start = start_search + 3 + ws;
-        let end = start + name.len();
-        Some(Span::new(start as u32, end as u32))
-    } else {
-        None
+fn push_doc_link(
+    module_path: &str,
+    target: &str,
+    span: Span,
+    doc_ids: &HashMap<String, HashMap<String, Span>>,
+    module_indices: &HashMap<String, usize>,
+    definitions: &mut Vec<DefinitionLink>,
+) {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return;
     }
+    let (path_part, anchor) = match target.split_once('#') {
+        Some((p, a)) => (p, Some(a)),
+        None => (target, None),
+    };
+    let target_module = if path_part.is_empty() {
+        module_path.to_owned()
+    } else {
+        match resolve_import_path(module_path, path_part) {
+            Ok(resolved) if module_indices.contains_key(&resolved) => resolved,
+            _ => return,
+        }
+    };
+    let target_span = if let Some(anchor) = anchor.filter(|a| !a.is_empty()) {
+        doc_ids
+            .get(&target_module)
+            .and_then(|ids| ids.get(anchor))
+            .copied()
+            .unwrap_or(Span::new(0, 0))
+    } else {
+        Span::new(0, 0)
+    };
+    definitions.push(DefinitionLink {
+        origin_span: span,
+        target_module,
+        target_span,
+    });
 }
 
 fn format_function_signature(func: &Function) -> String {
@@ -2030,101 +1413,4 @@ fn inline_pieces_plain_text(pieces: &[InlinePiece]) -> String {
         }
     }
     out
-}
-
-fn insert_ide_binding(
-    bindings: &mut HashMap<String, Binding>,
-    name: String,
-    binding: Binding,
-    span: Span,
-    module_path: &str,
-    diagnostics: &mut Vec<IdeDiagnostic>,
-) {
-    match bindings.entry(name) {
-        std::collections::hash_map::Entry::Occupied(entry) => {
-            diagnostics.push(IdeDiagnostic {
-                module: module_path.to_owned(),
-                span,
-                message: format_type_error(&TypeError::DuplicateBinding(entry.key().clone())),
-                phase: DiagnosticPhase::Type,
-            });
-        }
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            entry.insert(binding);
-        }
-    }
-}
-
-fn resilient_topological_order(
-    module_paths: &[String],
-    edges: &[Vec<(&Import, ModuleId)>],
-    diagnostics: &mut Vec<IdeDiagnostic>,
-) -> Vec<ModuleId> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum State {
-        Unvisited,
-        Visiting,
-        Done,
-    }
-
-    let mut state = vec![State::Unvisited; module_paths.len()];
-    let mut stack: Vec<ModuleId> = Vec::new();
-    let mut order = Vec::with_capacity(module_paths.len());
-
-    #[allow(clippy::too_many_arguments)]
-    fn visit(
-        id: ModuleId,
-        module_paths: &[String],
-        edges: &[Vec<(&Import, ModuleId)>],
-        state: &mut [State],
-        stack: &mut Vec<ModuleId>,
-        order: &mut Vec<ModuleId>,
-        diagnostics: &mut Vec<IdeDiagnostic>,
-    ) {
-        state[id.0] = State::Visiting;
-        stack.push(id);
-        for &(import, target) in &edges[id.0] {
-            match state[target.0] {
-                State::Unvisited => {
-                    visit(target, module_paths, edges, state, stack, order, diagnostics);
-                }
-                State::Visiting => {
-                    let start = stack
-                        .iter()
-                        .position(|&m| m == target)
-                        .expect("visiting node is on stack");
-                    let mut cycle: Vec<String> = stack[start..]
-                        .iter()
-                        .map(|m| module_paths[m.0].clone())
-                        .collect();
-                    cycle.push(module_paths[target.0].clone());
-                    diagnostics.push(IdeDiagnostic {
-                        module: module_paths[id.0].clone(),
-                        span: import.path_span,
-                        message: format_type_error(&TypeError::ImportCycle(cycle)),
-                        phase: DiagnosticPhase::Type,
-                    });
-                }
-                State::Done => {}
-            }
-        }
-        stack.pop();
-        state[id.0] = State::Done;
-        order.push(id);
-    }
-
-    for i in 0..module_paths.len() {
-        if state[i] == State::Unvisited {
-            visit(
-                ModuleId(i),
-                module_paths,
-                edges,
-                &mut state,
-                &mut stack,
-                &mut order,
-                diagnostics,
-            );
-        }
-    }
-    order
 }

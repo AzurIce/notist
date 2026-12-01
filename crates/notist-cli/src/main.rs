@@ -127,59 +127,6 @@ fn read(file: &Path) -> Result<String, ExitCode> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn common_root_dir(paths: &[PathBuf]) -> PathBuf {
-    use std::path::Component;
-    let dirs: Vec<PathBuf> = paths
-        .iter()
-        .map(|p| {
-            if p.is_dir() {
-                p.clone()
-            } else {
-                p.parent().unwrap_or(p).to_path_buf()
-            }
-        })
-        .collect();
-    let Some(first) = dirs.first() else {
-        return PathBuf::from(".");
-    };
-    let mut prefix: Vec<Component<'_>> = first.components().collect();
-    for dir in &dirs[1..] {
-        let comps: Vec<Component<'_>> = dir.components().collect();
-        let common = prefix
-            .iter()
-            .zip(&comps)
-            .take_while(|(a, b)| a == b)
-            .count();
-        prefix.truncate(common);
-    }
-    if prefix.is_empty() {
-        PathBuf::from(".")
-    } else {
-        prefix.into_iter().collect()
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn to_virtual_path(root: &Path, path: &Path) -> String {
-    use std::path::Component;
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    let mut parts = Vec::new();
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
-            parts.push(seg.to_string_lossy().into_owned());
-        }
-    }
-    parts.join("/")
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct LoadedGraph {
-    vroot: PathBuf,
-    entry_rel: String,
-    files: Vec<(String, PathBuf, String)>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn canonical_or_norm(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| notist::resources::normalize(path))
 }
@@ -196,199 +143,19 @@ fn load_replacements_for_file(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_notc_graph(
+fn load_source_graph(
     entry: &Path,
     replacements: &[config::ReplacementRule],
-) -> Result<LoadedGraph, ExitCode> {
-    use std::collections::{HashSet, VecDeque};
-    let abs = std::fs::canonicalize(entry).unwrap_or_else(|_| {
-        if entry.is_absolute() {
-            entry.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| notist::resources::normalize(&cwd.join(entry)))
-                .unwrap_or_else(|_| entry.to_path_buf())
-        }
-    });
-
-    let mut raw_files: Vec<(PathBuf, String)> = Vec::new();
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
-
-    if abs.is_dir() {
-        fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths {
-                if p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-                {
-                    continue;
-                }
-                if p.is_dir() {
-                    walk_dir(&p, out);
-                } else if p
-                    .extension()
-                    .is_some_and(|e| e == "not" || e == "md" || e == "markdown")
-                {
-                    out.push(p);
-                }
-            }
-        }
-        let mut discovered = Vec::new();
-        walk_dir(&abs, &mut discovered);
-        for fs_path in discovered {
-            let norm = notist::resources::normalize(&fs_path);
-            if let Ok(src) = std::fs::read_to_string(&norm)
-                && visited.insert(norm.clone())
-            {
-                queue.push_back(norm.clone());
-                raw_files.push((norm, src));
-            }
-        }
-    } else {
-        let norm = notist::resources::normalize(&abs);
-        let src = read(&norm)?;
-        visited.insert(norm.clone());
-        queue.push_back(norm.clone());
-        raw_files.push((norm, src));
-    }
-
-    // Seed `.not` modules referenced by `[[extensions]]` replacement rules.
-    for rule in replacements {
-        for mod_path in [&rule.from_module, &rule.to_module].into_iter().flatten() {
-            let norm = canonical_or_norm(mod_path);
-            if visited.insert(norm.clone()) {
-                let src = read(&norm)?;
-                queue.push_back(norm.clone());
-                raw_files.push((norm, src));
-            }
-        }
-    }
-
-    // Transitively load imported `.not` modules using real normalized filesystem paths
-    // so parent-relative imports like `../lib/ui.not` resolve cleanly.
-    while let Some(fs_path) = queue.pop_front() {
-        let Some(src) = raw_files
-            .iter()
-            .find(|(p, _)| p == &fs_path)
-            .map(|(_, s)| s.clone())
-        else {
-            continue;
-        };
-        let hint = fs_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let parsed = notist_core::parse_file(&hint, &src);
-        let parent = fs_path.parent().unwrap_or(Path::new("."));
-        for decl in &parsed.program.root.declarations {
-            if let notist_core::Decl::Import(import) = decl {
-                let target_fs = notist::resources::normalize(&parent.join(&import.path));
-                if visited.insert(target_fs.clone())
-                    && let Ok(target_src) = std::fs::read_to_string(&target_fs)
-                {
-                    queue.push_back(target_fs.clone());
-                    raw_files.push((target_fs, target_src));
-                }
-            }
-        }
-    }
-
-    let all_paths: Vec<PathBuf> = raw_files.iter().map(|(p, _)| p.clone()).collect();
-    let vroot = common_root_dir(&all_paths);
-    let files: Vec<(String, PathBuf, String)> = raw_files
-        .into_iter()
-        .map(|(fs_path, src)| {
-            let rel = to_virtual_path(&vroot, &fs_path);
-            (rel, fs_path, src)
-        })
+) -> Result<notist::SourceGraph, ExitCode> {
+    let extra_seeds: Vec<PathBuf> = replacements
+        .iter()
+        .flat_map(|rule| [&rule.from_module, &rule.to_module].into_iter().flatten())
+        .cloned()
         .collect();
-    let entry_rel = files.first().map(|(r, _, _)| r.clone()).unwrap_or_default();
-
-    Ok(LoadedGraph {
-        vroot,
-        entry_rel,
-        files,
+    notist::SourceGraph::load_from_path(entry, &extra_seeds).map_err(|err| {
+        eprintln!("{err}");
+        ExitCode::FAILURE
     })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct FsDataHost {
-    vroot: PathBuf,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl FsDataHost {
-    fn new(vroot: PathBuf) -> Self {
-        Self { vroot }
-    }
-
-    fn read_regular_text(&self, from_doc: &str, rel_path: &str, kind: &str) -> Result<String, String> {
-        let target_fs = if rel_path.starts_with('/') {
-            notist::resources::normalize(&self.vroot.join(rel_path.trim_start_matches('/')))
-        } else {
-            let doc_fs = self.vroot.join(from_doc);
-            let parent = doc_fs.parent().unwrap_or(&self.vroot);
-            notist::resources::normalize(&parent.join(rel_path))
-        };
-        let meta = std::fs::symlink_metadata(&target_fs)
-            .map_err(|err| format!("failed to read {kind} `{rel_path}`: {err}"))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "{kind} `{rel_path}` must be a regular file (symlinks and directories are not allowed)"
-            ));
-        }
-        std::fs::read_to_string(&target_fs)
-            .map_err(|err| format!("failed to read {kind} `{rel_path}`: {err}"))
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl notist_core::DataHost for FsDataHost {
-    fn read_text(&self, from_doc: &str, rel_path: &str) -> Result<String, String> {
-        self.read_regular_text(from_doc, rel_path, "text")
-    }
-
-    fn read_json(&self, from_doc: &str, rel_path: &str) -> Result<notist_core::JsonValue, String> {
-        let text = self.read_regular_text(from_doc, rel_path, "JSON")?;
-        notist_core::JsonValue::parse(&text)
-            .map_err(|err| format!("invalid JSON in `{rel_path}`: {err}"))
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn check_notc_project(
-    files: &[(String, PathBuf, String)],
-) -> Result<notist_core::CheckedProject, Vec<notist_core::ide::IdeDiagnostic>> {
-    let parsed_files: Vec<(String, notist_core::ParseResult)> = files
-        .iter()
-        .map(|(rel, _, src)| (rel.clone(), notist_core::parse_file(rel, src)))
-        .collect();
-    let has_parse_errors = parsed_files.iter().any(|(_, p)| !p.diagnostics.is_empty());
-    let pairs: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(rel, _, src)| (rel.as_str(), src.as_str()))
-        .collect();
-    if has_parse_errors {
-        let analysis = notist_core::ide::WorkspaceAnalysis::analyze(&pairs);
-        return Err(analysis.diagnostics().to_vec());
-    }
-    let module_refs: Vec<(&str, &notist_core::Module)> = parsed_files
-        .iter()
-        .map(|(rel, p)| (rel.as_str(), &p.program.root))
-        .collect();
-    match notist_core::check_parsed_modules(&module_refs) {
-        Ok(project) => Ok(project),
-        Err(_) => {
-            let analysis = notist_core::ide::WorkspaceAnalysis::analyze(&pairs);
-            Err(analysis.diagnostics().to_vec())
-        }
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -404,12 +171,12 @@ fn apply_notc_replacements(
         .iter()
         .map(|rule| notist_core::ReplacementSpec {
             from_module: match &rule.from_module {
-                Some(path) => to_virtual_path(vroot, &canonical_or_norm(path)),
+                Some(path) => notist::compiler::to_virtual_path(vroot, &canonical_or_norm(path)),
                 None => "notist".to_owned(),
             },
             from_name: rule.from_name.clone(),
             to_module: match &rule.to_module {
-                Some(path) => to_virtual_path(vroot, &canonical_or_norm(path)),
+                Some(path) => notist::compiler::to_virtual_path(vroot, &canonical_or_norm(path)),
                 None => "notist".to_owned(),
             },
             to_name: rule.to_name.clone(),
@@ -448,19 +215,11 @@ fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
     let Ok(replacements) = load_replacements_for_file(file, config) else {
         return ExitCode::FAILURE;
     };
-    let Ok(LoadedGraph {
-        vroot,
-        entry_rel,
-        files,
-    }) = load_notc_graph(file, &replacements)
-    else {
+    let Ok(graph) = load_source_graph(file, &replacements) else {
         return ExitCode::FAILURE;
     };
-    let pairs: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(rel, _, src)| (rel.as_str(), src.as_str()))
-        .collect();
-    let analysis = notist_core::ide::WorkspaceAnalysis::analyze(&pairs);
+    let entry_rel = graph.entry().unwrap_or("");
+    let analysis = graph.analyze_ide();
     let mut out = String::new();
     for d in analysis.diagnostics() {
         let phase = match d.phase {
@@ -474,7 +233,7 @@ fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
     }
 
     if is_module(file) {
-        for sym in analysis.document_symbols(&entry_rel) {
+        for sym in analysis.document_symbols(entry_rel) {
             out.push_str(&format!(
                 "{:?} {} : {} ({}..{})\n",
                 sym.kind,
@@ -486,13 +245,13 @@ fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
         }
         if evaluate
             && analysis.diagnostics().is_empty()
-            && let Ok(project) = check_notc_project(&files)
+            && let Ok(project) = graph.check()
         {
-            let Ok(project) = apply_notc_replacements(project, &vroot, &replacements) else {
+            let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements) else {
                 return ExitCode::FAILURE;
             };
-            let host = FsDataHost::new(vroot);
-            match project.run_with_host(&entry_rel, "main", &host) {
+            let host = graph.data_host();
+            match project.run_with_host(entry_rel, "main", &host) {
                 Ok(value) => out.push_str(&format!("main => {value:#?}\n")),
                 Err(notist_core::ExecutionError::UnknownEntry(_)) => {}
                 Err(err) => out.push_str(&format!("error[eval]: {err:?}\n")),
@@ -503,13 +262,14 @@ fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
     }
 
     if evaluate {
-        match check_notc_project(&files) {
+        match graph.check() {
             Ok(project) => {
-                let Ok(project) = apply_notc_replacements(project, &vroot, &replacements) else {
+                let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements)
+                else {
                     return ExitCode::FAILURE;
                 };
-                let host = FsDataHost::new(vroot);
-                match project.eval_document_with_host(&entry_rel, &host) {
+                let host = graph.data_host();
+                match project.eval_document_with_host(entry_rel, &host) {
                     Ok(block) => out.push_str(&format!("{block}\n")),
                     Err(err) => out.push_str(&format!("error[eval]: {err:?}\n")),
                 }
@@ -518,8 +278,8 @@ fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
                 // Static diagnostics were already printed above.
             }
         }
-    } else if let Some((_, _, src)) = files.first() {
-        let parsed = notist_core::parse_file(&entry_rel, src);
+    } else if let Some(entry_file) = graph.files().first() {
+        let parsed = notist_core::parse_file(entry_rel, &entry_file.source);
         out.push_str(&format!("{:#?}\n", parsed.program.root));
     }
     print!("{out}");
@@ -531,19 +291,11 @@ fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
     let Ok(replacements) = load_replacements_for_file(file, config) else {
         return ExitCode::FAILURE;
     };
-    let Ok(LoadedGraph {
-        vroot,
-        entry_rel,
-        files,
-    }) = load_notc_graph(file, &replacements)
-    else {
+    let Ok(graph) = load_source_graph(file, &replacements) else {
         return ExitCode::FAILURE;
     };
-    let pairs: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(rel, _, src)| (rel.as_str(), src.as_str()))
-        .collect();
-    let analysis = notist_core::ide::WorkspaceAnalysis::analyze(&pairs);
+    let entry_rel = graph.entry().unwrap_or("");
+    let analysis = graph.analyze_ide();
     let diagnostics: Vec<serde_json::Value> = analysis
         .diagnostics()
         .iter()
@@ -561,7 +313,7 @@ fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
         })
         .collect();
     let symbols: Vec<serde_json::Value> = analysis
-        .document_symbols(&entry_rel)
+        .document_symbols(entry_rel)
         .iter()
         .map(|s| {
             serde_json::json!({
@@ -580,14 +332,18 @@ fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
         "symbols": symbols,
     });
 
-    let entry_src = files.first().map(|(_, _, s)| s.as_str()).unwrap_or("");
+    let entry_src = graph
+        .files()
+        .first()
+        .map(|f| f.source.as_ref())
+        .unwrap_or("");
     if !is_module(file) && analysis.diagnostics().is_empty() {
-        if let Ok(project) = check_notc_project(&files) {
-            let Ok(project) = apply_notc_replacements(project, &vroot, &replacements) else {
+        if let Ok(project) = graph.check() {
+            let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements) else {
                 return ExitCode::FAILURE;
             };
-            let host = FsDataHost::new(vroot);
-            match project.eval_document_with_host(&entry_rel, &host) {
+            let host = graph.data_host();
+            match project.eval_document_with_host(entry_rel, &host) {
                 Ok(block) => {
                     data["core"] = query::serialize_block(&block, entry_src);
                 }
@@ -599,13 +355,13 @@ fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
     } else if is_module(file)
         && evaluate
         && analysis.diagnostics().is_empty()
-        && let Ok(project) = check_notc_project(&files)
+        && let Ok(project) = graph.check()
     {
-        let Ok(project) = apply_notc_replacements(project, &vroot, &replacements) else {
+        let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements) else {
             return ExitCode::FAILURE;
         };
-        let host = FsDataHost::new(vroot);
-        if let Ok(val) = project.run_with_host(&entry_rel, "main", &host) {
+        let host = graph.data_host();
+        if let Ok(val) = project.run_with_host(entry_rel, "main", &host) {
             data["main"] = serde_json::json!(format!("{val:?}"));
         }
     }
@@ -619,33 +375,33 @@ fn cmd_query(file: &Path, config: Option<&Path>, selector: &str) -> ExitCode {
     let Ok(replacements) = load_replacements_for_file(file, config) else {
         return ExitCode::FAILURE;
     };
-    let Ok(LoadedGraph {
-        vroot,
-        entry_rel,
-        files,
-    }) = load_notc_graph(file, &replacements)
-    else {
+    let Ok(graph) = load_source_graph(file, &replacements) else {
         return ExitCode::FAILURE;
     };
-    let project = match check_notc_project(&files) {
+    let entry_rel = graph.entry().unwrap_or("");
+    let project = match graph.check() {
         Ok(project) => project,
-        Err(diags) => {
-            emit_notc_diagnostics(&files, &diags);
+        Err(err) => {
+            emit_compiler_error(&err);
             return ExitCode::FAILURE;
         }
     };
-    let Ok(project) = apply_notc_replacements(project, &vroot, &replacements) else {
+    let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements) else {
         return ExitCode::FAILURE;
     };
-    let host = FsDataHost::new(vroot);
-    let block = match project.eval_document_with_host(&entry_rel, &host) {
+    let host = graph.data_host();
+    let block = match project.eval_document_with_host(entry_rel, &host) {
         Ok(block) => block,
         Err(err) => {
             eprintln!("error evaluating `{}`: {err:?}", file.display());
             return ExitCode::FAILURE;
         }
     };
-    let entry_src = files.first().map(|(_, _, s)| s.as_str()).unwrap_or("");
+    let entry_src = graph
+        .files()
+        .first()
+        .map(|f| f.source.as_ref())
+        .unwrap_or("");
     match query::select_json(&block, selector, entry_src) {
         Ok(output) => {
             println!("{output}");
@@ -659,24 +415,19 @@ fn cmd_query(file: &Path, config: Option<&Path>, selector: &str) -> ExitCode {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn emit_notc_diagnostics(
-    files: &[(String, PathBuf, String)],
-    diagnostics: &[notist_core::ide::IdeDiagnostic],
-) {
+fn emit_compiled_diagnostics(diagnostics: &[notist::CompiledDiagnostic]) {
     let writer = StandardStream::stderr(stderr_color_choice());
     let mut lock = writer.lock();
     let cfg = Config::default();
     for d in diagnostics {
-        let (display_path, src) = files
-            .iter()
-            .find(|(rel, _, _)| rel == &d.module)
-            .map(|(_, fs, s)| (fs.display().to_string(), s.as_str()))
-            .unwrap_or_else(|| (d.module.clone(), ""));
+        let display_path = d
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| d.module.clone());
+        let src = d.source.as_ref();
         let simple = SimpleFile::new(display_path, src);
-        let phase = match d.phase {
-            notist_core::ide::DiagnosticPhase::Parse => "syntax",
-            notist_core::ide::DiagnosticPhase::Type => "type",
-        };
+        let phase = if d.is_parse { "syntax" } else { "type" };
         let start = (d.span.start as usize).min(src.len());
         let end = (d.span.end as usize).min(src.len()).max(start);
         let diag = Diagnostic::error()
@@ -688,40 +439,41 @@ fn emit_notc_diagnostics(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn emit_compiler_error(err: &notist::CompilerError) -> usize {
+    match err {
+        notist::CompilerError::Diagnostics(diags) => {
+            emit_compiled_diagnostics(diags);
+            diags.len()
+        }
+        notist::CompilerError::Message(msg) => {
+            eprintln!("{msg}");
+            1
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn check(file: &Path, config: Option<&Path>) -> ExitCode {
     let Ok(replacements) = load_replacements_for_file(file, config) else {
         return ExitCode::FAILURE;
     };
-    let Ok(LoadedGraph { vroot, files, .. }) = load_notc_graph(file, &replacements) else {
+    let Ok(graph) = load_source_graph(file, &replacements) else {
         return ExitCode::FAILURE;
     };
-    let pairs: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(rel, _, src)| (rel.as_str(), src.as_str()))
-        .collect();
-    let analysis = notist_core::ide::WorkspaceAnalysis::analyze(&pairs);
-    let diags = analysis.diagnostics();
-    if !diags.is_empty() {
-        emit_notc_diagnostics(&files, diags);
-        eprintln!(
-            "check: {} issue{} in {}",
-            diags.len(),
-            if diags.len() == 1 { "" } else { "s" },
-            file.display()
-        );
-        return ExitCode::FAILURE;
-    }
-    if !replacements.is_empty() {
-        let project = match check_notc_project(&files) {
-            Ok(project) => project,
-            Err(diags) => {
-                emit_notc_diagnostics(&files, &diags);
-                return ExitCode::FAILURE;
-            }
-        };
-        if apply_notc_replacements(project, &vroot, &replacements).is_err() {
+    let project = match graph.check() {
+        Ok(project) => project,
+        Err(err) => {
+            let count = emit_compiler_error(&err);
+            eprintln!(
+                "check: {count} issue{} in {}",
+                if count == 1 { "" } else { "s" },
+                file.display()
+            );
             return ExitCode::FAILURE;
         }
+    };
+    if apply_notc_replacements(project, graph.vroot(), &replacements).is_err() {
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
@@ -744,12 +496,23 @@ fn collect_local_images(block: &notist_core::Block, out: &mut std::collections::
             | notist_core::InlineKind::Underline(inner)
             | notist_core::InlineKind::Link { label: inner, .. } => walk_inline(inner, out),
             notist_core::InlineKind::Custom(custom) => {
-                for (_, v) in custom.props.iter() {
+                fn walk_cv(
+                    v: &notist_core::CustomValue,
+                    out: &mut std::collections::BTreeSet<String>,
+                ) {
                     match v {
                         notist_core::CustomValue::Inline(inl) => walk_inline(inl, out),
                         notist_core::CustomValue::Block(blk) => collect_local_images(blk, out),
+                        notist_core::CustomValue::List(items) => {
+                            for item in items.iter() {
+                                walk_cv(item, out);
+                            }
+                        }
                         _ => {}
                     }
+                }
+                for (_, v) in custom.props.iter() {
+                    walk_cv(v, out);
                 }
             }
             _ => {}
@@ -783,12 +546,23 @@ fn collect_local_images(block: &notist_core::Block, out: &mut std::collections::
             }
         }
         notist_core::BlockKind::Custom(custom) => {
-            for (_, v) in custom.props.iter() {
+            fn walk_cv(
+                v: &notist_core::CustomValue,
+                out: &mut std::collections::BTreeSet<String>,
+            ) {
                 match v {
                     notist_core::CustomValue::Inline(inl) => walk_inline(inl, out),
                     notist_core::CustomValue::Block(blk) => collect_local_images(blk, out),
+                    notist_core::CustomValue::List(items) => {
+                        for item in items.iter() {
+                            walk_cv(item, out);
+                        }
+                    }
                     _ => {}
                 }
+            }
+            for (_, v) in custom.props.iter() {
+                walk_cv(v, out);
             }
         }
         _ => {}
@@ -838,26 +612,22 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
     let Ok(replacements) = load_replacements_for_file(file, config) else {
         return ExitCode::FAILURE;
     };
-    let Ok(LoadedGraph {
-        vroot,
-        entry_rel,
-        files,
-    }) = load_notc_graph(file, &replacements)
-    else {
+    let Ok(graph) = load_source_graph(file, &replacements) else {
         return ExitCode::FAILURE;
     };
-    let project = match check_notc_project(&files) {
+    let entry_rel = graph.entry().unwrap_or("");
+    let project = match graph.check() {
         Ok(project) => project,
-        Err(diags) => {
-            emit_notc_diagnostics(&files, &diags);
+        Err(err) => {
+            emit_compiler_error(&err);
             return ExitCode::FAILURE;
         }
     };
-    let Ok(project) = apply_notc_replacements(project, &vroot, &replacements) else {
+    let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements) else {
         return ExitCode::FAILURE;
     };
-    let host = FsDataHost::new(vroot.clone());
-    let block = match project.eval_document_with_host(&entry_rel, &host) {
+    let host = graph.data_host();
+    let block = match project.eval_document_with_host(entry_rel, &host) {
         Ok(block) => block,
         Err(err) => {
             eprintln!("error evaluating `{}`: {err:?}", file.display());
@@ -865,10 +635,12 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
         }
     };
 
-    let doc_dir = files
+    let doc_dir = graph
+        .files()
         .first()
-        .and_then(|(_, fs_path, _)| fs_path.parent())
+        .and_then(|f| f.path.parent())
         .unwrap_or(Path::new("."));
+    let vroot = graph.vroot();
     let mut images = std::collections::BTreeSet::new();
     collect_local_images(&block, &mut images);
 
@@ -934,7 +706,7 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
             sanitize_tag_part(&mod_rel_dir.to_string_lossy()),
             sanitize_tag_part(name)
         );
-        let import_rel = to_virtual_path(Path::new("_notist"), &entry_out);
+        let import_rel = notist::compiler::to_virtual_path(Path::new("_notist"), &entry_out);
         let _ = std::fmt::Write::write_fmt(
             &mut page_registrations,
             format_args!(

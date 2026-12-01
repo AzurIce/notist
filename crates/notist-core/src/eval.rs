@@ -1,6 +1,6 @@
-use crate::ast::{BinaryOp, Span, UnaryOp};
+use crate::ast::{BinaryOp, Span, Type, UnaryOp};
 use crate::builtin::BuiltinFn;
-use crate::check::{CheckedExpr, CheckedFunction, CheckedProgram, FunctionId};
+use crate::check::{CheckedExpr, CheckedFunction, CheckedProgram, FunctionId, format_type};
 use crate::content::{
     AttrValue, Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind,
 };
@@ -30,6 +30,16 @@ pub struct FunctionValue(FunctionId);
 pub enum ExecutionError {
     UnknownEntry(String),
     EntryRequiresArguments(usize),
+    InvalidArgumentCount {
+        required: usize,
+        max: usize,
+        actual: usize,
+    },
+    InvalidArgumentType {
+        index: usize,
+        expected: String,
+        actual: String,
+    },
     CallDepthExceeded,
     IntegerOverflow,
     DivisionByZero,
@@ -92,6 +102,46 @@ impl CheckedProgram {
         if function.required != 0 {
             return Err(ExecutionError::EntryRequiresArguments(function.required));
         }
+        self.call_with_host(entry, &[], doc_path, host)
+    }
+
+    /// Invoke an entry with explicit runtime arguments in a fresh session without an external data host.
+    pub fn call(&self, entry: &str, args: &[Value]) -> Result<Value, ExecutionError> {
+        self.call_with_host(entry, args, "", &NoDataHost)
+    }
+
+    /// Invoke an entry with explicit runtime arguments and a read-only external `DataHost`.
+    ///
+    /// Validates argument count (honoring default parameters) and checks every
+    /// argument's runtime value against the function's statically checked parameter types.
+    pub fn call_with_host(
+        &self,
+        entry: &str,
+        args: &[Value],
+        doc_path: &str,
+        host: &dyn DataHost,
+    ) -> Result<Value, ExecutionError> {
+        let id = *self
+            .function_names
+            .get(entry)
+            .ok_or_else(|| ExecutionError::UnknownEntry(entry.into()))?;
+        let function = &self.functions[id.0];
+        if args.len() < function.required || args.len() > function.params.len() {
+            return Err(ExecutionError::InvalidArgumentCount {
+                required: function.required,
+                max: function.params.len(),
+                actual: args.len(),
+            });
+        }
+        for (index, (arg, expected_ty)) in args.iter().zip(&function.params).enumerate() {
+            if !value_matches_type(arg, expected_ty, &self.functions) {
+                return Err(ExecutionError::InvalidArgumentType {
+                    index,
+                    expected: format_type(expected_ty),
+                    actual: value_type_name(arg),
+                });
+            }
+        }
         let ctx = EvalCtx {
             shared_functions: &self.functions,
             extra_functions: &[],
@@ -101,11 +151,72 @@ impl CheckedProgram {
         call_value(
             &ctx,
             Value::Function(FunctionValue(id)),
-            Vec::new(),
+            args.to_vec(),
             &mut Vec::new(),
             0,
             Span::DUMMY,
         )
+    }
+}
+
+fn value_matches_type(value: &Value, expected: &Type, functions: &[CheckedFunction]) -> bool {
+    match (expected, value) {
+        (Type::Unit, Value::Unit)
+        | (Type::Bool, Value::Bool(_))
+        | (Type::Int, Value::Int(_))
+        | (Type::Float, Value::Float(_))
+        | (Type::String, Value::String(_))
+        | (Type::Inline, Value::Inline(_))
+        | (Type::Block, Value::Block(_))
+        | (Type::Json, Value::Json(_)) => true,
+        (Type::List(elem), Value::List(items)) => {
+            items.iter().all(|item| value_matches_type(item, elem, functions))
+        }
+        (Type::Function(params, ret), Value::Function(FunctionValue(id))) => {
+            functions.get(id.0).is_some_and(|f| {
+                f.params == *params && f.returns == **ret
+            })
+        }
+        _ => false,
+    }
+}
+
+fn value_type_name(value: &Value) -> String {
+    match value {
+        Value::Unit => "Unit".into(),
+        Value::Bool(_) => "Bool".into(),
+        Value::Int(_) => "Int".into(),
+        Value::Float(_) => "Float".into(),
+        Value::String(_) => "String".into(),
+        Value::Inline(_) => "Inline".into(),
+        Value::Block(_) => "Block".into(),
+        Value::Json(_) => "Json".into(),
+        Value::List(_) => "List<_>".into(),
+        Value::Function(_) | Value::Builtin(_, _) => "Function".into(),
+    }
+}
+
+fn value_to_custom_value(val: Value) -> CustomValue {
+    match val {
+        Value::Unit => CustomValue::Unit,
+        Value::Bool(b) => CustomValue::Bool(b),
+        Value::Int(n) => CustomValue::Int(n),
+        Value::Float(f) => CustomValue::Float(f),
+        Value::String(s) => CustomValue::String(s),
+        Value::Inline(i) => CustomValue::Inline(i),
+        Value::Block(b) => CustomValue::Block(b),
+        Value::Json(j) => CustomValue::String(Arc::from(j.to_string())),
+        Value::List(items) => CustomValue::List(
+            items
+                .iter()
+                .cloned()
+                .map(value_to_custom_value)
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        Value::Function(_) | Value::Builtin(_, _) => {
+            unreachable!("checked extern prop")
+        }
     }
 }
 
@@ -215,19 +326,7 @@ fn evaluate(
         } => {
             let mut eval_props = Vec::with_capacity(props.len());
             for (k, expr) in props {
-                let val = match evaluate(ctx, expr, stack, base, depth, call_span)? {
-                    Value::Unit => CustomValue::Unit,
-                    Value::Bool(b) => CustomValue::Bool(b),
-                    Value::Int(n) => CustomValue::Int(n),
-                    Value::Float(f) => CustomValue::Float(f),
-                    Value::String(s) => CustomValue::String(s),
-                    Value::Inline(i) => CustomValue::Inline(i),
-                    Value::Block(b) => CustomValue::Block(b),
-                    Value::Json(j) => CustomValue::String(Arc::from(j.to_string())),
-                    Value::List(_) | Value::Function(_) | Value::Builtin(_, _) => {
-                        unreachable!("checked extern prop")
-                    }
-                };
+                let val = value_to_custom_value(evaluate(ctx, expr, stack, base, depth, call_span)?);
                 eval_props.push((Arc::clone(k), val));
             }
             let node_span = if !call_span.is_empty() {

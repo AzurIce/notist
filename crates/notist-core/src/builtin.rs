@@ -512,6 +512,8 @@ fn build_notist_builtins() -> NotistBuiltins {
         decls.push(CheckedDecl {
             name: spec.name.to_owned(),
             type_params: spec.type_params.clone(),
+            params: spec.params.clone(),
+            returns: spec.returns.clone(),
             where_clause: spec.where_clause.clone(),
             required,
             defaults: spec.params.iter().map(|_| None).collect(),

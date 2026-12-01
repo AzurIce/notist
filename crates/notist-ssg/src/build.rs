@@ -10,18 +10,19 @@ use crate::{
     templates,
 };
 use notist_core::{
-    CheckedDocument, DataHost, Decl, JsonValue, Module, ProjectDiagnosticKind, ReplacementSpec,
-    check_parsed_modules, format_replacement_error, format_type_error, parse, parse_file,
+    CheckedDocument, DataHost, JsonValue, ProjectDiagnosticKind, ReplacementSpec,
+    check_parsed_modules, format_replacement_error, format_type_error, parse_file,
 };
 use notist::{
-    InputRead, Resources,
+    CompilerError, InputRead, Resources, SourceGraph,
+    compiler::to_virtual_path,
     resources::{ResourceKind, ResourceReader, normalize},
 };
 use serde::Serialize;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    path::{Component, Path, PathBuf},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
@@ -1258,43 +1259,6 @@ impl DataHost for SsgDataHost {
     }
 }
 
-/// Fast lexical scan of `#import "..."` paths anywhere in a Markdown
-/// document (skipping fenced code blocks) so shared `.not` modules can be
-/// discovered and compiled ONCE before fanning out document parsing and
-/// evaluation across worker threads.
-fn scan_import_paths(source: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut fence: Option<(u8, usize)> = None;
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        if let Some((fch, flen)) = fence {
-            let count = trimmed.bytes().take_while(|&b| b == fch).count();
-            if count >= flen && trimmed[count..].trim().is_empty() {
-                fence = None;
-            }
-            continue;
-        }
-        let first = trimmed.as_bytes().first().copied();
-        if matches!(first, Some(b'`' | b'~')) {
-            let fch = first.unwrap();
-            let count = trimmed.bytes().take_while(|&b| b == fch).count();
-            if count >= 3 {
-                fence = Some((fch, count));
-                continue;
-            }
-        }
-        if let Some(rest) = trimmed.strip_prefix("#import") {
-            let rest = rest.trim_start();
-            if let Some(after_quote) = rest.strip_prefix('"')
-                && let Some(end_quote) = after_quote.find('"')
-            {
-                out.push(after_quote[..end_quote].to_owned());
-            }
-        }
-    }
-    out
-}
-
 #[allow(clippy::type_complexity)]
 fn compile_shared_notc_modules<R: Resources>(
     resources: &R,
@@ -1307,129 +1271,46 @@ fn compile_shared_notc_modules<R: Resources>(
         return Ok((resources.root().to_path_buf(), empty, Vec::new()));
     }
 
-    let mut all_paths: Vec<PathBuf> = vec![resources.root().to_path_buf()];
-    for route in routes {
-        all_paths.push(route.source.clone());
-    }
+    let base_paths: Vec<PathBuf> = routes.iter().map(|r| r.source.clone()).collect();
+    let import_seeds: Vec<(&Path, &str)> = routes
+        .iter()
+        .zip(documents.values())
+        .map(|(route, text)| (route.source.as_path(), text.as_str()))
+        .collect();
+    let required_seeds: Vec<PathBuf> = replacements
+        .iter()
+        .flat_map(|rule| [&rule.from_module, &rule.to_module].into_iter().flatten())
+        .cloned()
+        .collect();
+
+    let graph =
+        SourceGraph::load_shared_modules(resources, &base_paths, &import_seeds, &required_seeds)
+            .map_err(|err| Error::Message(err.to_string()))?;
+    let vroot = graph.vroot().to_path_buf();
 
     let mut errors: Vec<SourceDiagnostic> = Vec::new();
-    let mut raw_modules: Vec<(PathBuf, Arc<str>, Module)> = Vec::new();
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
-    let mut required_replacement_modules: HashSet<PathBuf> = HashSet::new();
-
-    // Seed `.not` modules referenced by declaration replacement rules.
-    for rule in replacements {
-        for mod_path in [&rule.from_module, &rule.to_module].into_iter().flatten() {
-            let target_fs = normalize(&resources.resolve(mod_path));
-            required_replacement_modules.insert(target_fs.clone());
-            if visited.insert(target_fs.clone()) {
-                queue.push_back(target_fs);
-            }
-        }
-    }
-
-    // Seed shared `.not` module discovery on real normalized filesystem paths so
-    // parent-relative imports (e.g. `../modules/widgets/lib.not`) resolve cleanly
-    // before computing the shared virtual root `vroot`.
-    for (text, route) in documents.values().zip(routes.iter()) {
-        let import_paths = scan_import_paths(text);
-        if import_paths.is_empty() {
-            continue;
-        }
-        let parent = route.source.parent().unwrap_or(resources.root());
-        for import_path in import_paths {
-            let target_fs = normalize(&parent.join(&import_path));
-            if visited.insert(target_fs.clone()) {
-                queue.push_back(target_fs);
-            }
-        }
-    }
-
-    // Transitively load all shared `.not` modules through `resources`.
-    while let Some(target_fs) = queue.pop_front() {
-        let bytes = match resources.read(&target_fs) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                if required_replacement_modules.contains(&target_fs) {
-                    return Err(Error::Message(format!(
-                        "cannot read replacement module `{}`: {err}",
-                        target_fs.display()
-                    )));
-                }
-                // Missing document imports will be reported with exact spans during document check.
-                continue;
-            }
-        };
-        let text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(err) => {
-                if required_replacement_modules.contains(&target_fs) {
-                    return Err(Error::Message(format!(
-                        "replacement module `{}` is not valid UTF-8: {err}",
-                        target_fs.display()
-                    )));
-                }
-                continue;
-            }
-        };
-        all_paths.push(target_fs.clone());
-        let source_arc: Arc<str> = Arc::from(text.as_str());
-        let parsed = parse(&source_arc);
-        for d in parsed.diagnostics {
-            let range = TextRange::new(d.span.start.into(), d.span.end.into());
-            errors.push(diagnostic(
-                &target_fs,
-                &source_arc,
-                Diagnostic::new(Phase::Syntax, range, d.message),
-            ));
-        }
-        let parent = target_fs.parent().unwrap_or(resources.root());
-        for decl in &parsed.program.root.declarations {
-            if let Decl::Import(import) = decl {
-                let next_fs = normalize(&parent.join(&import.path));
-                if visited.insert(next_fs.clone()) {
-                    queue.push_back(next_fs);
-                }
-            }
-        }
-        raw_modules.push((target_fs, source_arc, parsed.program.root));
-    }
-
-    let vroot = common_root_dir(&all_paths);
-    let parsed_modules: Vec<(String, PathBuf, Arc<str>, Module)> = raw_modules
-        .into_iter()
-        .map(|(fs_path, src, module)| (to_virtual_path(&vroot, &fs_path), fs_path, src, module))
-        .collect();
-
-    let meta_by_rel: HashMap<&str, (&Path, &str)> = parsed_modules
-        .iter()
-        .map(|(rel, fs, src, _)| (rel.as_str(), (fs.as_path(), src.as_ref())))
-        .collect();
-    let module_refs: Vec<(&str, &Module)> = parsed_modules
-        .iter()
-        .map(|(rel, _, _, module)| (rel.as_str(), module))
-        .collect();
-
-    let mut checked = match check_parsed_modules(&module_refs) {
+    let mut checked = match graph.check() {
         Ok(project) => project,
-        Err(project_diags) => {
-            for diag in project_diags {
-                let (fs_path, src) = meta_by_rel
-                    .get(diag.module.as_str())
-                    .copied()
-                    .unwrap_or((Path::new(&diag.module), ""));
-                let (phase, span, msg) = match diag.kind {
-                    ProjectDiagnosticKind::Parse(p) => (Phase::Syntax, p.span, p.message),
-                    ProjectDiagnosticKind::Type { span, error, .. } => {
-                        (Phase::Type, span, format_type_error(&error))
-                    }
+        Err(CompilerError::Diagnostics(diags)) => {
+            for diag in diags {
+                let phase = if diag.is_parse {
+                    Phase::Syntax
+                } else {
+                    Phase::Type
                 };
-                let range = TextRange::new(span.start.into(), span.end.into());
-                errors.push(diagnostic(fs_path, src, Diagnostic::new(phase, range, msg)));
+                let range = TextRange::new(diag.span.start.into(), diag.span.end.into());
+                let fs_path = diag
+                    .path
+                    .unwrap_or_else(|| PathBuf::from(&diag.module));
+                errors.push(diagnostic(
+                    &fs_path,
+                    diag.source.as_ref(),
+                    Diagnostic::new(phase, range, diag.message),
+                ));
             }
             check_parsed_modules(&[]).expect("empty module set always checks")
         }
+        Err(CompilerError::Message(msg)) => return Err(Error::Message(msg)),
     };
 
     if errors.is_empty() && !replacements.is_empty() {
@@ -1459,48 +1340,6 @@ fn compile_shared_notc_modules<R: Resources>(
     }
 
     Ok((vroot, checked, errors))
-}
-
-fn common_root_dir(paths: &[PathBuf]) -> PathBuf {
-    let dirs: Vec<PathBuf> = paths
-        .iter()
-        .map(|p| {
-            if p.extension().is_some() {
-                p.parent().unwrap_or(p).to_path_buf()
-            } else {
-                p.clone()
-            }
-        })
-        .collect();
-    let Some(first) = dirs.first() else {
-        return PathBuf::from(".");
-    };
-    let mut prefix: Vec<Component<'_>> = first.components().collect();
-    for dir in &dirs[1..] {
-        let comps: Vec<Component<'_>> = dir.components().collect();
-        let common = prefix
-            .iter()
-            .zip(&comps)
-            .take_while(|(a, b)| a == b)
-            .count();
-        prefix.truncate(common);
-    }
-    if prefix.is_empty() {
-        PathBuf::from(".")
-    } else {
-        prefix.into_iter().collect()
-    }
-}
-
-fn to_virtual_path(root: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    let mut parts = Vec::new();
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
-            parts.push(seg.to_string_lossy().into_owned());
-        }
-    }
-    parts.join("/")
 }
 
 #[cfg(test)]

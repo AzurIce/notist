@@ -69,6 +69,147 @@ pub enum CustomValue {
     String(Arc<str>),
     Inline(Inline),
     Block(Block),
+    List(Arc<[CustomValue]>),
+}
+
+impl CustomValue {
+    fn push_plain_text_inline(&self, out: &mut String) {
+        match self {
+            Self::Inline(i) => i.push_plain_text(out),
+            Self::Block(b) => out.push_str(&b.plain_text()),
+            Self::List(items) => {
+                for item in items.iter() {
+                    item.push_plain_text_inline(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_plain_text_block(&self, out: &mut Vec<String>) {
+        match self {
+            Self::Inline(i) => out.push(i.plain_text()),
+            Self::Block(b) => b.collect_plain_text(out),
+            Self::List(items) => {
+                for item in items.iter() {
+                    item.collect_plain_text_block(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_headings(&self, out: &mut Vec<(u8, String)>) {
+        match self {
+            Self::Block(b) => b.collect_headings(out),
+            Self::List(items) => {
+                for item in items.iter() {
+                    item.collect_headings(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_links(&self, out: &mut Vec<(Arc<str>, Span)>) {
+        match self {
+            Self::Inline(i) => i.collect_links(out),
+            Self::Block(b) => b.collect_links(out),
+            Self::List(items) => {
+                for item in items.iter() {
+                    item.collect_links(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_images(&self, out: &mut Vec<(Arc<str>, Arc<str>, Span)>) {
+        match self {
+            Self::Inline(i) => i.collect_images(out),
+            Self::Block(b) => b.collect_images(out),
+            Self::List(items) => {
+                for item in items.iter() {
+                    item.collect_images(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_ids(&self, out: &mut Vec<(Arc<str>, Span)>) {
+        match self {
+            Self::Inline(i) => i.collect_ids(out),
+            Self::Block(b) => b.collect_ids(out),
+            Self::List(items) => {
+                for item in items.iter() {
+                    item.collect_ids(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rewrite_inlines<E>(
+        &self,
+        f: &mut impl FnMut(Inline) -> Result<Inline, E>,
+    ) -> Result<(Self, bool), E> {
+        match self {
+            Self::Inline(i) => {
+                let r = i.rewrite_bottom_up(f)?;
+                let changed = !r.ptr_eq(i);
+                Ok((Self::Inline(r), changed))
+            }
+            Self::Block(b) => {
+                let r = b.rewrite_inlines(f)?;
+                let changed = !r.ptr_eq(b);
+                Ok((Self::Block(r), changed))
+            }
+            Self::List(items) => {
+                let mut changed = false;
+                let mut next = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    let (r, c) = item.rewrite_inlines(f)?;
+                    changed |= c;
+                    next.push(r);
+                }
+                if changed {
+                    Ok((Self::List(Arc::from(next)), true))
+                } else {
+                    Ok((self.clone(), false))
+                }
+            }
+            other => Ok((other.clone(), false)),
+        }
+    }
+
+    fn rewrite_blocks<E>(
+        &self,
+        f: &mut impl FnMut(Block) -> Result<Block, E>,
+    ) -> Result<(Self, bool), E> {
+        match self {
+            Self::Block(b) => {
+                let r = b.rewrite_blocks(f)?;
+                let changed = !r.ptr_eq(b);
+                Ok((Self::Block(r), changed))
+            }
+            Self::List(items) => {
+                let mut changed = false;
+                let mut next = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    let (r, c) = item.rewrite_blocks(f)?;
+                    changed |= c;
+                    next.push(r);
+                }
+                if changed {
+                    Ok((Self::List(Arc::from(next)), true))
+                } else {
+                    Ok((self.clone(), false))
+                }
+            }
+            other => Ok((other.clone(), false)),
+        }
+    }
 }
 
 /// Pure data payload produced by bodyless external content declarations
@@ -202,11 +343,7 @@ impl Inline {
             InlineKind::Image { alt, .. } => out.push_str(alt),
             InlineKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
-                    match val {
-                        CustomValue::Inline(i) => i.push_plain_text(out),
-                        CustomValue::Block(b) => out.push_str(&b.plain_text()),
-                        _ => {}
-                    }
+                    val.push_plain_text_inline(out);
                 }
             }
         }
@@ -229,11 +366,7 @@ impl Inline {
             }
             InlineKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
-                    match val {
-                        CustomValue::Inline(i) => i.collect_links(out),
-                        CustomValue::Block(b) => b.collect_links(out),
-                        _ => {}
-                    }
+                    val.collect_links(out);
                 }
             }
             InlineKind::Text(_)
@@ -260,11 +393,7 @@ impl Inline {
             }
             InlineKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
-                    match val {
-                        CustomValue::Inline(i) => i.collect_images(out),
-                        CustomValue::Block(b) => b.collect_images(out),
-                        _ => {}
-                    }
+                    val.collect_images(out);
                 }
             }
             InlineKind::Text(_) | InlineKind::Raw(_) | InlineKind::Math(_) => {}
@@ -288,11 +417,7 @@ impl Inline {
             InlineKind::Link { label, .. } => label.collect_ids(out),
             InlineKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
-                    match val {
-                        CustomValue::Inline(i) => i.collect_ids(out),
-                        CustomValue::Block(b) => b.collect_ids(out),
-                        _ => {}
-                    }
+                    val.collect_ids(out);
                 }
             }
             InlineKind::Text(_)
@@ -392,23 +517,8 @@ impl Inline {
                 let mut changed = false;
                 let mut next_props = Vec::with_capacity(custom.props.len());
                 for (k, v) in custom.props.iter() {
-                    let nv = match v {
-                        CustomValue::Inline(i) => {
-                            let r = i.rewrite_bottom_up(f)?;
-                            if !r.ptr_eq(i) {
-                                changed = true;
-                            }
-                            CustomValue::Inline(r)
-                        }
-                        CustomValue::Block(b) => {
-                            let r = b.rewrite_inlines(f)?;
-                            if !r.ptr_eq(b) {
-                                changed = true;
-                            }
-                            CustomValue::Block(r)
-                        }
-                        other => other.clone(),
-                    };
+                    let (nv, c) = v.rewrite_inlines(f)?;
+                    changed |= c;
                     next_props.push((Arc::clone(k), nv));
                 }
                 if changed {
@@ -578,11 +688,7 @@ impl Block {
             }
             BlockKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
-                    match val {
-                        CustomValue::Inline(i) => out.push(i.plain_text()),
-                        CustomValue::Block(b) => b.collect_plain_text(out),
-                        _ => {}
-                    }
+                    val.collect_plain_text_block(out);
                 }
             }
             BlockKind::Divider => {}
@@ -618,9 +724,7 @@ impl Block {
             }
             BlockKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
-                    if let CustomValue::Block(b) = val {
-                        b.collect_headings(out);
-                    }
+                    val.collect_headings(out);
                 }
             }
             BlockKind::Section { heading, body } => {
@@ -672,11 +776,7 @@ impl Block {
             }
             BlockKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
-                    match val {
-                        CustomValue::Inline(i) => i.collect_links(out),
-                        CustomValue::Block(b) => b.collect_links(out),
-                        _ => {}
-                    }
+                    val.collect_links(out);
                 }
             }
             BlockKind::Section { heading, body } => {
@@ -724,11 +824,7 @@ impl Block {
             }
             BlockKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
-                    match val {
-                        CustomValue::Inline(i) => i.collect_images(out),
-                        CustomValue::Block(b) => b.collect_images(out),
-                        _ => {}
-                    }
+                    val.collect_images(out);
                 }
             }
             BlockKind::Section { heading, body } => {
@@ -779,11 +875,7 @@ impl Block {
             }
             BlockKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
-                    match val {
-                        CustomValue::Inline(i) => i.collect_ids(out),
-                        CustomValue::Block(b) => b.collect_ids(out),
-                        _ => {}
-                    }
+                    val.collect_ids(out);
                 }
             }
             BlockKind::Section { heading, body } => {
@@ -1062,23 +1154,8 @@ impl Block {
                 let mut changed = false;
                 let mut next_props = Vec::with_capacity(custom.props.len());
                 for (k, v) in custom.props.iter() {
-                    let nv = match v {
-                        CustomValue::Inline(i) => {
-                            let r = i.rewrite_bottom_up(f)?;
-                            if !r.ptr_eq(i) {
-                                changed = true;
-                            }
-                            CustomValue::Inline(r)
-                        }
-                        CustomValue::Block(b) => {
-                            let r = b.rewrite_inlines(f)?;
-                            if !r.ptr_eq(b) {
-                                changed = true;
-                            }
-                            CustomValue::Block(r)
-                        }
-                        other => other.clone(),
-                    };
+                    let (nv, c) = v.rewrite_inlines(f)?;
+                    changed |= c;
                     next_props.push((Arc::clone(k), nv));
                 }
                 if changed {
@@ -1199,16 +1276,8 @@ impl Block {
                 let mut changed = false;
                 let mut next_props = Vec::with_capacity(custom.props.len());
                 for (k, v) in custom.props.iter() {
-                    let nv = match v {
-                        CustomValue::Block(b) => {
-                            let r = b.rewrite_blocks(f)?;
-                            if !r.ptr_eq(b) {
-                                changed = true;
-                            }
-                            CustomValue::Block(r)
-                        }
-                        other => other.clone(),
-                    };
+                    let (nv, c) = v.rewrite_blocks(f)?;
+                    changed |= c;
                     next_props.push((Arc::clone(k), nv));
                 }
                 if changed {

@@ -373,15 +373,7 @@ fn collect_block_references(
         BlockKind::Custom(custom) => {
             customs.insert((custom.module.to_string(), custom.name.to_string()));
             for (_, val) in custom.props.iter() {
-                match val {
-                    CustomValue::Inline(i) => {
-                        collect_inline_references(i, origin, source_text, out, customs);
-                    }
-                    CustomValue::Block(b) => {
-                        collect_block_references(b, origin, source_text, out, customs);
-                    }
-                    _ => {}
-                }
+                collect_custom_value_references(val, origin, source_text, out, customs);
             }
         }
         BlockKind::Math(_) | BlockKind::CodeBlock { .. } | BlockKind::Divider => {}
@@ -429,17 +421,32 @@ fn collect_inline_references(
         InlineKind::Custom(custom) => {
             customs.insert((custom.module.to_string(), custom.name.to_string()));
             for (_, val) in custom.props.iter() {
-                match val {
-                    CustomValue::Inline(i) => {
-                        collect_inline_references(i, origin, source_text, out, customs);
-                    }
-                    CustomValue::Block(b) => {
-                        collect_block_references(b, origin, source_text, out, customs);
-                    }
-                    _ => {}
-                }
+                collect_custom_value_references(val, origin, source_text, out, customs);
             }
         }
         InlineKind::Math(_) | InlineKind::Text(_) | InlineKind::Raw(_) => {}
+    }
+}
+
+fn collect_custom_value_references(
+    val: &CustomValue,
+    origin: &PathBuf,
+    source_text: &Arc<str>,
+    out: &mut Vec<Reference>,
+    customs: &mut BTreeSet<(String, String)>,
+) {
+    match val {
+        CustomValue::Inline(i) => {
+            collect_inline_references(i, origin, source_text, out, customs);
+        }
+        CustomValue::Block(b) => {
+            collect_block_references(b, origin, source_text, out, customs);
+        }
+        CustomValue::List(items) => {
+            for item in items.iter() {
+                collect_custom_value_references(item, origin, source_text, out, customs);
+            }
+        }
+        _ => {}
     }
 }

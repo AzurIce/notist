@@ -227,3 +227,137 @@ $ \sum_{i=1}^n i = \frac{n(n+1)}{2} $
     assert_eq!(panel.props[0].1, CustomValue::String("Details".into()));
     assert!(matches!(panel.props[1].1, CustomValue::Block(_)));
 }
+
+#[test]
+fn external_content_declarations_support_list_props_and_reject_function_lists() {
+    let components = r#"
+        fn chart(values: List<Int>, panels: List<Block>) -> Block;
+    "#;
+    let doc = "#import \"./components.not\" as ui\n#ui.chart((1, 2, 3), ([\n    Alpha\n], [\n    Beta [link](./target.md)\n]))\n";
+    let project = check_project(&[("components.not", components), ("doc.md", doc)])
+        .expect("list props on extern component should check");
+    let block = project.eval_document("doc.md").expect("eval");
+    let BlockKind::Custom(ref chart) = block.node().kind else {
+        panic!("expected Custom block, got {block}");
+    };
+    assert_eq!(chart.name.as_ref(), "chart");
+    assert_eq!(
+        chart.props[0].1,
+        CustomValue::List(
+            vec![
+                CustomValue::Int(1),
+                CustomValue::Int(2),
+                CustomValue::Int(3),
+            ]
+            .into()
+        )
+    );
+    assert!(matches!(chart.props[1].1, CustomValue::List(ref items) if items.len() == 2));
+    assert!(block.plain_text().contains("Alpha"));
+    assert!(block.plain_text().contains("Beta"));
+    assert_eq!(block.links().len(), 1);
+    assert_eq!(block.links()[0].0.as_ref(), "./target.md");
+
+    // Static rejection of List<fn(...) -> ...>
+    let bad = "fn bad(fs: List<fn(Int) -> Int>) -> Block;";
+    let err = check_project(&[("bad.not", bad)]).expect_err("function list extern prop must fail");
+    assert!(
+        err.iter()
+            .any(|d| d.message().contains("cannot have function type")),
+        "unexpected diagnostics: {err:?}"
+    );
+}
+
+#[test]
+fn checked_project_and_program_support_parameterized_calls() {
+    use notist_core::{ExecutionError, Value};
+    use std::sync::Arc;
+
+    let lib = r#"
+        fn greet(name: String, exclaim: Bool = false) -> Inline {
+            if exclaim {
+                [Hello, #strong[#text(name)]!]
+            } else {
+                [Hello, #text(name)]
+            }
+        }
+
+        fn sum(xs: List<Int>) -> Int {
+            xs.len()
+        }
+    "#;
+
+    let project = check_project(&[("lib.not", lib)]).expect("check");
+    let prog = project.lower_entry("lib.not", "greet").expect("lower");
+
+    // Default argument omitted
+    let Value::Inline(inl) = prog
+        .call("greet", &[Value::String(Arc::from("World"))])
+        .expect("call with default")
+    else {
+        panic!("expected Inline");
+    };
+    assert_eq!(inl.plain_text(), "Hello, World");
+
+    // All arguments supplied via CheckedProject::call
+    let Value::Inline(inl2) = project
+        .call(
+            "lib.not",
+            "greet",
+            &[Value::String(Arc::from("Notist")), Value::Bool(true)],
+        )
+        .expect("call with explicit args")
+    else {
+        panic!("expected Inline");
+    };
+    assert_eq!(inl2.plain_text(), "Hello, Notist!");
+
+    // List argument
+    let Value::Int(n) = project
+        .call(
+            "lib.not",
+            "sum",
+            &[Value::List(
+                vec![Value::Int(10), Value::Int(20), Value::Int(30)].into(),
+            )],
+        )
+        .expect("call with list")
+    else {
+        panic!("expected Int");
+    };
+    assert_eq!(n, 3);
+
+    // Arity error
+    assert_eq!(
+        prog.call("greet", &[]).unwrap_err(),
+        ExecutionError::InvalidArgumentCount {
+            required: 1,
+            max: 2,
+            actual: 0,
+        }
+    );
+
+    // Type mismatch error (including nested list element type mismatch)
+    assert_eq!(
+        prog.call("greet", &[Value::Int(42)]).unwrap_err(),
+        ExecutionError::InvalidArgumentType {
+            index: 0,
+            expected: "String".into(),
+            actual: "Int".into(),
+        }
+    );
+    assert_eq!(
+        project
+            .call(
+                "lib.not",
+                "sum",
+                &[Value::List(vec![Value::String(Arc::from("nope"))].into())],
+            )
+            .unwrap_err(),
+        ExecutionError::InvalidArgumentType {
+            index: 0,
+            expected: "List<Int>".into(),
+            actual: "List<_>".into(),
+        }
+    );
+}

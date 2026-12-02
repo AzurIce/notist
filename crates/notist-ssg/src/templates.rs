@@ -72,6 +72,23 @@ impl Filter<tera::Value, Result<tera::Value, tera::Error>> for JsonEncode {
     }
 }
 
+/// Highlight code text for a language tag at build time, returning escaped
+/// HTML `<span>` markup matching document code blocks. Falls back to escaped
+/// plain text when `lang` is omitted, unknown, or plain text.
+struct Highlight;
+
+impl Filter<&str, Result<String, tera::Error>> for Highlight {
+    fn call(&self, value: &str, kwargs: Kwargs, _: &State) -> Result<String, tera::Error> {
+        let lang = kwargs.get::<&str>("lang")?.unwrap_or("");
+        Ok(notist_html::highlight::highlight_str(lang, value)
+            .unwrap_or_else(|| notist_html::escape_text(value)))
+    }
+
+    fn is_safe(&self) -> bool {
+        true
+    }
+}
+
 pub(crate) fn load(resources: &impl Resources, config: &SiteConfig) -> Result<Tera, Error> {
     let mut templates: BTreeMap<String, String> = BTreeMap::from([("page".into(), "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{{page.title}} · {{site.title}}</title><link rel=\"stylesheet\" href=\"{{assets.highlight}}\"></head><body><main>{{page.html | safe}}</main>{% if assets.components %}<script type=\"module\" src=\"{{assets.components}}\"></script>{% endif %}</body></html>".into())]);
     let mut directories = vec![];
@@ -107,6 +124,7 @@ pub(crate) fn load(resources: &impl Resources, config: &SiteConfig) -> Result<Te
     engine.autoescape_on([""]);
     engine.register_filter("to_json", JsonEncode);
     engine.register_filter("json_encode", JsonEncode);
+    engine.register_filter("highlight", Highlight);
     let config = config.clone();
     engine.register_function(
         "url",

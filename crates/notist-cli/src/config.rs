@@ -8,22 +8,17 @@ use std::{
 
 const CONFIG_FILE: &str = "Notist.toml";
 
-/// A declaration replacement rule applied by `notist-core` during compilation.
-/// `None` for `from_module` / `to_module` refers to the built-in `notist` module;
-/// `Some(path)` refers to a `.not` module path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReplacementRule {
-    pub from_module: Option<PathBuf>,
-    pub from_name: String,
-    pub to_module: Option<PathBuf>,
-    pub to_name: String,
-}
+pub(crate) use notist::ReplacementRule;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     #[allow(dead_code)]
     package: Option<Metadata>,
+    #[allow(dead_code)]
+    workspace: Option<Workspace>,
+    #[allow(dead_code)]
+    site: Option<toml::Table>,
     #[serde(default)]
     extensions: Vec<DocumentExtension>,
 }
@@ -31,8 +26,20 @@ struct Manifest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
-    #[allow(dead_code)]
     name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Workspace {
+    #[allow(dead_code)]
+    members: Vec<PathBuf>,
+    #[serde(default = "default_output")]
+    output: PathBuf,
+}
+
+fn default_output() -> PathBuf {
+    "notist-output".into()
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,16 +56,41 @@ fn read(path: &Path) -> Result<Manifest, String> {
     let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let value: toml::Value =
         toml::from_str(&source).map_err(|e| format!("{}: {e}", path.display()))?;
-    if ["site", "workspace", "book", "ssg", "project"]
+    if ["project", "book", "ssg"]
         .iter()
         .any(|key| value.get(key).is_some())
+        || value.get("site").is_some_and(toml::Value::is_array)
     {
         return Err(format!(
-            "{}: SSG site and workspace configuration has moved to notist-ssg.toml",
+            "{}: use [package] and optional [site]; project and publication target arrays are not supported",
             path.display()
         ));
     }
-    toml::from_str(&source).map_err(|e| format!("{}: {e}", path.display()))
+    let manifest: Manifest =
+        toml::from_str(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+    if manifest.package.is_none() && (manifest.site.is_some() || !manifest.extensions.is_empty()) {
+        return Err("[site] and document extensions require [package]".into());
+    }
+    if manifest.package.is_none() && manifest.workspace.is_none() {
+        return Err("manifest requires [package] or [workspace]".into());
+    }
+    if let Some(package) = &manifest.package
+        && (package.name.is_empty()
+            || !package
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    {
+        return Err("invalid package name: use ASCII letters, digits, '-' or '_'".into());
+    }
+    if manifest
+        .workspace
+        .as_ref()
+        .is_some_and(|w| w.output.as_os_str().is_empty())
+    {
+        return Err("workspace output must not be empty".into());
+    }
+    Ok(manifest)
 }
 
 fn resolve_extensions(

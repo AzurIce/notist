@@ -5,6 +5,8 @@ use crate::content::{
     AttrValue, Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind,
 };
 use crate::json::{DataHost, JsonValue, NoDataHost};
+use std::cell::Cell;
+use std::fmt;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -22,11 +24,282 @@ pub enum Value {
     Builtin(BuiltinFn, Span),
 }
 
+impl From<()> for Value {
+    fn from(_: ()) -> Self {
+        Self::Unit
+    }
+}
+
+impl From<bool> for Value {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(v: i64) -> Self {
+        Self::Int(v)
+    }
+}
+
+impl From<i32> for Value {
+    fn from(v: i32) -> Self {
+        Self::Int(i64::from(v))
+    }
+}
+
+impl From<f64> for Value {
+    fn from(v: f64) -> Self {
+        Self::Float(v)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(v: &str) -> Self {
+        Self::String(Arc::from(v))
+    }
+}
+
+impl From<String> for Value {
+    fn from(v: String) -> Self {
+        Self::String(Arc::from(v))
+    }
+}
+
+impl From<Arc<str>> for Value {
+    fn from(v: Arc<str>) -> Self {
+        Self::String(v)
+    }
+}
+
+impl From<Inline> for Value {
+    fn from(v: Inline) -> Self {
+        Self::Inline(v)
+    }
+}
+
+impl From<Block> for Value {
+    fn from(v: Block) -> Self {
+        Self::Block(v)
+    }
+}
+
+impl From<JsonValue> for Value {
+    fn from(v: JsonValue) -> Self {
+        Self::Json(v)
+    }
+}
+
+impl<T: Into<Value>> From<Vec<T>> for Value {
+    fn from(items: Vec<T>) -> Self {
+        Self::List(items.into_iter().map(Into::into).collect::<Vec<_>>().into())
+    }
+}
+
+impl TryFrom<Value> for () {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Unit => Ok(()),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "Unit".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+impl TryFrom<Value> for bool {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Bool(v) => Ok(v),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "Bool".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+impl TryFrom<Value> for i64 {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Int(v) => Ok(v),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "Int".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+impl TryFrom<Value> for f64 {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Float(v) => Ok(v),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "Float".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+impl TryFrom<Value> for String {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::String(v) => Ok(v.to_string()),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "String".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+impl TryFrom<Value> for Arc<str> {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::String(v) => Ok(v),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "String".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+impl TryFrom<Value> for Inline {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Inline(v) => Ok(v),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "Inline".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+impl TryFrom<Value> for Block {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Block(v) => Ok(v),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "Block".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+impl TryFrom<Value> for JsonValue {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Json(v) => Ok(v),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "Json".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+impl<T: TryFrom<Value, Error = ExecutionError>> TryFrom<Value> for Vec<T> {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::List(items) => items.iter().cloned().map(T::try_from).collect(),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "List<_>".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+/// Ergonomic argument conversion for calling Notist functions from Rust hosts.
+/// Implemented for `()`, tuples up to 8 elements, `Vec<Value>`, and `&[Value]`.
+pub trait IntoArgs {
+    fn into_args(self) -> Vec<Value>;
+}
+
+impl IntoArgs for () {
+    fn into_args(self) -> Vec<Value> {
+        Vec::new()
+    }
+}
+
+impl IntoArgs for Vec<Value> {
+    fn into_args(self) -> Vec<Value> {
+        self
+    }
+}
+
+impl IntoArgs for &[Value] {
+    fn into_args(self) -> Vec<Value> {
+        self.to_vec()
+    }
+}
+
+impl<const N: usize> IntoArgs for [Value; N] {
+    fn into_args(self) -> Vec<Value> {
+        self.into_iter().collect()
+    }
+}
+
+macro_rules! impl_into_args_tuple {
+    ($(($($name:ident : $idx:tt),+)),+ $(,)?) => {
+        $(
+            impl<$($name: Into<Value>),+> IntoArgs for ($($name,)+) {
+                fn into_args(self) -> Vec<Value> {
+                    vec![$(self.$idx.into()),+]
+                }
+            }
+        )+
+    };
+}
+
+impl_into_args_tuple!(
+    (A: 0),
+    (A: 0, B: 1),
+    (A: 0, B: 1, C: 2),
+    (A: 0, B: 1, C: 2, D: 3),
+    (A: 0, B: 1, C: 2, D: 3, E: 4),
+    (A: 0, B: 1, C: 2, D: 3, E: 4, F: 5),
+    (A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6),
+    (A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7),
+);
+
+/// Configurable execution safety limits for sandboxed evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalLimits {
+    pub max_call_depth: usize,
+    pub max_steps: Option<usize>,
+}
+
+impl Default for EvalLimits {
+    fn default() -> Self {
+        Self {
+            max_call_depth: 64,
+            max_steps: None,
+        }
+    }
+}
+
 /// An opaque function reference local to the program that produced it.
 #[derive(Debug, Clone, Copy)]
 pub struct FunctionValue(FunctionId);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionError {
     UnknownEntry(String),
     EntryRequiresArguments(usize),
@@ -40,11 +313,97 @@ pub enum ExecutionError {
         expected: String,
         actual: String,
     },
+    InvalidReturnType {
+        expected: String,
+        actual: String,
+    },
     CallDepthExceeded,
+    StepLimitExceeded,
     IntegerOverflow,
     DivisionByZero,
     HostError(String),
     Panic(String),
+}
+
+impl fmt::Display for ExecutionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownEntry(name) => write!(f, "unknown entry `{name}`"),
+            Self::EntryRequiresArguments(n) => {
+                write!(f, "entry requires at least {n} argument(s)")
+            }
+            Self::InvalidArgumentCount {
+                required,
+                max,
+                actual,
+            } => {
+                if required == max {
+                    write!(f, "expected {max} argument(s), found {actual}")
+                } else {
+                    write!(f, "expected {required}..={max} argument(s), found {actual}")
+                }
+            }
+            Self::InvalidArgumentType {
+                index,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "argument #{index} type mismatch: expected `{expected}`, found `{actual}`"
+            ),
+            Self::InvalidReturnType { expected, actual } => write!(
+                f,
+                "return type mismatch: expected `{expected}`, found `{actual}`"
+            ),
+            Self::CallDepthExceeded => f.write_str("maximum call depth exceeded"),
+            Self::StepLimitExceeded => f.write_str("maximum evaluation step limit exceeded"),
+            Self::IntegerOverflow => f.write_str("integer arithmetic overflow"),
+            Self::DivisionByZero => f.write_str("division by zero"),
+            Self::HostError(msg) => write!(f, "host error: {msg}"),
+            Self::Panic(msg) => write!(f, "panic: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ExecutionError {}
+
+/// Typed conversion from a runtime [`Value`] returned by `call` / `eval_expr`.
+/// Implemented for [`Value`] itself (pass-through) as well as concrete Rust
+/// scalar, list, JSON, and Content types (`Inline`, `Block`).
+pub trait FromValue: Sized {
+    fn from_value(value: Value) -> Result<Self, ExecutionError>;
+}
+
+impl FromValue for Value {
+    fn from_value(value: Value) -> Result<Self, ExecutionError> {
+        Ok(value)
+    }
+}
+
+macro_rules! impl_from_value_via_try_from {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl FromValue for $ty {
+                fn from_value(value: Value) -> Result<Self, ExecutionError> {
+                    Self::try_from(value)
+                }
+            }
+        )+
+    };
+}
+
+impl_from_value_via_try_from!((), bool, i64, f64, String, Arc<str>, Inline, Block, JsonValue);
+
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(value: Value) -> Result<Self, ExecutionError> {
+        match value {
+            Value::List(items) => items.iter().cloned().map(T::from_value).collect(),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "List<_>".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
 }
 
 struct EvalCtx<'a> {
@@ -52,6 +411,8 @@ struct EvalCtx<'a> {
     extra_functions: &'a [CheckedFunction],
     doc_path: &'a str,
     host: &'a dyn DataHost,
+    limits: EvalLimits,
+    steps: Cell<usize>,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -63,20 +424,35 @@ impl<'a> EvalCtx<'a> {
             &self.extra_functions[id.0 - self.shared_functions.len()]
         }
     }
+
+    #[inline]
+    fn tick(&self) -> Result<(), ExecutionError> {
+        if let Some(max) = self.limits.max_steps {
+            let next = self.steps.get() + 1;
+            if next > max {
+                return Err(ExecutionError::StepLimitExceeded);
+            }
+            self.steps.set(next);
+        }
+        Ok(())
+    }
 }
 
-pub(crate) fn eval_expr_with_shared(
+pub(crate) fn eval_expr_with_shared_limits(
     shared_functions: &[CheckedFunction],
     extra_functions: &[CheckedFunction],
     body: &CheckedExpr,
     doc_path: &str,
     host: &dyn DataHost,
+    limits: EvalLimits,
 ) -> Result<Value, ExecutionError> {
     let ctx = EvalCtx {
         shared_functions,
         extra_functions,
         doc_path,
         host,
+        limits,
+        steps: Cell::new(0),
     };
     evaluate(&ctx, body, &mut Vec::new(), 0, 1, Span::DUMMY)
 }
@@ -111,15 +487,27 @@ impl CheckedProgram {
     }
 
     /// Invoke an entry with explicit runtime arguments and a read-only external `DataHost`.
-    ///
-    /// Validates argument count (honoring default parameters) and checks every
-    /// argument's runtime value against the function's statically checked parameter types.
     pub fn call_with_host(
         &self,
         entry: &str,
         args: &[Value],
         doc_path: &str,
         host: &dyn DataHost,
+    ) -> Result<Value, ExecutionError> {
+        self.call_with_options(entry, args, doc_path, host, EvalLimits::default())
+    }
+
+    /// Invoke an entry with explicit runtime arguments, `DataHost`, and sandbox [`EvalLimits`].
+    ///
+    /// Validates argument count (honoring default parameters) and checks every
+    /// argument's runtime value against the function's statically checked parameter types.
+    pub fn call_with_options(
+        &self,
+        entry: &str,
+        args: &[Value],
+        doc_path: &str,
+        host: &dyn DataHost,
+        limits: EvalLimits,
     ) -> Result<Value, ExecutionError> {
         let id = *self
             .function_names
@@ -147,6 +535,8 @@ impl CheckedProgram {
             extra_functions: &[],
             doc_path,
             host,
+            limits,
+            steps: Cell::new(0),
         };
         call_value(
             &ctx,
@@ -228,6 +618,7 @@ fn evaluate(
     depth: usize,
     call_span: Span,
 ) -> Result<Value, ExecutionError> {
+    ctx.tick()?;
     use CheckedExpr as C;
     match expr {
         C::Unit => Ok(Value::Unit),
@@ -437,8 +828,7 @@ fn call_value(
     depth: usize,
     call_span: Span,
 ) -> Result<Value, ExecutionError> {
-    const MAX_CALL_DEPTH: usize = 64;
-    if depth >= MAX_CALL_DEPTH {
+    if depth >= ctx.limits.max_call_depth {
         return Err(ExecutionError::CallDepthExceeded);
     }
     match callee {

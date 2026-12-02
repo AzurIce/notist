@@ -8,6 +8,8 @@ mod config;
 pub mod diag;
 mod document;
 pub mod extensions;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+pub mod host;
 mod mounts;
 mod prepared;
 pub mod publication;
@@ -20,21 +22,10 @@ pub use build::BuildOutput;
 pub use config::{Mount, SiteConfig};
 pub use diag::{Diagnostic, DiagnosticCode, Phase, SourceDiagnostic, TextRange, TextSize};
 pub use document::{Heading, Page};
-pub use notist::Executor;
+pub use notist::{Executor, ReplacementRule};
 pub use routes::Route;
 pub use vault::{Vault, VaultError};
-use std::{path::PathBuf, sync::Arc};
-
-/// A declaration replacement rule applied by `notist-core` during site compilation.
-/// `None` for `from_module` / `to_module` refers to the built-in `notist` module;
-/// `Some(path)` refers to a `.not` module path (resolved relative to the vault root if relative).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplacementRule {
-    pub from_module: Option<PathBuf>,
-    pub from_name: String,
-    pub to_module: Option<PathBuf>,
-    pub to_name: String,
-}
+use std::sync::Arc;
 
 /// Site build driver, with native extensions followed by configured commands.
 #[derive(Debug, Default)]

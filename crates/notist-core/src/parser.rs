@@ -37,6 +37,31 @@ pub fn parse(source: &str) -> ParseResult {
     }
 }
 
+/// Parse a standalone `.not` expression (supporting leading `let` bindings and
+/// semicolon-separated statements, e.g. `let x = 20; x + 22`).
+pub fn parse_expr(source: &str) -> Result<Expr, Vec<ParseDiagnostic>> {
+    let (tokens, diagnostics) = lex(source);
+    let mut parser = Parser {
+        source,
+        base_offset: 0,
+        tokens,
+        pos: 0,
+        depth: 0,
+        diagnostics,
+    };
+    let expr = parser.standalone_expr();
+    if !parser.diagnostics.is_empty() {
+        return Err(parser.diagnostics);
+    }
+    match expr {
+        Ok(expr) => Ok(expr),
+        Err(()) => Err(vec![ParseDiagnostic {
+            span: Span::new(0, source.len() as u32),
+            message: "invalid expression".into(),
+        }]),
+    }
+}
+
 /// Parse a document using the built-in Markdown frontend (`.md`) into a
 /// `Program` whose root module exports synthetic `fn __doc__() -> Block`.
 pub fn parse_document(source: &str) -> ParseResult {
@@ -868,6 +893,59 @@ impl<'a> Parser<'a> {
             }
         }
         Ok((expr, block_span))
+    }
+
+    fn standalone_expr(&mut self) -> Result<Expr, ()> {
+        enum Stmt {
+            Let(Span, String, Expr),
+            Expr(Expr),
+        }
+
+        let mut stmts = Vec::new();
+        let mut tail = None;
+        while !self.at(TokenKind::Eof) {
+            if self.at(TokenKind::Let) {
+                let let_tok = self.advance();
+                let name_tok = self.expect(TokenKind::Ident)?;
+                let name = self.text(name_tok.span).to_owned();
+                self.expect(TokenKind::Eq)?;
+                let initializer = self.expression()?;
+                self.expect(TokenKind::Semi)?;
+                stmts.push(Stmt::Let(let_tok.span, name, initializer));
+            } else {
+                let expr = self.expression()?;
+                if self.at(TokenKind::Semi) {
+                    self.advance();
+                    stmts.push(Stmt::Expr(expr));
+                } else {
+                    tail = Some(expr);
+                    break;
+                }
+            }
+        }
+        if !self.at(TokenKind::Eof) {
+            let tok = self.peek(0);
+            self.error(tok.span, format!("unexpected {}", tok.kind.describe()));
+            return Err(());
+        }
+        let full_span = Span::new(0, self.source.len() as u32);
+        let mut expr = tail.unwrap_or_else(|| Expr::new(ExprKind::Unit, full_span));
+        for stmt in stmts.into_iter().rev() {
+            match stmt {
+                Stmt::Let(let_span, name, initializer) => {
+                    let span = let_span.merge(expr.span);
+                    expr = Expr::new(
+                        ExprKind::Let(name, Box::new(initializer), Box::new(expr)),
+                        span,
+                    );
+                }
+                Stmt::Expr(first) => {
+                    let span = first.span.merge(expr.span);
+                    expr = Expr::new(ExprKind::Seq(Box::new(first), Box::new(expr)), span);
+                }
+            }
+        }
+        Ok(expr)
     }
 
     fn expression(&mut self) -> Result<Expr, ()> {

@@ -977,6 +977,7 @@ dependencies = [
  "notist",
  "notist-core",
  "notist-html",
+ "notist-ssg",
  "serde",
  "serde_json",
  "tempfile",
@@ -1025,11 +1026,9 @@ name = "notist-ssg"
 version = "0.1.0"
 dependencies = [
  "base64",
- "clap",
  "codespan-reporting",
  "globset",
  "grass",
- "indicatif",
  "notify",
  "notist",
  "notist-core",

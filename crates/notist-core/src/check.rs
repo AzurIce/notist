@@ -1344,6 +1344,32 @@ pub(crate) struct SemanticSink {
     pub(crate) doc_links: Vec<(Span, String)>,
 }
 
+/// Check a standalone expression against a module scope and interface view,
+/// inferring its result type.
+pub(crate) fn check_standalone_expr(
+    module_path: &str,
+    expr: &Expr,
+    scope: &ModuleScope,
+    view: &InterfaceView<'_>,
+) -> Result<(ModuleExpr, Type), Diagnostic> {
+    let mut checker = Checker {
+        module_path,
+        source: None,
+        scope,
+        view,
+        type_params: &[],
+        type_subst: HashMap::new(),
+        locals: HashMap::new(),
+        depth: 0,
+        sink: None,
+    };
+    checker.expression(expr, None).map_err(|(span, error)| Diagnostic {
+        declaration: "<expr>".into(),
+        span,
+        error,
+    })
+}
+
 /// Layer 2: check every function and method body in a single module using only
 /// its resolved `ModuleScope` and project `InterfaceView` (never reading other
 /// modules' bodies).

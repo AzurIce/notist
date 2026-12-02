@@ -22,7 +22,7 @@ pub(super) struct Plan {
 
 impl Plan {
     pub fn new(
-        target: &crate::cli::site::Site,
+        target: &super::super::package::Package,
         observed: &BTreeSet<PathBuf>,
         previous_output: Option<&Path>,
     ) -> Self {
@@ -301,14 +301,15 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, source).unwrap();
     }
-    fn site(root: &Path, config: &str) -> crate::cli::site::Site {
+    fn site(root: &Path, config: &str) -> crate::host::package::Package {
         write(
             root,
-            "notist-ssg.toml",
-            &format!("output='public'\n{config}"),
+            "Notist.toml",
+            &format!("[package]\nname='site'\n[site]\noutput='public'\n{config}"),
         );
-        crate::cli::site::Site::load(
-            Some(&root.join("notist-ssg.toml")),
+        crate::host::package::Package::load(
+            Some(&root.join("Notist.toml")),
+            None,
             None,
             &Default::default(),
         )
@@ -359,7 +360,7 @@ mod tests {
             assert!(!plan.relevant(&root.join(path).join("new.md")), "{path}");
         }
         assert!(plan.relevant(&root.join("content/visible/new.md")));
-        assert!(plan.relevant(&root.join("notist-ssg.toml")));
+        assert!(plan.relevant(&root.join("Notist.toml")));
     }
 
     #[test]
@@ -370,7 +371,7 @@ mod tests {
         write(temp.path(), "models/private/deep/page.md", "# Private");
         write(temp.path(), "models/public/page.md", "# Public");
         let settings =
-            "exclude=['art/private/**']\n[[mounts]]\nsource='../models'\npath='art'";
+            "exclude=['art/private/**']\n[[site.mounts]]\nsource='../models'\npath='art'";
         let target = site(&root, settings);
         let plan = Plan::new(&target, &BTreeSet::new(), None);
         assert!(
@@ -386,8 +387,8 @@ mod tests {
         assert!(plan.relevant(&temp.path().join("models/public/page.md")));
         write(
             &root,
-            "notist-ssg.toml",
-            "output='public'\nexclude=['art/**']\n[[mounts]]\nsource='../models'\npath='art'",
+            "Notist.toml",
+            "[package]\nname='site'\n[site]\noutput='public'\nexclude=['art/**']\n[[site.mounts]]\nsource='../models'\npath='art'",
         );
         let plan = Plan::new(&target, &BTreeSet::new(), None);
         assert!(!plan.directories.contains(&temp.path().join("models")));

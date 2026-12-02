@@ -394,14 +394,14 @@ impl FsResources {
         &self,
         root: &ResolvedPath,
     ) -> Result<Arc<dyn ResourceReader>, InputError> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
         {
             let directory =
                 cap_std::fs::Dir::open_ambient_dir(root.as_path(), cap_std::ambient_authority())
                     .map_err(input_io)?;
             Ok(Arc::new(FsReader(directory)))
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(feature = "fs", not(target_arch = "wasm32"))))]
         {
             let _ = root;
             Err(InputError::Unavailable)
@@ -447,7 +447,7 @@ impl Resources for FsResources {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 fn input_io(error: std::io::Error) -> InputError {
     match error.kind() {
         std::io::ErrorKind::NotFound => InputError::NotFound,
@@ -457,9 +457,9 @@ fn input_io(error: std::io::Error) -> InputError {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 struct FsReader(cap_std::fs::Dir);
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 impl FsReader {
     fn checked_file(
         &self,
@@ -489,7 +489,7 @@ impl FsReader {
         Ok((file, metadata))
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 impl ResourceReader for FsReader {
     fn read_bounded(&self, path: &Path, limit: usize) -> InputRead {
         use std::io::Read;
@@ -540,7 +540,7 @@ impl ResourceReader for FsReader {
         Ok(true)
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 fn same_metadata(a: &cap_std::fs::Metadata, b: &cap_std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {

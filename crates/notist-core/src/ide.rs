@@ -12,26 +12,20 @@ use crate::ast::{
 use crate::builtin::{builtin_methods_for_type, notist_builtins};
 use crate::check::{
     Binding, DeclId, FunctionSig, InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleScope,
-    SemanticSink, check_module_bodies_with_sink, format_type, format_type_error, specialize_roots,
+    SemanticSink, TypeError, check_module_bodies_with_sink, format_type, specialize_roots,
     substitute_type,
 };
-use crate::module::{normalize_path, resolve_import_path, resolve_module_graph};
+use crate::module::{
+    ProjectDiagnostic, ProjectDiagnosticKind, normalize_path, resolve_import_path,
+    resolve_module_graph,
+};
 use crate::parser::parse_file_with_frontends;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiagnosticPhase {
-    Parse,
-    Type,
-}
+pub use crate::module::DiagnosticPhase;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IdeDiagnostic {
-    pub module: String,
-    pub span: Span,
-    pub message: String,
-    pub phase: DiagnosticPhase,
-}
+/// Alias for the unified core diagnostic (`ProjectDiagnostic`).
+pub type IdeDiagnostic = ProjectDiagnostic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
@@ -145,11 +139,13 @@ impl WorkspaceAnalysis {
         for &(raw_path, source) in files {
             let path = normalize_path(raw_path).unwrap_or_else(|| raw_path.to_owned());
             if module_indices.contains_key(&path) {
-                diagnostics.push(IdeDiagnostic {
+                diagnostics.push(ProjectDiagnostic {
                     module: path.clone(),
-                    span: Span::DUMMY,
-                    message: format!("duplicate file path `{path}`"),
-                    phase: DiagnosticPhase::Type,
+                    kind: ProjectDiagnosticKind::Type {
+                        declaration: "<module>".into(),
+                        span: Span::DUMMY,
+                        error: TypeError::DuplicateBinding(path),
+                    },
                 });
                 continue;
             }
@@ -157,11 +153,9 @@ impl WorkspaceAnalysis {
             module_indices.insert(path.clone(), idx);
             let parsed = parse_file_with_frontends(&path, source, frontends);
             for diag in parsed.diagnostics {
-                diagnostics.push(IdeDiagnostic {
+                diagnostics.push(ProjectDiagnostic {
                     module: path.clone(),
-                    span: diag.span,
-                    message: diag.message,
-                    phase: DiagnosticPhase::Parse,
+                    kind: ProjectDiagnosticKind::Parse(diag),
                 });
             }
             module_paths.push(path);
@@ -184,18 +178,7 @@ impl WorkspaceAnalysis {
         let signatures = graph.signatures;
         let resolved_imports = graph.resolved_imports;
         let mut scopes: Vec<Option<ModuleScope>> = graph.scopes.into_iter().map(Some).collect();
-        for diag in &graph.diagnostics {
-            diagnostics.push(IdeDiagnostic {
-                module: diag.module.clone(),
-                span: diag.span(),
-                message: diag.message(),
-                phase: if diag.is_parse() {
-                    DiagnosticPhase::Parse
-                } else {
-                    DiagnosticPhase::Type
-                },
-            });
-        }
+        diagnostics.extend(graph.diagnostics);
 
         // IDE-only pass: extract declaration locations, document outlines, and anchor IDs.
         let mut decl_locations: Vec<Vec<DeclLocation>> = Vec::with_capacity(count);
@@ -285,11 +268,13 @@ impl WorkspaceAnalysis {
                 all_bodies_clean = false;
             }
             for diag in body_diags {
-                diagnostics.push(IdeDiagnostic {
+                diagnostics.push(ProjectDiagnostic {
                     module: module_paths[idx].clone(),
-                    span: diag.span,
-                    message: format_type_error(&diag.error),
-                    phase: DiagnosticPhase::Type,
+                    kind: ProjectDiagnosticKind::Type {
+                        declaration: diag.declaration,
+                        span: diag.span,
+                        error: diag.error,
+                    },
                 });
             }
             checked_decls.push(decls);
@@ -324,11 +309,13 @@ impl WorkspaceAnalysis {
                     } else {
                         module_paths[module_id.0].clone()
                     };
-                    diagnostics.push(IdeDiagnostic {
+                    diagnostics.push(ProjectDiagnostic {
                         module,
-                        span: diag.span,
-                        message: format_type_error(&diag.error),
-                        phase: DiagnosticPhase::Type,
+                        kind: ProjectDiagnosticKind::Type {
+                            declaration: diag.declaration,
+                            span: diag.span,
+                            error: diag.error,
+                        },
                     });
                 }
             }

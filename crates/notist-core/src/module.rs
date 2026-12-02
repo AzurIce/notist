@@ -12,22 +12,31 @@ use crate::builtin::notist_builtins;
 use crate::check::{
     Binding, CheckedDecl, CheckedExpr, CheckedFunction, CheckedProgram, DeclId, FunctionSig,
     InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleScope, SharedLowered, SignatureMismatch,
-    TypeError, check_module_bodies, collect_module_interface, format_type_error,
-    specialize_document_against_shared, specialize_roots, specialize_shared_modules,
-    validate_replacement_signatures,
+    TypeError, check_module_bodies, check_standalone_expr, collect_module_interface,
+    format_type_error, specialize_document_against_shared, specialize_roots,
+    specialize_shared_modules, validate_replacement_signatures,
 };
 use crate::content::Block;
-use crate::eval::{ExecutionError, Value, eval_expr_with_shared};
+use crate::eval::{EvalLimits, ExecutionError, Value, eval_expr_with_shared_limits};
 use crate::lexer::ParseDiagnostic;
-use crate::parser::parse_file;
+use crate::parser::{parse_expr, parse_file};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticPhase {
+    Parse,
+    Type,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DocumentError {
     Diagnostics(Vec<ProjectDiagnostic>),
     Execution(ExecutionError),
 }
+
+/// Unified core diagnostic used across both strict compilation and IDE analysis.
+pub type CoreDiagnostic = ProjectDiagnostic;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectDiagnostic {
@@ -40,6 +49,13 @@ impl ProjectDiagnostic {
         match &self.kind {
             ProjectDiagnosticKind::Parse(p) => p.span,
             ProjectDiagnosticKind::Type { span, .. } => *span,
+        }
+    }
+
+    pub fn phase(&self) -> DiagnosticPhase {
+        match &self.kind {
+            ProjectDiagnosticKind::Parse(_) => DiagnosticPhase::Parse,
+            ProjectDiagnosticKind::Type { .. } => DiagnosticPhase::Type,
         }
     }
 
@@ -221,6 +237,7 @@ struct CheckedProjectInner {
     exports: Vec<HashMap<String, Binding>>,
     signatures: Vec<Vec<FunctionSig>>,
     local_methods: Vec<HashMap<(Type, String), MethodSig>>,
+    scopes: Vec<ModuleScope>,
     decls: Vec<Vec<CheckedDecl>>,
 }
 
@@ -535,10 +552,22 @@ impl CheckedProject {
         args: &[Value],
         host: &dyn crate::json::DataHost,
     ) -> Result<Value, ExecutionError> {
+        self.call_with_options(module_path, entry, args, host, EvalLimits::default())
+    }
+
+    /// Lower and invoke `(module_path, entry)` with explicit arguments, `DataHost`, and [`EvalLimits`].
+    pub fn call_with_options(
+        &self,
+        module_path: &str,
+        entry: &str,
+        args: &[Value],
+        host: &dyn crate::json::DataHost,
+        limits: EvalLimits,
+    ) -> Result<Value, ExecutionError> {
         let normalized = normalize_path(module_path)
             .ok_or_else(|| ExecutionError::UnknownEntry(format!("{module_path}::{entry}")))?;
         self.lower_entry(module_path, entry)?
-            .call_with_host(entry, args, &normalized, host)
+            .call_with_options(entry, args, &normalized, host, limits)
     }
 
     /// Evaluate a `.not` document entry in this checked project and return its root `Block`.
@@ -557,7 +586,17 @@ impl CheckedProject {
         document_path: &str,
         host: &dyn crate::json::DataHost,
     ) -> Result<Block, ExecutionError> {
-        match self.run_with_host(document_path, DOC_ENTRY, host)? {
+        self.eval_document_with_options(document_path, host, EvalLimits::default())
+    }
+
+    /// Evaluate a `.not` document entry with a read-only external `DataHost` and [`EvalLimits`].
+    pub fn eval_document_with_options(
+        &self,
+        document_path: &str,
+        host: &dyn crate::json::DataHost,
+        limits: EvalLimits,
+    ) -> Result<Block, ExecutionError> {
+        match self.call_with_options(document_path, DOC_ENTRY, &[], host, limits)? {
             Value::Block(block) => Ok(block),
             _ => Err(ExecutionError::UnknownEntry(format!(
                 "{document_path}::{DOC_ENTRY}"
@@ -714,12 +753,23 @@ impl CheckedProject {
         doc: &CheckedDocument,
         host: &dyn crate::json::DataHost,
     ) -> Result<Block, ExecutionError> {
-        match eval_expr_with_shared(
+        self.eval_checked_document_with_limits(doc, host, EvalLimits::default())
+    }
+
+    /// Evaluate a previously checked standalone document with configurable [`EvalLimits`].
+    pub fn eval_checked_document_with_limits(
+        &self,
+        doc: &CheckedDocument,
+        host: &dyn crate::json::DataHost,
+        limits: EvalLimits,
+    ) -> Result<Block, ExecutionError> {
+        match eval_expr_with_shared_limits(
             &self.shared_lowered.functions,
             &doc.extra_functions,
             &doc.entry_body,
             &doc.doc_path,
             host,
+            limits,
         )? {
             Value::Block(block) => Ok(block),
             _ => Err(ExecutionError::UnknownEntry(format!(
@@ -727,6 +777,122 @@ impl CheckedProject {
                 doc.doc_path
             ))),
         }
+    }
+
+    /// Parse, statically check, specialize, and evaluate a standalone `.not`
+    /// expression in either the built-in `notist` prelude (`in_module: None`)
+    /// or the full scope of a compiled module in this project (`in_module: Some(path)`).
+    pub fn eval_expr_with_options(
+        &self,
+        expr_source: &str,
+        in_module: Option<&str>,
+        host: &dyn crate::json::DataHost,
+        limits: EvalLimits,
+    ) -> Result<Value, DocumentError> {
+        let expr_label = in_module.unwrap_or("<expr>");
+        let parsed_expr = parse_expr(expr_source).map_err(|diags| {
+            DocumentError::Diagnostics(
+                diags
+                    .into_iter()
+                    .map(|diag| ProjectDiagnostic {
+                        module: expr_label.to_owned(),
+                        kind: ProjectDiagnosticKind::Parse(diag),
+                    })
+                    .collect(),
+            )
+        })?;
+
+        let inner = &self.inner;
+        let empty_scope = ModuleScope {
+            bindings: HashMap::new(),
+            methods: HashMap::new(),
+        };
+        let (scope, doc_path) = match in_module {
+            Some(path) => {
+                let norm = normalize_path(path).unwrap_or_else(|| path.to_owned());
+                let Some(&id) = inner.module_ids.get(&norm) else {
+                    return Err(DocumentError::Execution(ExecutionError::UnknownEntry(norm)));
+                };
+                (&inner.scopes[id.0], norm)
+            }
+            None => (&empty_scope, "<expr>".to_owned()),
+        };
+
+        let view = InterfaceView {
+            module_paths: &inner.module_paths,
+            exports: &inner.exports,
+            signatures: &inner.signatures,
+            extra_signatures: None,
+        };
+        let (checked_expr, ret_ty) =
+            check_standalone_expr(&doc_path, &parsed_expr, scope, &view).map_err(|diag| {
+                DocumentError::Diagnostics(vec![ProjectDiagnostic {
+                    module: doc_path.clone(),
+                    kind: ProjectDiagnosticKind::Type {
+                        declaration: diag.declaration,
+                        span: diag.span,
+                        error: diag.error,
+                    },
+                }])
+            })?;
+
+        let synth_decl = CheckedDecl {
+            name: "<expr>".into(),
+            type_params: Vec::new(),
+            params: Vec::new(),
+            returns: ret_ty,
+            where_clause: None,
+            required: 0,
+            defaults: Vec::new(),
+            body: checked_expr,
+        };
+        let doc_id = ModuleId(inner.module_paths.len());
+        let doc_decls = [synth_decl];
+        let lowered = specialize_document_against_shared(
+            &inner.decls,
+            &self.shared_lowered,
+            &doc_decls,
+            InstanceKey {
+                decl: DeclId {
+                    module: doc_id,
+                    index: 0,
+                },
+                type_args: Vec::new(),
+            },
+            &self.replacements,
+        )
+        .map_err(|spec_errors| {
+            DocumentError::Diagnostics(
+                spec_errors
+                    .into_iter()
+                    .map(|(module_id, diag)| {
+                        let module = if module_id == doc_id {
+                            doc_path.clone()
+                        } else {
+                            module_label(&inner.module_paths, module_id)
+                        };
+                        ProjectDiagnostic {
+                            module,
+                            kind: ProjectDiagnosticKind::Type {
+                                declaration: diag.declaration,
+                                span: diag.span,
+                                error: diag.error,
+                            },
+                        }
+                    })
+                    .collect(),
+            )
+        })?;
+
+        eval_expr_with_shared_limits(
+            &self.shared_lowered.functions,
+            &lowered.extra_functions,
+            &lowered.entry_body,
+            &doc_path,
+            host,
+            limits,
+        )
+        .map_err(DocumentError::Execution)
     }
 
     /// Convenience helper combining `check_standalone_document` and
@@ -743,6 +909,13 @@ impl CheckedProject {
         self.eval_checked_document(&checked, host)
             .map_err(DocumentError::Execution)
     }
+}
+
+/// Parse, statically check, and evaluate a standalone `.not` expression against
+/// the built-in `notist` prelude with no external `DataHost`.
+pub fn eval_expr(source: &str) -> Result<Value, DocumentError> {
+    let empty = check_parsed_modules(&[]).expect("empty module set always checks");
+    empty.eval_expr_with_options(source, None, &crate::json::NoDataHost, EvalLimits::default())
 }
 
 /// Parse and statically check an explicit in-memory set of `(path, source)`
@@ -987,6 +1160,7 @@ pub fn check_parsed_modules(
             exports: graph.exports,
             signatures: graph.signatures,
             local_methods: graph.local_methods,
+            scopes: graph.scopes,
             decls,
         }),
         replacements: empty_replacements,

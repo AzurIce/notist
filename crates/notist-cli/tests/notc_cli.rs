@@ -163,108 +163,154 @@ let x = 1;
 }
 
 #[test]
-fn replace_extensions_in_notist_toml_apply_to_check_and_html() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+#[cfg(unix)]
+fn serve_rebuilds_live_on_external_notc_and_hidden_data_file_changes() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn http_get(address: &str, path: &str) -> Option<String> {
+        let mut stream = TcpStream::connect(address).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .ok()?;
+        let mut out = String::new();
+        stream.read_to_string(&mut out).ok()?;
+        Some(out)
+    }
+
+    fn wait_for_body(address: &str, path: &str, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            if let Some(resp) = http_get(address, path) {
+                if resp.contains(needle) {
+                    return resp;
+                }
+                last = resp;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("preview at {path} did not contain `{needle}` in time; last:\n{last}");
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(root, "Notist.toml", "[package]\nname = \"live-demo\"\n[site]\n");
     write(
         root,
-        "Notist.toml",
+        "modules/ui.not",
         r#"
-[[extensions]]
-kind = "replace"
-imports = { katex = "./modules/katex/lib.not" }
-from = "notist.math"
-to = "katex.math"
+fn banner(txt_path: String, json_path: String) -> Block {
+    let raw = read_text(txt_path);
+    let data = read_json(json_path);
+    let tag = data.get("tag").as_string("none");
+    para(text("V1:" + raw + ":" + tag))
+}
 "#,
     );
-    write(
-        root,
-        "modules/katex/lib.not",
-        "fn math<C: Type = Inline>(text: String) -> C where C == Inline || C == Block;\n",
-    );
-    write(
-        root,
-        "modules/katex/math.js",
-        "export default class KatexMath extends HTMLElement {}\n",
-    );
+    write(root, "content/.data/value.txt", "alpha");
+    write(root, "content/.data/value.json", r#"{"tag":"j1"}"#);
     write(
         root,
         "content/index.md",
-        "# Demo\n\nInline $a + b$.\n\n$$\nc = d\n$$\n",
-    );
+        r#"# Live Demo
 
-    let check = Command::new(notist_bin())
-        .current_dir(root)
-        .args(["check", "content/index.md"])
-        .output()
-        .unwrap();
-    assert!(
-        check.status.success(),
-        "{}",
-        String::from_utf8_lossy(&check.stderr)
-    );
+Intro text.
 
-    let html = Command::new(notist_bin())
-        .current_dir(root)
-        .args(["html", "content/index.md", "--out-dir", "single-html"])
-        .output()
-        .unwrap();
-    assert!(
-        html.status.success(),
-        "{}",
-        String::from_utf8_lossy(&html.stderr)
-    );
-    let single_html = fs::read_to_string(root.join("single-html/index.html")).unwrap();
-    assert!(single_html.contains(r#"<notist-modules-katex-math notist-content="inline""#));
-    assert!(single_html.contains(r#"<notist-modules-katex-math notist-content="block""#));
-    assert!(single_html.contains(r#"<script type="module" src="./_notist/page.js"></script>"#));
-    assert!(
-        root.join("single-html/_notist/components/modules/katex/math.js")
-            .is_file()
-    );
-    let reg_js = fs::read_to_string(root.join("single-html/_notist/page.js")).unwrap();
-    assert!(reg_js.contains("customElements.define(\"notist-modules-katex-math\""));
+#import "../modules/ui.not" as ui
 
-    // Invalid replacement target fails check
-    write(
-        root,
-        "Notist.toml",
-        r#"
-[[extensions]]
-kind = "replace"
-imports = { bad = "./missing.not" }
-from = "notist.math"
-to = "bad.math"
+#ui.banner("./.data/value.txt", "./.data/value.json")
 "#,
     );
-    let failed = Command::new(notist_bin())
-        .current_dir(root)
-        .args(["check", "content/index.md"])
-        .output()
-        .unwrap();
-    assert!(!failed.status.success());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("missing.not"));
 
-    // SSG sections in Notist.toml are rejected with a clear message
-    write(root, "Notist.toml", "[site]\ntitle = 'Moved'\n");
-    let rejected = Command::new(notist_bin())
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let address = format!("127.0.0.1:{port}");
+    let child = Command::new(notist_bin())
         .current_dir(root)
-        .args(["check", "content/index.md"])
-        .output()
+        .args(["serve", "--address", &address, "--no-clear-screen"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
         .unwrap();
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("notist-ssg.toml"));
+    let _guard = ChildGuard(child);
+
+    // 1. Initial build serves content from external `.notc` + hidden `.data/*` files.
+    wait_for_body(&address, "/", "V1:alpha:j1");
+
+    // 2. Editing external `.notc` module triggers hot rebuild.
+    write(
+        root,
+        "modules/ui.not",
+        r#"
+fn banner(txt_path: String, json_path: String) -> Block {
+    let raw = read_text(txt_path);
+    let data = read_json(json_path);
+    let tag = data.get("tag").as_string("none");
+    para(text("V2:" + raw + ":" + tag))
+}
+"#,
+    );
+    wait_for_body(&address, "/", "V2:alpha:j1");
+
+    // 3. Editing hidden `.data/value.txt` (`read_text`) and `.data/value.json` (`read_json`) triggers hot rebuild.
+    write(root, "content/.data/value.txt", "beta");
+    write(root, "content/.data/value.json", r#"{"tag":"j2"}"#);
+    wait_for_body(&address, "/", "V2:beta:j2");
 }
 
 #[test]
-fn ssg_subcommands_are_not_part_of_notist_cli() {
-    let temp = tempfile::tempdir().unwrap();
-    for args in [vec!["build"], vec!["serve"], vec!["check"]] {
-        let out = Command::new(notist_bin())
-            .current_dir(temp.path())
-            .args(&args)
-            .output()
-            .unwrap();
-        assert!(!out.status.success(), "{args:?} should fail on `notist`");
-    }
+fn check_without_file_dry_runs_site_without_writing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Notist.toml",
+        "[package]\nname = \"dryrun\"\n[site]\ncontent = \"content\"\noutput = \"public\"\n",
+    );
+    write(root, "content/index.md", "# Home\n\n[Missing](./nope.md)\n");
+
+    let ok = Command::new(notist_bin())
+        .current_dir(root)
+        .args(["check"])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("checked 1 pages (dryrun)"));
+    assert!(String::from_utf8_lossy(&ok.stderr).contains("missing local reference"));
+    assert!(
+        !root.join("public").exists(),
+        "dry-run check must not write site output"
+    );
+
+    // Missing embedded image is a site-level error caught by `notist check`.
+    write(root, "content/index.md", "# Home\n\n![Missing](./gone.png)\n");
+    let bad = Command::new(notist_bin())
+        .current_dir(root)
+        .args(["check"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("gone.png"));
+    assert!(!root.join("public").exists());
 }

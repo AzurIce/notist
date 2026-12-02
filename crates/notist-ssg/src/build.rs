@@ -9,13 +9,9 @@ use crate::{
     },
     templates,
 };
-use notist_core::{
-    CheckedDocument, DataHost, JsonValue, ProjectDiagnosticKind, ReplacementSpec,
-    check_parsed_modules, format_replacement_error, format_type_error, parse_file,
-};
 use notist::{
-    CompilerError, InputRead, Resources, SourceGraph,
-    compiler::to_virtual_path,
+    CompileError, Compiled, CompiledDoc, DataHost, Engine, InputRead, JsonValue, Resources,
+    engine::to_virtual_path,
     resources::{ResourceKind, ResourceReader, normalize},
 };
 use serde::Serialize;
@@ -659,7 +655,7 @@ pub(crate) fn build<R: Resources + Send>(
             let analysis_stage = notist::progress::Span::stage("site.analyze", || {
                 format!("Analyze modules and {} documents", routes.len())
             });
-            let (vroot, shared_project, shared_errors) = compile_shared_notc_modules(
+            let (vroot, shared_compiled, shared_errors) = compile_shared_notc_modules(
                 vault.resources(),
                 &routes,
                 &input.documents,
@@ -674,7 +670,7 @@ pub(crate) fn build<R: Resources + Send>(
             struct AnalyzedPage {
                 route: crate::Route,
                 source: Arc<str>,
-                checked: Option<CheckedDocument>,
+                checked: Option<CompiledDoc>,
             }
             let doc_inputs: Vec<(crate::Route, String)> = routes
                 .into_iter()
@@ -691,28 +687,11 @@ pub(crate) fn build<R: Resources + Send>(
                     for (route, text) in chunk {
                         let virtual_path = to_virtual_path(&vroot, &route.source);
                         let source_arc: Arc<str> = Arc::from(text.as_str());
-                        let parsed = parse_file(&virtual_path, &source_arc);
-                        if !parsed.diagnostics.is_empty() {
-                            for d in parsed.diagnostics {
-                                let range = TextRange::new(d.span.start.into(), d.span.end.into());
-                                chunk_errors.push(diagnostic(
-                                    &route.source,
-                                    &source_arc,
-                                    Diagnostic::new(Phase::Syntax, range, d.message),
-                                ));
-                            }
-                            if recover {
-                                chunk_checked.push(AnalyzedPage {
-                                    route: route.clone(),
-                                    source: source_arc,
-                                    checked: None,
-                                });
-                            }
-                            continue;
-                        }
-                        match shared_project
-                            .check_standalone_document(&virtual_path, &parsed.program.root)
-                        {
+                        match shared_compiled.compile_doc_with_path(
+                            &virtual_path,
+                            Some(&route.source),
+                            &source_arc,
+                        ) {
                             Ok(checked_doc) => {
                                 chunk_checked.push(AnalyzedPage {
                                     route: route.clone(),
@@ -720,27 +699,24 @@ pub(crate) fn build<R: Resources + Send>(
                                     checked: Some(checked_doc),
                                 });
                             }
-                            Err(diags) => {
-                                for diag in diags {
-                                    let (phase, span, msg) = match diag.kind {
-                                        ProjectDiagnosticKind::Parse(p) => {
-                                            (Phase::Syntax, p.span, p.message)
-                                        }
-                                        ProjectDiagnosticKind::Type { span, error, .. } => {
-                                            (Phase::Type, span, format_type_error(&error))
-                                        }
-                                    };
-                                    let range = TextRange::new(span.start.into(), span.end.into());
-                                    let diag_path = vroot.join(&diag.module);
-                                    let diag_src = if diag.module == virtual_path {
-                                        source_arc.as_ref()
+                            Err(err) => {
+                                for diag in err.diagnostics() {
+                                    let phase = if diag.is_parse() {
+                                        Phase::Syntax
                                     } else {
-                                        ""
+                                        Phase::Type
                                     };
+                                    let span = diag.span();
+                                    let range =
+                                        TextRange::new(span.start.into(), span.end.into());
+                                    let diag_path = diag
+                                        .path
+                                        .clone()
+                                        .unwrap_or_else(|| vroot.join(diag.module()));
                                     chunk_errors.push(diagnostic(
                                         &diag_path,
-                                        diag_src,
-                                        Diagnostic::new(phase, range, msg),
+                                        diag.source.as_ref(),
+                                        Diagnostic::new(phase, range, diag.message()),
                                     ));
                                 }
                                 if recover {
@@ -796,8 +772,7 @@ pub(crate) fn build<R: Resources + Send>(
                     let mut chunk_errors = Vec::new();
                     for page in chunk {
                         let block = match &page.checked {
-                            Some(doc) => match shared_project.eval_checked_document(doc, &data_host)
-                            {
+                            Some(doc) => match doc.eval_with_host(&data_host) {
                                 Ok(block) => block,
                                 Err(err) => {
                                     if recover {
@@ -1265,9 +1240,11 @@ fn compile_shared_notc_modules<R: Resources>(
     routes: &[crate::Route],
     documents: &BTreeMap<PathBuf, String>,
     replacements: &[crate::ReplacementRule],
-) -> Result<(PathBuf, notist_core::CheckedProject, Vec<SourceDiagnostic>), Error> {
+) -> Result<(PathBuf, Compiled, Vec<SourceDiagnostic>), Error> {
     if routes.is_empty() && replacements.is_empty() {
-        let empty = check_parsed_modules(&[]).expect("empty module set always checks");
+        let empty = Engine::new()
+            .compile_sources(&[])
+            .expect("empty module set always checks");
         return Ok((resources.root().to_path_buf(), empty, Vec::new()));
     }
 
@@ -1277,69 +1254,40 @@ fn compile_shared_notc_modules<R: Resources>(
         .zip(documents.values())
         .map(|(route, text)| (route.source.as_path(), text.as_str()))
         .collect();
-    let required_seeds: Vec<PathBuf> = replacements
-        .iter()
-        .flat_map(|rule| [&rule.from_module, &rule.to_module].into_iter().flatten())
-        .cloned()
-        .collect();
 
-    let graph =
-        SourceGraph::load_shared_modules(resources, &base_paths, &import_seeds, &required_seeds)
-            .map_err(|err| Error::Message(err.to_string()))?;
-    let vroot = graph.vroot().to_path_buf();
-
-    let mut errors: Vec<SourceDiagnostic> = Vec::new();
-    let mut checked = match graph.check() {
-        Ok(project) => project,
-        Err(CompilerError::Diagnostics(diags)) => {
+    let engine = Engine::new().with_path_replacements(replacements.iter().cloned());
+    match engine.compile_shared_modules(resources, &base_paths, &import_seeds) {
+        Ok(compiled) => {
+            let vroot = compiled.vroot().to_path_buf();
+            Ok((vroot, compiled, Vec::new()))
+        }
+        Err(CompileError::Diagnostics(diags)) => {
+            let mut errors = Vec::with_capacity(diags.len());
             for diag in diags {
-                let phase = if diag.is_parse {
+                let phase = if diag.is_parse() {
                     Phase::Syntax
                 } else {
                     Phase::Type
                 };
-                let range = TextRange::new(diag.span.start.into(), diag.span.end.into());
+                let span = diag.span();
+                let range = TextRange::new(span.start.into(), span.end.into());
                 let fs_path = diag
                     .path
-                    .unwrap_or_else(|| PathBuf::from(&diag.module));
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(diag.module()));
                 errors.push(diagnostic(
                     &fs_path,
                     diag.source.as_ref(),
-                    Diagnostic::new(phase, range, diag.message),
+                    Diagnostic::new(phase, range, diag.message()),
                 ));
             }
-            check_parsed_modules(&[]).expect("empty module set always checks")
+            let empty = Engine::new()
+                .compile_sources(&[])
+                .expect("empty module set always checks");
+            Ok((resources.root().to_path_buf(), empty, errors))
         }
-        Err(CompilerError::Message(msg)) => return Err(Error::Message(msg)),
-    };
-
-    if errors.is_empty() && !replacements.is_empty() {
-        let specs: Vec<ReplacementSpec> = replacements
-            .iter()
-            .map(|rule| ReplacementSpec {
-                from_module: match &rule.from_module {
-                    Some(path) => to_virtual_path(&vroot, &normalize(&resources.resolve(path))),
-                    None => "notist".to_owned(),
-                },
-                from_name: rule.from_name.clone(),
-                to_module: match &rule.to_module {
-                    Some(path) => to_virtual_path(&vroot, &normalize(&resources.resolve(path))),
-                    None => "notist".to_owned(),
-                },
-                to_name: rule.to_name.clone(),
-            })
-            .collect();
-        checked = checked.with_replacements(&specs).map_err(|rep_errs| {
-            let joined = rep_errs
-                .iter()
-                .map(format_replacement_error)
-                .collect::<Vec<_>>()
-                .join("\n");
-            Error::Message(joined)
-        })?;
+        Err(other) => Err(Error::Message(other.to_string())),
     }
-
-    Ok((vroot, checked, errors))
 }
 
 #[cfg(test)]

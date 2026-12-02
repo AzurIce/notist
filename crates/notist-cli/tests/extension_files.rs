@@ -2,7 +2,7 @@
 use std::{fs, path::Path, process::Command};
 
 fn build(root: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_notist-ssg"))
+    Command::new(env!("CARGO_BIN_EXE_notist"))
         .current_dir(root)
         .arg("build")
         .output()
@@ -15,11 +15,7 @@ fn contributed_files_publish_atomically_and_disappear_when_omitted_on_rebuild() 
     let root = temp.path();
     fs::create_dir(root.join("content")).unwrap();
     fs::write(root.join("content/index.md"), "# Home").unwrap();
-    fs::write(
-        root.join("notist-ssg.toml"),
-        "output='public'\n[extensions.files]\ncommand=['python3','files.py']",
-    )
-    .unwrap();
+    fs::write(root.join("Notist.toml"), "[package]\nname='test'\n[site]\noutput='public'\n[site.extensions.files]\ncommand=['python3','files.py']").unwrap();
     fs::write(
         root.join("files.py"),
         r#"

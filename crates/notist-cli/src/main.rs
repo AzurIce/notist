@@ -12,6 +12,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+use clap::Args;
 use clap::{Parser, Subcommand};
 use codespan_reporting::diagnostic::{Diagnostic, Label};
 use codespan_reporting::files::SimpleFile;
@@ -25,9 +27,13 @@ struct Cli {
     #[arg(long, global = true, num_args = 0..=1, require_equals = true,
         default_missing_value = "html", value_delimiter = ',', value_enum)]
     timings: Vec<timings::Format>,
-    /// Show detailed, tree-shaped progress on stderr
+    /// Show detailed, tree-shaped build progress on stderr
     #[arg(short, long, global = true)]
     verbose: bool,
+    /// Maximum build workers shared by all stages (default: available CPUs)
+    #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+    #[arg(short = 'j', long, global = true, value_name = "N")]
+    jobs: Option<std::num::NonZeroUsize>,
     #[command(subcommand)]
     command: Command,
     /// Use this Notist.toml instead of automatic configuration discovery
@@ -36,14 +42,53 @@ struct Cli {
     /// Inspect the representation tree after Code evaluation and extensions
     #[arg(long, global = true)]
     eval: bool,
+    /// Define a site template parameter, exposed as site.params.KEY
+    #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+    #[arg(short = 'D', long = "define", global = true, value_name = "KEY=VALUE")]
+    defines: Vec<String>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Statically check a document, module, or directory
+    /// Build the current package's site
+    #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+    Build {
+        /// Build every workspace package that declares a site
+        #[arg(long)]
+        workspace: bool,
+        /// Select workspace packages by name (repeatable)
+        #[arg(short = 'p', long = "package", conflicts_with = "workspace")]
+        packages: Vec<String>,
+        /// Override site output (relative to cwd)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Preview the current package's site
+    #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+    Serve {
+        /// Select a workspace package by name
+        #[arg(short = 'p', long = "package")]
+        package: Option<String>,
+        /// Serve an extra directory at a URL prefix (dev preview only, repeatable)
+        #[arg(long = "mount", value_name = "URL=DIR")]
+        mounts: Vec<String>,
+        #[command(flatten)]
+        listen: ListenOptions,
+        #[arg(long)]
+        no_clear_screen: bool,
+    },
+    /// Check a document/directory, or dry-run check the current Notist.toml site
     Check {
-        /// File or directory to check
-        file: PathBuf,
+        /// File or directory to check (omit to dry-run check the current package/workspace site)
+        file: Option<PathBuf>,
+        /// Check every workspace package that declares a site
+        #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+        #[arg(long, conflicts_with = "file")]
+        workspace: bool,
+        /// Select workspace packages by name (repeatable)
+        #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+        #[arg(short = 'p', long = "package", conflicts_with = "file")]
+        packages: Vec<String>,
     },
     /// Print the lossless CST
     Cst { file: PathBuf },
@@ -64,11 +109,55 @@ enum Command {
     Lsp,
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+#[derive(Args)]
+struct ListenOptions {
+    /// Host or IP address to listen on
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Listen port; tries 8000, 8001, ... by default (0 selects any free port)
+    #[arg(long)]
+    port: Option<u16>,
+    /// Legacy host:port syntax; cannot be combined with --host or --port
+    #[arg(long, conflicts_with_all = ["host", "port"])]
+    address: Option<String>,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "ssg"))]
+mod jobs_tests {
+    use super::*;
+
+    #[test]
+    fn jobs_is_global_and_uses_one_positive_value() {
+        for args in [
+            vec!["notist", "-j", "3", "build"],
+            vec!["notist", "build", "--jobs", "3"],
+            vec!["notist", "serve", "-j3"],
+            vec!["notist", "-j3", "build", "--workspace"],
+        ] {
+            assert_eq!(Cli::try_parse_from(args).unwrap().jobs.unwrap().get(), 3);
+        }
+        assert!(
+            Cli::try_parse_from(["notist", "build"])
+                .unwrap()
+                .jobs
+                .is_none()
+        );
+        for value in ["0", "-1", "invalid"] {
+            assert!(Cli::try_parse_from(["notist", "build", "--jobs", value]).is_err());
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> ExitCode {
     let cli = Cli::parse();
     progress::observe(cli.verbose, || {
-        if cli.timings.is_empty() {
+        #[cfg(feature = "ssg")]
+        let is_serve = matches!(&cli.command, Command::Serve { .. });
+        #[cfg(not(feature = "ssg"))]
+        let is_serve = false;
+        if cli.timings.is_empty() || is_serve {
             return run(cli);
         }
         #[cfg(feature = "lsp")]
@@ -95,12 +184,91 @@ fn main() -> ExitCode {
     })
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+fn definitions(values: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut params = std::collections::BTreeMap::new();
+    for value in values {
+        let Some((key, value)) = value.split_once('=') else {
+            return Err(format!("invalid -D `{value}`: expected KEY=VALUE"));
+        };
+        if key.is_empty() || key.contains('\0') {
+            return Err(format!("invalid -D key `{key}`"));
+        }
+        params.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(params)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn run(cli: Cli) -> ExitCode {
     let config = cli.config.as_deref();
     let evaluate = cli.eval;
+    #[cfg(feature = "ssg")]
+    let params = match definitions(&cli.defines) {
+        Ok(params) => params,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
     match cli.command {
-        Command::Check { file } => check(&file, config),
+        #[cfg(feature = "ssg")]
+        Command::Build {
+            out_dir,
+            workspace,
+            packages,
+        } => notist_ssg::host::build(
+            config,
+            out_dir.as_deref(),
+            workspace,
+            &packages,
+            cli.jobs,
+            &params,
+        ),
+        #[cfg(feature = "ssg")]
+        Command::Serve {
+            package,
+            listen,
+            mounts,
+            no_clear_screen,
+        } => {
+            let options = notist_ssg::host::ServeOptions {
+                listen: notist_ssg::host::ListenOptions {
+                    host: listen.host,
+                    port: listen.port,
+                    address: listen.address,
+                },
+                mounts,
+                no_clear_screen,
+                verbose: cli.verbose,
+                jobs: cli.jobs,
+                timings: !cli.timings.is_empty(),
+            };
+            notist_ssg::host::serve(
+                config,
+                package.as_deref(),
+                &options,
+                &params,
+                |verbose, f| progress::observe(verbose, f),
+            )
+        }
+        #[cfg(feature = "ssg")]
+        Command::Check {
+            file,
+            workspace,
+            packages,
+        } => match file {
+            Some(file) => check(&file, config),
+            None => notist_ssg::host::check(config, workspace, &packages, cli.jobs, &params),
+        },
+        #[cfg(not(feature = "ssg"))]
+        Command::Check { file } => match file {
+            Some(file) => check(&file, config),
+            None => {
+                eprintln!("site check requires `notist-cli` built with the `ssg` feature");
+                ExitCode::FAILURE
+            }
+        },
         Command::Cst { file } => cmd_cst(&file),
         Command::Core { file } => cmd_core(&file, config, evaluate),
         Command::Json { file } => cmd_json(&file, config, evaluate),
@@ -127,67 +295,12 @@ fn read(file: &Path) -> Result<String, ExitCode> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn canonical_or_norm(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| notist::resources::normalize(path))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn load_replacements_for_file(
-    file: &Path,
-    config: Option<&Path>,
-) -> Result<Vec<config::ReplacementRule>, ExitCode> {
-    config::load_document_replacements(file, config).map_err(|err| {
+fn engine_for_file(file: &Path, config: Option<&Path>) -> Result<notist::Engine, ExitCode> {
+    let replacements = config::load_document_replacements(file, config).map_err(|err| {
         eprintln!("{err}");
         ExitCode::FAILURE
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn load_source_graph(
-    entry: &Path,
-    replacements: &[config::ReplacementRule],
-) -> Result<notist::SourceGraph, ExitCode> {
-    let extra_seeds: Vec<PathBuf> = replacements
-        .iter()
-        .flat_map(|rule| [&rule.from_module, &rule.to_module].into_iter().flatten())
-        .cloned()
-        .collect();
-    notist::SourceGraph::load_from_path(entry, &extra_seeds).map_err(|err| {
-        eprintln!("{err}");
-        ExitCode::FAILURE
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn apply_notc_replacements(
-    project: notist_core::CheckedProject,
-    vroot: &Path,
-    replacements: &[config::ReplacementRule],
-) -> Result<notist_core::CheckedProject, ExitCode> {
-    if replacements.is_empty() {
-        return Ok(project);
-    }
-    let specs: Vec<notist_core::ReplacementSpec> = replacements
-        .iter()
-        .map(|rule| notist_core::ReplacementSpec {
-            from_module: match &rule.from_module {
-                Some(path) => notist::compiler::to_virtual_path(vroot, &canonical_or_norm(path)),
-                None => "notist".to_owned(),
-            },
-            from_name: rule.from_name.clone(),
-            to_module: match &rule.to_module {
-                Some(path) => notist::compiler::to_virtual_path(vroot, &canonical_or_norm(path)),
-                None => "notist".to_owned(),
-            },
-            to_name: rule.to_name.clone(),
-        })
-        .collect();
-    project.with_replacements(&specs).map_err(|errs| {
-        for err in &errs {
-            eprintln!("{}", notist_core::format_replacement_error(err));
-        }
-        ExitCode::FAILURE
-    })
+    })?;
+    Ok(notist::Engine::fs().with_path_replacements(replacements))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -212,28 +325,35 @@ fn cmd_cst(file: &Path) -> ExitCode {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
-    let Ok(replacements) = load_replacements_for_file(file, config) else {
+    let Ok(engine) = engine_for_file(file, config) else {
         return ExitCode::FAILURE;
     };
-    let Ok(graph) = load_source_graph(file, &replacements) else {
-        return ExitCode::FAILURE;
+    let analysis = match engine.analyze_file(file) {
+        Ok(a) => a,
+        Err(err) => {
+            emit_compile_error(&err);
+            return ExitCode::FAILURE;
+        }
     };
-    let entry_rel = graph.entry().unwrap_or("");
-    let analysis = graph.analyze_ide();
+    let entry_rel = analysis.entry().unwrap_or("");
     let mut out = String::new();
     for d in analysis.diagnostics() {
-        let phase = match d.phase {
-            notist_core::ide::DiagnosticPhase::Parse => "syntax",
-            notist_core::ide::DiagnosticPhase::Type => "type",
+        let phase = match d.phase() {
+            notist::DiagnosticPhase::Parse => "syntax",
+            notist::DiagnosticPhase::Type => "type",
         };
+        let span = d.span();
         out.push_str(&format!(
             "error[{phase}] {}@{}..{}: {}\n",
-            d.module, d.span.start, d.span.end, d.message
+            d.module(),
+            span.start,
+            span.end,
+            d.message()
         ));
     }
 
     if is_module(file) {
-        for sym in analysis.document_symbols(entry_rel) {
+        for sym in analysis.symbols(entry_rel) {
             out.push_str(&format!(
                 "{:?} {} : {} ({}..{})\n",
                 sym.kind,
@@ -243,18 +363,20 @@ fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
                 sym.span.end
             ));
         }
-        if evaluate
-            && analysis.diagnostics().is_empty()
-            && let Ok(project) = graph.check()
-        {
-            let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements) else {
-                return ExitCode::FAILURE;
-            };
-            let host = graph.data_host();
-            match project.run_with_host(entry_rel, "main", &host) {
-                Ok(value) => out.push_str(&format!("main => {value:#?}\n")),
-                Err(notist_core::ExecutionError::UnknownEntry(_)) => {}
-                Err(err) => out.push_str(&format!("error[eval]: {err:?}\n")),
+        if evaluate && analysis.diagnostics().is_empty() {
+            match engine.compile_file(file) {
+                Ok(compiled) => match compiled.call::<notist::Value>(entry_rel, "main", ()) {
+                    Ok(value) => out.push_str(&format!("main => {value:#?}\n")),
+                    Err(notist::EvalError::UnknownEntry(_)) => {}
+                    Err(err) => out.push_str(&format!("error[eval]: {err:?}\n")),
+                },
+                Err(notist::CompileError::Replacement(errs)) => {
+                    for err in &errs {
+                        eprintln!("{}", notist_core::format_replacement_error(err));
+                    }
+                    return ExitCode::FAILURE;
+                }
+                Err(_) => {}
             }
         }
         print!("{out}");
@@ -262,23 +384,22 @@ fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
     }
 
     if evaluate {
-        match graph.check() {
-            Ok(project) => {
-                let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements)
-                else {
-                    return ExitCode::FAILURE;
-                };
-                let host = graph.data_host();
-                match project.eval_document_with_host(entry_rel, &host) {
-                    Ok(block) => out.push_str(&format!("{block}\n")),
-                    Err(err) => out.push_str(&format!("error[eval]: {err:?}\n")),
+        match engine.compile_file(file) {
+            Ok(compiled) => match compiled.eval_entry_doc() {
+                Ok(block) => out.push_str(&format!("{block}\n")),
+                Err(err) => out.push_str(&format!("error[eval]: {err:?}\n")),
+            },
+            Err(notist::CompileError::Replacement(errs)) => {
+                for err in &errs {
+                    eprintln!("{}", notist_core::format_replacement_error(err));
                 }
+                return ExitCode::FAILURE;
             }
             Err(_) => {
                 // Static diagnostics were already printed above.
             }
         }
-    } else if let Some(entry_file) = graph.files().first() {
+    } else if let Some(entry_file) = analysis.files().first() {
         let parsed = notist_core::parse_file(entry_rel, &entry_file.source);
         out.push_str(&format!("{:#?}\n", parsed.program.root));
     }
@@ -288,32 +409,36 @@ fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
-    let Ok(replacements) = load_replacements_for_file(file, config) else {
+    let Ok(engine) = engine_for_file(file, config) else {
         return ExitCode::FAILURE;
     };
-    let Ok(graph) = load_source_graph(file, &replacements) else {
-        return ExitCode::FAILURE;
+    let analysis = match engine.analyze_file(file) {
+        Ok(a) => a,
+        Err(err) => {
+            emit_compile_error(&err);
+            return ExitCode::FAILURE;
+        }
     };
-    let entry_rel = graph.entry().unwrap_or("");
-    let analysis = graph.analyze_ide();
+    let entry_rel = analysis.entry().unwrap_or("");
     let diagnostics: Vec<serde_json::Value> = analysis
         .diagnostics()
         .iter()
         .map(|d| {
+            let span = d.span();
             serde_json::json!({
-                "module": d.module,
-                "phase": match d.phase {
-                    notist_core::ide::DiagnosticPhase::Parse => "syntax",
-                    notist_core::ide::DiagnosticPhase::Type => "type",
+                "module": d.module(),
+                "phase": match d.phase() {
+                    notist::DiagnosticPhase::Parse => "syntax",
+                    notist::DiagnosticPhase::Type => "type",
                 },
-                "start": d.span.start,
-                "end": d.span.end,
-                "message": d.message,
+                "start": span.start,
+                "end": span.end,
+                "message": d.message(),
             })
         })
         .collect();
     let symbols: Vec<serde_json::Value> = analysis
-        .document_symbols(entry_rel)
+        .symbols(entry_rel)
         .iter()
         .map(|s| {
             serde_json::json!({
@@ -332,37 +457,43 @@ fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
         "symbols": symbols,
     });
 
-    let entry_src = graph
+    let entry_src = analysis
         .files()
         .first()
         .map(|f| f.source.as_ref())
         .unwrap_or("");
     if !is_module(file) && analysis.diagnostics().is_empty() {
-        if let Ok(project) = graph.check() {
-            let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements) else {
-                return ExitCode::FAILURE;
-            };
-            let host = graph.data_host();
-            match project.eval_document_with_host(entry_rel, &host) {
+        match engine.compile_file(file) {
+            Ok(compiled) => match compiled.eval_entry_doc() {
                 Ok(block) => {
                     data["core"] = query::serialize_block(&block, entry_src);
                 }
                 Err(err) => {
                     data["evaluation_error"] = serde_json::json!(format!("{err:?}"));
                 }
+            },
+            Err(notist::CompileError::Replacement(errs)) => {
+                for err in &errs {
+                    eprintln!("{}", notist_core::format_replacement_error(err));
+                }
+                return ExitCode::FAILURE;
             }
+            Err(_) => {}
         }
-    } else if is_module(file)
-        && evaluate
-        && analysis.diagnostics().is_empty()
-        && let Ok(project) = graph.check()
-    {
-        let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements) else {
-            return ExitCode::FAILURE;
-        };
-        let host = graph.data_host();
-        if let Ok(val) = project.run_with_host(entry_rel, "main", &host) {
-            data["main"] = serde_json::json!(format!("{val:?}"));
+    } else if is_module(file) && evaluate && analysis.diagnostics().is_empty() {
+        match engine.compile_file(file) {
+            Ok(compiled) => {
+                if let Ok(val) = compiled.call::<notist::Value>(entry_rel, "main", ()) {
+                    data["main"] = serde_json::json!(format!("{val:?}"));
+                }
+            }
+            Err(notist::CompileError::Replacement(errs)) => {
+                for err in &errs {
+                    eprintln!("{}", notist_core::format_replacement_error(err));
+                }
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {}
         }
     }
 
@@ -372,32 +503,24 @@ fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn cmd_query(file: &Path, config: Option<&Path>, selector: &str) -> ExitCode {
-    let Ok(replacements) = load_replacements_for_file(file, config) else {
+    let Ok(engine) = engine_for_file(file, config) else {
         return ExitCode::FAILURE;
     };
-    let Ok(graph) = load_source_graph(file, &replacements) else {
-        return ExitCode::FAILURE;
-    };
-    let entry_rel = graph.entry().unwrap_or("");
-    let project = match graph.check() {
-        Ok(project) => project,
+    let compiled = match engine.compile_file(file) {
+        Ok(compiled) => compiled,
         Err(err) => {
-            emit_compiler_error(&err);
+            emit_compile_error(&err);
             return ExitCode::FAILURE;
         }
     };
-    let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements) else {
-        return ExitCode::FAILURE;
-    };
-    let host = graph.data_host();
-    let block = match project.eval_document_with_host(entry_rel, &host) {
+    let block = match compiled.eval_entry_doc() {
         Ok(block) => block,
         Err(err) => {
             eprintln!("error evaluating `{}`: {err:?}", file.display());
             return ExitCode::FAILURE;
         }
     };
-    let entry_src = graph
+    let entry_src = compiled
         .files()
         .first()
         .map(|f| f.source.as_ref())
@@ -415,7 +538,7 @@ fn cmd_query(file: &Path, config: Option<&Path>, selector: &str) -> ExitCode {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn emit_compiled_diagnostics(diagnostics: &[notist::CompiledDiagnostic]) {
+fn emit_diagnostics(diagnostics: &[notist::Diagnostic]) {
     let writer = StandardStream::stderr(stderr_color_choice());
     let mut lock = writer.lock();
     let cfg = Config::default();
@@ -424,28 +547,35 @@ fn emit_compiled_diagnostics(diagnostics: &[notist::CompiledDiagnostic]) {
             .path
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| d.module.clone());
+            .unwrap_or_else(|| d.module().to_owned());
         let src = d.source.as_ref();
         let simple = SimpleFile::new(display_path, src);
-        let phase = if d.is_parse { "syntax" } else { "type" };
-        let start = (d.span.start as usize).min(src.len());
-        let end = (d.span.end as usize).min(src.len()).max(start);
+        let phase = if d.is_parse() { "syntax" } else { "type" };
+        let span = d.span();
+        let start = (span.start as usize).min(src.len());
+        let end = (span.end as usize).min(src.len()).max(start);
         let diag = Diagnostic::error()
             .with_code(phase)
-            .with_message(&d.message)
+            .with_message(d.message())
             .with_labels(vec![Label::primary((), start..end)]);
         let _ = term::emit(&mut lock, &cfg, &simple, &diag);
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn emit_compiler_error(err: &notist::CompilerError) -> usize {
+fn emit_compile_error(err: &notist::CompileError) -> usize {
     match err {
-        notist::CompilerError::Diagnostics(diags) => {
-            emit_compiled_diagnostics(diags);
+        notist::CompileError::Diagnostics(diags) => {
+            emit_diagnostics(diags);
             diags.len()
         }
-        notist::CompilerError::Message(msg) => {
+        notist::CompileError::Replacement(errs) => {
+            for err in errs {
+                eprintln!("{}", notist_core::format_replacement_error(err));
+            }
+            errs.len()
+        }
+        notist::CompileError::Io(msg) => {
             eprintln!("{msg}");
             1
         }
@@ -454,25 +584,16 @@ fn emit_compiler_error(err: &notist::CompilerError) -> usize {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn check(file: &Path, config: Option<&Path>) -> ExitCode {
-    let Ok(replacements) = load_replacements_for_file(file, config) else {
+    let Ok(engine) = engine_for_file(file, config) else {
         return ExitCode::FAILURE;
     };
-    let Ok(graph) = load_source_graph(file, &replacements) else {
-        return ExitCode::FAILURE;
-    };
-    let project = match graph.check() {
-        Ok(project) => project,
-        Err(err) => {
-            let count = emit_compiler_error(&err);
-            eprintln!(
-                "check: {count} issue{} in {}",
-                if count == 1 { "" } else { "s" },
-                file.display()
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    if apply_notc_replacements(project, graph.vroot(), &replacements).is_err() {
+    if let Err(err) = engine.compile_file(file) {
+        let count = emit_compile_error(&err);
+        eprintln!(
+            "check: {count} issue{} in {}",
+            if count == 1 { "" } else { "s" },
+            file.display()
+        );
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -609,25 +730,17 @@ fn copy_dir_recursive(src_dir: &Path, dst_dir: &Path) -> std::io::Result<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitCode {
-    let Ok(replacements) = load_replacements_for_file(file, config) else {
+    let Ok(engine) = engine_for_file(file, config) else {
         return ExitCode::FAILURE;
     };
-    let Ok(graph) = load_source_graph(file, &replacements) else {
-        return ExitCode::FAILURE;
-    };
-    let entry_rel = graph.entry().unwrap_or("");
-    let project = match graph.check() {
-        Ok(project) => project,
+    let compiled = match engine.compile_file(file) {
+        Ok(compiled) => compiled,
         Err(err) => {
-            emit_compiler_error(&err);
+            emit_compile_error(&err);
             return ExitCode::FAILURE;
         }
     };
-    let Ok(project) = apply_notc_replacements(project, graph.vroot(), &replacements) else {
-        return ExitCode::FAILURE;
-    };
-    let host = graph.data_host();
-    let block = match project.eval_document_with_host(entry_rel, &host) {
+    let block = match compiled.eval_entry_doc() {
         Ok(block) => block,
         Err(err) => {
             eprintln!("error evaluating `{}`: {err:?}", file.display());
@@ -635,12 +748,12 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
         }
     };
 
-    let doc_dir = graph
+    let doc_dir = compiled
         .files()
         .first()
         .and_then(|f| f.path.parent())
         .unwrap_or(Path::new("."));
-    let vroot = graph.vroot();
+    let vroot = compiled.vroot();
     let mut images = std::collections::BTreeSet::new();
     collect_local_images(&block, &mut images);
 
@@ -706,7 +819,7 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
             sanitize_tag_part(&mod_rel_dir.to_string_lossy()),
             sanitize_tag_part(name)
         );
-        let import_rel = notist::compiler::to_virtual_path(Path::new("_notist"), &entry_out);
+        let import_rel = notist::engine::to_virtual_path(Path::new("_notist"), &entry_out);
         let _ = std::fmt::Write::write_fmt(
             &mut page_registrations,
             format_args!(

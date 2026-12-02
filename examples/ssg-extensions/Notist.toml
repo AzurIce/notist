@@ -1,7 +1,10 @@
+[package]
+name = "ssg-extensions"
+
+[site]
 title = "Generated Rust examples"
-output = "public"
 
 # One process per build: source and template-data events.
-[extensions.examples]
+[site.extensions.examples]
 command = ["python3", "examples.py", "project/Cargo.toml"]
 watch = ["project"]

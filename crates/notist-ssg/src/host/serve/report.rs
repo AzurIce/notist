@@ -1,7 +1,7 @@
 //! One build's diagnostics, shared by the terminal and live preview.
 use super::{BuildOutput, Error};
 use codespan_reporting::{diagnostic::Severity, term::termcolor::Buffer};
-use notist_ssg::SourceDiagnostic;
+use crate::SourceDiagnostic;
 use serde::Serialize;
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ pub(super) struct Issue {
 impl Issue {
     fn source(source: &SourceDiagnostic, severity: Severity) -> Self {
         let mut buffer = Buffer::no_color();
-        crate::write_source(
+        super::super::runner::write_source(
             &mut buffer,
             &source.path,
             &source.source,

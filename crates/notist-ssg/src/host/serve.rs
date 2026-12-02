@@ -22,11 +22,11 @@ struct BuildOutput {
     files: BTreeMap<PathBuf, Vec<u8>>,
     pages: usize,
     home: Option<String>,
-    diagnostics: Vec<notist_ssg::SourceDiagnostic>,
-    warnings: Vec<notist_ssg::SourceDiagnostic>,
+    diagnostics: Vec<crate::SourceDiagnostic>,
+    warnings: Vec<crate::SourceDiagnostic>,
 }
 enum Error {
-    Diagnostics(Vec<notist_ssg::SourceDiagnostic>),
+    Diagnostics(Vec<crate::SourceDiagnostic>),
     Message(String),
 }
 impl std::fmt::Display for Error {
@@ -104,10 +104,10 @@ fn parse_mounts(specs: &[String]) -> Result<Vec<Mount>, Error> {
     Ok(mounts)
 }
 fn assemble(
-    target: &crate::cli::site::Site,
+    target: &super::package::Package,
     executor: &Arc<notist::Executor>,
 ) -> Result<Build, (Error, BTreeSet<PathBuf>)> {
-    crate::cli::host::assemble(target, true, executor)
+    super::runner::assemble(target, true, executor)
         .map(|b| Build {
             artifact: BuildOutput {
                 pages: b.artifact.pages.len(),
@@ -128,7 +128,7 @@ fn assemble(
         .map_err(|(e, inputs)| {
             (
                 match e {
-                    notist_ssg::Error::Diagnostics(d) => Error::Diagnostics(d),
+                    crate::Error::Diagnostics(d) => Error::Diagnostics(d),
                     e => Error::Message(e.to_string()),
                 },
                 inputs,
@@ -146,24 +146,21 @@ struct Published {
 type State = Arc<RwLock<Published>>;
 const CLIENT: &str = include_str!("serve.js");
 
-pub(crate) fn serve_site(
-    target: crate::cli::site::Site,
-    listen: &crate::ListenOptions,
-    mounts: &[String],
-    no_clear_screen: bool,
-    verbose: bool,
-    jobs: Option<std::num::NonZeroUsize>,
-    timings: bool,
+pub(super) fn serve_package(
+    target: super::package::Package,
+    options: &super::ServeOptions,
+    observe: impl Fn(bool, &mut dyn FnMut()) + Send + Sync + 'static,
 ) -> std::process::ExitCode {
-    let result = parse_mounts(mounts).and_then(|mounts| {
+    let result = parse_mounts(&options.mounts).and_then(|mounts| {
         run(
             target,
-            listen,
+            &options.listen,
             mounts,
-            no_clear_screen,
-            verbose,
-            jobs,
-            timings,
+            options.no_clear_screen,
+            options.verbose,
+            options.jobs,
+            options.timings,
+            observe,
         )
     });
     match result {
@@ -175,7 +172,7 @@ pub(crate) fn serve_site(
     }
 }
 
-fn bind(listen: &crate::ListenOptions) -> std::io::Result<TcpListener> {
+fn bind(listen: &super::ListenOptions) -> std::io::Result<TcpListener> {
     if let Some(address) = &listen.address {
         return TcpListener::bind(address);
     }
@@ -293,12 +290,12 @@ mod listen_tests {
         let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = occupied.local_addr().unwrap();
         for listen in [
-            crate::ListenOptions {
+            crate::host::ListenOptions {
                 host: "127.0.0.1".into(),
                 port: Some(address.port()),
                 address: None,
             },
-            crate::ListenOptions {
+            crate::host::ListenOptions {
                 host: "127.0.0.1".into(),
                 port: None,
                 address: Some(address.to_string()),
@@ -313,7 +310,7 @@ mod listen_tests {
 
     #[test]
     fn explicit_port_zero_still_requests_an_os_assigned_port() {
-        let listener = bind(&crate::ListenOptions {
+        let listener = bind(&crate::host::ListenOptions {
             host: "127.0.0.1".into(),
             port: Some(0),
             address: None,
@@ -323,18 +320,20 @@ mod listen_tests {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
-    target: crate::cli::site::Site,
-    listen: &crate::ListenOptions,
+    target: super::package::Package,
+    listen: &super::ListenOptions,
     mounts: Vec<Mount>,
     no_clear_screen: bool,
     verbose: bool,
     jobs: Option<std::num::NonZeroUsize>,
     timings: bool,
+    observe: impl Fn(bool, &mut dyn FnMut()) + Send + Sync + 'static,
 ) -> Result<(), Error> {
     let mounts = Arc::new(mounts);
     // One pool for the initial build and every subsequent watcher rebuild.
-    let executor = crate::cli::host::executor(jobs).map_err(Error::Message)?;
+    let executor = super::runner::executor(jobs).map_err(Error::Message)?;
     // Keep the bound listener: probing and then rebinding would race other processes.
     let listener = bind(listen).map_err(|error| Error::Message(error.to_string()))?;
     let server =
@@ -405,7 +404,7 @@ fn run(
                     Err(_) => break,
                 }
             }
-            crate::cli::progress::observe(verbose, || {
+            observe(verbose, &mut || {
                 rebuild(
                     &shared,
                     &mut observed,
@@ -413,7 +412,7 @@ fn run(
                     &terminal,
                     &target,
                     &executor,
-                    Some((received, changes)),
+                    Some((received, changes.clone())),
                 );
             });
             plan = watch::Plan::new(&target, &observed, output.as_deref());
@@ -438,7 +437,7 @@ fn rebuild(
     observed: &mut BTreeSet<PathBuf>,
     output: &mut Option<PathBuf>,
     terminal: &Terminal,
-    target: &crate::cli::site::Site,
+    target: &super::package::Package,
     executor: &Arc<notist::Executor>,
     trigger: Option<(Instant, BTreeSet<PathBuf>)>,
 ) {
@@ -657,7 +656,7 @@ fn respond_mount(request: Request, mount: &Mount, relative: &Path, directory_req
     if relative.as_os_str().is_empty() && !directory_request {
         redirect(
             request,
-            &format!("/{}/", notist_ssg::publication::url::encode_path(&mount.prefix)),
+            &format!("/{}/", crate::publication::url::encode_path(&mount.prefix)),
         );
         return;
     }
@@ -695,7 +694,7 @@ fn respond_mount(request: Request, mount: &Mount, relative: &Path, directory_req
                 request,
                 &format!(
                     "/{}/",
-                    notist_ssg::publication::url::encode_path(&mount.prefix.join(relative))
+                    crate::publication::url::encode_path(&mount.prefix.join(relative))
                 ),
             );
             return;
@@ -885,7 +884,7 @@ fn respond(request: Request, state: State, mounts: Arc<Vec<Mount>>) {
     if decoded.ends_with('/') {
         file.push("index.html");
     } else if site.files.contains_key(&file.join("index.html")) {
-        let url = format!("/{}/", notist_ssg::publication::url::encode_path(&file));
+        let url = format!("/{}/", crate::publication::url::encode_path(&file));
         let _ = request.respond(Response::empty(308).with_header(header("Location", &url)));
         return;
     }

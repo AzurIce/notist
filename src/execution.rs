@@ -1,7 +1,7 @@
 //! A host-owned concurrency budget shared by all build stages.
 use std::{io, num::NonZeroUsize};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 use rayon::prelude::*;
 
 /// One reusable worker pool, not a separate pool or limit for each stage.
@@ -12,37 +12,37 @@ use rayon::prelude::*;
 #[derive(Debug)]
 pub struct Executor {
     jobs: NonZeroUsize,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pool: rayon::ThreadPool,
 }
 
 impl Executor {
     pub fn new(jobs: NonZeroUsize) -> io::Result<Self> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(jobs.get())
             .thread_name(|i| format!("notist-worker-{i}"))
             .build()
             .map_err(io::Error::other)?;
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         if jobs.get() != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "parallel build execution is unavailable on wasm32",
+                "parallel build execution requires the `parallel` feature on non-wasm32 targets",
             ));
         }
         Ok(Self {
             jobs,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
             pool,
         })
     }
 
     /// Use the available CPU count, or one worker when it is unavailable.
     pub fn auto() -> io::Result<Self> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let jobs = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         let jobs = NonZeroUsize::MIN;
         Self::new(jobs)
     }
@@ -64,7 +64,7 @@ impl Executor {
         map: impl Fn(usize, &[T]) -> U + Send + Sync,
     ) -> Vec<U> {
         assert!(chunk_size > 0, "chunk size must be positive");
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         {
             let context = crate::timings::context();
             self.pool.install(|| {
@@ -77,7 +77,7 @@ impl Executor {
                     .collect()
             })
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         input
             .chunks(chunk_size)
             .enumerate()
@@ -86,7 +86,7 @@ impl Executor {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "parallel", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::{

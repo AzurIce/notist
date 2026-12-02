@@ -5,7 +5,7 @@ use notist::{
         ResolvedPath, ResourceEntry, ResourceError, ResourceKind, ResourceReader, normalize,
     },
 };
-use notist_ssg::publication::{Error, OutputEntry, OutputPlan};
+use crate::publication::{Error, OutputEntry, OutputPlan};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},

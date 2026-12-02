@@ -361,3 +361,69 @@ fn checked_project_and_program_support_parameterized_calls() {
         }
     );
 }
+
+#[test]
+fn eval_expr_value_interop_and_sandbox_limits_work() {
+    use notist_core::{EvalLimits, ExecutionError, Inline, IntoArgs, NoDataHost, Value, eval_expr};
+
+    // Standalone prelude expression (including `let` bindings and inline literals)
+    let sum: i64 = eval_expr("let x = 20; x + 22")
+        .expect("eval_expr int")
+        .try_into()
+        .expect("i64");
+    assert_eq!(sum, 42);
+
+    let inl: Inline = eval_expr("[Hello *Notist*]")
+        .expect("eval_expr inline")
+        .try_into()
+        .expect("Inline");
+    assert_eq!(inl.plain_text(), "Hello Notist");
+
+    // Module-scoped expression + IntoArgs + step limit
+    let lib = r#"
+        fn add(a: Int, b: Int) -> Int { a + b }
+        fn countdown(n: Int) -> Int {
+            if n <= 0 { 0 } else { countdown(n - 1) }
+        }
+    "#;
+    let project = check_project(&[("math.not", lib)]).expect("check");
+    let args = (19_i64, 23_i64).into_args();
+    let res: i64 = project
+        .call("math.not", "add", &args)
+        .expect("call")
+        .try_into()
+        .expect("i64");
+    assert_eq!(res, 42);
+
+    let scoped: i64 = project
+        .eval_expr_with_options("add(10, 32)", Some("math.not"), &NoDataHost, EvalLimits::default())
+        .expect("scoped expr")
+        .try_into()
+        .expect("i64");
+    assert_eq!(scoped, 42);
+
+    // Step limit triggers cleanly
+    let err = project
+        .call_with_options(
+            "math.not",
+            "countdown",
+            &(10_i64,).into_args(),
+            &NoDataHost,
+            EvalLimits {
+                max_call_depth: 64,
+                max_steps: Some(15),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err, ExecutionError::StepLimitExceeded);
+
+    // Wrong TryFrom target type returns InvalidReturnType
+    let val = Value::from("hello");
+    assert_eq!(
+        i64::try_from(val).unwrap_err(),
+        ExecutionError::InvalidReturnType {
+            expected: "Int".into(),
+            actual: "String".into(),
+        }
+    );
+}

@@ -49,7 +49,7 @@
               || path == "${toString ./.}/crates/notist-html/src/highlight/highlight.css"
               || path == "${toString ./.}/crates/notist-html/src/status.css"
               || path == "${toString ./.}/crates/notist-observe/src/timings.html"
-              || path == "${toString ./.}/crates/notist-ssg/src/cli/serve.js";
+              || path == "${toString ./.}/crates/notist-ssg/src/host/serve.js";
           };
           commonArgs = {
             inherit src;
@@ -66,25 +66,8 @@
             commonArgs
             // {
               inherit cargoArtifacts;
-              meta.description = "Notist document toolchain and language server";
+              meta.description = "Notist document toolchain, static site generator, and language server";
               meta.mainProgram = "notist";
-            }
-          );
-          ssgCommonArgs = {
-            inherit src;
-            pname = "notist-ssg";
-            inherit (craneLib.crateNameFromCargoToml { cargoToml = ./crates/notist-ssg/Cargo.toml; }) version;
-            cargoExtraArgs = "-p notist-ssg";
-            strictDeps = true;
-            doCheck = false;
-          };
-          ssgCargoArtifacts = craneLib.buildDepsOnly ssgCommonArgs;
-          notist-ssg = craneLib.buildPackage (
-            ssgCommonArgs
-            // {
-              cargoArtifacts = ssgCargoArtifacts;
-              meta.description = "Notist static site generator";
-              meta.mainProgram = "notist-ssg";
             }
           );
           notistApp = {
@@ -92,21 +75,15 @@
             program = "${notist}/bin/notist";
             inherit (notist) meta;
           };
-          notistSsgApp = {
-            type = "app";
-            program = "${notist-ssg}/bin/notist-ssg";
-            inherit (notist-ssg) meta;
-          };
         in
         {
           packages = {
             default = notist;
-            inherit notist notist-ssg;
+            inherit notist;
           };
           apps = {
             default = notistApp;
             notist = notistApp;
-            notist-ssg = notistSsgApp;
           };
           devShells.default = craneLib.devShell {
             packages = with pkgs; [

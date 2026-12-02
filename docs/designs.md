@@ -15,34 +15,41 @@ Notist 本质是一个类似 Rhai 的可嵌入脚本语言。
 
 Notist 语言的代码文件后缀名是 `.not`，同时以一套 Markdown 超集语法作为内容字面量的语法。
 
-// TODO: 语法以及 `.not` 的模块导出 / 顶层求值形态还没有完全确定，待实践推敲
+`.not` 是**纯声明模块**（导出函数、类型方法与原子组件声明，不混入顶层可执行语句）；求值统一从 `.md` 文档入口、具名 `.not` 函数调用或独立表达式进入。
+
+// TODO: 细节语法形态待实践推敲
 
 ```notist
 // main.not
-fn add(x: int, y: int) -> int {
+fn add(x: Int, y: Int) -> Int {
   x + y
 }
 
-fn greeting(to: str) -> Content [
-  Hello, #to
-]
-
-greeting(str(60 + 9))
+fn greeting(to: String) -> Inline {
+  [Hello, #text(to)]
+}
 ```
 
-### 引擎使用形态（求值与静态编译分析）
+### 引擎使用形态（求值、编译与静态分析）
 
-类似 Rhai，`Engine` 既支持直接求值运行，也支持先编译为 AST / 语义模型，供后续重复执行、带参调用或静态分析（如 LSP、结构查询等）：
+根 crate `notist` 提供统一门面 `Engine`（默认含 `fs`、`parallel`；关闭默认 features 时为纯内存 / WASM 兼容版本），既支持一步求值，也支持先编译为不可变 `Send + Sync` 的 `Compiled` 产物供多次带参调用与并发文档编译，或产出容错的 `Analysis` 供 IDE / LSP 查询：
 
 ```rust
+use notist::{Block, Engine, Inline};
+
 let engine = Engine::new();
-let result: Content = engine.eval_file("main.not".into()).unwrap();
 
-// 也可以先编译得到 AST / 已检查模块，再用于多次求值或静态分析
-let ast = engine.compile_file("main.not".into()).unwrap();
+// 1. 一步求值：Markdown 文档或独立表达式
+let doc: Block = engine.eval_doc("# Hello *Notist*").unwrap();
+let sum: i64 = engine.eval_expr("let x = 20; x + 22").unwrap();
+
+// 2. 先编译为不可变 Compiled，再多次带参调用或增量编译文档
+let compiled = Engine::fs().compile_file("main.not").unwrap();
+let res: Inline = compiled.call("main.not", "greeting", ("Notist",)).unwrap();
+
+// 3. 容错静态分析（统一 Diagnostic + Hover / 跳转 / 补全）
+let analysis = Engine::fs().analyze_file("main.not").unwrap();
 ```
-
-// TODO: 这里的 API 基本取自 Rhai，还需要设计
 
 ### 内容函数与原子组件
 

@@ -31,7 +31,7 @@ impl Terminal {
     }
 
     pub fn render(&self, report: &Report, has_preview: bool) {
-        let stream = StandardStream::stderr(crate::stderr_color_choice());
+        let stream = StandardStream::stderr(super::super::runner::stderr_color_choice());
         let mut writer = stream.lock();
         if self.clear {
             // Clear the viewport, preserving terminal scrollback.
@@ -76,7 +76,7 @@ impl Terminal {
             ] {
                 for issue in issues {
                     if let Some(source) = &issue.source {
-                        crate::emit_source_diagnostics(std::slice::from_ref(source), severity);
+                        super::super::runner::emit_source_diagnostics(std::slice::from_ref(source), severity);
                     } else {
                         eprintln!("{}", issue.detail);
                     }

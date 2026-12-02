@@ -3,13 +3,13 @@
 From the Notist repository root, run:
 
 ```sh
-cargo run -p notist-ssg -- --config examples/ssg-extensions/notist-ssg.toml build
-cargo run -p notist-ssg -- --config examples/ssg-extensions/notist-ssg.toml serve
+cargo run -p notist-cli -- build -p ssg-extensions
+cargo run -p notist-cli -- serve -p ssg-extensions
 ```
 
 Requires Python 3.11+. The command reads `project/Cargo.toml` and its example
 sources and generates the catalog, grouped pages, and `site.data` in memory.
-Build output defaults to `examples/ssg-extensions/public/` (override with `--out-dir`).
+Build output defaults to `notist-output/ssg-extensions/` (override with `--out-dir`).
 Use `serve` to inspect the site locally; preview builds stay in memory and do not write that directory.
 
 `examples.py` accepts another Cargo manifest as its argument. It follows the
@@ -25,7 +25,7 @@ exit on stdin EOF. Each rebuild starts a new process.
 
 Native extensions implement `notist_ssg::extensions::SiteExtension` and `Clone`, and register
 through `notist_ssg::Builder::with_extension`. A fresh clone handles both events in each build.
-Commands use `[extensions.<name>]`;
-built-ins use `[extensions.builtins.<name>]`. Set `extension_order` on the site
+Commands use `[site.extensions.<name>]`;
+built-ins use `[site.extensions.builtins.<name>]`. Set `extension_order` on `[site]`
 to order dependent extensions explicitly; otherwise configured names are sorted.
 This API and protocol are experimental and can change as use cases develop.

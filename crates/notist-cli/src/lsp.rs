@@ -2,10 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use notist_core::Span;
+use notist::{Analysis, DiagnosticPhase, Engine, Span};
 use notist_core::ide::{
-    CompletionKind, DiagnosticPhase, DocumentSymbol as NotcSymbol, SymbolKind as NotcSymbolKind,
-    WorkspaceAnalysis,
+    CompletionKind, DocumentSymbol as NotcSymbol, SymbolKind as NotcSymbolKind,
 };
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::{
@@ -59,7 +58,7 @@ struct LoadedFile {
 }
 
 struct WorkspaceSnapshot {
-    analysis: WorkspaceAnalysis,
+    analysis: Analysis,
     files: HashMap<String, LoadedFile>,
     uri_to_rel: HashMap<Url, String>,
 }
@@ -67,7 +66,7 @@ struct WorkspaceSnapshot {
 impl WorkspaceSnapshot {
     fn empty() -> Self {
         Self {
-            analysis: WorkspaceAnalysis::analyze(&[]),
+            analysis: Engine::new().analyze_sources(&[]),
             files: HashMap::new(),
             uri_to_rel: HashMap::new(),
         }
@@ -160,7 +159,7 @@ impl LanguageServer for Backend {
         };
         let symbols = snap
             .analysis
-            .document_symbols(rel)
+            .symbols(rel)
             .iter()
             .map(|sym| to_lsp_symbol(sym, &file.source, &file.lines))
             .collect();
@@ -299,16 +298,16 @@ impl Backend {
         }
 
         for diag in new_snapshot.analysis.diagnostics() {
-            if let Some(file) = new_snapshot.files.get(&diag.module) {
-                let phase = match diag.phase {
+            if let Some(file) = new_snapshot.files.get(diag.module()) {
+                let phase = match diag.phase() {
                     DiagnosticPhase::Parse => "parse",
                     DiagnosticPhase::Type => "type",
                 };
                 published.entry(file.uri.clone()).or_default().push(Diagnostic {
-                    range: file.lines.range(&file.source, diag.span),
+                    range: file.lines.range(&file.source, diag.span()),
                     severity: Some(DiagnosticSeverity::ERROR),
                     source: Some(format!("notc:{phase}")),
-                    message: diag.message.clone(),
+                    message: diag.message(),
                     ..Default::default()
                 });
             }
@@ -355,14 +354,16 @@ fn build_snapshot(
         }
     }
 
-    let graph =
-        notist::SourceGraph::load_with_overlays(workspace_root, &overlays, &extra_virtual, true);
-    let analysis = graph.analyze_ide();
+    let mut engine = Engine::fs().with_overlays(overlays);
+    for (rel, src) in extra_virtual {
+        engine = engine.with_virtual_overlay(rel, src);
+    }
+    let analysis = engine.analyze_workspace(workspace_root, true);
 
-    let mut files: HashMap<String, LoadedFile> = HashMap::with_capacity(graph.files().len());
-    let mut uri_to_rel: HashMap<Url, String> = HashMap::with_capacity(graph.files().len());
+    let mut files: HashMap<String, LoadedFile> = HashMap::with_capacity(analysis.files().len());
+    let mut uri_to_rel: HashMap<Url, String> = HashMap::with_capacity(analysis.files().len());
 
-    for loaded in graph.files() {
+    for loaded in analysis.files() {
         let uri = uri_by_fs
             .get(&loaded.path)
             .cloned()

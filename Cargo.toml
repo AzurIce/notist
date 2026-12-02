@@ -16,6 +16,11 @@ members = [
     "modules/grammar",
 ]
 
+[features]
+default = ["fs", "parallel"]
+fs = ["dep:cap-std"]
+parallel = ["dep:rayon"]
+
 [dependencies]
 globset = "0.4"
 notist-core = { path = "crates/notist-core" }
@@ -23,8 +28,8 @@ notist-observe = { path = "crates/notist-observe" }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cap-std = "4"
-rayon = "1.11"
+cap-std = { version = "4", optional = true }
+rayon = { version = "1.11", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

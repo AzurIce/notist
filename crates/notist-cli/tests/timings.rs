@@ -13,12 +13,16 @@ fn write(root: &Path, path: &str, text: &str) {
 }
 
 fn fixture(root: &Path) {
-    write(root, "notist-ssg.toml", "output='public'\n");
+    write(
+        root,
+        "Notist.toml",
+        "[package]\nname='timings'\n[site]\noutput='public'\n",
+    );
     write(root, "content/index.md", "# Timing test\n\nHello.");
 }
 
 fn command(root: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_notist-ssg"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_notist"));
     cmd.current_dir(root);
     cmd
 }
@@ -79,8 +83,8 @@ fn build_reports_cover_core_site_and_publication_even_on_failure() {
     }
     write(
         root,
-        "notist-ssg.toml",
-        "output='public'\ntemplate='missing-template'\n",
+        "Notist.toml",
+        "[package]\nname='timings'\n[site]\noutput='public'\ntemplate='missing-template'\n",
     );
     let result = command(root)
         .args(["build", "--timings=json"])
@@ -239,7 +243,7 @@ fn serve_retains_success_and_failure_without_replacing_fixed_reports() {
             .1
     );
     // A manifest error fails assembly instead of being a recoverable preview diagnostic.
-    write(root, "notist-ssg.toml", "invalid TOML");
+    write(root, "Notist.toml", "invalid TOML");
     preview.wait("/_notist/timings/history.json", "[1,2,3]");
     preview.wait("/_notist/timings/3.json", "\"status\":\"failed\"");
     preview.wait("/", "Updated");

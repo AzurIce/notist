@@ -27,7 +27,7 @@ impl Preview {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         drop(listener);
-        let child = Command::new(env!("CARGO_BIN_EXE_notist-ssg"))
+        let child = Command::new(env!("CARGO_BIN_EXE_notist"))
             .current_dir(root)
             .args(["serve", "--address", &address, "--no-clear-screen"])
             .stdout(Stdio::null())
@@ -73,7 +73,7 @@ fn body(response: &str) -> &str {
 }
 fn manifest(excluded: bool) -> String {
     format!(
-        "output='public'\nexclude={}\n",
+        "[package]\nname='watch'\n[site]\noutput='public'\nexclude={}\n",
         if excluded {
             "['excluded/**', 'skip.md']"
         } else {
@@ -86,7 +86,7 @@ fn manifest(excluded: bool) -> String {
 fn excluded_events_do_not_rebuild_and_manifest_changes_refresh_the_watch_tree() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    write(root, "notist-ssg.toml", &manifest(true));
+    write(root, "Notist.toml", &manifest(true));
     write(root, "content/index.md", "# Original");
     write(root, "content/excluded/deep/page.md", "# Excluded");
     write(root, "content/skip.md", "# Skipped file");
@@ -102,13 +102,13 @@ fn excluded_events_do_not_rebuild_and_manifest_changes_refresh_the_watch_tree() 
     );
     write(root, "content/index.md", "# Included edit");
     preview.wait("/", "Included edit");
-    write(root, "notist-ssg.toml", &manifest(false));
+    write(root, "Notist.toml", &manifest(false));
     preview.wait("/excluded/deep/page.html", "Excluded edit");
     // The published state is installed just before watcher synchronization.
     std::thread::sleep(Duration::from_millis(100));
     write(root, "content/excluded/deep/page.md", "# Now watched");
     preview.wait("/excluded/deep/page.html", "Now watched");
-    write(root, "notist-ssg.toml", &manifest(true));
+    write(root, "Notist.toml", &manifest(true));
     preview.wait("/excluded/deep/page.html", "HTTP/1.1 404");
     std::thread::sleep(Duration::from_millis(100));
     let previous = preview.response("/").unwrap();
@@ -125,8 +125,8 @@ fn wine_style_symlinks_and_excluded_trees_consume_no_inotify_watches() {
     let root = temp.path().join("site");
     write(
         &root,
-        "notist-ssg.toml",
-        "content='.'\noutput='public'\nexclude=['excluded/**']",
+        "Notist.toml",
+        "[package]\nname='watch'\n[site]\ncontent='.'\noutput='public'\nexclude=['excluded/**']",
     );
     write(&root, "index.md", "# Ready");
     for index in 0..32 {

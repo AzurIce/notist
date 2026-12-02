@@ -512,6 +512,33 @@ fn default_template_loads_highlight_styles_relative_to_nested_pages() {
 }
 
 #[test]
+fn template_highlight_filter_highlights_known_languages_and_escapes_fallbacks() {
+    let mut vault = vault(&[
+        ("content/index.md", "# Home"),
+        (
+            "data/code.toml",
+            "rust = 'fn main() { let x = 1 < 2; }'\nwgsl = 'fn shade() -> vec4<f32> {}'\nraw = '<script>&\"'",
+        ),
+        (
+            "templates/page.tera",
+            "{{site.data.code.rust | highlight(lang='rust')}}|{{site.data.code.wgsl | highlight(lang='wgsl')}}|{{site.data.code.raw | highlight(lang='unknown')}}|{{site.data.code.raw | highlight}}",
+        ),
+    ]);
+    let site = Builder::default()
+        .build(&mut vault, &SiteConfig::default())
+        .unwrap();
+    let page = html(&site, "index.html");
+    let parts: Vec<&str> = page.split('|').collect();
+    assert_eq!(parts.len(), 4, "{page}");
+    assert!(parts[0].contains("<span class=\"z-source z-rust\">"), "{}", parts[0]);
+    assert!(parts[0].contains("&lt;"), "{}", parts[0]);
+    assert!(parts[1].contains("<span class=\"z-source z-wgsl\">"), "{}", parts[1]);
+    assert!(parts[1].contains("&lt;"), "{}", parts[1]);
+    assert_eq!(parts[2], "&lt;script&gt;&amp;\"");
+    assert_eq!(parts[3], "&lt;script&gt;&amp;\"");
+}
+
+#[test]
 fn no_theme_uses_the_minimal_page_template() {
     assert_eq!(SiteConfig::default().theme, None);
     let parsed: SiteConfig = toml::from_str("").unwrap();

@@ -21,5 +21,6 @@
 - `site`：`title`、`base_url`、`pages`、`directories`、`params`、`data`。`site.params` 来自 `notist-ssg.toml` 中的 `[params]` 与 `-D KEY=VALUE`。
 - `url(path=..., relative_to=...)`：生成站点 URL。省略 `relative_to` 时按 `base_url` 拼接；`base_url = "relative"` 时按当前页面生成相对 URL。
 - `to_json` / `json_encode`：把值编码为 JSON，并把 `</` 转义为 `<\/`，可直接嵌入 `<script type="application/json">`。
+- `highlight(lang=...)`：使用与文档代码块一致的构建期语法高亮渲染代码文本，输出已转义的 `<span class="z-...">` HTML；缺省、未知或纯文本语言回退为 HTML 转义后的纯文本。
 
 相关文档：[Book 导航与主题](../book.md)、[站点扩展](extensions.md)、[HTML 渲染](../html.md)、[Web Components 约定](../components/README.md)。

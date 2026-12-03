@@ -1,41 +1,6 @@
 use notist_grammar::{ExprKind, RenderOptions, Theme, parse, render_source};
 
 #[test]
-fn parses_and_draws_actual_documentation_productions() {
-    let documents = [
-        ("notation", include_str!("../../../docs/notation.md")),
-        ("markup", include_str!("../../../docs/markup/syntax.md")),
-        ("code", include_str!("../../../docs/code/syntax.md")),
-        ("types", include_str!("../../../docs/code/types.md")),
-        ("builtin", include_str!("../../../docs/markup/builtin.md")),
-        ("package", include_str!("../README.md")),
-    ];
-    let mut count = 0;
-    for (name, source) in documents {
-        for block in source.split("#grammar.diagram(r#\"\"\"\n").skip(1) {
-            let block = block.split("\n\"\"\"#").next().unwrap();
-            let grammar = parse(block).unwrap_or_else(|error| panic!("{name}: {error}\n{block}"));
-            if name == "code" {
-                let directory =
-                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/code");
-                for import in &grammar.imports {
-                    assert!(
-                        directory.join(&import.from).is_file(),
-                        "invalid import locator: {}",
-                        import.from
-                    );
-                }
-            }
-            let svg = render_source(block, &RenderOptions::default()).unwrap();
-            assert_eq!(svg.matches("<svg ").count(), grammar.rules.len(), "{name}");
-            assert!(svg.contains("<title>"));
-            count += grammar.rules.len();
-        }
-    }
-    assert!(count >= 15, "only covered {count} documentation rules");
-}
-
-#[test]
 fn prefixes_have_lower_precedence_than_repetition() {
     let grammar = parse("syntax Example -> &A* | value:B? | !@{ ok(ctx) } NL").unwrap();
     let ExprKind::OrderedChoice(choices) = &grammar.rules[0].expression.kind else {

@@ -532,9 +532,30 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        self.expect(TokenKind::LParen)?;
-        let parameters = self.param_list()?;
-        self.expect(TokenKind::RParen)?;
+        let (parameters, default_slot) = if self.at(TokenKind::LParen) {
+            self.advance();
+            let parameters = self.param_list()?;
+            self.expect(TokenKind::RParen)?;
+            let default_slot = if self.at(TokenKind::Content) {
+                Some(self.parse_default_slot_param()?)
+            } else {
+                None
+            };
+            (parameters, default_slot)
+        } else if self.at(TokenKind::Content) {
+            let default_slot = Some(self.parse_default_slot_param()?);
+            (Vec::new(), default_slot)
+        } else {
+            self.expect(TokenKind::LParen)?;
+            unreachable!()
+        };
+        if self.at(TokenKind::Content) {
+            let extra = self.advance();
+            self.error(
+                extra.span,
+                "a function may declare at most one default content slot `[...]`",
+            );
+        }
         self.expect(TokenKind::Arrow)?;
         let returns = self.parse_type()?;
         let where_clause = if self.at(TokenKind::Where) {
@@ -556,10 +577,68 @@ impl<'a> Parser<'a> {
             name_span: name_tok.span,
             type_params,
             parameters,
+            default_slot,
             returns,
             where_clause,
             body,
             span,
+        })
+    }
+
+    fn parse_default_slot_param(&mut self) -> Result<Param, ()> {
+        let tok = self.expect(TokenKind::Content)?;
+        let raw = self.text(tok.span);
+        let inner = &raw[1..raw.len() - 1];
+        let base_offset = tok.span.start + 1;
+        let (mut tokens, mut lex_diags) = lex(inner);
+        offset_tokens(&mut tokens, base_offset);
+        offset_diagnostics(&mut lex_diags, base_offset);
+        self.diagnostics.extend(lex_diags);
+
+        let mut sub = Parser {
+            source: self.source,
+            base_offset: self.base_offset,
+            tokens,
+            pos: 0,
+            depth: self.depth,
+            diagnostics: Vec::new(),
+        };
+        let param = sub.parse_single_slot_param(tok.span);
+        self.diagnostics.extend(sub.diagnostics);
+        param
+    }
+
+    fn parse_single_slot_param(&mut self, bracket_span: Span) -> Result<Param, ()> {
+        if self.at(TokenKind::Eof) {
+            self.error(
+                bracket_span,
+                "expected default slot parameter declaration `name: Type` inside `[...]`",
+            );
+            return Err(());
+        }
+        let name_tok = self.expect(TokenKind::Ident)?;
+        let name = self.text(name_tok.span).to_owned();
+        self.expect(TokenKind::Colon)?;
+        let ty = self.parse_type()?;
+        let default = if self.at(TokenKind::Eq) {
+            self.advance();
+            Some(self.expression()?)
+        } else {
+            None
+        };
+        if !self.at(TokenKind::Eof) {
+            let extra = self.current();
+            self.error(
+                extra.span,
+                "unexpected token in default content slot; only one slot parameter `name: Type` is allowed",
+            );
+            return Err(());
+        }
+        Ok(Param {
+            name,
+            ty,
+            default,
+            span: name_tok.span,
         })
     }
 
@@ -1202,22 +1281,33 @@ impl<'a> Parser<'a> {
                     let args = self.arg_list()?;
                     let close = self.expect(TokenKind::RParen)?;
                     let span = expr.span.merge(close.span);
-                    expr = Expr::new(ExprKind::Call(Box::new(expr), args), span);
+                    expr = Expr::new(ExprKind::Call(Box::new(expr), args, None), span);
                 }
-                // Trailing `[...]` immediately adjacent to a callee or call binds as
-                // the next ordinary positional argument (`callout("tip")[ body ]`,
-                // `strong[hi]`, `columns[ left ][ right ]`).
+                // Trailing `[...]` immediately adjacent to a callee or call binds to
+                // the function's declared default content slot (`callout("tip")[ body ]`,
+                // `strong[hi]`).
                 TokenKind::Content if self.current().span.start == expr.span.end => {
                     let content_expr = self.parse_content_token()?;
                     let new_span = expr.span.merge(content_expr.span);
                     match &mut expr.kind {
-                        ExprKind::Call(_, args) | ExprKind::MethodCall(_, _, args) => {
-                            args.push(content_expr);
-                            expr.span = new_span;
+                        ExprKind::Call(_, _, slot) | ExprKind::MethodCall(_, _, _, slot) => {
+                            if slot.is_some() {
+                                self.error(
+                                    content_expr.span,
+                                    "a call may only supply one trailing default content slot `[...]`",
+                                );
+                            } else {
+                                *slot = Some(Box::new(content_expr));
+                                expr.span = new_span;
+                            }
                         }
                         _ => {
                             expr = Expr::new(
-                                ExprKind::Call(Box::new(expr), vec![content_expr]),
+                                ExprKind::Call(
+                                    Box::new(expr),
+                                    Vec::new(),
+                                    Some(Box::new(content_expr)),
+                                ),
                                 new_span,
                             );
                         }
@@ -1234,15 +1324,22 @@ impl<'a> Parser<'a> {
                         let args = self.arg_list()?;
                         let close = self.expect(TokenKind::RParen)?;
                         let span = expr.span.merge(close.span);
-                        expr =
-                            Expr::new(ExprKind::MethodCall(Box::new(expr), member, args), span);
+                        expr = Expr::new(
+                            ExprKind::MethodCall(Box::new(expr), member, args, None),
+                            span,
+                        );
                     } else if self.at(TokenKind::Content)
                         && self.current().span.start == name_tok.span.end
                     {
                         let content_expr = self.parse_content_token()?;
                         let span = expr.span.merge(content_expr.span);
                         expr = Expr::new(
-                            ExprKind::MethodCall(Box::new(expr), member, vec![content_expr]),
+                            ExprKind::MethodCall(
+                                Box::new(expr),
+                                member,
+                                Vec::new(),
+                                Some(Box::new(content_expr)),
+                            ),
                             span,
                         );
                     } else {

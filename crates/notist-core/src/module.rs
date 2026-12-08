@@ -840,10 +840,12 @@ impl CheckedProject {
             name: "<expr>".into(),
             type_params: Vec::new(),
             params: Vec::new(),
+            default_slot: None,
             returns: ret_ty,
             where_clause: None,
             required: 0,
             defaults: Vec::new(),
+            default_slot_default: None,
             body: checked_expr,
         };
         let doc_id = ModuleId(inner.module_paths.len());

@@ -231,7 +231,7 @@ fn load_item(source: String) -> Block {
     para(text(data.get("name").as_string("missing")))
 }
 
-fn wrap<C: Type>(content: C) -> C
+fn wrap<C: Type>[content: C] -> C
 where C == Inline || C == Block
 {
     match C {

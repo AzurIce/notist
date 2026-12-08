@@ -3,7 +3,7 @@ use notist_core::ide::{CompletionKind, SymbolKind, WorkspaceAnalysis};
 #[test]
 fn ide_provides_cross_file_hover_goto_def_symbols_and_type_aware_completions() {
     let ui = r#"
-fn badge<C: Type>(content: C) -> C
+fn badge<C: Type>[content: C] -> C
 where C == Inline || C == Block
 {
     match C {
@@ -68,7 +68,7 @@ Body text.
     // 2. Hover & Goto Definition from `.md` -> `.not`
     let badge_offset = doc.find("badge").expect("badge in doc") as u32;
     let hover = analysis.hover("index.md", badge_offset).expect("hover on badge");
-    assert!(hover.contents.contains("fn badge<C: Type>(content: C) -> C"));
+    assert!(hover.contents.contains("fn badge<C: Type>[content: C] -> C"));
     assert!(hover.contents.contains("where C == Inline || C == Block"));
 
     let def = analysis

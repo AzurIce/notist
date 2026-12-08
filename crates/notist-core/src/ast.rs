@@ -149,6 +149,10 @@ pub struct Function {
     pub name_span: Span,
     pub type_params: Vec<TypeParam>,
     pub parameters: Vec<Param>,
+    /// Optional trailing default content slot declared via `[name: Type]` or
+    /// `[name: Type = default]` after `(...)` (or directly after the name when
+    /// there are no regular parameters).
+    pub default_slot: Option<Param>,
     pub returns: Type,
     pub where_clause: Option<WhereExpr>,
     /// `None` for bodyless external content declarations (`fn badge(s: String) -> Inline;`).
@@ -367,6 +371,6 @@ pub enum ExprKind {
         arms: Vec<TypeMatchArm>,
     },
     CompileError(String),
-    Call(Box<Expr>, Vec<Expr>),
-    MethodCall(Box<Expr>, String, Vec<Expr>),
+    Call(Box<Expr>, Vec<Expr>, Option<Box<Expr>>),
+    MethodCall(Box<Expr>, String, Vec<Expr>, Option<Box<Expr>>),
 }

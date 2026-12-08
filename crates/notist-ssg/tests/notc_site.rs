@@ -18,7 +18,7 @@ fn html(output: &notist_ssg::BuildOutput, path: &str) -> String {
 #[test]
 fn builds_full_site_with_notc_modules_generics_methods_links_and_images() {
     let ui_module = r#"
-fn decorate<C: Type>(content: C) -> C
+fn decorate<C: Type>[content: C] -> C
 where C == Inline || C == Block
 {
     match C {
@@ -108,7 +108,7 @@ fn id<T: Type>(x: T) -> T { x }
 
 #[test]
 fn rejects_static_type_error_in_notc_module_or_document_during_site_build() {
-    let ui_module = "fn need_inline(x: Inline) -> Inline { strong(x) }";
+    let ui_module = "fn need_inline[x: Inline] -> Inline { strong(x) }";
     let bad_doc = r#"
 #import "../lib/ui.not" as ui
 
@@ -137,8 +137,8 @@ fn rejects_static_type_error_in_notc_module_or_document_during_site_build() {
 fn ssg_loads_decoupled_web_components_by_convention_from_extern_notc_declarations() {
     let lib = r#"
 fn badge(label: String, count: Int) -> Inline;
-fn panel(title: String, body: Block) -> Block;
-fn fallback_box(body: Block) -> Block;
+fn panel(title: String)[body: Block] -> Block;
+fn fallback_box[body: Block] -> Block;
 "#;
     let index_doc = r#"
 #import "../components/lib.not" as ui

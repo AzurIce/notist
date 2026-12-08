@@ -375,6 +375,9 @@ fn collect_block_references(
             for (_, val) in custom.props.iter() {
                 collect_custom_value_references(val, origin, source_text, out, customs);
             }
+            if let Some(slot) = &custom.default_slot {
+                collect_custom_value_references(slot, origin, source_text, out, customs);
+            }
         }
         BlockKind::Math(_) | BlockKind::CodeBlock { .. } | BlockKind::Divider => {}
     }
@@ -422,6 +425,9 @@ fn collect_inline_references(
             customs.insert((custom.module.to_string(), custom.name.to_string()));
             for (_, val) in custom.props.iter() {
                 collect_custom_value_references(val, origin, source_text, out, customs);
+            }
+            if let Some(slot) = &custom.default_slot {
+                collect_custom_value_references(slot, origin, source_text, out, customs);
             }
         }
         InlineKind::Math(_) | InlineKind::Text(_) | InlineKind::Raw(_) => {}

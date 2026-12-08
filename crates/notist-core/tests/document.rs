@@ -3,11 +3,11 @@ use notist_core::{AttrValue, BlockKind, CustomValue, InlineKind, check_project};
 #[test]
 fn parses_checks_and_evaluates_md_document_with_imports_and_doc_attrs() {
     let ui = r#"
-        fn badge(label: Inline) -> Inline {
+        fn badge[label: Inline] -> Inline {
             strong[⚡ #label]
         }
 
-        fn note(body: Block) -> Block {
+        fn note[body: Block] -> Block {
             callout("tip", body)
         }
     "#;
@@ -97,7 +97,7 @@ Visit [the guide](./other.md#intro) with ![logo](./logo.png).
 
 #[test]
 fn rejects_type_errors_inside_document_calls() {
-    let ui = "fn need_inline(x: Inline) -> Inline { strong(x) }";
+    let ui = "fn need_inline[x: Inline] -> Inline { strong(x) }";
     let bad_doc = r#"
 #import "./ui.not" as ui
 
@@ -115,7 +115,7 @@ fn rejects_type_errors_inside_document_calls() {
 fn supports_nested_lists_tables_math_and_bodyless_external_content_declarations() {
     let components = r#"
         fn badge(label: String, count: Int) -> Inline;
-        fn panel(title: String, body: Block) -> Block;
+        fn panel(title: String)[body: Block] -> Block;
     "#;
     let doc = r#"
 #import "./components.not" as ui
@@ -223,9 +223,13 @@ $ \sum_{i=1}^n i = \frac{n(n+1)}{2} $
     };
     assert_eq!(panel.module.as_ref(), "components.not");
     assert_eq!(panel.name.as_ref(), "panel");
+    assert_eq!(panel.props.len(), 1);
     assert_eq!(panel.props[0].0.as_ref(), "title");
     assert_eq!(panel.props[0].1, CustomValue::String("Details".into()));
-    assert!(matches!(panel.props[1].1, CustomValue::Block(_)));
+    assert!(matches!(
+        panel.default_slot.as_deref(),
+        Some(CustomValue::Block(_))
+    ));
 }
 
 #[test]

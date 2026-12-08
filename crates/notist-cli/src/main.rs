@@ -635,6 +635,9 @@ fn collect_local_images(block: &notist_core::Block, out: &mut std::collections::
                 for (_, v) in custom.props.iter() {
                     walk_cv(v, out);
                 }
+                if let Some(slot) = &custom.default_slot {
+                    walk_cv(slot, out);
+                }
             }
             _ => {}
         }
@@ -684,6 +687,9 @@ fn collect_local_images(block: &notist_core::Block, out: &mut std::collections::
             }
             for (_, v) in custom.props.iter() {
                 walk_cv(v, out);
+            }
+            if let Some(slot) = &custom.default_slot {
+                walk_cv(slot, out);
             }
         }
         _ => {}

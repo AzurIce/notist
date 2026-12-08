@@ -1161,20 +1161,34 @@ fn format_function_signature(func: &Function) -> String {
         }
         out.push('>');
     }
-    out.push('(');
-    for (i, p) in func.parameters.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
+    if !func.parameters.is_empty() || func.default_slot.is_none() {
+        out.push('(');
+        for (i, p) in func.parameters.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&p.name);
+            out.push_str(": ");
+            out.push_str(&format_type(&p.ty));
+            if let Some(default) = &p.default {
+                out.push_str(" = ");
+                out.push_str(&format_expr(default));
+            }
         }
-        out.push_str(&p.name);
+        out.push(')');
+    }
+    if let Some(slot) = &func.default_slot {
+        out.push('[');
+        out.push_str(&slot.name);
         out.push_str(": ");
-        out.push_str(&format_type(&p.ty));
-        if let Some(default) = &p.default {
+        out.push_str(&format_type(&slot.ty));
+        if let Some(default) = &slot.default {
             out.push_str(" = ");
             out.push_str(&format_expr(default));
         }
+        out.push(']');
     }
-    out.push_str(") -> ");
+    out.push_str(" -> ");
     out.push_str(&format_type(&func.returns));
     if let Some(where_expr) = &func.where_clause {
         out.push_str(" where ");
@@ -1255,21 +1269,31 @@ fn format_expr(expr: &Expr) -> String {
             };
             format!("{} {op} {}", format_expr(left), format_expr(right))
         }
-        ExprKind::Call(callee, args) => {
-            let args = args
-                .iter()
-                .map(format_expr)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{}({args})", format_expr(callee))
+        ExprKind::Call(callee, args, slot) => {
+            let mut out = format_expr(callee);
+            if !args.is_empty() || slot.is_none() {
+                let args = args.iter().map(format_expr).collect::<Vec<_>>().join(", ");
+                out.push('(');
+                out.push_str(&args);
+                out.push(')');
+            }
+            if let Some(s) = slot {
+                out.push_str(&format_expr(s));
+            }
+            out
         }
-        ExprKind::MethodCall(receiver, name, args) => {
-            let args = args
-                .iter()
-                .map(format_expr)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{}.{name}({args})", format_expr(receiver))
+        ExprKind::MethodCall(receiver, name, args, slot) => {
+            let mut out = format!("{}.{name}", format_expr(receiver));
+            if !args.is_empty() || slot.is_none() {
+                let args = args.iter().map(format_expr).collect::<Vec<_>>().join(", ");
+                out.push('(');
+                out.push_str(&args);
+                out.push(')');
+            }
+            if let Some(s) = slot {
+                out.push_str(&format_expr(s));
+            }
+            out
         }
         _ => "...".into(),
     }

@@ -475,8 +475,11 @@ impl CheckedProgram {
             .get(entry)
             .ok_or_else(|| ExecutionError::UnknownEntry(entry.into()))?;
         let function = &self.functions[id.0];
-        if function.required != 0 {
-            return Err(ExecutionError::EntryRequiresArguments(function.required));
+        let slot_required =
+            function.default_slot.is_some() && function.default_slot_default.is_none();
+        let min_required = function.required + usize::from(slot_required);
+        if min_required != 0 {
+            return Err(ExecutionError::EntryRequiresArguments(min_required));
         }
         self.call_with_host(entry, &[], doc_path, host)
     }
@@ -514,14 +517,27 @@ impl CheckedProgram {
             .get(entry)
             .ok_or_else(|| ExecutionError::UnknownEntry(entry.into()))?;
         let function = &self.functions[id.0];
-        if args.len() < function.required || args.len() > function.params.len() {
+        let reg_len = function.params.len();
+        let has_slot = function.default_slot.is_some();
+        let slot_required = has_slot && function.default_slot_default.is_none();
+        let max_args = reg_len + usize::from(has_slot);
+        let min_args = if slot_required && function.required == reg_len {
+            reg_len + 1
+        } else {
+            function.required
+        };
+        let (reg_args, slot_arg) = if has_slot && args.len() == reg_len + 1 {
+            (&args[..reg_len], Some(&args[reg_len]))
+        } else if args.len() < function.required || args.len() > reg_len || slot_required {
             return Err(ExecutionError::InvalidArgumentCount {
-                required: function.required,
-                max: function.params.len(),
+                required: min_args,
+                max: max_args,
                 actual: args.len(),
             });
-        }
-        for (index, (arg, expected_ty)) in args.iter().zip(&function.params).enumerate() {
+        } else {
+            (args, None)
+        };
+        for (index, (arg, expected_ty)) in reg_args.iter().zip(&function.params).enumerate() {
             if !value_matches_type(arg, expected_ty, &self.functions) {
                 return Err(ExecutionError::InvalidArgumentType {
                     index,
@@ -529,6 +545,15 @@ impl CheckedProgram {
                     actual: value_type_name(arg),
                 });
             }
+        }
+        if let (Some(arg), Some(expected_ty)) = (slot_arg, &function.default_slot)
+            && !value_matches_type(arg, expected_ty, &self.functions)
+        {
+            return Err(ExecutionError::InvalidArgumentType {
+                index: reg_len,
+                expected: format_type(expected_ty),
+                actual: value_type_name(arg),
+            });
         }
         let ctx = EvalCtx {
             shared_functions: &self.functions,
@@ -541,7 +566,8 @@ impl CheckedProgram {
         call_value(
             &ctx,
             Value::Function(FunctionValue(id)),
-            args.to_vec(),
+            reg_args.to_vec(),
+            slot_arg.cloned(),
             &mut Vec::new(),
             0,
             Span::DUMMY,
@@ -564,7 +590,11 @@ fn value_matches_type(value: &Value, expected: &Type, functions: &[CheckedFuncti
         }
         (Type::Function(params, ret), Value::Function(FunctionValue(id))) => {
             functions.get(id.0).is_some_and(|f| {
-                f.params == *params && f.returns == **ret
+                let mut all_params = f.params.clone();
+                if let Some(slot) = &f.default_slot {
+                    all_params.push(slot.clone());
+                }
+                all_params == *params && f.returns == **ret
             })
         }
         _ => false,
@@ -713,6 +743,7 @@ fn evaluate(
             module,
             name,
             props,
+            default_slot,
             span,
         } => {
             let mut eval_props = Vec::with_capacity(props.len());
@@ -720,6 +751,12 @@ fn evaluate(
                 let val = value_to_custom_value(evaluate(ctx, expr, stack, base, depth, call_span)?);
                 eval_props.push((Arc::clone(k), val));
             }
+            let eval_slot = match default_slot {
+                Some(expr) => Some(Box::new(value_to_custom_value(evaluate(
+                    ctx, expr, stack, base, depth, call_span,
+                )?))),
+                None => None,
+            };
             let node_span = if !call_span.is_empty() {
                 call_span
             } else {
@@ -729,6 +766,7 @@ fn evaluate(
                 module: Arc::clone(module),
                 name: Arc::clone(name),
                 props: Arc::from(eval_props),
+                default_slot: eval_slot,
             };
             if *is_block {
                 Ok(Value::Block(Block::new(
@@ -808,14 +846,26 @@ fn evaluate(
                 call_span,
             )
         }
-        C::Call(callee, arguments, span) => {
+        C::Call(callee, arguments, slot, span) => {
             let callee_value = evaluate(ctx, callee, stack, base, depth, call_span)?;
             let mut values = Vec::with_capacity(arguments.len());
             for argument in arguments {
                 values.push(evaluate(ctx, argument, stack, base, depth, call_span)?);
             }
+            let slot_value = match slot {
+                Some(s) => Some(evaluate(ctx, s, stack, base, depth, call_span)?),
+                None => None,
+            };
             let effective_span = if !span.is_empty() { *span } else { call_span };
-            call_value(ctx, callee_value, values, stack, depth, effective_span)
+            call_value(
+                ctx,
+                callee_value,
+                values,
+                slot_value,
+                stack,
+                depth,
+                effective_span,
+            )
         }
     }
 }
@@ -823,7 +873,8 @@ fn evaluate(
 fn call_value(
     ctx: &EvalCtx<'_>,
     callee: Value,
-    values: Vec<Value>,
+    mut values: Vec<Value>,
+    slot_value: Option<Value>,
     stack: &mut Vec<Value>,
     depth: usize,
     call_span: Span,
@@ -835,17 +886,43 @@ fn call_value(
         Value::Function(FunctionValue(id)) => {
             let function = ctx.function(id);
             let frame = stack.len();
-            let supplied = values.len();
-            stack.extend(values);
-            for default in &function.defaults[supplied..] {
-                let Some(default) = default else {
-                    unreachable!("checked call arity")
-                };
-                match evaluate(ctx, default, stack, frame, depth + 1, call_span) {
-                    Ok(value) => stack.push(value),
-                    Err(error) => {
-                        stack.truncate(frame);
-                        return Err(error);
+            let reg_len = function.params.len();
+            if slot_value.is_none()
+                && function.default_slot.is_some()
+                && values.len() == reg_len + 1
+            {
+                // First-class function value call with all regular args + default slot positionally.
+                stack.extend(values);
+            } else {
+                let supplied = values.len();
+                stack.extend(values);
+                for default in &function.defaults[supplied..] {
+                    let Some(default) = default else {
+                        unreachable!("checked call arity")
+                    };
+                    match evaluate(ctx, default, stack, frame, depth + 1, call_span) {
+                        Ok(value) => stack.push(value),
+                        Err(error) => {
+                            stack.truncate(frame);
+                            return Err(error);
+                        }
+                    }
+                }
+                if function.default_slot.is_some() {
+                    match slot_value {
+                        Some(val) => stack.push(val),
+                        None => {
+                            let Some(default) = &function.default_slot_default else {
+                                unreachable!("checked default slot")
+                            };
+                            match evaluate(ctx, default, stack, frame, depth + 1, call_span) {
+                                Ok(value) => stack.push(value),
+                                Err(error) => {
+                                    stack.truncate(frame);
+                                    return Err(error);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -861,6 +938,9 @@ fn call_value(
             result
         }
         Value::Builtin(builtin, span) => {
+            if let Some(val) = slot_value {
+                values.push(val);
+            }
             let effective_span = if !call_span.is_empty() {
                 call_span
             } else {
@@ -1238,7 +1318,7 @@ fn eval_builtin(
             let func = args.next().expect("checked rewrite callback");
             let rewritten = inline.rewrite_bottom_up(&mut |node| {
                 let s = node.node().span;
-                match call_value(ctx, func.clone(), vec![Value::Inline(node)], stack, depth + 1, s)? {
+                match call_value(ctx, func.clone(), vec![Value::Inline(node)], None, stack, depth + 1, s)? {
                     Value::Inline(out) => Ok(out),
                     _ => unreachable!("checked inline rewrite return"),
                 }
@@ -1295,7 +1375,7 @@ fn eval_builtin(
             let func = args.next().expect("checked rewrite callback");
             let rewritten = block.rewrite_inlines(&mut |node| {
                 let s = node.node().span;
-                match call_value(ctx, func.clone(), vec![Value::Inline(node)], stack, depth + 1, s)? {
+                match call_value(ctx, func.clone(), vec![Value::Inline(node)], None, stack, depth + 1, s)? {
                     Value::Inline(out) => Ok(out),
                     _ => unreachable!("checked inline rewrite return"),
                 }
@@ -1307,7 +1387,7 @@ fn eval_builtin(
             let func = args.next().expect("checked rewrite callback");
             let rewritten = block.rewrite_blocks(&mut |node| {
                 let s = node.node().span;
-                match call_value(ctx, func.clone(), vec![Value::Block(node)], stack, depth + 1, s)? {
+                match call_value(ctx, func.clone(), vec![Value::Block(node)], None, stack, depth + 1, s)? {
                     Value::Block(out) => Ok(out),
                     _ => unreachable!("checked block rewrite return"),
                 }

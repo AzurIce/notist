@@ -49,15 +49,19 @@ impl CheckedProgram {
 
 #[derive(Debug)]
 pub(crate) struct CheckedFunction {
-    /// Concrete parameter types after specialization.
+    /// Concrete regular parameter types after specialization (excluding default slot).
     pub(crate) params: Vec<Type>,
+    /// Concrete default content slot type after specialization, if declared.
+    /// Occupies local slot `params.len()`.
+    pub(crate) default_slot: Option<Type>,
     /// Concrete return type after specialization.
     pub(crate) returns: Type,
-    /// Number of leading parameters that must be supplied at a call site.
+    /// Number of leading regular parameters that must be supplied at a call site.
     pub(crate) required: usize,
-    /// Default expressions aligned with the full parameter list. Entries for
-    /// required parameters are `None`.
+    /// Default expressions aligned with `params`. Entries for required parameters are `None`.
     pub(crate) defaults: Vec<Option<CheckedExpr>>,
+    /// Default expression for `default_slot`, if the slot is optional.
+    pub(crate) default_slot_default: Option<CheckedExpr>,
     pub(crate) body: CheckedExpr,
 }
 
@@ -87,6 +91,7 @@ pub(crate) enum CheckedExpr {
         module: Arc<str>,
         name: Arc<str>,
         props: Vec<(Arc<str>, Self)>,
+        default_slot: Option<Box<Self>>,
         span: Span,
     },
     AttachAttrs(Box<Self>, Attrs),
@@ -95,7 +100,7 @@ pub(crate) enum CheckedExpr {
     Unary(UnaryOp, Box<Self>),
     Binary(BinaryOp, Box<Self>, Box<Self>),
     If(Box<Self>, Box<Self>, Box<Self>),
-    Call(Box<Self>, Vec<Self>, Span),
+    Call(Box<Self>, Vec<Self>, Option<Box<Self>>, Span),
 }
 
 /// Checked expression before specialization and entry-reachability lowering.
@@ -127,6 +132,7 @@ pub(crate) enum ModuleExpr {
         module: Arc<str>,
         name: Arc<str>,
         props: Vec<(Arc<str>, Type, Self)>,
+        default_slot: Option<(Type, Box<Self>)>,
         span: Span,
     },
     AttachAttrs(Box<Self>, Attrs),
@@ -144,7 +150,7 @@ pub(crate) enum ModuleExpr {
         message: String,
         span: Span,
     },
-    Call(Box<Self>, Vec<Self>, Span),
+    Call(Box<Self>, Vec<Self>, Option<Box<Self>>, Span),
 }
 
 #[derive(Debug)]
@@ -152,10 +158,12 @@ pub(crate) struct CheckedDecl {
     pub(crate) name: String,
     pub(crate) type_params: Vec<String>,
     pub(crate) params: Vec<Type>,
+    pub(crate) default_slot: Option<Type>,
     pub(crate) returns: Type,
     pub(crate) where_clause: Option<WhereExpr>,
     pub(crate) required: usize,
     pub(crate) defaults: Vec<Option<ModuleExpr>>,
+    pub(crate) default_slot_default: Option<ModuleExpr>,
     pub(crate) body: ModuleExpr,
 }
 
@@ -171,10 +179,26 @@ pub(crate) struct FunctionSig {
     pub(crate) type_params: Vec<String>,
     pub(crate) type_param_defaults: Vec<Option<Type>>,
     pub(crate) parameters: Vec<Type>,
-    /// Number of leading parameters that must be supplied.
+    /// Number of leading regular parameters that must be supplied.
     pub(crate) required: usize,
+    /// Optional trailing default content slot type (`[name: Inline | Block | T]`).
+    pub(crate) default_slot: Option<Type>,
+    /// Whether the default content slot must be supplied at a call site (no default value).
+    pub(crate) default_slot_required: bool,
     pub(crate) returns: Type,
     pub(crate) where_clause: Option<WhereExpr>,
+}
+
+impl FunctionSig {
+    /// Positional parameter types when referenced as a first-class function value
+    /// (`parameters` followed by `default_slot`, if any).
+    pub(crate) fn value_param_types(&self) -> Vec<Type> {
+        let mut out = self.parameters.clone();
+        if let Some(slot) = &self.default_slot {
+            out.push(slot.clone());
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -256,6 +280,11 @@ pub enum TypeError {
     CompileError(String),
     InvalidExternReturn(Type),
     InvalidExternParam(Type),
+    InvalidDefaultSlot(Type),
+    UnexpectedDefaultSlot { function: String },
+    MissingDefaultSlot { function: String },
+    MethodDefaultSlot { method: String },
+    FunctionValueDefaultSlot,
     InvalidImportPath(String),
     InvalidImportAlias(String),
     MissingModule(String),
@@ -463,17 +492,38 @@ impl<'a> LowerCtx<'a> {
                         None => None,
                     });
                 }
+                let default_slot_default = match &decl.default_slot_default {
+                    Some(expr) => Some(lower_specialized_expr(
+                        self,
+                        Some(instance.decl),
+                        expr,
+                        &decl.type_params,
+                        &instance.type_args,
+                    )?),
+                    None => None,
+                };
                 let params = decl
                     .params
                     .iter()
                     .map(|p| substitute_type(p, &decl.type_params, &instance.type_args))
                     .collect();
+                let default_slot = decl
+                    .default_slot
+                    .as_ref()
+                    .map(|s| substitute_type(s, &decl.type_params, &instance.type_args));
+                if let Some(slot_ty) = &default_slot
+                    && !matches!(slot_ty, Type::Inline | Type::Block)
+                {
+                    return Err((Span::DUMMY, TypeError::InvalidDefaultSlot(slot_ty.clone())));
+                }
                 let returns = substitute_type(&decl.returns, &decl.type_params, &instance.type_args);
                 Ok(CheckedFunction {
                     params,
+                    default_slot,
                     returns,
                     required: decl.required,
                     defaults,
+                    default_slot_default,
                     body,
                 })
             })();
@@ -734,6 +784,7 @@ fn lower_specialized_expr(
                 let call = C::Call(
                     Box::new(C::Function(id)),
                     vec![C::List(lowered_headers), C::List(row_lists)],
+                    None,
                     *span,
                 );
                 if attrs.is_empty() {
@@ -785,6 +836,7 @@ fn lower_specialized_expr(
             module,
             name,
             props,
+            default_slot,
             span,
         } => {
             let concrete_ret = substitute_type(return_ty, type_params, type_args);
@@ -802,11 +854,23 @@ fn lower_specialized_expr(
                 let lv = lower_specialized_expr(ctx, current_owner, v, type_params, type_args)?;
                 lowered_props.push((Arc::clone(k), lv));
             }
+            let lowered_slot = match default_slot {
+                Some((slot_ty, v)) => {
+                    let concrete_slot_ty = substitute_type(slot_ty, type_params, type_args);
+                    if !matches!(concrete_slot_ty, Type::Inline | Type::Block) {
+                        return Err((*span, TypeError::InvalidDefaultSlot(concrete_slot_ty)));
+                    }
+                    let lv = lower_specialized_expr(ctx, current_owner, v, type_params, type_args)?;
+                    Some(Box::new(lv))
+                }
+                None => None,
+            };
             C::CustomNode {
                 is_block,
                 module: Arc::clone(module),
                 name: Arc::clone(name),
                 props: lowered_props,
+                default_slot: lowered_slot,
                 span: *span,
             }
         }
@@ -918,7 +982,7 @@ fn lower_specialized_expr(
         M::CompileError { message, span } => {
             return Err((*span, TypeError::CompileError(message.clone())));
         }
-        M::Call(callee, args, span) => {
+        M::Call(callee, args, slot, span) => {
             let callee = lower_specialized_expr(ctx, current_owner, callee, type_params, type_args)?;
             let mut lowered_args = Vec::with_capacity(args.len());
             for arg in args {
@@ -930,7 +994,17 @@ fn lower_specialized_expr(
                     type_args,
                 )?);
             }
-            C::Call(Box::new(callee), lowered_args, *span)
+            let lowered_slot = match slot {
+                Some(s) => Some(Box::new(lower_specialized_expr(
+                    ctx,
+                    current_owner,
+                    s,
+                    type_params,
+                    type_args,
+                )?)),
+                None => None,
+            };
+            C::Call(Box::new(callee), lowered_args, lowered_slot, *span)
         }
     })
 }
@@ -1007,6 +1081,21 @@ pub(crate) fn collect_module_interface(
                         });
                     }
                 }
+                if let Some(slot) = &function.default_slot {
+                    if let Err(unknown) = validate_type(&slot.ty, &type_params) {
+                        diagnostics.push(Diagnostic {
+                            declaration: function.name.clone(),
+                            span: slot.span,
+                            error: TypeError::UnknownType(unknown),
+                        });
+                    } else if !matches!(slot.ty, Type::Inline | Type::Block | Type::Param(_)) {
+                        diagnostics.push(Diagnostic {
+                            declaration: function.name.clone(),
+                            span: slot.span,
+                            error: TypeError::InvalidDefaultSlot(slot.ty.clone()),
+                        });
+                    }
+                }
                 if let Err(unknown) = validate_type(&function.returns, &type_params) {
                     diagnostics.push(Diagnostic {
                         declaration: function.name.clone(),
@@ -1030,6 +1119,11 @@ pub(crate) fn collect_module_interface(
                     type_param_defaults,
                     parameters: function.parameters.iter().map(|p| p.ty.clone()).collect(),
                     required: required_param_count(&function.parameters),
+                    default_slot: function.default_slot.as_ref().map(|s| s.ty.clone()),
+                    default_slot_required: function
+                        .default_slot
+                        .as_ref()
+                        .is_some_and(|s| s.default.is_none()),
                     returns: function.returns.clone(),
                     where_clause: function.where_clause.clone(),
                 });
@@ -1095,6 +1189,8 @@ pub(crate) fn collect_module_interface(
                     type_param_defaults: Vec::new(),
                     parameters: full_params,
                     required: 1 + required,
+                    default_slot: None,
+                    default_slot_required: false,
                     returns: method.returns.clone(),
                     where_clause: None,
                 });
@@ -1530,6 +1626,22 @@ pub fn format_type_error(error: &TypeError) -> String {
             "external content declaration parameter cannot have function type `{}`",
             format_type(ty)
         ),
+        TypeError::InvalidDefaultSlot(ty) => format!(
+            "default content slot must have type `Inline` or `Block`, found `{}`",
+            format_type(ty)
+        ),
+        TypeError::UnexpectedDefaultSlot { function } => format!(
+            "function `{function}` does not declare a default content slot `[...]`"
+        ),
+        TypeError::MissingDefaultSlot { function } => format!(
+            "function `{function}` requires a default content slot `[...]`"
+        ),
+        TypeError::MethodDefaultSlot { method } => format!(
+            "method `{method}` does not accept a trailing default content slot `[...]`"
+        ),
+        TypeError::FunctionValueDefaultSlot => {
+            "cannot pass a trailing default content slot `[...]` to a function value".into()
+        }
         TypeError::InvalidImportPath(path) => format!("invalid relative import path `{path}`"),
         TypeError::InvalidImportAlias(alias) => {
             format!("cannot derive valid module alias from `{alias}`")
@@ -1721,6 +1833,45 @@ impl<'a> Checker<'a> {
             );
             self.depth += 1;
         }
+        let mut default_slot_default = None;
+        let mut default_slot_local = None;
+        if let Some(slot) = &function.default_slot {
+            if self.locals.contains_key(slot.name.as_str()) {
+                if !self.is_recording() {
+                    return Err((slot.span, TypeError::DuplicateParameter(slot.name.clone())));
+                }
+                if first_err.is_none() {
+                    first_err = Some((slot.span, TypeError::DuplicateParameter(slot.name.clone())));
+                }
+            } else {
+                // Default expression for the slot may reference any regular parameter.
+                default_slot_default = match &slot.default {
+                    Some(expr) => match self.expect_expr(expr, &slot.ty) {
+                        Ok(checked) => Some(checked),
+                        Err(err) => {
+                            if !self.is_recording() {
+                                return Err(err);
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.local_scopes
+                        .push((function.span, slot.name.clone(), slot.ty.clone()));
+                    sink.local_defs
+                        .push((slot.span, slot.name.clone(), slot.ty.clone(), false));
+                }
+                default_slot_local = Some((slot.ty.clone(), self.depth));
+                self.locals
+                    .insert(slot.name.as_str(), (self.depth, slot.ty.clone(), slot.span));
+                self.depth += 1;
+            }
+        }
         let body = match &function.body {
             Some(expr) => match self.expect_expr(expr, &function.returns) {
                 Ok(checked) => checked,
@@ -1750,11 +1901,14 @@ impl<'a> Checker<'a> {
                         ModuleExpr::Local(slot),
                     ));
                 }
+                let custom_default_slot = default_slot_local
+                    .map(|(ty, local)| (ty, Box::new(ModuleExpr::Local(local))));
                 ModuleExpr::CustomNode {
                     return_ty: function.returns.clone(),
                     module: Arc::from(self.module_path),
                     name: Arc::from(function.name.as_str()),
                     props,
+                    default_slot: custom_default_slot,
                     span: function.name_span,
                 }
             }
@@ -1766,10 +1920,12 @@ impl<'a> Checker<'a> {
             name: function.name.clone(),
             type_params: self.type_params.to_vec(),
             params: function.parameters.iter().map(|p| p.ty.clone()).collect(),
+            default_slot: function.default_slot.as_ref().map(|s| s.ty.clone()),
             returns: function.returns.clone(),
             where_clause: function.where_clause.clone(),
             required: required_param_count(&function.parameters),
             defaults,
+            default_slot_default,
             body,
         })
     }
@@ -1848,10 +2004,12 @@ impl<'a> Checker<'a> {
             name: method_declaration_name(method),
             type_params: Vec::new(),
             params: full_params,
+            default_slot: None,
             returns: method.returns.clone(),
             where_clause: None,
             required: 1 + required_param_count(&method.parameters),
             defaults,
+            default_slot_default: None,
             body,
         })
     }
@@ -2000,7 +2158,7 @@ impl<'a> Checker<'a> {
         let sig = self.view.signature(decl_id);
         let type_args = self.resolve_type_args(sig, raw_type_args, span)?;
         let concrete_params = sig
-            .parameters
+            .value_param_types()
             .iter()
             .map(|p| substitute_type(p, &sig.type_params, &type_args))
             .collect();
@@ -2025,11 +2183,87 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn visit_slot_for_sink(&mut self, slot: Option<&'a Expr>) {
+        if self.is_recording()
+            && let Some(slot_expr) = slot
+        {
+            let _ = self.expression(slot_expr, None);
+        }
+    }
+
+    fn split_call_args_and_slot(
+        &mut self,
+        sig: &FunctionSig,
+        arguments: &'a [Expr],
+        slot: Option<&'a Expr>,
+        call_span: Span,
+    ) -> Result<(&'a [Expr], Option<&'a Expr>), (Span, TypeError)> {
+        match slot {
+            Some(slot_expr) => {
+                if sig.default_slot.is_none() {
+                    self.visit_args_for_sink(arguments);
+                    self.visit_slot_for_sink(Some(slot_expr));
+                    return Err((
+                        slot_expr.span,
+                        TypeError::UnexpectedDefaultSlot {
+                            function: sig.name.clone(),
+                        },
+                    ));
+                }
+                if arguments.len() < sig.required || arguments.len() > sig.parameters.len() {
+                    self.visit_args_for_sink(arguments);
+                    self.visit_slot_for_sink(Some(slot_expr));
+                    return Err(arity_mismatch(
+                        sig.required,
+                        sig.parameters.len(),
+                        arguments.len(),
+                        call_span,
+                    ));
+                }
+                Ok((arguments, Some(slot_expr)))
+            }
+            None => {
+                if sig.default_slot.is_some() && arguments.len() == sig.parameters.len() + 1 {
+                    let n = sig.parameters.len();
+                    Ok((&arguments[..n], Some(&arguments[n])))
+                } else if arguments.len() < sig.required || arguments.len() > sig.parameters.len() {
+                    self.visit_args_for_sink(arguments);
+                    let max_positional =
+                        sig.parameters.len() + usize::from(sig.default_slot.is_some());
+                    let min_positional = if sig.default_slot_required
+                        && sig.required == sig.parameters.len()
+                    {
+                        sig.parameters.len() + 1
+                    } else {
+                        sig.required
+                    };
+                    Err(arity_mismatch(
+                        min_positional,
+                        max_positional,
+                        arguments.len(),
+                        call_span,
+                    ))
+                } else if sig.default_slot_required {
+                    self.visit_args_for_sink(arguments);
+                    Err((
+                        call_span,
+                        TypeError::MissingDefaultSlot {
+                            function: sig.name.clone(),
+                        },
+                    ))
+                } else {
+                    Ok((arguments, None))
+                }
+            }
+        }
+    }
+
     fn call_instantiated_function(
         &mut self,
         decl_id: DeclId,
         raw_type_args: &[Type],
         arguments: &'a [Expr],
+        slot: Option<&'a Expr>,
         call_span: Span,
     ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
         let sig = self.view.signature(decl_id).clone();
@@ -2037,21 +2271,15 @@ impl<'a> Checker<'a> {
             Ok(args) => args,
             Err(err) => {
                 self.visit_args_for_sink(arguments);
+                self.visit_slot_for_sink(slot);
                 return Err(err);
             }
         };
-        if arguments.len() < sig.required || arguments.len() > sig.parameters.len() {
-            self.visit_args_for_sink(arguments);
-            return Err(arity_mismatch(
-                sig.required,
-                sig.parameters.len(),
-                arguments.len(),
-                call_span,
-            ));
-        }
-        let mut checked_args = Vec::with_capacity(arguments.len());
+        let (reg_args, slot_arg) =
+            self.split_call_args_and_slot(&sig, arguments, slot, call_span)?;
+        let mut checked_args = Vec::with_capacity(reg_args.len());
         let mut first_err: Option<(Span, TypeError)> = None;
-        for (arg, param) in arguments.iter().zip(&sig.parameters) {
+        for (arg, param) in reg_args.iter().zip(&sig.parameters) {
             let expected = substitute_type(param, &sig.type_params, &type_args);
             match self.expect_expr(arg, &expected) {
                 Ok(checked) => checked_args.push(checked),
@@ -2065,6 +2293,24 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let checked_slot = match (slot_arg, &sig.default_slot) {
+            (Some(s_expr), Some(slot_ty)) => {
+                let expected = substitute_type(slot_ty, &sig.type_params, &type_args);
+                match self.expect_expr(s_expr, &expected) {
+                    Ok(checked) => Some(Box::new(checked)),
+                    Err(err) => {
+                        if !self.is_recording() {
+                            return Err(err);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -2079,6 +2325,7 @@ impl<'a> Checker<'a> {
                     call_span,
                 )),
                 checked_args,
+                checked_slot,
                 call_span,
             ),
             returns,
@@ -2089,22 +2336,17 @@ impl<'a> Checker<'a> {
         &mut self,
         decl_id: DeclId,
         arguments: &'a [Expr],
+        slot: Option<&'a Expr>,
         call_span: Span,
     ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
         let sig = self.view.signature(decl_id).clone();
-        if arguments.len() < sig.required || arguments.len() > sig.parameters.len() {
-            self.visit_args_for_sink(arguments);
-            return Err(arity_mismatch(
-                sig.required,
-                sig.parameters.len(),
-                arguments.len(),
-                call_span,
-            ));
-        }
+        let (reg_args, slot_arg) =
+            self.split_call_args_and_slot(&sig, arguments, slot, call_span)?;
         if let Some(where_expr) = &sig.where_clause
             && eval_where(where_expr, &[], &[]) == Some(false)
         {
-            self.visit_args_for_sink(arguments);
+            self.visit_args_for_sink(reg_args);
+            self.visit_slot_for_sink(slot_arg);
             return Err((
                 call_span,
                 TypeError::WhereUnsatisfied {
@@ -2112,9 +2354,9 @@ impl<'a> Checker<'a> {
                 },
             ));
         }
-        let mut checked_args = Vec::with_capacity(arguments.len());
+        let mut checked_args = Vec::with_capacity(reg_args.len());
         let mut first_err: Option<(Span, TypeError)> = None;
-        for (arg, ty) in arguments.iter().zip(&sig.parameters) {
+        for (arg, ty) in reg_args.iter().zip(&sig.parameters) {
             match self.expect_expr(arg, ty) {
                 Ok(checked) => checked_args.push(checked),
                 Err(err) => {
@@ -2127,6 +2369,21 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let checked_slot = match (slot_arg, &sig.default_slot) {
+            (Some(s_expr), Some(slot_ty)) => match self.expect_expr(s_expr, slot_ty) {
+                Ok(checked) => Some(Box::new(checked)),
+                Err(err) => {
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    None
+                }
+            },
+            _ => None,
+        };
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -2140,6 +2397,7 @@ impl<'a> Checker<'a> {
                     call_span,
                 )),
                 checked_args,
+                checked_slot,
                 call_span,
             ),
             sig.returns,
@@ -2150,27 +2408,39 @@ impl<'a> Checker<'a> {
         &mut self,
         decl_id: DeclId,
         arguments: &'a [Expr],
+        slot: Option<&'a Expr>,
         call_span: Span,
     ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
         let sig = self.view.signature(decl_id).clone();
-        if arguments.len() < sig.required || arguments.len() > sig.parameters.len() {
-            self.visit_args_for_sink(arguments);
-            return Err(arity_mismatch(
-                sig.required,
-                sig.parameters.len(),
-                arguments.len(),
-                call_span,
-            ));
-        }
+        let (reg_args, slot_arg) =
+            self.split_call_args_and_slot(&sig, arguments, slot, call_span)?;
 
-        let mut checked_args = Vec::with_capacity(arguments.len());
-        let mut arg_types = Vec::with_capacity(arguments.len());
+        let mut checked_args = Vec::with_capacity(reg_args.len());
+        let mut arg_types = Vec::with_capacity(reg_args.len());
         let mut first_err: Option<(Span, TypeError)> = None;
-        for arg in arguments {
+        for arg in reg_args {
             match self.expression(arg, None) {
                 Ok((checked, ty)) => {
                     checked_args.push(checked);
                     arg_types.push(ty);
+                }
+                Err(err) => {
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        let mut checked_slot = None;
+        let mut slot_ty_actual = None;
+        if let Some(s_expr) = slot_arg {
+            match self.expression(s_expr, None) {
+                Ok((checked, ty)) => {
+                    checked_slot = Some(Box::new(checked));
+                    slot_ty_actual = Some(ty);
                 }
                 Err(err) => {
                     if !self.is_recording() {
@@ -2189,6 +2459,9 @@ impl<'a> Checker<'a> {
         let mut inferred: Vec<Option<Type>> = vec![None; sig.type_params.len()];
         for (pat, act) in sig.parameters.iter().zip(&arg_types) {
             unify_type(pat, act, &sig.type_params, &mut inferred);
+        }
+        if let (Some(slot_pat), Some(slot_act)) = (&sig.default_slot, &slot_ty_actual) {
+            unify_type(slot_pat, slot_act, &sig.type_params, &mut inferred);
         }
 
         let mut type_args = Vec::with_capacity(sig.type_params.len());
@@ -2216,13 +2489,19 @@ impl<'a> Checker<'a> {
             }
         }
 
-        for ((arg, actual_ty), param_pat) in arguments
+        for ((arg, actual_ty), param_pat) in reg_args
             .iter()
             .zip(arg_types)
             .zip(&sig.parameters)
         {
             let expected_ty = substitute_type(param_pat, &sig.type_params, &type_args);
             expect(&expected_ty, actual_ty, arg.span)?;
+        }
+        if let (Some(s_expr), Some(slot_act), Some(slot_pat)) =
+            (slot_arg, slot_ty_actual, &sig.default_slot)
+        {
+            let expected_ty = substitute_type(slot_pat, &sig.type_params, &type_args);
+            expect(&expected_ty, slot_act, s_expr.span)?;
         }
 
         if let Some(where_expr) = &sig.where_clause
@@ -2247,6 +2526,7 @@ impl<'a> Checker<'a> {
                     call_span,
                 )),
                 checked_args,
+                checked_slot,
                 call_span,
             ),
             returns,
@@ -2441,7 +2721,7 @@ impl<'a> Checker<'a> {
                                     expr.span,
                                 ),
                                 Type::Function(
-                                    sig.parameters.clone(),
+                                    sig.value_param_types(),
                                     Box::new(sig.returns.clone()),
                                 ),
                             )
@@ -2488,7 +2768,7 @@ impl<'a> Checker<'a> {
                                     expr.span,
                                 ),
                                 Type::Function(
-                                    sig.parameters.clone(),
+                                    sig.value_param_types(),
                                     Box::new(sig.returns.clone()),
                                 ),
                             )
@@ -2787,21 +3067,23 @@ impl<'a> Checker<'a> {
                     result_ty,
                 )
             }
-            ExprKind::Call(callee, arguments) => {
+            ExprKind::Call(callee, arguments, slot) => {
+                let slot_ref = slot.as_deref();
                 let target_res = self.resolve_function_target(callee);
                 match target_res {
                     Ok(Some(decl_id)) => {
                         self.record_function_target_chain(callee, decl_id);
                         let has_tparams = !self.view.signature(decl_id).type_params.is_empty();
                         if has_tparams {
-                            self.call_generic_function(decl_id, arguments, expr.span)?
+                            self.call_generic_function(decl_id, arguments, slot_ref, expr.span)?
                         } else {
-                            self.call_plain_function(decl_id, arguments, expr.span)?
+                            self.call_plain_function(decl_id, arguments, slot_ref, expr.span)?
                         }
                     }
                     Err(err) => {
                         self.record_namespace_chain(callee);
                         self.visit_args_for_sink(arguments);
+                        self.visit_slot_for_sink(slot_ref);
                         return Err(err);
                     }
                     Ok(None) => {
@@ -2813,15 +3095,25 @@ impl<'a> Checker<'a> {
                                         decl_id,
                                         raw_type_args,
                                         arguments,
+                                        slot_ref,
                                         expr.span,
                                     )?
                                 }
                                 Err(err) => {
                                     self.record_namespace_chain(target);
                                     self.visit_args_for_sink(arguments);
+                                    self.visit_slot_for_sink(slot_ref);
                                     return Err(err);
                                 }
                                 Ok(None) => {
+                                    if let Some(slot_expr) = slot_ref {
+                                        self.visit_args_for_sink(arguments);
+                                        self.visit_slot_for_sink(Some(slot_expr));
+                                        return Err((
+                                            slot_expr.span,
+                                            TypeError::FunctionValueDefaultSlot,
+                                        ));
+                                    }
                                     let (checked_callee, ty) = match self.expression(callee, None) {
                                         Ok(res) => res,
                                         Err(err) => {
@@ -2849,12 +3141,17 @@ impl<'a> Checker<'a> {
                                         .map(|(arg, ty)| self.expect_expr(arg, ty))
                                         .collect::<Result<_, _>>()?;
                                     (
-                                        M::Call(Box::new(checked_callee), arguments, expr.span),
+                                        M::Call(Box::new(checked_callee), arguments, None, expr.span),
                                         *returns,
                                     )
                                 }
                             }
                         } else {
+                            if let Some(slot_expr) = slot_ref {
+                                self.visit_args_for_sink(arguments);
+                                self.visit_slot_for_sink(Some(slot_expr));
+                                return Err((slot_expr.span, TypeError::FunctionValueDefaultSlot));
+                            }
                             let (checked_callee, ty) = match self.expression(callee, None) {
                                 Ok(res) => res,
                                 Err(err) => {
@@ -2895,14 +3192,15 @@ impl<'a> Checker<'a> {
                                 return Err(err);
                             }
                             (
-                                M::Call(Box::new(checked_callee), checked_args, expr.span),
+                                M::Call(Box::new(checked_callee), checked_args, None, expr.span),
                                 *returns,
                             )
                         }
                     }
                 }
             }
-            ExprKind::MethodCall(receiver, method_name, arguments) => {
+            ExprKind::MethodCall(receiver, method_name, arguments, slot) => {
+                let slot_ref = slot.as_deref();
                 let method_span = self.member_span(receiver.span.end, method_name, expr.span);
                 let ns_res = self.resolve_namespace(receiver);
                 match ns_res {
@@ -2915,9 +3213,9 @@ impl<'a> Checker<'a> {
                                 }
                                 let has_tparams = !self.view.signature(id).type_params.is_empty();
                                 if has_tparams {
-                                    self.call_generic_function(id, arguments, expr.span)?
+                                    self.call_generic_function(id, arguments, slot_ref, expr.span)?
                                 } else {
-                                    self.call_plain_function(id, arguments, expr.span)?
+                                    self.call_plain_function(id, arguments, slot_ref, expr.span)?
                                 }
                             }
                             Some(binding @ Binding::Namespace(_)) => {
@@ -2925,6 +3223,7 @@ impl<'a> Checker<'a> {
                                     sink.binding_refs.push((method_span, binding));
                                 }
                                 self.visit_args_for_sink(arguments);
+                                self.visit_slot_for_sink(slot_ref);
                                 return Err((
                                     expr.span,
                                     TypeError::NamespaceAsValue(method_name.clone()),
@@ -2932,6 +3231,7 @@ impl<'a> Checker<'a> {
                             }
                             None => {
                                 self.visit_args_for_sink(arguments);
+                                self.visit_slot_for_sink(slot_ref);
                                 return Err((
                                     expr.span,
                                     TypeError::UnknownExport {
@@ -2945,9 +3245,21 @@ impl<'a> Checker<'a> {
                     Err(err) => {
                         self.record_namespace_chain(receiver);
                         self.visit_args_for_sink(arguments);
+                        self.visit_slot_for_sink(slot_ref);
                         return Err(err);
                     }
                     Ok(None) => {
+                        if let Some(slot_expr) = slot_ref {
+                            let _ = self.expression(receiver, None);
+                            self.visit_args_for_sink(arguments);
+                            self.visit_slot_for_sink(Some(slot_expr));
+                            return Err((
+                                slot_expr.span,
+                                TypeError::MethodDefaultSlot {
+                                    method: method_name.clone(),
+                                },
+                            ));
+                        }
                         let (receiver_expr, receiver_ty) = match self.expression(receiver, None) {
                             Ok(res) => res,
                             Err(err) => {
@@ -3004,6 +3316,7 @@ impl<'a> Checker<'a> {
                                         expr.span,
                                     )),
                                     call_args,
+                                    None,
                                     expr.span,
                                 ),
                                 entry.returns,
@@ -3053,6 +3366,7 @@ impl<'a> Checker<'a> {
                                 M::Call(
                                     Box::new(M::Builtin(builtin, expr.span)),
                                     call_args,
+                                    None,
                                     expr.span,
                                 ),
                                 returns,
@@ -3086,6 +3400,22 @@ impl<'a> Checker<'a> {
         ModuleExpr::Call(
             Box::new(ModuleExpr::Function(InstanceKey { decl, type_args }, span)),
             args,
+            None,
+            span,
+        )
+    }
+
+    fn call_notist_slot(
+        decl: DeclId,
+        type_args: Vec<Type>,
+        args: Vec<ModuleExpr>,
+        slot: ModuleExpr,
+        span: Span,
+    ) -> ModuleExpr {
+        ModuleExpr::Call(
+            Box::new(ModuleExpr::Function(InstanceKey { decl, type_args }, span)),
+            args,
+            Some(Box::new(slot)),
             span,
         )
     }
@@ -3131,15 +3461,33 @@ impl<'a> Checker<'a> {
             )),
             InlinePiece::Strong(items, span) => {
                 let inner = self.check_inline_pieces(items, *span)?;
-                Ok(Self::call_notist(DeclId::NOTIST_STRONG, Vec::new(), vec![inner], *span))
+                Ok(Self::call_notist_slot(
+                    DeclId::NOTIST_STRONG,
+                    Vec::new(),
+                    Vec::new(),
+                    inner,
+                    *span,
+                ))
             }
             InlinePiece::Emph(items, span) => {
                 let inner = self.check_inline_pieces(items, *span)?;
-                Ok(Self::call_notist(DeclId::NOTIST_EMPH, Vec::new(), vec![inner], *span))
+                Ok(Self::call_notist_slot(
+                    DeclId::NOTIST_EMPH,
+                    Vec::new(),
+                    Vec::new(),
+                    inner,
+                    *span,
+                ))
             }
             InlinePiece::Strike(items, span) => {
                 let inner = self.check_inline_pieces(items, *span)?;
-                Ok(Self::call_notist(DeclId::NOTIST_STRIKE, Vec::new(), vec![inner], *span))
+                Ok(Self::call_notist_slot(
+                    DeclId::NOTIST_STRIKE,
+                    Vec::new(),
+                    Vec::new(),
+                    inner,
+                    *span,
+                ))
             }
             InlinePiece::Raw(text, span) => Ok(Self::call_notist(
                 DeclId::NOTIST_RAW,
@@ -3156,10 +3504,11 @@ impl<'a> Checker<'a> {
                     sink.doc_links.push((*span, target.clone()));
                 }
                 let checked_label = self.check_inline_pieces(label, *span)?;
-                Ok(Self::call_notist(
+                Ok(Self::call_notist_slot(
                     DeclId::NOTIST_LINK,
                     Vec::new(),
-                    vec![M::String(Arc::from(target.as_str())), checked_label],
+                    vec![M::String(Arc::from(target.as_str()))],
+                    checked_label,
                     *span,
                 ))
             }
@@ -3232,7 +3581,8 @@ impl<'a> Checker<'a> {
                 span,
             } => {
                 let body = self.check_inline_pieces(inlines, *span)?;
-                let para = Self::call_notist(DeclId::NOTIST_PARA, Vec::new(), vec![body], *span);
+                let para =
+                    Self::call_notist_slot(DeclId::NOTIST_PARA, Vec::new(), Vec::new(), body, *span);
                 (para, attrs)
             }
             BlockPiece::Heading {
@@ -3242,10 +3592,11 @@ impl<'a> Checker<'a> {
                 span,
             } => {
                 let body = self.check_inline_pieces(title, *span)?;
-                let heading = Self::call_notist(
+                let heading = Self::call_notist_slot(
                     DeclId::NOTIST_HEADING,
                     Vec::new(),
-                    vec![M::Int(i64::from(*level)), body],
+                    vec![M::Int(i64::from(*level))],
+                    body,
                     *span,
                 );
                 (heading, attrs)
@@ -3292,7 +3643,13 @@ impl<'a> Checker<'a> {
             }
             BlockPiece::Quote { body, attrs, span } => {
                 let inner = self.check_block_pieces(body, *span)?;
-                let quote = Self::call_notist(DeclId::NOTIST_QUOTE, Vec::new(), vec![inner], *span);
+                let quote = Self::call_notist_slot(
+                    DeclId::NOTIST_QUOTE,
+                    Vec::new(),
+                    Vec::new(),
+                    inner,
+                    *span,
+                );
                 (quote, attrs)
             }
             BlockPiece::Divider { attrs, span } => {
@@ -3339,9 +3696,13 @@ impl<'a> Checker<'a> {
                 let (checked, ty) = self.expression(expr, None)?;
                 let block_expr = match ty {
                     Type::Block | Type::Never => checked,
-                    Type::Inline => {
-                        Self::call_notist(DeclId::NOTIST_PARA, Vec::new(), vec![checked], *span)
-                    }
+                    Type::Inline => Self::call_notist_slot(
+                        DeclId::NOTIST_PARA,
+                        Vec::new(),
+                        Vec::new(),
+                        checked,
+                        *span,
+                    ),
                     other => {
                         return Err((
                             expr.span,
@@ -3527,9 +3888,12 @@ pub(crate) enum SignatureMismatch {
     WhereClause,
 }
 
-fn format_sig_types(params: &[Type], returns: &Type) -> String {
+fn format_sig_types(params: &[Type], default_slot: Option<&Type>, returns: &Type) -> String {
     let ps = params.iter().map(format_type).collect::<Vec<_>>().join(", ");
-    format!("fn({ps}) -> {}", format_type(returns))
+    match default_slot {
+        Some(slot) => format!("fn({ps})[{}] -> {}", format_type(slot), format_type(returns)),
+        None => format!("fn({ps}) -> {}", format_type(returns)),
+    }
 }
 
 fn substitute_where(expr: &WhereExpr, params: &[String], args: &[Type]) -> WhereExpr {
@@ -3674,10 +4038,12 @@ pub(crate) fn validate_replacement_signatures(
         }
     }
 
-    if from_sig.required != to_sig.required {
+    if from_sig.required != to_sig.required
+        || from_sig.default_slot_required != to_sig.default_slot_required
+    {
         return Err(SignatureMismatch::ValueDefaults {
-            expected: from_sig.required,
-            actual: to_sig.required,
+            expected: from_sig.required + usize::from(from_sig.default_slot_required),
+            actual: to_sig.required + usize::from(to_sig.default_slot_required),
         });
     }
 
@@ -3686,11 +4052,26 @@ pub(crate) fn validate_replacement_signatures(
         .iter()
         .map(|p| substitute_type(p, &to_sig.type_params, &rename_args))
         .collect();
+    let mapped_to_slot = to_sig
+        .default_slot
+        .as_ref()
+        .map(|s| substitute_type(s, &to_sig.type_params, &rename_args));
     let mapped_to_ret = substitute_type(&to_sig.returns, &to_sig.type_params, &rename_args);
-    if from_sig.parameters != mapped_to_params || from_sig.returns != mapped_to_ret {
+    if from_sig.parameters != mapped_to_params
+        || from_sig.default_slot != mapped_to_slot
+        || from_sig.returns != mapped_to_ret
+    {
         return Err(SignatureMismatch::Signature {
-            expected: format_sig_types(&from_sig.parameters, &from_sig.returns),
-            actual: format_sig_types(&mapped_to_params, &mapped_to_ret),
+            expected: format_sig_types(
+                &from_sig.parameters,
+                from_sig.default_slot.as_ref(),
+                &from_sig.returns,
+            ),
+            actual: format_sig_types(
+                &mapped_to_params,
+                mapped_to_slot.as_ref(),
+                &mapped_to_ret,
+            ),
         });
     }
 

@@ -135,6 +135,9 @@ pub fn serialize_inline(inline: &Inline, source: &str) -> Value {
             obj.insert("module".into(), json!(custom.module.as_ref()));
             obj.insert("function".into(), json!(format!("{}::{}", custom.module, custom.name)));
             obj.insert("props".into(), custom_props_json(custom, source));
+            if let Some(slot) = &custom.default_slot {
+                obj.insert("default_slot".into(), custom_value_json(slot, source));
+            }
         }
     }
     Value::Object(obj)
@@ -231,6 +234,9 @@ pub fn serialize_block(block: &Block, source: &str) -> Value {
             obj.insert("module".into(), json!(custom.module.as_ref()));
             obj.insert("function".into(), json!(format!("{}::{}", custom.module, custom.name)));
             obj.insert("props".into(), custom_props_json(custom, source));
+            if let Some(slot) = &custom.default_slot {
+                obj.insert("default_slot".into(), custom_value_json(slot, source));
+            }
         }
     }
     Value::Object(obj)
@@ -295,6 +301,9 @@ fn collect_inline_matches(
             for (_, v) in custom.props.iter() {
                 collect_custom_value_matches(v, kind, needle, source, out);
             }
+            if let Some(slot) = &custom.default_slot {
+                collect_custom_value_matches(slot, kind, needle, source, out);
+            }
         }
         InlineKind::Text(_) | InlineKind::Raw(_) | InlineKind::Math(_) | InlineKind::Image { .. } => {}
     }
@@ -354,6 +363,9 @@ fn collect_block_matches(
         BlockKind::Custom(custom) => {
             for (_, v) in custom.props.iter() {
                 collect_custom_value_matches(v, kind, needle, source, out);
+            }
+            if let Some(slot) = &custom.default_slot {
+                collect_custom_value_matches(slot, kind, needle, source, out);
             }
         }
         BlockKind::CodeBlock { .. } | BlockKind::Math(_) | BlockKind::Divider => {}

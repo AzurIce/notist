@@ -62,30 +62,40 @@ fn flank_rule_distinguishes_inline_and_block_literals() {
 }
 
 #[test]
-fn trailing_content_call_sugar_and_multi_block_calls() {
+fn trailing_content_call_sugar_and_default_slot_rules() {
     let source = r#"
         fn columns(left: Block, right: Block) -> Block {
             left + right
         }
 
-        fn Inline.wrap(self, inner: Inline) -> Inline {
-            [#self #inner]
+        fn panel(title: String, open: Bool = false)[body: Block = blocks(())] -> Block {
+            callout(title, body)
+        }
+
+        fn quote_box[body: Block] -> Block {
+            quote[ #body ]
         }
 
         fn main() -> Block {
             let title = strong[Hello];
-            let subtitle = [Prefix:].wrap[ready];
-            let pair = columns[
+            let pair = columns([
                 Left column.
-            ][
+            ], [
                 Right column.
+            ]);
+            let omitted_default_param = panel("note")[
+                #title
+            ];
+            let omitted_slot = panel("empty");
+            let wrapped = quote_box[
+                #pair
             ];
             callout("tip")[
-                #title
+                #omitted_default_param
 
-                #subtitle
+                #omitted_slot
 
-                #pair
+                #wrapped
             ]
         }
     "#;
@@ -97,10 +107,61 @@ fn trailing_content_call_sugar_and_multi_block_calls() {
         panic!("expected Callout, got {doc}");
     };
     assert_eq!(kind.as_ref(), "tip");
-    assert_eq!(
-        body.plain_text(),
-        "Hello\nPrefix: ready\nLeft column.\nRight column."
+    assert_eq!(body.plain_text(), "Hello\nLeft column.\nRight column.");
+
+    // Chaining two trailing `[...]` slots is rejected at parse time.
+    let chained = parse(
+        r#"
+        fn columns(left: Block, right: Block) -> Block { left + right }
+        fn main() -> Block { columns[ Left ][ Right ] }
+    "#,
     );
+    assert!(
+        chained
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("only supply one trailing default content slot")),
+        "expected chained slot parse error, got {:?}",
+        chained.diagnostics
+    );
+
+    // Calling a function without a declared default slot using `[...]` is rejected statically.
+    let no_slot = parse(
+        r#"
+        fn split(left: Block, right: Block) -> Block { left + right }
+        fn main() -> Block { split([ Left ])[ Right ] }
+    "#,
+    );
+    assert!(no_slot.diagnostics.is_empty());
+    let err = check(&no_slot.program).unwrap_err();
+    assert_eq!(
+        err[0].error,
+        TypeError::UnexpectedDefaultSlot {
+            function: "split".into(),
+        }
+    );
+
+    // Omitting a required default slot is rejected statically.
+    let missing_slot = parse(
+        r#"
+        fn panel(title: String)[body: Block] -> Block { callout(title, body) }
+        fn main() -> Block { panel("only title") }
+    "#,
+    );
+    assert!(missing_slot.diagnostics.is_empty());
+    let err = check(&missing_slot.program).unwrap_err();
+    assert_eq!(
+        err[0].error,
+        TypeError::MissingDefaultSlot {
+            function: "panel".into(),
+        }
+    );
+
+    // Non-content default slot type is rejected statically.
+    let bad_slot_ty = parse(r#"fn bad()[x: Int] -> Block { blocks(()) }"#);
+    assert!(bad_slot_ty.diagnostics.is_empty());
+    let err = check(&bad_slot_ty.program).unwrap_err();
+    assert_eq!(err[0].error, TypeError::InvalidDefaultSlot(Type::Int));
 }
 
 #[test]
@@ -173,7 +234,7 @@ fn statically_rejects_block_in_inline_and_implicit_conversions() {
 #[test]
 fn generic_content_polymorphism_with_where_and_match() {
     let source = r#"
-        fn decorate<C: Type>(content: C) -> C
+        fn decorate<C: Type>[content: C] -> C
         where C == Inline || C == Block
         {
             match C {
@@ -187,7 +248,7 @@ fn generic_content_polymorphism_with_where_and_match() {
         fn block_out() -> Block { decorate[ hello ] }
         fn explicit_fn_value() -> Inline {
             let f = decorate<Inline>;
-            f[ok]
+            f([ok])
         }
     "#;
 

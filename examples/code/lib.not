@@ -3,7 +3,7 @@ import "./labels.not": label as format_label;
 
 fn tag(text_val: String) -> Inline { format_label(text_val, true) }
 
-fn decorate<C: Type>(children: C) -> C
+fn decorate<C: Type>[children: C] -> C
 where C == Inline || C == Block
 {
     match C {
@@ -13,7 +13,7 @@ where C == Inline || C == Block
     }
 }
 
-fn panel<C: Type>(children: C) -> Block
+fn panel<C: Type>[children: C] -> Block
 where C == Inline || C == Block
 {
     let blocks = match C {

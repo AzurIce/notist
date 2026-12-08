@@ -135,6 +135,9 @@ pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
                 for (_, val) in custom.props.iter() {
                     walk_custom_value(val, out);
                 }
+                if let Some(slot) = &custom.default_slot {
+                    walk_custom_value(slot, out);
+                }
             }
             InlineKind::Text(_)
             | InlineKind::Raw(_)
@@ -175,6 +178,9 @@ pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
                 out.insert((custom.module.to_string(), custom.name.to_string()));
                 for (_, val) in custom.props.iter() {
                     walk_custom_value(val, out);
+                }
+                if let Some(slot) = &custom.default_slot {
+                    walk_custom_value(slot, out);
                 }
             }
             BlockKind::Math(_) | BlockKind::CodeBlock { .. } | BlockKind::Divider => {}
@@ -274,6 +280,9 @@ fn collect_heading_ids(block: &Block, used: &mut BTreeSet<String>, out: &mut Vec
             }
             for (_, val) in custom.props.iter() {
                 walk_val(val, used, out);
+            }
+            if let Some(slot) = &custom.default_slot {
+                walk_val(slot, used, out);
             }
         }
         BlockKind::Paragraph(_)
@@ -656,16 +665,101 @@ fn custom_value_to_scalar_json(val: &CustomValue) -> Option<serde_json::Value> {
     }
 }
 
-fn render_custom_value_content<H: RenderHooks>(val: &CustomValue, hooks: &mut H, out: &mut String) {
+fn to_kebab_case(name: &str) -> String {
+    name.replace('_', "-")
+}
+
+fn render_named_slot_value<H: RenderHooks>(
+    slot_name: &str,
+    val: &CustomValue,
+    hooks: &mut H,
+    out: &mut String,
+) {
     match val {
-        CustomValue::Inline(i) => render_inline_to(i, hooks, out),
-        CustomValue::Block(b) => render_block_to(b, hooks, out),
+        CustomValue::Inline(i) => {
+            let mut buf = String::new();
+            render_inline_to(i, hooks, &mut buf);
+            if !buf.is_empty() {
+                let _ = write!(out, "<span slot=\"{}\">{buf}</span>", escape_attribute(slot_name));
+            }
+        }
+        CustomValue::Block(b) => {
+            let mut buf = String::new();
+            render_block_to(b, hooks, &mut buf);
+            if !buf.is_empty() {
+                let _ = write!(out, "<div slot=\"{}\">{buf}</div>", escape_attribute(slot_name));
+            }
+        }
         CustomValue::List(items) => {
             for item in items.iter() {
-                render_custom_value_content(item, hooks, out);
+                render_named_slot_value(slot_name, item, hooks, out);
             }
         }
         _ => {}
+    }
+}
+
+fn render_default_slot_value<H: RenderHooks>(val: &CustomValue, hooks: &mut H, out: &mut String) {
+    match val {
+        CustomValue::Inline(i) => {
+            let mut buf = String::new();
+            render_inline_to(i, hooks, &mut buf);
+            if !buf.is_empty() {
+                out.push_str(&buf);
+            }
+        }
+        CustomValue::Block(b) => {
+            let mut buf = String::new();
+            render_block_to(b, hooks, &mut buf);
+            if !buf.is_empty() {
+                out.push_str(&buf);
+            }
+        }
+        CustomValue::List(items) => {
+            for item in items.iter() {
+                render_default_slot_value(item, hooks, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn write_custom_prop_attrs(custom: &CustomNode, out: &mut String) {
+    for (k, v) in custom.props.iter() {
+        let attr_name = format!("notist-{}", to_kebab_case(k));
+        match v {
+            CustomValue::Bool(true) => {
+                let _ = write!(out, " {attr_name}");
+            }
+            CustomValue::Bool(false) | CustomValue::Unit => {}
+            CustomValue::Int(n) => {
+                let _ = write!(out, " {attr_name}=\"{n}\"");
+            }
+            CustomValue::Float(f) => {
+                let _ = write!(out, " {attr_name}=\"{f}\"");
+            }
+            CustomValue::String(s) => {
+                let _ = write!(out, " {attr_name}=\"{}\"", escape_attribute(s));
+            }
+            CustomValue::List(_) => {
+                if let Some(json_val) = custom_value_to_scalar_json(v)
+                    && let Ok(encoded) = serde_json::to_string(&json_val)
+                {
+                    let _ = write!(out, " {attr_name}=\"{}\"", escape_attribute(&encoded));
+                }
+            }
+            CustomValue::Inline(_) | CustomValue::Block(_) => {}
+        }
+    }
+}
+
+fn render_custom_slots<H: RenderHooks>(custom: &CustomNode, hooks: &mut H, out: &mut String) {
+    for (k, v) in custom.props.iter() {
+        let slot_name = to_kebab_case(k);
+        render_named_slot_value(&slot_name, v, hooks, out);
+    }
+    if let Some(slot) = &custom.default_slot {
+        render_default_slot_value(slot, hooks, out);
     }
 }
 
@@ -676,57 +770,28 @@ fn render_custom_node<H: RenderHooks>(
     hooks: &mut H,
     out: &mut String,
 ) {
-    let mut scalar_props = serde_json::Map::new();
-    let mut html_prop_attrs: Vec<(String, String)> = Vec::new();
-    for (k, v) in custom.props.iter() {
-        if let Some(json_val) = custom_value_to_scalar_json(v) {
-            scalar_props.insert(k.to_string(), json_val);
-        }
-        match v {
-            CustomValue::Bool(b) => html_prop_attrs.push((format!("notist-{k}"), b.to_string())),
-            CustomValue::Int(n) => html_prop_attrs.push((format!("notist-{k}"), n.to_string())),
-            CustomValue::Float(f) => html_prop_attrs.push((format!("notist-{k}"), f.to_string())),
-            CustomValue::String(s) => html_prop_attrs.push((format!("notist-{k}"), s.to_string())),
-            CustomValue::Unit
-            | CustomValue::Inline(_)
-            | CustomValue::Block(_)
-            | CustomValue::List(_) => {}
-        }
-    }
-
-    let props_json = serde_json::to_string(&scalar_props).unwrap_or_else(|_| "{}".into());
     let content_mode = if is_block { "block" } else { "inline" };
     let tag_opt = hooks.web_component_tag(custom).map(str::to_owned);
     if let Some(tag) = tag_opt {
-        let _ = write!(
-            out,
-            "<{tag} notist-content=\"{content_mode}\" data-props=\"{}\"",
-            escape_attribute(&props_json)
-        );
-        for (attr_name, attr_val) in &html_prop_attrs {
-            let _ = write!(out, " {attr_name}=\"{}\"", escape_attribute(attr_val));
-        }
+        let _ = write!(out, "<{tag} notist-content=\"{content_mode}\"");
+        write_custom_prop_attrs(custom, out);
         write_common_attrs(attrs, false, out);
         out.push('>');
-        for (_, v) in custom.props.iter() {
-            render_custom_value_content(v, hooks, out);
-        }
+        render_custom_slots(custom, hooks, out);
         let _ = write!(out, "</{tag}>");
     } else {
         let fallback_tag = if is_block { "div" } else { "span" };
         let _ = write!(
             out,
-            "<{fallback_tag} class=\"notist-component notist-{}\" data-component=\"{}::{}\" data-props=\"{}\"",
+            "<{fallback_tag} class=\"notist-component notist-{}\" data-component=\"{}::{}\"",
             escape_attribute(&custom.name),
             escape_attribute(&custom.module),
             escape_attribute(&custom.name),
-            escape_attribute(&props_json)
         );
+        write_custom_prop_attrs(custom, out);
         write_common_attrs(attrs, false, out);
         out.push('>');
-        for (_, v) in custom.props.iter() {
-            render_custom_value_content(v, hooks, out);
-        }
+        render_custom_slots(custom, hooks, out);
         let _ = write!(out, "</{fallback_tag}>");
     }
 }

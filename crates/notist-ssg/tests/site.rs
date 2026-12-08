@@ -447,7 +447,7 @@ fn native_components_publish_their_resources_and_registration_script() {
         ),
         (
             "module/lib.not",
-            "fn panel(children: Block) -> Block;",
+            "fn panel[children: Block] -> Block;",
         ),
         (
             "module/panel/index.js",
@@ -458,7 +458,8 @@ fn native_components_publish_their_resources_and_registration_script() {
         .build(&mut vault, &SiteConfig::default())
         .unwrap();
     let page = html(&site, "index.html");
-    assert!(page.contains("data-props="), "{page}");
+    assert!(page.contains("notist-content=\"block\""), "{page}");
+    assert!(!page.contains("data-props="), "{page}");
     assert!(page.contains("src=\"_notist/components.js\""), "{page}");
     let registrations = html(&site, "_notist/components.js");
     assert!(registrations.contains("customElements.define"));

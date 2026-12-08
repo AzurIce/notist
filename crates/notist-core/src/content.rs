@@ -213,13 +213,14 @@ impl CustomValue {
 }
 
 /// Pure data payload produced by bodyless external content declarations
-/// (`fn name(params...) -> Inline | Block;`). Completely decoupled from any
-/// output renderer (HTML, Web Components, PDF, etc.).
+/// (`fn name(params...)[slot: Block] -> Inline | Block;`). Completely decoupled
+/// from any output renderer (HTML, Web Components, PDF, etc.).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CustomNode {
     pub module: Arc<str>,
     pub name: Arc<str>,
     pub props: Arc<[(Arc<str>, CustomValue)]>,
+    pub default_slot: Option<Box<CustomValue>>,
 }
 
 /// Shared immutable inline content node.
@@ -345,6 +346,9 @@ impl Inline {
                 for (_, val) in custom.props.iter() {
                     val.push_plain_text_inline(out);
                 }
+                if let Some(slot) = &custom.default_slot {
+                    slot.push_plain_text_inline(out);
+                }
             }
         }
     }
@@ -367,6 +371,9 @@ impl Inline {
             InlineKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
                     val.collect_links(out);
+                }
+                if let Some(slot) = &custom.default_slot {
+                    slot.collect_links(out);
                 }
             }
             InlineKind::Text(_)
@@ -395,6 +402,9 @@ impl Inline {
                 for (_, val) in custom.props.iter() {
                     val.collect_images(out);
                 }
+                if let Some(slot) = &custom.default_slot {
+                    slot.collect_images(out);
+                }
             }
             InlineKind::Text(_) | InlineKind::Raw(_) | InlineKind::Math(_) => {}
         }
@@ -418,6 +428,9 @@ impl Inline {
             InlineKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
                     val.collect_ids(out);
+                }
+                if let Some(slot) = &custom.default_slot {
+                    slot.collect_ids(out);
                 }
             }
             InlineKind::Text(_)
@@ -521,12 +534,21 @@ impl Inline {
                     changed |= c;
                     next_props.push((Arc::clone(k), nv));
                 }
+                let next_slot = match &custom.default_slot {
+                    Some(slot) => {
+                        let (ns, c) = slot.rewrite_inlines(f)?;
+                        changed |= c;
+                        Some(Box::new(ns))
+                    }
+                    None => None,
+                };
                 if changed {
                     Inline::new(
                         InlineKind::Custom(CustomNode {
                             module: Arc::clone(&custom.module),
                             name: Arc::clone(&custom.name),
                             props: Arc::from(next_props),
+                            default_slot: next_slot,
                         }),
                         self.0.attrs.clone(),
                         self.0.span,
@@ -690,6 +712,9 @@ impl Block {
                 for (_, val) in custom.props.iter() {
                     val.collect_plain_text_block(out);
                 }
+                if let Some(slot) = &custom.default_slot {
+                    slot.collect_plain_text_block(out);
+                }
             }
             BlockKind::Divider => {}
             BlockKind::Section { heading, body } => {
@@ -725,6 +750,9 @@ impl Block {
             BlockKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
                     val.collect_headings(out);
+                }
+                if let Some(slot) = &custom.default_slot {
+                    slot.collect_headings(out);
                 }
             }
             BlockKind::Section { heading, body } => {
@@ -778,6 +806,9 @@ impl Block {
                 for (_, val) in custom.props.iter() {
                     val.collect_links(out);
                 }
+                if let Some(slot) = &custom.default_slot {
+                    slot.collect_links(out);
+                }
             }
             BlockKind::Section { heading, body } => {
                 heading.collect_links(out);
@@ -825,6 +856,9 @@ impl Block {
             BlockKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
                     val.collect_images(out);
+                }
+                if let Some(slot) = &custom.default_slot {
+                    slot.collect_images(out);
                 }
             }
             BlockKind::Section { heading, body } => {
@@ -876,6 +910,9 @@ impl Block {
             BlockKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
                     val.collect_ids(out);
+                }
+                if let Some(slot) = &custom.default_slot {
+                    slot.collect_ids(out);
                 }
             }
             BlockKind::Section { heading, body } => {
@@ -1158,12 +1195,21 @@ impl Block {
                     changed |= c;
                     next_props.push((Arc::clone(k), nv));
                 }
+                let next_slot = match &custom.default_slot {
+                    Some(slot) => {
+                        let (ns, c) = slot.rewrite_inlines(f)?;
+                        changed |= c;
+                        Some(Box::new(ns))
+                    }
+                    None => None,
+                };
                 if changed {
                     Block::new(
                         BlockKind::Custom(CustomNode {
                             module: Arc::clone(&custom.module),
                             name: Arc::clone(&custom.name),
                             props: Arc::from(next_props),
+                            default_slot: next_slot,
                         }),
                         self.0.attrs.clone(),
                         self.0.span,
@@ -1280,12 +1326,21 @@ impl Block {
                     changed |= c;
                     next_props.push((Arc::clone(k), nv));
                 }
+                let next_slot = match &custom.default_slot {
+                    Some(slot) => {
+                        let (ns, c) = slot.rewrite_blocks(f)?;
+                        changed |= c;
+                        Some(Box::new(ns))
+                    }
+                    None => None,
+                };
                 if changed {
                     Block::new(
                         BlockKind::Custom(CustomNode {
                             module: Arc::clone(&custom.module),
                             name: Arc::clone(&custom.name),
                             props: Arc::from(next_props),
+                            default_slot: next_slot,
                         }),
                         self.0.attrs.clone(),
                         self.0.span,

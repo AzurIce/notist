@@ -53,6 +53,7 @@ pub fn build_document_module(
         name_span: Span::new(0, 0),
         type_params: Vec::new(),
         parameters: Vec::new(),
+        default_slot: None,
         returns: Type::Block,
         where_clause: None,
         body: Some(body_expr),

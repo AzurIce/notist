@@ -2,7 +2,7 @@
 // call sugar, generic `<C: Type>` polymorphism with `where` + `match C`,
 // `@(...)` attributes, `sectionize()`, and bottom-up immutable tree rewriting.
 
-fn decorate<C: Type>(content: C) -> C
+fn decorate<C: Type>[content: C] -> C
 where C == Inline || C == Block
 {
     match C {

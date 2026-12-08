@@ -23,6 +23,7 @@ fn def<const N: usize>(
                 span: Span::DUMMY,
             })
             .collect(),
+        default_slot: None,
         returns,
         where_clause: None,
         body: Some(body),
@@ -76,12 +77,15 @@ fn var(name: &str) -> Expr {
 }
 
 fn call<const N: usize>(target: Expr, args: [Expr; N]) -> Expr {
-    Expr::new(ExprKind::Call(Box::new(target), Vec::from(args)), Span::DUMMY)
+    Expr::new(
+        ExprKind::Call(Box::new(target), Vec::from(args), None),
+        Span::DUMMY,
+    )
 }
 
 fn call_method<const N: usize>(receiver: Expr, name: &str, args: [Expr; N]) -> Expr {
     Expr::new(
-        ExprKind::MethodCall(Box::new(receiver), name.into(), Vec::from(args)),
+        ExprKind::MethodCall(Box::new(receiver), name.into(), Vec::from(args), None),
         Span::DUMMY,
     )
 }

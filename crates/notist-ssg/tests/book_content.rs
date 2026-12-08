@@ -343,7 +343,8 @@ fn docs_vault_excludes_repository_content_but_loads_external_modules() {
     assert_eq!(site.pages.len(), 2);
     assert_eq!(site.pages[0].route.url, "/");
     assert_eq!(site.pages[0].title, "Documentation");
-    assert!(html(&site, "index.html").contains("data-props="));
+    assert!(html(&site, "index.html").contains("notist-label=\"Ready\""));
+    assert!(!html(&site, "index.html").contains("data-props="));
     assert!(site.files.keys().any(|p| p.ends_with("badge.js")));
 
     files.insert(
@@ -1019,7 +1020,7 @@ fn component_sources_cannot_contain_site_output() {
     let mut vault = Vault::new(resources(&[
         (
             "/widgets/lib.not",
-            "fn panel(children: Block) -> Block;",
+            "fn panel[children: Block] -> Block;",
         ),
         (
             "/widgets/panel/index.js",

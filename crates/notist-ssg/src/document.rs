@@ -174,6 +174,9 @@ fn collect_headings(
             for (_, val) in custom.props.iter() {
                 walk_cv(val, ids, heading_ids, out);
             }
+            if let Some(slot) = &custom.default_slot {
+                walk_cv(slot, ids, heading_ids, out);
+            }
         }
         BlockKind::Paragraph(_)
         | BlockKind::CodeBlock { .. }

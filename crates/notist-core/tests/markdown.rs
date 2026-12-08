@@ -6,7 +6,7 @@ use notist_core::{
 #[test]
 fn rushdown_markdown_supports_commonmark_gfm_preamble_imports_and_safe_hash_calls() {
     let ui = r#"
-fn note(body: Block) -> Block {
+fn note[body: Block] -> Block {
     callout("note", body)
 }
 fn tag(label: String) -> Inline {

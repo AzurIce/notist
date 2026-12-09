@@ -9,11 +9,19 @@
 pub use notist_observe as progress;
 pub use notist_observe::timings;
 
+pub mod discover;
 pub mod engine;
 pub mod execution;
 pub mod inputs;
 pub mod resources;
 pub mod session;
+
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+pub use discover::discover_workspace_sources;
+pub use discover::{
+    DiscoverOptions, discover_sources_with_resources, is_default_ignored_name,
+    is_workspace_source_path,
+};
 
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub use engine::FsDataHost;
@@ -24,15 +32,17 @@ pub use engine::{
 pub use execution::Executor;
 pub use inputs::{InputError, InputRead};
 pub use notist_core::ide::{
-    CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSymbol, HoverInfo, SymbolKind,
-    WorkspaceAnalysis,
+    CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
+    HoverInfo, LinkWarning, SharedIdeModules, SingleDocAnalysis, StaticLink, SymbolKind,
+    WorkspaceAnalysis, check_document_links, extract_document_summary, resolve_local_link_target,
+    summarize_source,
 };
 pub use notist_core::{
     AttrValue, Attrs, Block, BlockKind, BlockNode, CoreDiagnostic, CustomNode, CustomValue,
     DataHost, DiagnosticPhase, DocumentFrontend, EditorDecor, EditorDecorKind, EditorDocument,
     EditorFrontend, EvalLimits, FromValue, Inline, InlineKind, InlineNode, IntoArgs, JsonValue,
     LineIndex, NoDataHost, ReplacementError, ReplacementSpec, Span, TaskCheckbox, Utf16OffsetMap,
-    Utf16Position, Utf16Range, Value, WidgetSlot, WidgetSlotKind, WidgetValue,
+    Utf16Position, Utf16Range, Value, WidgetSlot, WidgetSlotKind, WidgetValue, heading_slug,
 };
 pub use resources::{FsResources, MemoryResources, OverlayResources, ResourceError, Resources};
 pub use session::{DocumentWidgets, EvaluatedWidget, WorkspaceSession};

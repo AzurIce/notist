@@ -54,4 +54,4 @@ pub use module::{
 pub use parser::{
     ParseResult, parse, parse_document, parse_expr, parse_file, parse_file_with_frontends,
 };
-pub use text::{LineIndex, Utf16OffsetMap, Utf16Position, Utf16Range};
+pub use text::{LineIndex, Utf16OffsetMap, Utf16Position, Utf16Range, heading_slug};

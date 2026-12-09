@@ -41,12 +41,16 @@ impl Lsp {
     }
 
     fn initialized(cwd: &Path) -> Self {
+        Self::initialized_with_capabilities(cwd, json!({}))
+    }
+
+    fn initialized_with_capabilities(cwd: &Path, capabilities: Value) -> Self {
         let mut server = Self::new(cwd);
         let root_uri = url::Url::from_directory_path(cwd).unwrap().to_string();
         let init = server.request(
             1,
             "initialize",
-            json!({"rootUri": root_uri, "capabilities": {}}),
+            json!({"rootUri": root_uri, "capabilities": capabilities}),
         );
         assert_eq!(
             init["result"]["capabilities"]["completionProvider"]["triggerCharacters"],
@@ -83,6 +87,14 @@ impl Lsp {
                 .messages
                 .recv_timeout(Duration::from_secs(10))
                 .expect("LSP response timeout");
+            // Automatically acknowledge server->client `window/workDoneProgress/create` requests.
+            if msg["method"] == "window/workDoneProgress/create" && !msg["id"].is_null() {
+                self.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": null
+                }));
+            }
             if pred(&msg) {
                 return msg;
             }
@@ -140,6 +152,30 @@ impl Lsp {
             }
         }));
         self.diagnostics(uri, version)
+    }
+
+    fn close(&mut self, uri: &str) {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didClose",
+            "params": {
+                "textDocument": { "uri": uri }
+            }
+        }));
+    }
+
+    fn watched_files_changed(&mut self) {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "method": "workspace/didChangeWatchedFiles",
+            "params": { "changes": [] }
+        }));
+    }
+
+    fn diagnostics_any_version(&mut self, uri: &str) -> Value {
+        self.until(|msg| {
+            msg["method"] == "textDocument/publishDiagnostics" && msg["params"]["uri"] == uri
+        })
     }
 }
 
@@ -598,5 +634,195 @@ $$E = mc^2$$
     assert!(
         ver2.contains("<strong>v2.5-updated</strong>"),
         "ver2: {ver2}"
+    );
+}
+
+#[test]
+fn full_vault_diagnostics_did_close_disk_fallback_and_progress() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("target")).unwrap();
+
+    let broken_path = root.join("broken.md");
+    std::fs::write(
+        &broken_path,
+        "# Broken\n\n#unknown_call()\n\nSee [missing](./does_not_exist.md).\n",
+    )
+    .unwrap();
+    let good_path = root.join("good.md");
+    std::fs::write(&good_path, "# Good\n\nAll fine.\n").unwrap();
+    // Ignored directory must never produce diagnostics
+    std::fs::write(root.join("target/ignored.md"), "#unknown_in_target()\n").unwrap();
+
+    let broken_uri = url::Url::from_file_path(&broken_path).unwrap().to_string();
+    let ignored_uri = url::Url::from_file_path(root.join("target/ignored.md"))
+        .unwrap()
+        .to_string();
+
+    let mut server = Lsp::initialized_with_capabilities(
+        root,
+        json!({ "window": { "workDoneProgress": true } }),
+    );
+
+    // Wait for background full-vault indexing to publish `broken.md` diagnostics
+    // and emit `$/progress` end WITHOUT opening any file!
+    let mut saw_broken = None;
+    let mut saw_progress_end = false;
+    while saw_broken.is_none() || !saw_progress_end {
+        let msg = server.until(|m| {
+            m["method"] == "textDocument/publishDiagnostics" || m["method"] == "$/progress"
+        });
+        if msg["method"] == "textDocument/publishDiagnostics" {
+            let uri = msg["params"]["uri"].as_str().unwrap();
+            assert_ne!(uri, ignored_uri, "ignored target/ file must not be indexed");
+            if uri == broken_uri {
+                saw_broken = Some(msg);
+            }
+        } else if msg["method"] == "$/progress"
+            && msg["params"]["value"]["kind"] == "end"
+        {
+            saw_progress_end = true;
+        }
+    }
+
+    let initial_diags = saw_broken.unwrap()["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(initial_diags.len(), 2, "diags: {initial_diags:?}");
+    assert!(
+        initial_diags
+            .iter()
+            .any(|d| d["severity"] == 1 && d["message"].as_str().unwrap().contains("unknown_call"))
+    );
+    assert!(
+        initial_diags
+            .iter()
+            .any(|d| d["severity"] == 2 && d["source"] == "notist:link")
+    );
+
+    // Opening `broken.md` with fixed unsaved content clears its diagnostics
+    let fixed = server.open(&broken_uri, 1, "# Fixed\n\nClean.\n");
+    assert!(fixed["params"]["diagnostics"].as_array().unwrap().is_empty());
+
+    // Closing `broken.md` WITHOUT saving reverts to disk and restores its real diagnostics!
+    server.close(&broken_uri);
+    let restored = server.diagnostics_any_version(&broken_uri);
+    assert_eq!(restored["params"]["diagnostics"].as_array().unwrap().len(), 2);
+
+    // Deleting `broken.md` from disk + watched-files notification clears diagnostics
+    std::fs::remove_file(&broken_path).unwrap();
+    server.watched_files_changed();
+    let cleared = server.diagnostics_any_version(&broken_uri);
+    assert!(cleared["params"]["diagnostics"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn editing_not_module_updates_unopened_vault_dependents_and_slug_goto_definition() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let lib_path = root.join("lib.not");
+    std::fs::write(&lib_path, "fn greet(name: String) -> Inline { text(name) }\n").unwrap();
+    let guide_path = root.join("guide.md");
+    std::fs::write(
+        &guide_path,
+        "# Intro\n\n## 系统架构\n\nDetails.\n",
+    )
+    .unwrap();
+    let consumer_path = root.join("consumer.md");
+    std::fs::write(
+        &consumer_path,
+        "#import \"./lib.not\" as lib\n\nHello #lib.greet(\"world\") and [架构](./guide.md#系统架构).\n",
+    )
+    .unwrap();
+
+    let lib_uri = url::Url::from_file_path(&lib_path).unwrap().to_string();
+    let guide_uri = url::Url::from_file_path(&guide_path).unwrap().to_string();
+    let consumer_uri = url::Url::from_file_path(&consumer_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized_with_capabilities(
+        root,
+        json!({ "window": { "workDoneProgress": true } }),
+    );
+    // Wait until initial background vault scan finishes so `consumer.md` is indexed
+    server.until(|m| m["method"] == "$/progress" && m["params"]["value"]["kind"] == "end");
+
+    // Break `lib.not`'s parameter type via unsaved overlay -> unopened `consumer.md`
+    // immediately receives a type error diagnostic!
+    server.open(&lib_uri, 1, "fn greet(n: Int) -> Inline { text(\"x\") }\n");
+    let consumer_err = server.diagnostics_any_version(&consumer_uri);
+    let errs = consumer_err["params"]["diagnostics"].as_array().unwrap();
+    assert_eq!(errs.len(), 1, "expected 1 type error in unopened consumer.md: {errs:?}");
+    assert_eq!(errs[0]["severity"], 1);
+
+    // Fix `lib.not` back -> unopened `consumer.md` clears its diagnostic!
+    server.change(&lib_uri, 2, "fn greet(name: String) -> Inline { text(name) }\n");
+    let consumer_ok = server.diagnostics_any_version(&consumer_uri);
+    assert!(consumer_ok["params"]["diagnostics"].as_array().unwrap().is_empty());
+
+    // Open `consumer.md` and test goto-definition on auto-generated heading slug `#系统架构`
+    server.open(
+        &consumer_uri,
+        1,
+        "#import \"./lib.not\" as lib\n\nHello #lib.greet(\"world\") and [架构](./guide.md#系统架构).\n",
+    );
+    let def = server.request(
+        2,
+        "textDocument/definition",
+        json!({"textDocument":{"uri":consumer_uri},"position":{"line":2,"character":31}}),
+    );
+    assert_eq!(def["result"]["uri"], guide_uri);
+    assert_eq!(def["result"]["range"]["start"]["line"], 2);
+}
+
+#[test]
+fn notist_toml_replacements_apply_in_lsp_eval_widgets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::fs::write(
+        root.join("Notist.toml"),
+        r#"[package]
+name = "demo"
+
+[[extensions]]
+kind = "replace"
+imports = { custom = "lib/custom_math.not" }
+from = "notist.math"
+to = "custom.math"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lib/custom_math.not"),
+        r#"fn math<C: Type = Inline>(source: String) -> C
+where C == Inline || C == Block
+{
+    match C {
+        Inline => strong(text(source)),
+        Block => para(strong(text(source))),
+        _ => compile_error("unreachable"),
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let doc_uri = url::Url::from_file_path(root.join("doc.md"))
+        .unwrap()
+        .to_string();
+
+    let mut server = Lsp::initialized(root);
+    server.open(&doc_uri, 1, "# Math\n\nInline $a + b$.\n");
+
+    let res = server.request(2, "notist/evalWidgets", json!({ "uri": doc_uri }));
+    let widgets = res["result"]["widgets"].as_array().unwrap();
+    assert_eq!(widgets.len(), 1);
+    let html = widgets[0]["html"].as_str().unwrap();
+    assert!(
+        html.contains("<strong>a + b</strong>"),
+        "expected replaced math output, got: {html}"
     );
 }

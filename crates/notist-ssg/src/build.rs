@@ -194,12 +194,10 @@ fn discover<R: Resources>(
     }
     directories.push(vault.resources().resolve(&config.content).join(&logical));
     for entry in vault.resources().entries(path)? {
-        if entry.file_name().is_some_and(|s| {
-            s.to_string_lossy().starts_with('.')
-                || s == "Notist.toml"
-                || s == "target"
-                || s == "node_modules"
-        }) {
+        if entry
+            .file_name()
+            .is_some_and(notist::is_default_ignored_name)
+        {
             continue;
         }
         let excluded_roots = [

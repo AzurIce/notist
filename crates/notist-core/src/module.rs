@@ -11,8 +11,9 @@ use crate::ast::{BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Import, ImportKind
 use crate::builtin::notist_builtins;
 use crate::check::{
     Binding, CheckedDecl, CheckedExpr, CheckedFunction, CheckedProgram, DeclId, FunctionSig,
-    InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleScope, SharedLowered, SignatureMismatch,
-    TypeError, check_module_bodies, check_standalone_expr, check_standalone_expr_expected,
+    InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleInterface, ModuleScope, SemanticSink,
+    SharedLowered, SignatureMismatch, TypeError, check_module_bodies,
+    check_module_bodies_with_sink, check_standalone_expr, check_standalone_expr_expected,
     collect_module_interface, format_type_error, specialize_document_against_shared,
     specialize_roots, specialize_shared_modules, validate_replacement_signatures,
 };
@@ -628,58 +629,18 @@ impl CheckedProject {
         let inner = &self.inner;
         let doc_path_norm = normalize_path(doc_path).unwrap_or_else(|| doc_path.to_owned());
         let doc_id = ModuleId(inner.module_paths.len());
-        let mut diagnostics = Vec::new();
-
-        let interface = collect_module_interface(doc_id, doc_module, true);
-        for diag in interface.diagnostics {
-            diagnostics.push(ProjectDiagnostic {
-                module: doc_path_norm.clone(),
-                kind: ProjectDiagnosticKind::Type {
-                    declaration: diag.declaration,
-                    span: diag.span,
-                    error: diag.error,
-                },
-            });
-        }
-
-        let mut resolved_edges: Vec<(&Import, ModuleId)> = Vec::new();
-        for decl in &doc_module.declarations {
-            let Decl::Import(import) = decl else {
-                continue;
-            };
-            match resolve_import_path(&doc_path_norm, &import.path) {
-                Ok(target_path) => match inner.module_ids.get(&target_path) {
-                    Some(&id) => resolved_edges.push((import, id)),
-                    None => diagnostics.push(ProjectDiagnostic {
-                        module: doc_path_norm.clone(),
-                        kind: ProjectDiagnosticKind::Type {
-                            declaration: format!("import \"{}\"", import.path),
-                            span: import.path_span,
-                            error: TypeError::MissingModule(target_path),
-                        },
-                    }),
-                },
-                Err(error) => diagnostics.push(ProjectDiagnostic {
-                    module: doc_path_norm.clone(),
-                    kind: ProjectDiagnosticKind::Type {
-                        declaration: format!("import \"{}\"", import.path),
-                        span: import.path_span,
-                        error,
-                    },
-                }),
-            }
-        }
-
-        let scope = bind_module_imports(
+        let bound = bind_standalone_document(
             &doc_path_norm,
-            interface.bindings,
-            &interface.methods,
-            &resolved_edges,
+            doc_id,
+            doc_module,
             &inner.module_paths,
+            &inner.module_ids,
             &inner.exports,
             &inner.local_methods,
-            &mut diagnostics,
         );
+        let mut diagnostics = bound.diagnostics;
+        let interface = bound.interface;
+        let scope = bound.scope;
 
         if !diagnostics.is_empty() {
             return Err(diagnostics);
@@ -1354,39 +1315,148 @@ pub(crate) fn resolve_module_graph<'a>(
     }
 }
 
-/// Statically check a set of already-parsed modules (entry point designed for
-/// future per-file parse caching).
-pub fn check_parsed_modules(
-    modules: &[(&str, &Module)],
-) -> Result<CheckedProject, Vec<ProjectDiagnostic>> {
+/// Result of binding a single standalone document (`.md` / `.not`) against a
+/// pre-resolved shared module set. Shared by strict `CheckedProject::check_standalone_document`
+/// and tolerant `ide::SharedIdeModules::analyze_document`.
+pub(crate) struct StandaloneBinding<'a> {
+    pub(crate) interface: ModuleInterface,
+    pub(crate) resolved_edges: Vec<(&'a Import, ModuleId)>,
+    pub(crate) scope: ModuleScope,
+    pub(crate) diagnostics: Vec<ProjectDiagnostic>,
+}
+
+/// Collect a standalone document's interface, resolve its `#import` edges against
+/// `shared_ids`, and construct its [`ModuleScope`] without aborting on errors.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_standalone_document<'a>(
+    doc_path_norm: &str,
+    doc_id: ModuleId,
+    doc_module: &'a Module,
+    shared_paths: &[String],
+    shared_ids: &HashMap<String, ModuleId>,
+    shared_exports: &[HashMap<String, Binding>],
+    shared_local_methods: &[HashMap<(Type, String), MethodSig>],
+) -> StandaloneBinding<'a> {
+    let mut diagnostics = Vec::new();
+    let mut interface = collect_module_interface(doc_id, doc_module, true);
+    for diag in std::mem::take(&mut interface.diagnostics) {
+        diagnostics.push(ProjectDiagnostic {
+            module: doc_path_norm.to_owned(),
+            kind: ProjectDiagnosticKind::Type {
+                declaration: diag.declaration,
+                span: diag.span,
+                error: diag.error,
+            },
+        });
+    }
+
+    let mut resolved_edges: Vec<(&'a Import, ModuleId)> = Vec::new();
+    for decl in &doc_module.declarations {
+        let Decl::Import(import) = decl else {
+            continue;
+        };
+        match resolve_import_path(doc_path_norm, &import.path) {
+            Ok(target_path) => match shared_ids.get(&target_path) {
+                Some(&id) => resolved_edges.push((import, id)),
+                None => diagnostics.push(ProjectDiagnostic {
+                    module: doc_path_norm.to_owned(),
+                    kind: ProjectDiagnosticKind::Type {
+                        declaration: format!("import \"{}\"", import.path),
+                        span: import.path_span,
+                        error: TypeError::MissingModule(target_path),
+                    },
+                }),
+            },
+            Err(error) => diagnostics.push(ProjectDiagnostic {
+                module: doc_path_norm.to_owned(),
+                kind: ProjectDiagnosticKind::Type {
+                    declaration: format!("import \"{}\"", import.path),
+                    span: import.path_span,
+                    error,
+                },
+            }),
+        }
+    }
+
+    let bindings = std::mem::take(&mut interface.bindings);
+    let scope = bind_module_imports(
+        doc_path_norm,
+        bindings,
+        &interface.methods,
+        &resolved_edges,
+        shared_paths,
+        shared_exports,
+        shared_local_methods,
+        &mut diagnostics,
+    );
+
+    StandaloneBinding {
+        interface,
+        resolved_edges,
+        scope,
+        diagnostics,
+    }
+}
+
+/// Result of running the shared Layer-1 + Layer-2 + optional shared lowering
+/// pipeline over a set of shared modules without aborting on diagnostics.
+///
+/// Consumed by both strict [`check_parsed_modules`] (which returns `Err` when
+/// `diagnostics` is non-empty) and tolerant [`crate::ide::SharedIdeModules`]
+/// (which keeps partial interfaces, scopes, decls, and semantic sinks).
+pub(crate) struct AnalyzedShared<'a> {
+    pub(crate) module_paths: Vec<String>,
+    pub(crate) module_ids: HashMap<String, ModuleId>,
+    pub(crate) exports: Vec<HashMap<String, Binding>>,
+    pub(crate) signatures: Vec<Vec<FunctionSig>>,
+    pub(crate) local_methods: Vec<HashMap<(Type, String), MethodSig>>,
+    pub(crate) scopes: Vec<ModuleScope>,
+    pub(crate) resolved_imports: Vec<Vec<(&'a Import, ModuleId)>>,
+    pub(crate) decls: Vec<Vec<CheckedDecl>>,
+    pub(crate) sinks: Vec<SemanticSink>,
+    pub(crate) diagnostics: Vec<ProjectDiagnostic>,
+    pub(crate) shared_lowered: Option<SharedLowered>,
+    pub(crate) kept_indices: Vec<usize>,
+}
+
+/// Run resilient Layer-1 graph resolution, Layer-2 body checking (with optional
+/// [`SemanticSink`] capture), and conditional shared monomorphization.
+pub(crate) fn analyze_shared_modules<'a>(
+    modules: &[(&str, &str, &'a Module)],
+    collect_sinks: bool,
+) -> AnalyzedShared<'a> {
     let mut module_paths = Vec::with_capacity(modules.len());
     let mut module_ids = HashMap::with_capacity(modules.len());
     let mut diagnostics = Vec::new();
     let mut module_refs = Vec::with_capacity(modules.len());
+    let mut kept_sources = Vec::with_capacity(modules.len());
+    let mut kept_indices = Vec::with_capacity(modules.len());
 
-    for (index, &(raw_path, module)) in modules.iter().enumerate() {
+    for (orig_idx, &(raw_path, source, module)) in modules.iter().enumerate() {
         let path = normalize_path(raw_path).unwrap_or_else(|| raw_path.to_owned());
-        if module_ids.insert(path.clone(), ModuleId(index)).is_some() {
+        if module_ids.contains_key(&path) {
             diagnostics.push(ProjectDiagnostic {
                 module: path.clone(),
                 kind: ProjectDiagnosticKind::Type {
                     declaration: path.clone(),
                     span: Span::DUMMY,
-                    error: TypeError::DuplicateBinding(path.clone()),
+                    error: TypeError::DuplicateBinding(path),
                 },
             });
+            continue;
         }
+        let idx = module_paths.len();
+        module_ids.insert(path.clone(), ModuleId(idx));
         module_paths.push(path);
         module_refs.push(module);
-    }
-    if !diagnostics.is_empty() {
-        return Err(diagnostics);
+        kept_sources.push(source);
+        kept_indices.push(orig_idx);
     }
 
+    let dup_clean = diagnostics.is_empty();
     let graph = resolve_module_graph(module_paths, module_ids, &module_refs);
-    if !graph.diagnostics.is_empty() {
-        return Err(graph.diagnostics);
-    }
+    let graph_clean = graph.diagnostics.is_empty();
+    diagnostics.extend(graph.diagnostics);
 
     // Layer 2: check every module's function/method bodies independently.
     let view = InterfaceView {
@@ -1395,14 +1465,32 @@ pub fn check_parsed_modules(
         signatures: &graph.signatures,
         extra_signatures: None,
     };
-    let mut decls = Vec::with_capacity(modules.len());
+    let mut decls = Vec::with_capacity(module_refs.len());
+    let mut sinks = Vec::with_capacity(if collect_sinks { module_refs.len() } else { 0 });
+    let mut all_bodies_clean = true;
+
     for (index, &module) in module_refs.iter().enumerate() {
-        let (checked_decls, body_diags) = check_module_bodies(
-            &graph.module_paths[index],
-            module,
-            &graph.scopes[index],
-            &view,
-        );
+        let (checked_decls, body_diags) = if collect_sinks {
+            let (d, diags, sink) = check_module_bodies_with_sink(
+                &graph.module_paths[index],
+                kept_sources[index],
+                module,
+                &graph.scopes[index],
+                &view,
+            );
+            sinks.push(sink);
+            (d, diags)
+        } else {
+            check_module_bodies(
+                &graph.module_paths[index],
+                module,
+                &graph.scopes[index],
+                &view,
+            )
+        };
+        if !body_diags.is_empty() {
+            all_bodies_clean = false;
+        }
         for diag in body_diags {
             diagnostics.push(ProjectDiagnostic {
                 module: graph.module_paths[index].clone(),
@@ -1416,18 +1504,13 @@ pub fn check_parsed_modules(
         decls.push(checked_decls);
     }
 
-    if !diagnostics.is_empty() {
-        return Err(diagnostics);
-    }
-
-    // Pre-lower all concrete monomorphic shared declarations (and everything they
-    // transitively call) once, validating that no reachable specialization hits
-    // `compile_error(...)`. Standalone documents reuse this table by FunctionId.
-    let empty_replacements = HashMap::new();
-    let mono_roots = build_shared_roots(&decls, &empty_replacements);
-    let shared_lowered =
+    // Pre-lower concrete monomorphic shared declarations once when the shared
+    // graph and bodies are clean, validating `compile_error` / deferred `where`.
+    let shared_lowered = if dup_clean && graph_clean && all_bodies_clean {
+        let empty_replacements = HashMap::new();
+        let mono_roots = build_shared_roots(&decls, &empty_replacements);
         match specialize_shared_modules(&decls, &mono_roots, &empty_replacements) {
-            Ok(lowered) => lowered,
+            Ok(lowered) => Some(lowered),
             Err(spec_errors) => {
                 for (module_id, diag) in spec_errors {
                     diagnostics.push(ProjectDiagnostic {
@@ -1439,21 +1522,54 @@ pub fn check_parsed_modules(
                         },
                     });
                 }
-                return Err(diagnostics);
+                None
             }
-        };
+        }
+    } else {
+        None
+    };
+
+    AnalyzedShared {
+        module_paths: graph.module_paths,
+        module_ids: graph.module_ids,
+        exports: graph.exports,
+        signatures: graph.signatures,
+        local_methods: graph.local_methods,
+        scopes: graph.scopes,
+        resolved_imports: graph.resolved_imports,
+        decls,
+        sinks,
+        diagnostics,
+        shared_lowered,
+        kept_indices,
+    }
+}
+
+/// Statically check a set of already-parsed modules (entry point designed for
+/// future per-file parse caching).
+pub fn check_parsed_modules(
+    modules: &[(&str, &Module)],
+) -> Result<CheckedProject, Vec<ProjectDiagnostic>> {
+    let inputs: Vec<(&str, &str, &Module)> = modules.iter().map(|&(p, m)| (p, "", m)).collect();
+    let analyzed = analyze_shared_modules(&inputs, false);
+    if !analyzed.diagnostics.is_empty() {
+        return Err(analyzed.diagnostics);
+    }
+    let shared_lowered = analyzed
+        .shared_lowered
+        .expect("clean shared modules always produce SharedLowered");
 
     Ok(CheckedProject {
         inner: Arc::new(CheckedProjectInner {
-            module_paths: graph.module_paths,
-            module_ids: graph.module_ids,
-            exports: graph.exports,
-            signatures: graph.signatures,
-            local_methods: graph.local_methods,
-            scopes: graph.scopes,
-            decls,
+            module_paths: analyzed.module_paths,
+            module_ids: analyzed.module_ids,
+            exports: analyzed.exports,
+            signatures: analyzed.signatures,
+            local_methods: analyzed.local_methods,
+            scopes: analyzed.scopes,
+            decls: analyzed.decls,
         }),
-        replacements: empty_replacements,
+        replacements: HashMap::new(),
         shared_lowered,
     })
 }

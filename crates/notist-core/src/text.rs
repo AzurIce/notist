@@ -3,6 +3,28 @@
 
 use crate::ast::Span;
 
+/// Compute the canonical URL/anchor slug for a heading's plain text.
+///
+/// Shared across SSG HTML anchor generation (`notist-ssg`) and static IDE/LSP
+/// heading anchor resolution (`notist-core::ide`) so `#heading-slug` links
+/// resolve identically everywhere.
+pub fn heading_slug(text: &str) -> String {
+    let mut result = String::new();
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() || ch == '_' {
+            result.push(ch);
+        } else if !result.is_empty() && !result.ends_with('-') {
+            result.push('-');
+        }
+    }
+    let result = result.trim_end_matches('-');
+    if result.is_empty() {
+        "section".into()
+    } else {
+        result.into()
+    }
+}
+
 /// Zero-based line and UTF-16 code unit column (matching LSP `Position`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

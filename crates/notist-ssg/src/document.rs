@@ -52,23 +52,6 @@ fn attr_to_json(value: &AttrValue) -> serde_json::Value {
     }
 }
 
-fn slug(text: &str) -> String {
-    let mut result = String::new();
-    for ch in text.chars().flat_map(char::to_lowercase) {
-        if ch.is_alphanumeric() || ch == '_' {
-            result.push(ch);
-        } else if !result.is_empty() && !result.ends_with('-') {
-            result.push('-');
-        }
-    }
-    let result = result.trim_end_matches('-');
-    if result.is_empty() {
-        "section".into()
-    } else {
-        result.into()
-    }
-}
-
 fn collect_headings(
     block: &Block,
     ids: &mut BTreeSet<String>,
@@ -88,7 +71,7 @@ fn collect_headings(
                 _ => None,
             };
             let id = explicit.unwrap_or_else(|| {
-                let base = slug(&title_text);
+                let base = notist_core::heading_slug(&title_text);
                 let mut candidate = base.clone();
                 let mut n = 2;
                 while !ids.insert(candidate.clone()) {
@@ -119,7 +102,7 @@ fn collect_headings(
                     _ => None,
                 };
                 let id = explicit.unwrap_or_else(|| {
-                    let base = slug(&title_text);
+                    let base = notist_core::heading_slug(&title_text);
                     let mut candidate = base.clone();
                     let mut n = 2;
                     while !ids.insert(candidate.clone()) {

@@ -11,16 +11,17 @@ use crate::ast::{
 };
 use crate::builtin::{builtin_methods_for_type, notist_builtins};
 use crate::check::{
-    Binding, DeclId, FunctionSig, InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleScope,
-    SemanticSink, TypeError, check_module_bodies_with_sink, format_type, specialize_roots,
-    substitute_type,
+    Binding, CheckedDecl, DeclId, FunctionSig, InstanceKey, InterfaceView, MethodSig, ModuleId,
+    ModuleScope, SemanticSink, SharedLowered, TypeError, check_module_bodies_with_sink, format_type,
+    specialize_document_against_shared, specialize_roots, substitute_type,
 };
 use crate::module::{
-    ProjectDiagnostic, ProjectDiagnosticKind, normalize_path, resolve_import_path,
-    resolve_module_graph,
+    ProjectDiagnostic, ProjectDiagnosticKind, analyze_shared_modules, bind_standalone_document,
+    normalize_path, resolve_import_path, resolve_module_graph,
 };
 use crate::parser::parse_file_with_frontends;
-use std::collections::{HashMap, HashSet};
+use crate::text::heading_slug;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use crate::module::DiagnosticPhase;
 
@@ -72,6 +73,236 @@ pub struct CompletionCandidate {
     pub kind: CompletionKind,
     pub detail: Option<String>,
     pub replace_span: Span,
+}
+
+/// A static local or external link extracted from a document's AST.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticLink {
+    pub target: String,
+    pub span: Span,
+}
+
+/// Lightweight per-file structural summary extracted directly from a parsed AST
+/// without evaluating the document. Used for full-vault indexing, broken-link
+/// checking, cross-document anchor resolution, and document outlines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentSummary {
+    /// Normalized resolved paths of `#import` / `import` declarations.
+    pub imports: Vec<String>,
+    /// Nested heading outline (`.md`) or function/method declarations (`.not`).
+    pub outline: Vec<DocumentSymbol>,
+    /// Static anchor IDs (explicit `@(id)` + auto-generated `heading_slug`s).
+    pub anchors: BTreeMap<String, Span>,
+    /// Static links appearing in the document body (dynamic expressions skipped).
+    pub links: Vec<StaticLink>,
+}
+
+/// Warning emitted for a broken local link or missing `#anchor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkWarning {
+    pub span: Span,
+    pub target: String,
+    pub message: String,
+}
+
+/// Extract a lightweight [`DocumentSummary`] from a single file's source text.
+pub fn summarize_source(path: &str, source: &str) -> DocumentSummary {
+    let norm = normalize_path(path).unwrap_or_else(|| path.to_owned());
+    let parsed = parse_file_with_frontends(&norm, source, &[]);
+    extract_document_summary(&norm, &parsed.program.root)
+}
+
+/// Extract a lightweight [`DocumentSummary`] from an already-parsed [`Module`].
+pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSummary {
+    let is_doc = !norm_path.ends_with(".not");
+    let mut imports = Vec::new();
+    let mut outline = Vec::new();
+    let mut anchors = BTreeMap::new();
+    let mut links = Vec::new();
+
+    for decl in &module.declarations {
+        match decl {
+            Decl::Import(import) => {
+                if let Ok(target) = resolve_import_path(norm_path, &import.path) {
+                    imports.push(target);
+                }
+            }
+            Decl::Function(func) => {
+                if is_doc && func.name == DOC_ENTRY {
+                    if let Some(body) = &func.body {
+                        extract_document_outline_and_links(
+                            body,
+                            &mut outline,
+                            &mut anchors,
+                            &mut links,
+                        );
+                    }
+                } else {
+                    outline.push(DocumentSymbol {
+                        name: func.name.clone(),
+                        detail: Some(format_function_signature(func)),
+                        kind: SymbolKind::Function,
+                        span: func.span,
+                        selection_span: func.name_span,
+                        children: Vec::new(),
+                    });
+                }
+            }
+            Decl::Method(method) => {
+                outline.push(DocumentSymbol {
+                    name: format!("{}.{}", format_type(&method.receiver_type), method.name),
+                    detail: Some(format_method_signature(method)),
+                    kind: SymbolKind::Method,
+                    span: method.span,
+                    selection_span: method.name_span,
+                    children: Vec::new(),
+                });
+            }
+        }
+    }
+
+    DocumentSummary {
+        imports,
+        outline,
+        anchors,
+        links,
+    }
+}
+
+/// Resolve a static link target (relative path + optional `#anchor`) against
+/// `from_path`, returning `Some((normalized_target_path, optional_decoded_anchor))`
+/// for local targets or `None` for external URLs.
+pub fn resolve_local_link_target(
+    from_path: &str,
+    target: &str,
+) -> Option<Result<(String, Option<String>), String>> {
+    if target.starts_with("//")
+        || target
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .contains(':')
+    {
+        return None;
+    }
+    let (before, raw_anchor) = target
+        .split_once('#')
+        .map_or((target, None), |(p, a)| (p, Some(a)));
+    let (raw_path, _query) = before
+        .split_once('?')
+        .map_or((before, None), |(p, q)| (p, Some(q)));
+    let decoded_path = match percent_decode_utf8(raw_path) {
+        Ok(p) => p,
+        Err(()) => return Some(Err("invalid UTF-8 in link path".into())),
+    };
+    if decoded_path.contains(['\\', '\0']) {
+        return Some(Err("invalid local link path".into()));
+    }
+    let target_rel = if decoded_path.is_empty() {
+        normalize_path(from_path).unwrap_or_else(|| from_path.to_owned())
+    } else if let Some(stripped) = decoded_path.strip_prefix('/') {
+        match normalize_path(stripped) {
+            Some(p) => p,
+            None => {
+                return Some(Err(format!(
+                    "link `{target}` escapes the workspace root"
+                )));
+            }
+        }
+    } else {
+        match resolve_import_path(from_path, &decoded_path) {
+            Ok(p) => p,
+            Err(_) => {
+                return Some(Err(format!(
+                    "link `{target}` escapes the workspace root"
+                )));
+            }
+        }
+    };
+    let anchor = match raw_anchor.filter(|a| !a.is_empty()) {
+        Some(a) => match percent_decode_utf8(a) {
+            Ok(decoded) => Some(decoded),
+            Err(()) => return Some(Err("invalid UTF-8 in anchor".into())),
+        },
+        None => None,
+    };
+    Some(Ok((target_rel, anchor)))
+}
+
+/// Validate all static links in `from_path` against known document anchors and
+/// workspace file existence, emitting warnings for broken links or missing anchors.
+pub fn check_document_links<'a>(
+    from_path: &str,
+    links: &[StaticLink],
+    doc_anchors: impl Fn(&str) -> Option<&'a BTreeMap<String, Span>>,
+    file_exists: impl Fn(&str) -> bool,
+) -> Vec<LinkWarning> {
+    let mut warnings = Vec::new();
+    for link in links {
+        let Some(resolved) = resolve_local_link_target(from_path, &link.target) else {
+            continue;
+        };
+        let (target_rel, anchor) = match resolved {
+            Ok(pair) => pair,
+            Err(message) => {
+                warnings.push(LinkWarning {
+                    span: link.span,
+                    target: link.target.clone(),
+                    message,
+                });
+                continue;
+            }
+        };
+        if let Some(anchors) = doc_anchors(&target_rel) {
+            if let Some(anchor_name) = anchor
+                && !anchors.contains_key(&anchor_name)
+            {
+                warnings.push(LinkWarning {
+                    span: link.span,
+                    target: link.target.clone(),
+                    message: format!("missing anchor `{anchor_name}` in `{target_rel}`"),
+                });
+            }
+        } else if !file_exists(&target_rel) {
+            warnings.push(LinkWarning {
+                span: link.span,
+                target: link.target.clone(),
+                message: format!("broken link `{}`: `{target_rel}` not found", link.target),
+            });
+        }
+    }
+    warnings
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, ()> {
+    if !input.contains('%') {
+        return Ok(input.to_owned());
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -182,7 +413,7 @@ impl WorkspaceAnalysis {
 
         // IDE-only pass: extract declaration locations, document outlines, and anchor IDs.
         let mut decl_locations: Vec<Vec<DeclLocation>> = Vec::with_capacity(count);
-        let mut doc_ids: HashMap<String, HashMap<String, Span>> = HashMap::new();
+        let mut doc_ids: HashMap<String, BTreeMap<String, Span>> = HashMap::new();
         let mut module_symbols: Vec<Vec<DocumentSymbol>> = Vec::with_capacity(count);
 
         for idx in 0..count {
@@ -190,59 +421,13 @@ impl WorkspaceAnalysis {
             let path = &module_paths[idx];
             let is_doc = !path.ends_with(".not");
 
-            let mut locs = Vec::new();
-            let mut syms = Vec::new();
-            let mut ids_for_doc = HashMap::new();
-
-            for decl in &module.declarations {
-                match decl {
-                    Decl::Import(_) => {}
-                    Decl::Function(func) => {
-                        let sig = format_function_signature(func);
-                        locs.push(DeclLocation {
-                            module: path.clone(),
-                            name_span: func.name_span,
-                            signature: sig.clone(),
-                        });
-                        if is_doc && func.name == DOC_ENTRY {
-                            if let Some(body) = &func.body {
-                                extract_document_outline(body, &mut syms, &mut ids_for_doc);
-                            }
-                        } else {
-                            syms.push(DocumentSymbol {
-                                name: func.name.clone(),
-                                detail: Some(sig),
-                                kind: SymbolKind::Function,
-                                span: func.span,
-                                selection_span: func.name_span,
-                                children: Vec::new(),
-                            });
-                        }
-                    }
-                    Decl::Method(method) => {
-                        let sig = format_method_signature(method);
-                        locs.push(DeclLocation {
-                            module: path.clone(),
-                            name_span: method.name_span,
-                            signature: sig.clone(),
-                        });
-                        syms.push(DocumentSymbol {
-                            name: format!("{}.{}", format_type(&method.receiver_type), method.name),
-                            detail: Some(sig),
-                            kind: SymbolKind::Method,
-                            span: method.span,
-                            selection_span: method.name_span,
-                            children: Vec::new(),
-                        });
-                    }
-                }
-            }
-
+            let locs = extract_decl_locations(path, module);
+            let summary = extract_document_summary(path, module);
             if is_doc {
-                doc_ids.insert(path.clone(), ids_for_doc);
+                doc_ids.insert(path.clone(), summary.anchors);
             }
             decl_locations.push(locs);
-            module_symbols.push(syms);
+            module_symbols.push(summary.outline);
         }
 
         // Layer 2: single-pass body type checking + semantic sink recording.
@@ -322,6 +507,15 @@ impl WorkspaceAnalysis {
         }
 
         // Materialize per-module IDE indices directly from the checker's `SemanticSink`.
+        let resolve_link = |target_rel: &str, anchor: Option<&str>| -> Option<(String, Span)> {
+            if !module_indices.contains_key(target_rel) {
+                return None;
+            }
+            let span = anchor
+                .and_then(|a| doc_ids.get(target_rel).and_then(|ids| ids.get(a)).copied())
+                .unwrap_or(Span::new(0, 0));
+            Some((target_rel.to_owned(), span))
+        };
         let mut modules = Vec::with_capacity(count);
         for (idx, sink) in sinks.into_iter().enumerate() {
             let scope = scopes[idx].take().expect("scope present");
@@ -332,8 +526,8 @@ impl WorkspaceAnalysis {
                 sink,
                 &view,
                 &decl_locations,
-                &doc_ids,
-                &module_indices,
+                None,
+                &resolve_link,
             );
 
             modules.push(ModuleIndex {
@@ -380,283 +574,387 @@ impl WorkspaceAnalysis {
 
     pub fn hover(&self, path: &str, offset: u32) -> Option<&HoverInfo> {
         let idx = self.find_module(path)?;
-        self.modules[idx]
-            .hovers
-            .iter()
-            .filter(|h| !h.span.is_empty() && h.span.contains(offset))
-            .min_by_key(|h| h.span.len())
-            .or_else(|| {
-                // Also match when cursor sits right at the end of an identifier.
-                self.modules[idx]
-                    .hovers
-                    .iter()
-                    .filter(|h| !h.span.is_empty() && h.span.contains_inclusive(offset))
-                    .min_by_key(|h| h.span.len())
-            })
+        hover_in_module(&self.modules[idx], offset)
     }
 
     pub fn goto_definition(&self, path: &str, offset: u32) -> Option<DefinitionTarget> {
         let idx = self.find_module(path)?;
-        let link = self.modules[idx]
-            .definitions
-            .iter()
-            .filter(|d| !d.origin_span.is_empty() && d.origin_span.contains(offset))
-            .min_by_key(|d| d.origin_span.len())
-            .or_else(|| {
-                self.modules[idx]
-                    .definitions
-                    .iter()
-                    .filter(|d| !d.origin_span.is_empty() && d.origin_span.contains_inclusive(offset))
-                    .min_by_key(|d| d.origin_span.len())
-            })?;
-        Some(DefinitionTarget {
-            module: link.target_module.clone(),
-            span: link.target_span,
-        })
+        goto_definition_in_module(&self.modules[idx], offset)
     }
 
     pub fn completions(&self, path: &str, offset: u32) -> Vec<CompletionCandidate> {
         let Some(idx) = self.find_module(path) else {
             return Vec::new();
         };
-        let module = &self.modules[idx];
-        let offset_usize = (offset as usize).min(module.source.len());
-
-        let Some(ctx) = completion_context(&module.source, offset_usize, module.is_document) else {
-            return Vec::new();
+        let lookup = IdeLookup {
+            module_paths: &self.module_paths,
+            exports: &self.exports,
+            signatures: &self.signatures,
+            decl_locations: &self.decl_locations,
+            extra_signatures: None,
+            extra_decl_locations: None,
         };
-
-        let mut items: Vec<CompletionCandidate> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-
-        if let Some(receiver_expr_text) = ctx.dot_receiver {
-            // 1. Try namespace path resolution (e.g. `math.`, `notist.`, or `a.b.`)
-            if let Some(target_module) = self.resolve_namespace_chain(idx, &receiver_expr_text) {
-                let mut entries: Vec<(&String, &Binding)> = self
-                    .exports_for(target_module)
-                    .iter()
-                    .filter(|(name, _)| name.as_str() != DOC_ENTRY)
-                    .collect();
-                entries.sort_by_key(|(k, _)| *k);
-                for (name, binding) in entries {
-                    if !name.starts_with(&ctx.partial) || !seen.insert(name.clone()) {
-                        continue;
-                    }
-                    let (kind, detail) = match binding {
-                        Binding::Function(decl_id) => (
-                            CompletionKind::Function,
-                            Some(self.display_signature_for(*decl_id).to_owned()),
-                        ),
-                        Binding::Namespace(m) => (
-                            CompletionKind::Module,
-                            Some(format!("module \"{}\"", self.module_path_for(*m))),
-                        ),
-                    };
-                    items.push(CompletionCandidate {
-                        label: name.clone(),
-                        kind,
-                        detail,
-                        replace_span: ctx.replace_span,
-                    });
-                }
-                return items;
-            }
-
-            // 2. Try receiver type resolution (local variable or inferred expr ending before `.`)
-            let receiver_ty = self
-                .infer_receiver_type(module, &receiver_expr_text, ctx.dot_offset, offset)
-                .or_else(|| {
-                    // Fallback: if receiver text is a bare function call `foo()`, lookup its return type.
-                    let callee = receiver_expr_text.trim();
-                    let name = callee.strip_suffix("()")?;
-                    let decl_id = match module.scope.bindings.get(name) {
-                        Some(&Binding::Function(id)) => Some(id),
-                        Some(_) => None,
-                        None => match notist_builtins().exports.get(name) {
-                            Some(&Binding::Function(id)) => Some(id),
-                            _ => None,
-                        },
-                    }?;
-                    let sig = self.signature_for(decl_id);
-                    if sig.type_params.is_empty() {
-                        Some(sig.returns.clone())
-                    } else {
-                        let defaults: Option<Vec<Type>> = sig
-                            .type_param_defaults
-                            .iter()
-                            .cloned()
-                            .collect();
-                        defaults.map(|args| substitute_type(&sig.returns, &sig.type_params, &args))
-                    }
-                });
-
-            if let Some(recv_ty) = receiver_ty {
-                // User-defined methods on `recv_ty`
-                let mut user_methods: Vec<(&String, &MethodSig)> = module
-                    .scope
-                    .methods
-                    .iter()
-                    .filter(|((ty, _), _)| *ty == recv_ty)
-                    .map(|((_, name), sig)| (name, sig))
-                    .collect();
-                user_methods.sort_by_key(|(name, _)| *name);
-                for (name, sig) in user_methods {
-                    if !name.starts_with(&ctx.partial) || !seen.insert(name.clone()) {
-                        continue;
-                    }
-                    items.push(CompletionCandidate {
-                        label: name.clone(),
-                        kind: CompletionKind::Method,
-                        detail: Some(
-                            self.decl_locations[sig.id.module.0][sig.id.index]
-                                .signature
-                                .clone(),
-                        ),
-                        replace_span: ctx.replace_span,
-                    });
-                }
-
-                // Built-in methods on `recv_ty`
-                for (name, _, params, ret) in builtin_methods_for_type(&recv_ty) {
-                    if !name.starts_with(&ctx.partial) || !seen.insert(name.to_owned()) {
-                        continue;
-                    }
-                    let params_str = params
-                        .iter()
-                        .map(format_type)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    items.push(CompletionCandidate {
-                        label: name.to_owned(),
-                        kind: CompletionKind::Method,
-                        detail: Some(format!(
-                            "fn {}.{name}(self{}) -> {}",
-                            format_type(&recv_ty),
-                            if params_str.is_empty() {
-                                String::new()
-                            } else {
-                                format!(", {params_str}")
-                            },
-                            format_type(&ret)
-                        )),
-                        replace_span: ctx.replace_span,
-                    });
-                }
-            }
-            return items;
-        }
-
-        // Bare identifier / `#` completion
-        // 1. In-scope local variables & parameters (innermost first)
-        for entry in module.local_scopes.iter().rev() {
-            if entry.scope_span.contains_inclusive(offset)
-                && entry.name.starts_with(&ctx.partial)
-                && seen.insert(entry.name.clone())
-            {
-                items.push(CompletionCandidate {
-                    label: entry.name.clone(),
-                    kind: CompletionKind::Variable,
-                    detail: Some(format_type(&entry.ty)),
-                    replace_span: ctx.replace_span,
-                });
-            }
-        }
-
-        // 2. Module scope bindings (local functions, imported functions, namespaces)
-        let mut bindings: Vec<(&String, &Binding)> = module
-            .scope
-            .bindings
-            .iter()
-            .filter(|(name, _)| name.as_str() != DOC_ENTRY)
-            .collect();
-        bindings.sort_by_key(|(k, _)| *k);
-        for (name, binding) in bindings {
-            if !name.starts_with(&ctx.partial) || !seen.insert(name.clone()) {
-                continue;
-            }
-            let (kind, detail) = match binding {
-                Binding::Function(decl_id) => (
-                    CompletionKind::Function,
-                    Some(self.display_signature_for(*decl_id).to_owned()),
-                ),
-                Binding::Namespace(m) => (
-                    CompletionKind::Module,
-                    Some(format!("module \"{}\"", self.module_path_for(*m))),
-                ),
-            };
-            items.push(CompletionCandidate {
-                label: name.clone(),
-                kind,
-                detail,
-                replace_span: ctx.replace_span,
-            });
-        }
-
-        // 3. Built-in `notist` namespace & prelude built-in functions
-        if "notist".starts_with(&ctx.partial) && seen.insert("notist".to_owned()) {
-            items.push(CompletionCandidate {
-                label: "notist".to_owned(),
-                kind: CompletionKind::Module,
-                detail: Some("module \"notist\"".to_owned()),
-                replace_span: ctx.replace_span,
-            });
-        }
-        let builtins = notist_builtins();
-        for (idx, &name) in builtins.names.iter().enumerate() {
-            if !name.starts_with(&ctx.partial) || !seen.insert(name.to_owned()) {
-                continue;
-            }
-            items.push(CompletionCandidate {
-                label: name.to_owned(),
-                kind: CompletionKind::Function,
-                detail: Some(builtins.display_signatures[idx].clone()),
-                replace_span: ctx.replace_span,
-            });
-        }
-
-        // 4. Built-in types & keywords in `.not` code mode
-        if !module.is_document && !ctx.after_hash {
-            for ty_name in ["Unit", "Bool", "Int", "Float", "String", "Inline", "Block"] {
-                if ty_name.starts_with(&ctx.partial) && seen.insert(ty_name.to_owned()) {
-                    items.push(CompletionCandidate {
-                        label: ty_name.to_owned(),
-                        kind: CompletionKind::Type,
-                        detail: Some("built-in type".into()),
-                        replace_span: ctx.replace_span,
-                    });
-                }
-            }
-            for kw in [
-                "fn",
-                "let",
-                "if",
-                "else",
-                "match",
-                "where",
-                "import",
-                "true",
-                "false",
-                "compile_error",
-            ] {
-                if kw.starts_with(&ctx.partial) && seen.insert(kw.to_owned()) {
-                    items.push(CompletionCandidate {
-                        label: kw.to_owned(),
-                        kind: CompletionKind::Keyword,
-                        detail: None,
-                        replace_span: ctx.replace_span,
-                    });
-                }
-            }
-        }
-
-        items
+        compute_completions(&self.modules[idx], offset, &lookup)
     }
 
     fn find_module(&self, path: &str) -> Option<usize> {
         let key = normalize_path(path).unwrap_or_else(|| path.to_owned());
         self.module_indices.get(&key).copied()
     }
+}
 
+/// Error-tolerant pre-analyzed shared `.not` module set, symmetric to strict
+/// [`crate::CheckedProject`].
+///
+/// Built once for the workspace's `.not` modules via the shared
+/// [`crate::module::analyze_shared_modules`] pipeline, then reused across any
+/// number of independent [`SharedIdeModules::analyze_document`] calls so
+/// editing one `.md` file never re-analyzes other `.md` files.
+#[derive(Debug)]
+pub struct SharedIdeModules {
+    diagnostics: Vec<IdeDiagnostic>,
+    module_indices: HashMap<String, usize>,
+    module_ids: HashMap<String, ModuleId>,
+    module_paths: Vec<String>,
+    modules: Vec<ModuleIndex>,
+    exports: Vec<HashMap<String, Binding>>,
+    signatures: Vec<Vec<FunctionSig>>,
+    local_methods: Vec<HashMap<(Type, String), MethodSig>>,
+    decls: Vec<Vec<CheckedDecl>>,
+    decl_locations: Vec<Vec<DeclLocation>>,
+    shared_lowered: Option<SharedLowered>,
+}
+
+/// Per-document error-tolerant IDE analysis produced against a [`SharedIdeModules`].
+#[derive(Debug)]
+pub struct SingleDocAnalysis {
+    diagnostics: Vec<IdeDiagnostic>,
+    summary: DocumentSummary,
+    module: ModuleIndex,
+    extra_signatures: Vec<FunctionSig>,
+    extra_decl_locations: Vec<DeclLocation>,
+}
+
+impl SingleDocAnalysis {
+    pub fn diagnostics(&self) -> &[IdeDiagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn symbols(&self) -> &[DocumentSymbol] {
+        &self.module.symbols
+    }
+
+    pub fn summary(&self) -> &DocumentSummary {
+        &self.summary
+    }
+
+    pub fn hover(&self, offset: u32) -> Option<&HoverInfo> {
+        hover_in_module(&self.module, offset)
+    }
+
+    pub fn goto_definition(&self, offset: u32) -> Option<DefinitionTarget> {
+        goto_definition_in_module(&self.module, offset)
+    }
+
+    pub fn completions(&self, shared: &SharedIdeModules, offset: u32) -> Vec<CompletionCandidate> {
+        let lookup = IdeLookup {
+            module_paths: &shared.module_paths,
+            exports: &shared.exports,
+            signatures: &shared.signatures,
+            decl_locations: &shared.decl_locations,
+            extra_signatures: Some(&self.extra_signatures),
+            extra_decl_locations: Some(&self.extra_decl_locations),
+        };
+        compute_completions(&self.module, offset, &lookup)
+    }
+}
+
+impl SharedIdeModules {
+    /// Analyze a set of shared `.not` modules tolerantly using the shared
+    /// [`crate::module::analyze_shared_modules`] pipeline.
+    pub fn analyze(files: &[(&str, &str)]) -> Self {
+        let mut diagnostics = Vec::new();
+        let mut parsed_files: Vec<(String, &str, Module)> = Vec::with_capacity(files.len());
+
+        for &(raw_path, source) in files {
+            let path = normalize_path(raw_path).unwrap_or_else(|| raw_path.to_owned());
+            let parsed = parse_file_with_frontends(&path, source, &[]);
+            for diag in parsed.diagnostics {
+                diagnostics.push(ProjectDiagnostic {
+                    module: path.clone(),
+                    kind: ProjectDiagnosticKind::Parse(diag),
+                });
+            }
+            parsed_files.push((path, source, parsed.program.root));
+        }
+
+        let inputs: Vec<(&str, &str, &Module)> = parsed_files
+            .iter()
+            .map(|(p, s, m)| (p.as_str(), *s, m))
+            .collect();
+        let analyzed = analyze_shared_modules(&inputs, true);
+        diagnostics.extend(analyzed.diagnostics);
+
+        let count = analyzed.module_paths.len();
+        let mut decl_locations = Vec::with_capacity(count);
+        let mut module_symbols = Vec::with_capacity(count);
+        let mut module_indices = HashMap::with_capacity(count);
+        for (idx, &orig_idx) in analyzed.kept_indices.iter().enumerate() {
+            let path = &analyzed.module_paths[idx];
+            let module = &parsed_files[orig_idx].2;
+            module_indices.insert(path.clone(), idx);
+            decl_locations.push(extract_decl_locations(path, module));
+            module_symbols.push(extract_document_summary(path, module).outline);
+        }
+
+        let view = InterfaceView {
+            module_paths: &analyzed.module_paths,
+            exports: &analyzed.exports,
+            signatures: &analyzed.signatures,
+            extra_signatures: None,
+        };
+        let no_doc_link = |_: &str, _: Option<&str>| None;
+        let mut modules = Vec::with_capacity(count);
+        for (idx, (sink, scope)) in analyzed
+            .sinks
+            .into_iter()
+            .zip(analyzed.scopes.into_iter())
+            .enumerate()
+        {
+            let orig_idx = analyzed.kept_indices[idx];
+            let (hovers, definitions, local_scopes, expr_types) = build_module_semantic_index(
+                &analyzed.module_paths[idx],
+                &parsed_files[orig_idx].2,
+                &analyzed.resolved_imports[idx],
+                sink,
+                &view,
+                &decl_locations,
+                None,
+                &no_doc_link,
+            );
+            modules.push(ModuleIndex {
+                source: parsed_files[orig_idx].1.to_owned(),
+                is_document: false,
+                symbols: std::mem::take(&mut module_symbols[idx]),
+                hovers,
+                definitions,
+                local_scopes,
+                expr_types,
+                scope,
+            });
+        }
+
+        Self {
+            diagnostics,
+            module_indices,
+            module_ids: analyzed.module_ids,
+            module_paths: analyzed.module_paths,
+            modules,
+            exports: analyzed.exports,
+            signatures: analyzed.signatures,
+            local_methods: analyzed.local_methods,
+            decls: analyzed.decls,
+            decl_locations,
+            shared_lowered: analyzed.shared_lowered,
+        }
+    }
+
+    pub fn diagnostics(&self) -> &[IdeDiagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn diagnostics_for(&self, path: &str) -> Vec<&IdeDiagnostic> {
+        let key = normalize_path(path).unwrap_or_else(|| path.to_owned());
+        self.diagnostics
+            .iter()
+            .filter(|d| d.module == key)
+            .collect()
+    }
+
+    pub fn document_symbols(&self, path: &str) -> &[DocumentSymbol] {
+        let Some(idx) = self.find_module(path) else {
+            return &[];
+        };
+        &self.modules[idx].symbols
+    }
+
+    pub fn hover(&self, path: &str, offset: u32) -> Option<&HoverInfo> {
+        let idx = self.find_module(path)?;
+        hover_in_module(&self.modules[idx], offset)
+    }
+
+    pub fn goto_definition(&self, path: &str, offset: u32) -> Option<DefinitionTarget> {
+        let idx = self.find_module(path)?;
+        goto_definition_in_module(&self.modules[idx], offset)
+    }
+
+    pub fn completions(&self, path: &str, offset: u32) -> Vec<CompletionCandidate> {
+        let Some(idx) = self.find_module(path) else {
+            return Vec::new();
+        };
+        let lookup = IdeLookup {
+            module_paths: &self.module_paths,
+            exports: &self.exports,
+            signatures: &self.signatures,
+            decl_locations: &self.decl_locations,
+            extra_signatures: None,
+            extra_decl_locations: None,
+        };
+        compute_completions(&self.modules[idx], offset, &lookup)
+    }
+
+    /// Analyze a single standalone document (`.md` / `.markdown`) against this
+    /// pre-analyzed shared `.not` module set without touching any other document.
+    ///
+    /// `resolve_link_target` maps `(normalized_target_path, optional_anchor)` to
+    /// `Some((target_module_path, target_span))` for cross-document `goto_definition`.
+    pub fn analyze_document(
+        &self,
+        doc_path: &str,
+        source: &str,
+        resolve_link_target: impl Fn(&str, Option<&str>) -> Option<(String, Span)>,
+    ) -> SingleDocAnalysis {
+        let doc_path_norm = normalize_path(doc_path).unwrap_or_else(|| doc_path.to_owned());
+        let parsed = parse_file_with_frontends(&doc_path_norm, source, &[]);
+        let mut diagnostics: Vec<IdeDiagnostic> = parsed
+            .diagnostics
+            .into_iter()
+            .map(|diag| ProjectDiagnostic {
+                module: doc_path_norm.clone(),
+                kind: ProjectDiagnosticKind::Parse(diag),
+            })
+            .collect();
+
+        let doc_module = &parsed.program.root;
+        let summary = extract_document_summary(&doc_path_norm, doc_module);
+        let extra_decl_locations = extract_decl_locations(&doc_path_norm, doc_module);
+
+        let doc_id = ModuleId(self.module_paths.len());
+        let bound = bind_standalone_document(
+            &doc_path_norm,
+            doc_id,
+            doc_module,
+            &self.module_paths,
+            &self.module_ids,
+            &self.exports,
+            &self.local_methods,
+        );
+        let bind_clean = bound.diagnostics.is_empty();
+        diagnostics.extend(bound.diagnostics);
+
+        let view = InterfaceView {
+            module_paths: &self.module_paths,
+            exports: &self.exports,
+            signatures: &self.signatures,
+            extra_signatures: Some(&bound.interface.signatures),
+        };
+        let (doc_decls, body_diags, sink) = check_module_bodies_with_sink(
+            &doc_path_norm,
+            source,
+            doc_module,
+            &bound.scope,
+            &view,
+        );
+        let body_clean = body_diags.is_empty();
+        for diag in body_diags {
+            diagnostics.push(ProjectDiagnostic {
+                module: doc_path_norm.clone(),
+                kind: ProjectDiagnosticKind::Type {
+                    declaration: diag.declaration,
+                    span: diag.span,
+                    error: diag.error,
+                },
+            });
+        }
+
+        // Check specialization-time `compile_error` / deferred `where` constraints
+        // against the pre-lowered shared `.not` table when this document's body is clean.
+        if bind_clean
+            && body_clean
+            && let Some(shared_lowered) = &self.shared_lowered
+            && let Some(&Binding::Function(root_id)) = bound.scope.bindings.get(DOC_ENTRY)
+        {
+            let root_key = InstanceKey {
+                decl: root_id,
+                type_args: Vec::new(),
+            };
+            if let Err(spec_errors) = specialize_document_against_shared(
+                &self.decls,
+                shared_lowered,
+                &doc_decls,
+                root_key,
+                &HashMap::new(),
+            ) {
+                for (module_id, diag) in spec_errors {
+                    let module = if module_id == doc_id {
+                        doc_path_norm.clone()
+                    } else if module_id == ModuleId::NOTIST {
+                        "notist".to_owned()
+                    } else {
+                        self.module_paths
+                            .get(module_id.0)
+                            .cloned()
+                            .unwrap_or_else(|| doc_path_norm.clone())
+                    };
+                    diagnostics.push(ProjectDiagnostic {
+                        module,
+                        kind: ProjectDiagnosticKind::Type {
+                            declaration: diag.declaration,
+                            span: diag.span,
+                            error: diag.error,
+                        },
+                    });
+                }
+            }
+        }
+
+        let (hovers, definitions, local_scopes, expr_types) = build_module_semantic_index(
+            &doc_path_norm,
+            doc_module,
+            &bound.resolved_edges,
+            sink,
+            &view,
+            &self.decl_locations,
+            Some(&extra_decl_locations),
+            &resolve_link_target,
+        );
+
+        let module = ModuleIndex {
+            source: source.to_owned(),
+            is_document: !doc_path_norm.ends_with(".not"),
+            symbols: summary.outline.clone(),
+            hovers,
+            definitions,
+            local_scopes,
+            expr_types,
+            scope: bound.scope,
+        };
+
+        SingleDocAnalysis {
+            diagnostics,
+            summary,
+            module,
+            extra_signatures: bound.interface.signatures,
+            extra_decl_locations,
+        }
+    }
+
+    fn find_module(&self, path: &str) -> Option<usize> {
+        let key = normalize_path(path).unwrap_or_else(|| path.to_owned());
+        self.module_indices.get(&key).copied()
+    }
+}
+
+struct IdeLookup<'a> {
+    module_paths: &'a [String],
+    exports: &'a [HashMap<String, Binding>],
+    signatures: &'a [Vec<FunctionSig>],
+    decl_locations: &'a [Vec<DeclLocation>],
+    extra_signatures: Option<&'a [FunctionSig]>,
+    extra_decl_locations: Option<&'a [DeclLocation]>,
+}
+
+impl<'a> IdeLookup<'a> {
     fn exports_for(&self, module: ModuleId) -> &HashMap<String, Binding> {
         if module == ModuleId::NOTIST {
             &notist_builtins().exports
@@ -668,6 +966,10 @@ impl WorkspaceAnalysis {
     fn signature_for(&self, id: DeclId) -> &FunctionSig {
         if id.module == ModuleId::NOTIST {
             &notist_builtins().signatures[id.index]
+        } else if id.module.0 == self.signatures.len()
+            && let Some(extra) = self.extra_signatures
+        {
+            &extra[id.index]
         } else {
             &self.signatures[id.module.0][id.index]
         }
@@ -676,6 +978,10 @@ impl WorkspaceAnalysis {
     fn display_signature_for(&self, id: DeclId) -> &str {
         if id.module == ModuleId::NOTIST {
             &notist_builtins().display_signatures[id.index]
+        } else if id.module.0 == self.decl_locations.len()
+            && let Some(extra) = self.extra_decl_locations
+        {
+            &extra[id.index].signature
         } else {
             &self.decl_locations[id.module.0][id.index].signature
         }
@@ -689,10 +995,10 @@ impl WorkspaceAnalysis {
         }
     }
 
-    fn resolve_namespace_chain(&self, module_idx: usize, chain: &str) -> Option<ModuleId> {
+    fn resolve_namespace_chain(&self, module: &ModuleIndex, chain: &str) -> Option<ModuleId> {
         let mut parts = chain.split('.');
         let first = parts.next()?.trim();
-        let mut current = match self.modules[module_idx].scope.bindings.get(first) {
+        let mut current = match module.scope.bindings.get(first) {
             Some(&Binding::Namespace(id)) => id,
             Some(_) => return None,
             None if first == "notist" => ModuleId::NOTIST,
@@ -706,34 +1012,322 @@ impl WorkspaceAnalysis {
         }
         Some(current)
     }
+}
 
-    fn infer_receiver_type(
-        &self,
-        module: &ModuleIndex,
-        receiver_text: &str,
-        dot_offset: u32,
-        cursor_offset: u32,
-    ) -> Option<Type> {
-        // 1. Check expression type ending right at or just before `.`
-        if let Some((_, ty)) = module
-            .expr_types
-            .iter()
-            .filter(|(span, _)| span.end <= dot_offset && dot_offset - span.end <= 1)
-            .min_by_key(|(span, _)| dot_offset - span.end)
-        {
-            return Some(ty.clone());
-        }
-        // 2. Check in-scope local variable matching `receiver_text`
-        let trimmed = receiver_text.trim();
-        if !trimmed.contains('.') {
-            for entry in module.local_scopes.iter().rev() {
-                if entry.name == trimmed && entry.scope_span.contains_inclusive(cursor_offset) {
-                    return Some(entry.ty.clone());
-                }
+fn hover_in_module(module: &ModuleIndex, offset: u32) -> Option<&HoverInfo> {
+    module
+        .hovers
+        .iter()
+        .filter(|h| !h.span.is_empty() && h.span.contains(offset))
+        .min_by_key(|h| h.span.len())
+        .or_else(|| {
+            module
+                .hovers
+                .iter()
+                .filter(|h| !h.span.is_empty() && h.span.contains_inclusive(offset))
+                .min_by_key(|h| h.span.len())
+        })
+}
+
+fn goto_definition_in_module(module: &ModuleIndex, offset: u32) -> Option<DefinitionTarget> {
+    let link = module
+        .definitions
+        .iter()
+        .filter(|d| !d.origin_span.is_empty() && d.origin_span.contains(offset))
+        .min_by_key(|d| d.origin_span.len())
+        .or_else(|| {
+            module
+                .definitions
+                .iter()
+                .filter(|d| !d.origin_span.is_empty() && d.origin_span.contains_inclusive(offset))
+                .min_by_key(|d| d.origin_span.len())
+        })?;
+    Some(DefinitionTarget {
+        module: link.target_module.clone(),
+        span: link.target_span,
+    })
+}
+
+fn infer_receiver_type(
+    module: &ModuleIndex,
+    receiver_text: &str,
+    dot_offset: u32,
+    cursor_offset: u32,
+) -> Option<Type> {
+    // 1. Check expression type ending right at or just before `.`
+    if let Some((_, ty)) = module
+        .expr_types
+        .iter()
+        .filter(|(span, _)| span.end <= dot_offset && dot_offset - span.end <= 1)
+        .min_by_key(|(span, _)| dot_offset - span.end)
+    {
+        return Some(ty.clone());
+    }
+    // 2. Check in-scope local variable matching `receiver_text`
+    let trimmed = receiver_text.trim();
+    if !trimmed.contains('.') {
+        for entry in module.local_scopes.iter().rev() {
+            if entry.name == trimmed && entry.scope_span.contains_inclusive(cursor_offset) {
+                return Some(entry.ty.clone());
             }
         }
-        None
     }
+    None
+}
+
+fn compute_completions(
+    module: &ModuleIndex,
+    offset: u32,
+    lookup: &IdeLookup<'_>,
+) -> Vec<CompletionCandidate> {
+    let offset_usize = (offset as usize).min(module.source.len());
+
+    let Some(ctx) = completion_context(&module.source, offset_usize, module.is_document) else {
+        return Vec::new();
+    };
+
+    let mut items: Vec<CompletionCandidate> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(receiver_expr_text) = ctx.dot_receiver {
+        // 1. Try namespace path resolution (e.g. `math.`, `notist.`, or `a.b.`)
+        if let Some(target_module) = lookup.resolve_namespace_chain(module, &receiver_expr_text) {
+            let mut entries: Vec<(&String, &Binding)> = lookup
+                .exports_for(target_module)
+                .iter()
+                .filter(|(name, _)| name.as_str() != DOC_ENTRY)
+                .collect();
+            entries.sort_by_key(|(k, _)| *k);
+            for (name, binding) in entries {
+                if !name.starts_with(&ctx.partial) || !seen.insert(name.clone()) {
+                    continue;
+                }
+                let (kind, detail) = match binding {
+                    Binding::Function(decl_id) => (
+                        CompletionKind::Function,
+                        Some(lookup.display_signature_for(*decl_id).to_owned()),
+                    ),
+                    Binding::Namespace(m) => (
+                        CompletionKind::Module,
+                        Some(format!("module \"{}\"", lookup.module_path_for(*m))),
+                    ),
+                };
+                items.push(CompletionCandidate {
+                    label: name.clone(),
+                    kind,
+                    detail,
+                    replace_span: ctx.replace_span,
+                });
+            }
+            return items;
+        }
+
+        // 2. Try receiver type resolution (local variable or inferred expr ending before `.`)
+        let receiver_ty =
+            infer_receiver_type(module, &receiver_expr_text, ctx.dot_offset, offset).or_else(
+                || {
+                    // Fallback: if receiver text is a bare function call `foo()`, lookup its return type.
+                    let callee = receiver_expr_text.trim();
+                    let name = callee.strip_suffix("()")?;
+                    let decl_id = match module.scope.bindings.get(name) {
+                        Some(&Binding::Function(id)) => Some(id),
+                        Some(_) => None,
+                        None => match notist_builtins().exports.get(name) {
+                            Some(&Binding::Function(id)) => Some(id),
+                            _ => None,
+                        },
+                    }?;
+                    let sig = lookup.signature_for(decl_id);
+                    if sig.type_params.is_empty() {
+                        Some(sig.returns.clone())
+                    } else {
+                        let defaults: Option<Vec<Type>> =
+                            sig.type_param_defaults.iter().cloned().collect();
+                        defaults.map(|args| substitute_type(&sig.returns, &sig.type_params, &args))
+                    }
+                },
+            );
+
+        if let Some(recv_ty) = receiver_ty {
+            // User-defined methods on `recv_ty`
+            let mut user_methods: Vec<(&String, &MethodSig)> = module
+                .scope
+                .methods
+                .iter()
+                .filter(|((ty, _), _)| *ty == recv_ty)
+                .map(|((_, name), sig)| (name, sig))
+                .collect();
+            user_methods.sort_by_key(|(name, _)| *name);
+            for (name, sig) in user_methods {
+                if !name.starts_with(&ctx.partial) || !seen.insert(name.clone()) {
+                    continue;
+                }
+                items.push(CompletionCandidate {
+                    label: name.clone(),
+                    kind: CompletionKind::Method,
+                    detail: Some(lookup.display_signature_for(sig.id).to_owned()),
+                    replace_span: ctx.replace_span,
+                });
+            }
+
+            // Built-in methods on `recv_ty`
+            for (name, _, params, ret) in builtin_methods_for_type(&recv_ty) {
+                if !name.starts_with(&ctx.partial) || !seen.insert(name.to_owned()) {
+                    continue;
+                }
+                let params_str = params
+                    .iter()
+                    .map(format_type)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                items.push(CompletionCandidate {
+                    label: name.to_owned(),
+                    kind: CompletionKind::Method,
+                    detail: Some(format!(
+                        "fn {}.{name}(self{}) -> {}",
+                        format_type(&recv_ty),
+                        if params_str.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", {params_str}")
+                        },
+                        format_type(&ret)
+                    )),
+                    replace_span: ctx.replace_span,
+                });
+            }
+        }
+        return items;
+    }
+
+    // Bare identifier / `#` completion
+    // 1. In-scope local variables & parameters (innermost first)
+    for entry in module.local_scopes.iter().rev() {
+        if entry.scope_span.contains_inclusive(offset)
+            && entry.name.starts_with(&ctx.partial)
+            && seen.insert(entry.name.clone())
+        {
+            items.push(CompletionCandidate {
+                label: entry.name.clone(),
+                kind: CompletionKind::Variable,
+                detail: Some(format_type(&entry.ty)),
+                replace_span: ctx.replace_span,
+            });
+        }
+    }
+
+    // 2. Module scope bindings (local functions, imported functions, namespaces)
+    let mut bindings: Vec<(&String, &Binding)> = module
+        .scope
+        .bindings
+        .iter()
+        .filter(|(name, _)| name.as_str() != DOC_ENTRY)
+        .collect();
+    bindings.sort_by_key(|(k, _)| *k);
+    for (name, binding) in bindings {
+        if !name.starts_with(&ctx.partial) || !seen.insert(name.clone()) {
+            continue;
+        }
+        let (kind, detail) = match binding {
+            Binding::Function(decl_id) => (
+                CompletionKind::Function,
+                Some(lookup.display_signature_for(*decl_id).to_owned()),
+            ),
+            Binding::Namespace(m) => (
+                CompletionKind::Module,
+                Some(format!("module \"{}\"", lookup.module_path_for(*m))),
+            ),
+        };
+        items.push(CompletionCandidate {
+            label: name.clone(),
+            kind,
+            detail,
+            replace_span: ctx.replace_span,
+        });
+    }
+
+    // 3. Built-in `notist` namespace & prelude built-in functions
+    if "notist".starts_with(&ctx.partial) && seen.insert("notist".to_owned()) {
+        items.push(CompletionCandidate {
+            label: "notist".to_owned(),
+            kind: CompletionKind::Module,
+            detail: Some("module \"notist\"".to_owned()),
+            replace_span: ctx.replace_span,
+        });
+    }
+    let builtins = notist_builtins();
+    for (idx, &name) in builtins.names.iter().enumerate() {
+        if !name.starts_with(&ctx.partial) || !seen.insert(name.to_owned()) {
+            continue;
+        }
+        items.push(CompletionCandidate {
+            label: name.to_owned(),
+            kind: CompletionKind::Function,
+            detail: Some(builtins.display_signatures[idx].clone()),
+            replace_span: ctx.replace_span,
+        });
+    }
+
+    // 4. Built-in types & keywords in `.not` code mode
+    if !module.is_document && !ctx.after_hash {
+        for ty_name in ["Unit", "Bool", "Int", "Float", "String", "Inline", "Block"] {
+            if ty_name.starts_with(&ctx.partial) && seen.insert(ty_name.to_owned()) {
+                items.push(CompletionCandidate {
+                    label: ty_name.to_owned(),
+                    kind: CompletionKind::Type,
+                    detail: Some("built-in type".into()),
+                    replace_span: ctx.replace_span,
+                });
+            }
+        }
+        for kw in [
+            "fn",
+            "let",
+            "if",
+            "else",
+            "match",
+            "where",
+            "import",
+            "true",
+            "false",
+            "compile_error",
+        ] {
+            if kw.starts_with(&ctx.partial) && seen.insert(kw.to_owned()) {
+                items.push(CompletionCandidate {
+                    label: kw.to_owned(),
+                    kind: CompletionKind::Keyword,
+                    detail: None,
+                    replace_span: ctx.replace_span,
+                });
+            }
+        }
+    }
+
+    items
+}
+
+fn extract_decl_locations(path: &str, module: &Module) -> Vec<DeclLocation> {
+    let mut locs = Vec::new();
+    for decl in &module.declarations {
+        match decl {
+            Decl::Import(_) => {}
+            Decl::Function(func) => {
+                locs.push(DeclLocation {
+                    module: path.to_owned(),
+                    name_span: func.name_span,
+                    signature: format_function_signature(func),
+                });
+            }
+            Decl::Method(method) => {
+                locs.push(DeclLocation {
+                    module: path.to_owned(),
+                    name_span: method.name_span,
+                    signature: format_method_signature(method),
+                });
+            }
+        }
+    }
+    locs
 }
 
 struct CompletionCtx {
@@ -879,8 +1473,8 @@ fn build_module_semantic_index(
     sink: SemanticSink,
     view: &InterfaceView<'_>,
     decl_locations: &[Vec<DeclLocation>],
-    doc_ids: &HashMap<String, HashMap<String, Span>>,
-    module_indices: &HashMap<String, usize>,
+    extra_decl_locations: Option<&[DeclLocation]>,
+    resolve_doc_link: &dyn Fn(&str, Option<&str>) -> Option<(String, Span)>,
 ) -> (
     Vec<HoverInfo>,
     Vec<DefinitionLink>,
@@ -923,6 +1517,7 @@ fn build_module_semantic_index(
                             binding,
                             view,
                             decl_locations,
+                            extra_decl_locations,
                             &mut hovers,
                             &mut definitions,
                         );
@@ -932,6 +1527,7 @@ fn build_module_semantic_index(
                                 binding,
                                 view,
                                 decl_locations,
+                                extra_decl_locations,
                                 &mut hovers,
                                 &mut definitions,
                             );
@@ -991,13 +1587,14 @@ fn build_module_semantic_index(
             binding,
             view,
             decl_locations,
+            extra_decl_locations,
             &mut hovers,
             &mut definitions,
         );
     }
 
     for (span, decl_id) in sink.method_refs {
-        let loc = &decl_locations[decl_id.module.0][decl_id.index];
+        let loc = lookup_decl_location(decl_id, decl_locations, extra_decl_locations);
         definitions.push(DefinitionLink {
             origin_span: span,
             target_module: loc.module.clone(),
@@ -1031,14 +1628,7 @@ fn build_module_semantic_index(
     }
 
     for (span, target) in sink.doc_links {
-        push_doc_link(
-            module_path,
-            &target,
-            span,
-            doc_ids,
-            module_indices,
-            &mut definitions,
-        );
+        push_doc_link(module_path, &target, span, resolve_doc_link, &mut definitions);
     }
 
     let local_scopes = sink
@@ -1054,11 +1644,26 @@ fn build_module_semantic_index(
     (hovers, definitions, local_scopes, sink.expr_types)
 }
 
+fn lookup_decl_location<'a>(
+    decl_id: DeclId,
+    decl_locations: &'a [Vec<DeclLocation>],
+    extra_decl_locations: Option<&'a [DeclLocation]>,
+) -> &'a DeclLocation {
+    if decl_id.module.0 == decl_locations.len()
+        && let Some(extra) = extra_decl_locations
+    {
+        &extra[decl_id.index]
+    } else {
+        &decl_locations[decl_id.module.0][decl_id.index]
+    }
+}
+
 fn push_binding_info(
     span: Span,
     binding: Binding,
     view: &InterfaceView<'_>,
     decl_locations: &[Vec<DeclLocation>],
+    extra_decl_locations: Option<&[DeclLocation]>,
     hovers: &mut Vec<HoverInfo>,
     definitions: &mut Vec<DefinitionLink>,
 ) {
@@ -1071,7 +1676,7 @@ fn push_binding_info(
                     contents: format!("```not\n{sig}\n```"),
                 });
             } else {
-                let loc = &decl_locations[decl_id.module.0][decl_id.index];
+                let loc = lookup_decl_location(decl_id, decl_locations, extra_decl_locations);
                 definitions.push(DefinitionLink {
                     origin_span: span,
                     target_module: loc.module.clone(),
@@ -1109,33 +1714,14 @@ fn push_doc_link(
     module_path: &str,
     target: &str,
     span: Span,
-    doc_ids: &HashMap<String, HashMap<String, Span>>,
-    module_indices: &HashMap<String, usize>,
+    resolve_doc_link: &dyn Fn(&str, Option<&str>) -> Option<(String, Span)>,
     definitions: &mut Vec<DefinitionLink>,
 ) {
-    if target.starts_with("http://") || target.starts_with("https://") {
+    let Some(Ok((target_rel, anchor))) = resolve_local_link_target(module_path, target) else {
         return;
-    }
-    let (path_part, anchor) = match target.split_once('#') {
-        Some((p, a)) => (p, Some(a)),
-        None => (target, None),
     };
-    let target_module = if path_part.is_empty() {
-        module_path.to_owned()
-    } else {
-        match resolve_import_path(module_path, path_part) {
-            Ok(resolved) if module_indices.contains_key(&resolved) => resolved,
-            _ => return,
-        }
-    };
-    let target_span = if let Some(anchor) = anchor.filter(|a| !a.is_empty()) {
-        doc_ids
-            .get(&target_module)
-            .and_then(|ids| ids.get(anchor))
-            .copied()
-            .unwrap_or(Span::new(0, 0))
-    } else {
-        Span::new(0, 0)
+    let Some((target_module, target_span)) = resolve_doc_link(&target_rel, anchor.as_deref()) else {
+        return;
     };
     definitions.push(DefinitionLink {
         origin_span: span,
@@ -1310,10 +1896,11 @@ fn format_where(expr: &WhereExpr) -> String {
     }
 }
 
-fn extract_document_outline(
+fn extract_document_outline_and_links(
     body: &Expr,
     symbols: &mut Vec<DocumentSymbol>,
-    ids: &mut HashMap<String, Span>,
+    anchors: &mut BTreeMap<String, Span>,
+    links: &mut Vec<StaticLink>,
 ) {
     let blocks = match &body.kind {
         ExprKind::BlockLiteral(blocks) => blocks,
@@ -1324,9 +1911,17 @@ fn extract_document_outline(
         _ => return,
     };
 
+    // Pass 1: record all explicit `@(id: "...")` anchors first so auto-generated
+    // heading slugs never collide with explicit IDs later in the document
+    // (matching `notist-ssg::document::Document::from_block`).
+    for block in blocks {
+        collect_explicit_ids(block, anchors);
+    }
+
+    // Pass 2: collect headings (with auto `heading_slug` dedup) and static links.
     let mut flat_headings: Vec<(u8, DocumentSymbol)> = Vec::new();
     for block in blocks {
-        collect_block_outline(block, &mut flat_headings, ids);
+        collect_block_outline_and_links(block, &mut flat_headings, anchors, links);
     }
 
     // Nest heading symbols by level.
@@ -1350,23 +1945,71 @@ fn extract_document_outline(
     }
 }
 
-fn collect_block_outline(
-    block: &BlockPiece,
-    headings: &mut Vec<(u8, DocumentSymbol)>,
-    ids: &mut HashMap<String, Span>,
-) {
-    let attrs = match block {
-        BlockPiece::Attr { .. } => None,
+fn collect_explicit_ids(block: &BlockPiece, anchors: &mut BTreeMap<String, Span>) {
+    match block {
+        BlockPiece::Attr { .. } => {}
         BlockPiece::Paragraph { attrs, span, .. }
+        | BlockPiece::Heading { attrs, span, .. }
         | BlockPiece::CodeBlock { attrs, span, .. }
-        | BlockPiece::List { attrs, span, .. }
-        | BlockPiece::Quote { attrs, span, .. }
         | BlockPiece::Table { attrs, span, .. }
         | BlockPiece::Math { attrs, span, .. }
         | BlockPiece::Divider { attrs, span }
         | BlockPiece::Expr { attrs, span, .. } => {
-            record_attr_id(attrs, *span, ids);
-            None
+            record_attr_id(attrs, *span, anchors);
+        }
+        BlockPiece::List { items, attrs, span, .. } => {
+            record_attr_id(attrs, *span, anchors);
+            for item in items {
+                for child in item {
+                    collect_explicit_ids(child, anchors);
+                }
+            }
+        }
+        BlockPiece::Quote { body, attrs, span } => {
+            record_attr_id(attrs, *span, anchors);
+            for child in body {
+                collect_explicit_ids(child, anchors);
+            }
+        }
+    }
+}
+
+fn collect_block_outline_and_links(
+    block: &BlockPiece,
+    headings: &mut Vec<(u8, DocumentSymbol)>,
+    anchors: &mut BTreeMap<String, Span>,
+    links: &mut Vec<StaticLink>,
+) {
+    match block {
+        BlockPiece::Attr { .. }
+        | BlockPiece::CodeBlock { .. }
+        | BlockPiece::Math { .. }
+        | BlockPiece::Divider { .. }
+        | BlockPiece::Expr { .. } => {}
+        BlockPiece::Paragraph { inlines, .. } => {
+            collect_inline_links(inlines, links);
+        }
+        BlockPiece::List { items, .. } => {
+            for item in items {
+                for child in item {
+                    collect_block_outline_and_links(child, headings, anchors, links);
+                }
+            }
+        }
+        BlockPiece::Quote { body, .. } => {
+            for child in body {
+                collect_block_outline_and_links(child, headings, anchors, links);
+            }
+        }
+        BlockPiece::Table { headers, rows, .. } => {
+            for cell in headers {
+                collect_inline_links(cell, links);
+            }
+            for row in rows {
+                for cell in row {
+                    collect_inline_links(cell, links);
+                }
+            }
         }
         BlockPiece::Heading {
             level,
@@ -1374,8 +2017,21 @@ fn collect_block_outline(
             attrs,
             span,
         } => {
-            record_attr_id(attrs, *span, ids);
+            collect_inline_links(title, links);
             let title_text = inline_pieces_plain_text(title);
+            let has_explicit_id = attrs
+                .iter()
+                .any(|e| e.key == "id" && matches!(e.value, AttrLiteral::String(_)));
+            if !has_explicit_id && !inline_pieces_has_expr(title) {
+                let base = heading_slug(&title_text);
+                let mut candidate = base.clone();
+                let mut n = 2usize;
+                while anchors.contains_key(&candidate) {
+                    candidate = format!("{base}-{n}");
+                    n += 1;
+                }
+                anchors.insert(candidate, *span);
+            }
             headings.push((
                 *level,
                 DocumentSymbol {
@@ -1387,13 +2043,59 @@ fn collect_block_outline(
                     children: Vec::new(),
                 },
             ));
-            Some(())
         }
-    };
-    let _ = attrs;
+    }
 }
 
-fn record_attr_id(attrs: &[crate::ast::AttrEntry], span: Span, ids: &mut HashMap<String, Span>) {
+fn collect_inline_links(pieces: &[InlinePiece], out: &mut Vec<StaticLink>) {
+    for piece in pieces {
+        match piece {
+            InlinePiece::Link {
+                target,
+                label,
+                span,
+            } => {
+                out.push(StaticLink {
+                    target: target.clone(),
+                    span: *span,
+                });
+                collect_inline_links(label, out);
+            }
+            InlinePiece::Strong(xs, _) | InlinePiece::Emph(xs, _) | InlinePiece::Strike(xs, _) => {
+                collect_inline_links(xs, out);
+            }
+            InlinePiece::Attributed { target, .. } => {
+                collect_inline_links(std::slice::from_ref(target), out);
+            }
+            InlinePiece::Text(_, _)
+            | InlinePiece::Raw(_, _)
+            | InlinePiece::Math(_, _)
+            | InlinePiece::Image { .. }
+            | InlinePiece::Expr(_, _)
+            | InlinePiece::Attr { .. } => {}
+        }
+    }
+}
+
+fn inline_pieces_has_expr(pieces: &[InlinePiece]) -> bool {
+    pieces.iter().any(|p| match p {
+        InlinePiece::Expr(_, _) => true,
+        InlinePiece::Strong(xs, _)
+        | InlinePiece::Emph(xs, _)
+        | InlinePiece::Strike(xs, _)
+        | InlinePiece::Link { label: xs, .. } => inline_pieces_has_expr(xs),
+        InlinePiece::Attributed { target, .. } => {
+            inline_pieces_has_expr(std::slice::from_ref(target))
+        }
+        _ => false,
+    })
+}
+
+fn record_attr_id(
+    attrs: &[crate::ast::AttrEntry],
+    span: Span,
+    ids: &mut BTreeMap<String, Span>,
+) {
     for entry in attrs {
         if entry.key == "id"
             && let AttrLiteral::String(id) = &entry.value

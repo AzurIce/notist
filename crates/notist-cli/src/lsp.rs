@@ -1,16 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use notist::{
-    Attrs, Block, BlockKind, CustomNode, DiagnosticPhase, EditorDocument, Engine, Inline,
-    LineIndex, Span, Utf16OffsetMap, Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue,
-    WorkspaceSession,
+    Attrs, Block, BlockKind, CustomNode, DiagnosticPhase, DiscoverOptions, EditorDocument, Inline,
+    LineIndex, ReplacementSpec, Span, Utf16OffsetMap, Utf16Position, Utf16Range, WidgetSlotKind,
+    WidgetValue, WorkspaceSession, discover_workspace_sources,
 };
 use notist_core::ide::{
-    CompletionKind, DocumentSymbol as NotcSymbol, SymbolKind as NotcSymbolKind, WorkspaceAnalysis,
+    CompletionKind, DocumentSymbol as NotcSymbol, SymbolKind as NotcSymbolKind,
+    resolve_local_link_target,
 };
 use notist_html::{
     DefaultRenderHooks, RenderHooks, collect_custom_nodes, escape_attribute, escape_text,
@@ -26,16 +27,22 @@ use tower_lsp::lsp_types::{
     DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, GotoDefinitionParams,
     GotoDefinitionResponse, Hover, HoverContents, HoverParams, HoverProviderCapability,
     InitializeParams, InitializeResult, InitializedParams, Location, MarkupContent, MarkupKind,
-    OneOf, Position, Range, ServerCapabilities, SymbolKind, TextDocumentContentChangeEvent,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
+    NumberOrString, OneOf, Position, ProgressParams, ProgressParamsValue, Range,
+    ServerCapabilities, SymbolKind, TextDocumentContentChangeEvent, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextEdit, Url, WorkDoneProgress, WorkDoneProgressBegin,
+    WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressReport,
+    notification::Progress,
+    request::WorkDoneProgressCreate,
 };
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
+use crate::config;
+
 /// Run the language server over stdio backed by `notist::WorkspaceSession`.
-pub async fn serve(_config: Option<PathBuf>) {
+pub async fn serve(config_path: Option<PathBuf>) {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
-    let (service, socket) = LspService::build(Backend::new)
+    let (service, socket) = LspService::build(move |client| Backend::new(client, config_path.clone()))
         .custom_method("notist/editorDecor", Backend::editor_decor)
         .custom_method("notist/evalWidgets", Backend::eval_widgets)
         .finish();
@@ -44,30 +51,26 @@ pub async fn serve(_config: Option<PathBuf>) {
 
 struct Backend {
     client: Client,
+    config_path: Option<PathBuf>,
     workspace_root: tokio::sync::Mutex<Option<PathBuf>>,
-    reported: tokio::sync::Mutex<HashSet<Url>>,
-    documents: tokio::sync::Mutex<HashMap<Url, OpenDocument>>,
-    session: tokio::sync::Mutex<WorkspaceSession>,
-    data_files: tokio::sync::Mutex<HashMap<String, TrackedDiskFile>>,
-    snapshot: tokio::sync::Mutex<Arc<WorkspaceSnapshot>>,
-    // Serialize workspace graph/analysis updates so older batches never
-    // overwrite newer snapshots or publish stale diagnostics.
-    // Note: `notist/editorDecor` reads only `self.documents` and never waits on
-    // this lock so live-preview hot-path edits stay sub-millisecond.
-    updates: tokio::sync::Mutex<()>,
+    supports_progress: tokio::sync::Mutex<bool>,
+    /// Lane 0: open document text + version + per-version EditorDecor cache.
+    /// Never waits on `state` so `notist/editorDecor` stays sub-millisecond.
+    documents: Arc<tokio::sync::Mutex<HashMap<Url, OpenDocument>>>,
+    /// Lane 1 & Lane 2: incremental workspace session, vault file map,
+    /// `DataHost` tracking, and diffed diagnostic publication state.
+    state: Arc<tokio::sync::Mutex<LspState>>,
 }
 
 impl Backend {
-    fn new(client: Client) -> Self {
+    fn new(client: Client, config_path: Option<PathBuf>) -> Self {
         Self {
             client,
+            config_path,
             workspace_root: tokio::sync::Mutex::new(None),
-            reported: tokio::sync::Mutex::new(HashSet::new()),
-            documents: tokio::sync::Mutex::new(HashMap::new()),
-            session: tokio::sync::Mutex::new(WorkspaceSession::new()),
-            data_files: tokio::sync::Mutex::new(HashMap::new()),
-            snapshot: tokio::sync::Mutex::new(Arc::new(WorkspaceSnapshot::empty())),
-            updates: tokio::sync::Mutex::new(()),
+            supports_progress: tokio::sync::Mutex::new(false),
+            documents: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            state: Arc::new(tokio::sync::Mutex::new(LspState::new())),
         }
     }
 }
@@ -86,40 +89,293 @@ struct TrackedDiskFile {
     len: u64,
 }
 
-#[derive(Clone)]
-struct LoadedFile {
-    uri: Url,
-    source: Arc<str>,
-    lines: Arc<LineIndex>,
-    refs: BTreeSet<String>,
-}
-
-struct WorkspaceSnapshot {
+struct LspState {
     vroot: PathBuf,
-    analysis: Arc<WorkspaceAnalysis>,
-    files: HashMap<String, LoadedFile>,
+    session: WorkspaceSession,
+    files: HashMap<String, Url>,
     uri_to_rel: HashMap<Url, String>,
+    data_files: HashMap<String, TrackedDiskFile>,
+    published: HashMap<Url, Vec<Diagnostic>>,
 }
 
-impl WorkspaceSnapshot {
-    fn empty() -> Self {
+impl LspState {
+    fn new() -> Self {
         Self {
             vroot: PathBuf::from("."),
-            analysis: Arc::new(WorkspaceAnalysis::analyze(&[])),
+            session: WorkspaceSession::new(),
             files: HashMap::new(),
             uri_to_rel: HashMap::new(),
+            data_files: HashMap::new(),
+            published: HashMap::new(),
         }
+    }
+
+    fn register_uri(&mut self, uri: &Url, fs_path: Option<PathBuf>) -> Option<String> {
+        if let Some(existing) = self.uri_to_rel.get(uri) {
+            return Some(existing.clone());
+        }
+        let rel = match &fs_path {
+            Some(path) => path_to_rel_under_vroot(&self.vroot, path),
+            None => {
+                let raw = uri.path().trim_start_matches('/');
+                if raw.is_empty() {
+                    return None;
+                }
+                normalize_rel(raw)
+            }
+        };
+        if rel.is_empty() {
+            return None;
+        }
+        self.uri_to_rel.insert(uri.clone(), rel.clone());
+        self.files.insert(rel.clone(), uri.clone());
+        Some(rel)
+    }
+
+    /// Ensure any missing `.not` imports or statically linked `.md` documents
+    /// reachable from `rel` are loaded from disk if present.
+    fn load_reachable_disk_deps(&mut self, rel: &str) {
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        seen.insert(rel.to_owned());
+        queue.push_back(rel.to_owned());
+
+        while let Some(cur) = queue.pop_front() {
+            let Some(summary) = self.session.document_summary(&cur) else {
+                continue;
+            };
+            let mut candidates: Vec<String> = summary.imports.clone();
+            if !cur.ends_with(".not") {
+                for link in &summary.links {
+                    if let Some(Ok((target_rel, _))) = resolve_local_link_target(&cur, &link.target)
+                        && is_source_path(&target_rel)
+                    {
+                        candidates.push(target_rel);
+                    }
+                }
+            }
+            for target_rel in candidates {
+                if !seen.insert(target_rel.clone()) {
+                    continue;
+                }
+                if self.session.has_file(&target_rel) {
+                    if target_rel.ends_with(".not") {
+                        queue.push_back(target_rel);
+                    }
+                    continue;
+                }
+                if !is_safe_rel_path(&target_rel) {
+                    continue;
+                }
+                let fs_path = self.vroot.join(&target_rel);
+                if !fs_path.is_file() {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&fs_path) else {
+                    continue;
+                };
+                let Ok(uri) = Url::from_file_path(&fs_path) else {
+                    continue;
+                };
+                self.session.set_file(&target_rel, text);
+                self.uri_to_rel.insert(uri.clone(), target_rel.clone());
+                self.files.insert(target_rel.clone(), uri);
+                if target_rel.ends_with(".not") {
+                    queue.push_back(target_rel);
+                }
+            }
+        }
+    }
+
+    /// Load `Notist.toml` replacement rules relative to `vroot` and ensure any
+    /// replacement target `.not` modules on disk are loaded into `session`.
+    fn sync_replacements(&mut self, search_root: &Path, config_path: Option<&Path>) -> bool {
+        let Ok(rules) = config::load_document_replacements(search_root, config_path) else {
+            return false;
+        };
+        let mut specs = Vec::with_capacity(rules.len());
+        let mut module_paths: Vec<PathBuf> = Vec::new();
+        for rule in rules {
+            let from_module = match &rule.from_module {
+                Some(p) => {
+                    module_paths.push(p.clone());
+                    path_to_rel_under_vroot(&self.vroot, p)
+                }
+                None => "notist".into(),
+            };
+            let to_module = match &rule.to_module {
+                Some(p) => {
+                    module_paths.push(p.clone());
+                    path_to_rel_under_vroot(&self.vroot, p)
+                }
+                None => "notist".into(),
+            };
+            specs.push(ReplacementSpec {
+                from_module,
+                from_name: rule.from_name,
+                to_module,
+                to_name: rule.to_name,
+            });
+        }
+        for fs_path in module_paths {
+            let rel = path_to_rel_under_vroot(&self.vroot, &fs_path);
+            if !self.session.has_file(&rel)
+                && fs_path.is_file()
+                && let Ok(text) = std::fs::read_to_string(&fs_path)
+                && let Ok(uri) = Url::from_file_path(&fs_path)
+            {
+                self.session.set_file(&rel, text);
+                self.uri_to_rel.insert(uri.clone(), rel.clone());
+                self.files.insert(rel.clone(), uri);
+                self.load_reachable_disk_deps(&rel);
+            }
+        }
+        self.session.set_replacements(specs)
+    }
+
+    /// Compute LSP diagnostics (syntax/type errors + static link warnings) for `rel`.
+    fn compute_file_diagnostics(&self, rel: &str) -> Vec<Diagnostic> {
+        let Some(source) = self.session.get_file(rel) else {
+            return Vec::new();
+        };
+        let lines = self
+            .session
+            .line_index(rel)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+
+        let mut out = Vec::new();
+        for diag in self.session.file_diagnostics(rel) {
+            if diag.module != rel {
+                continue;
+            }
+            let phase = match diag.phase() {
+                DiagnosticPhase::Parse => "parse",
+                DiagnosticPhase::Type => "type",
+            };
+            out.push(Diagnostic {
+                range: to_lsp_range(&lines, &source, diag.span()),
+                severity: Some(DiagnosticSeverity::ERROR),
+                source: Some(format!("notc:{phase}")),
+                message: diag.message(),
+                ..Default::default()
+            });
+        }
+
+        if !rel.ends_with(".not") {
+            let vroot = &self.vroot;
+            for warn in self.session.file_link_warnings(rel, |target_rel| {
+                is_safe_rel_path(target_rel) && vroot.join(target_rel).exists()
+            }) {
+                out.push(Diagnostic {
+                    range: to_lsp_range(&lines, &source, warn.span),
+                    severity: Some(DiagnosticSeverity::WARNING),
+                    source: Some("notist:link".into()),
+                    message: warn.message,
+                    ..Default::default()
+                });
+            }
+        }
+        out
+    }
+
+    /// Collect all files in `self.files` that transitively import `changed_not`.
+    fn dependents_of_not(&self, changed_not: &str) -> Vec<String> {
+        let mut reverse: HashMap<String, Vec<String>> = HashMap::new();
+        for rel in self.files.keys() {
+            if let Some(summary) = self.session.document_summary(rel) {
+                for imp in &summary.imports {
+                    reverse.entry(imp.clone()).or_default().push(rel.clone());
+                }
+            }
+        }
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        visited.insert(changed_not.to_owned());
+        queue.push_back(changed_not.to_owned());
+
+        let mut affected = Vec::new();
+        while let Some(cur) = queue.pop_front() {
+            if let Some(parents) = reverse.get(&cur) {
+                for parent in parents {
+                    if visited.insert(parent.clone()) {
+                        affected.push(parent.clone());
+                        if parent.ends_with(".not") {
+                            queue.push_back(parent.clone());
+                        }
+                    }
+                }
+            }
+        }
+        affected
+    }
+
+    /// Collect all `.md` files whose static links reference `target_rel`.
+    fn linkers_to_file(&self, target_rel: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for rel in self.files.keys() {
+            if rel.ends_with(".not") || rel == target_rel {
+                continue;
+            }
+            if let Some(summary) = self.session.document_summary(rel)
+                && summary.links.iter().any(|link| {
+                    matches!(
+                        resolve_local_link_target(rel, &link.target),
+                        Some(Ok((t, _))) if t == target_rel
+                    )
+                })
+            {
+                out.push(rel.clone());
+            }
+        }
+        out
+    }
+
+    /// Recompute diagnostics for `targets`, returning only `(uri, diags, version)`
+    /// tuples that actually need to be pushed (always pushing for `force_uri`).
+    fn collect_diagnostic_updates(
+        &mut self,
+        targets: impl IntoIterator<Item = String>,
+        force_uri: Option<(&Url, Option<i32>)>,
+        open_versions: &HashMap<Url, i32>,
+    ) -> Vec<(Url, Vec<Diagnostic>, Option<i32>)> {
+        let mut updates = Vec::new();
+        let mut visited = BTreeSet::new();
+        for rel in targets {
+            if !visited.insert(rel.clone()) {
+                continue;
+            }
+            let Some(uri) = self.files.get(&rel).cloned() else {
+                continue;
+            };
+            let diags = self.compute_file_diagnostics(&rel);
+            let is_forced = force_uri.is_some_and(|(u, _)| u == &uri);
+            let prev = self.published.get(&uri);
+            let changed = match prev {
+                Some(old) => old != &diags,
+                None => !diags.is_empty(),
+            };
+            if is_forced || changed {
+                if diags.is_empty() {
+                    self.published.remove(&uri);
+                } else {
+                    self.published.insert(uri.clone(), diags.clone());
+                }
+                let version = if let Some((u, v)) = force_uri
+                    && u == &uri
+                {
+                    v
+                } else {
+                    open_versions.get(&uri).copied()
+                };
+                updates.push((uri, diags, version));
+            }
+        }
+        updates
     }
 }
 
-enum RefreshMode {
-    /// Fast path for `did_change`: updates only the edited file in memory when
-    /// its import/link graph did not change, avoiding disk I/O.
-    FastForUri(Url),
-    /// Reload source graph from disk (respecting open overlays).
-    FullDisk,
-    /// Reload both disk sources and tracked data files.
-    FullDiskAndData,
+fn is_source_path(path: &str) -> bool {
+    path.ends_with(".not") || path.ends_with(".md") || path.ends_with(".markdown")
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,11 +405,8 @@ struct EvalWidgetsParams {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WidgetRenderOptions {
-    /// Optional URL prefix for relative local assets (e.g. `"celestite-file://workspace/"`).
     #[serde(default)]
     asset_base_url: Option<String>,
-    /// Math rendering strategy: `"raw"` (default, emits `<div/span class="notist-math"
-    /// data-math-block="true|false">` for client-side KaTeX/MathJax) or `"html"`.
     #[serde(default)]
     math_mode: MathRenderMode,
 }
@@ -205,7 +458,20 @@ impl LanguageServer for Backend {
             .and_then(|mut folders| folders.drain(..).next())
             .and_then(|folder| folder.uri.to_file_path().ok())
             .or_else(|| params.root_uri.and_then(|uri| uri.to_file_path().ok()));
-        *self.workspace_root.lock().await = root;
+        let supports_progress = params
+            .capabilities
+            .window
+            .as_ref()
+            .and_then(|w| w.work_done_progress)
+            .unwrap_or(false);
+
+        *self.workspace_root.lock().await = root.clone();
+        *self.supports_progress.lock().await = supports_progress;
+        if let Some(root_path) = root {
+            let mut state = self.state.lock().await;
+            state.vroot = root_path.clone();
+            state.sync_replacements(&root_path, self.config_path.as_deref());
+        }
 
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
@@ -232,7 +498,28 @@ impl LanguageServer for Backend {
         })
     }
 
-    async fn initialized(&self, _: InitializedParams) {}
+    async fn initialized(&self, _: InitializedParams) {
+        let Some(root) = self.workspace_root.lock().await.clone() else {
+            return;
+        };
+        let supports_progress = *self.supports_progress.lock().await;
+        let client = self.client.clone();
+        let state = Arc::clone(&self.state);
+        let documents = Arc::clone(&self.documents);
+        let config_path = self.config_path.clone();
+
+        tokio::spawn(async move {
+            sync_vault_from_disk(
+                &client,
+                &state,
+                &documents,
+                &root,
+                config_path.as_deref(),
+                supports_progress,
+            )
+            .await;
+        });
+    }
 
     async fn shutdown(&self) -> Result<()> {
         Ok(())
@@ -242,19 +529,60 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri;
         let version = params.text_document.version;
         let source: Arc<str> = Arc::from(params.text_document.text);
+        let open_doc = OpenDocument {
+            source: Arc::clone(&source),
+            version,
+            cached_decor: None,
+        };
         {
-            let mut docs = self.documents.lock().await;
-            docs.insert(
-                uri,
-                OpenDocument {
-                    source,
-                    version,
-                    cached_decor: None,
-                },
-            );
+            self.documents.lock().await.insert(uri.clone(), open_doc);
         }
-        let _update = self.updates.lock().await;
-        self.refresh(RefreshMode::FullDisk).await;
+
+        let open_versions = self.open_versions().await;
+        let updates = {
+            let mut state = self.state.lock().await;
+            let fs_path = uri.to_file_path().ok();
+            if let Some(p) = &fs_path
+                && state.vroot == Path::new(".")
+                && let Some(parent) = p.parent()
+            {
+                state.vroot = parent.to_path_buf();
+            }
+            let Some(rel) = state.register_uri(&uri, fs_path.clone()) else {
+                return;
+            };
+            let old_anchors = if !rel.ends_with(".not") {
+                state
+                    .session
+                    .document_summary(&rel)
+                    .map(|s| s.anchors.clone())
+            } else {
+                None
+            };
+            let was_present = state.session.has_file(&rel);
+            state.session.set_file(&rel, Arc::clone(&source));
+            state.load_reachable_disk_deps(&rel);
+            if let Some(p) = fs_path.as_deref() {
+                state.sync_replacements(p, self.config_path.as_deref());
+            }
+
+            let mut targets = vec![rel.clone()];
+            if rel.ends_with(".not") {
+                targets.extend(state.dependents_of_not(&rel));
+            } else {
+                let new_anchors = state
+                    .session
+                    .document_summary(&rel)
+                    .map(|s| s.anchors.clone());
+                if !was_present || old_anchors != new_anchors {
+                    targets.extend(state.linkers_to_file(&rel));
+                }
+            }
+
+            state.collect_diagnostic_updates(targets, Some((&uri, Some(version))), &open_versions)
+        };
+
+        self.publish_updates(updates).await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
@@ -264,57 +592,160 @@ impl LanguageServer for Backend {
         if changes.is_empty() {
             return;
         }
-        let updated = {
+        let updated_doc = {
             let mut docs = self.documents.lock().await;
             match docs.get_mut(&uri) {
-                Some(doc) if doc.version >= version => false,
+                Some(doc) if doc.version >= version => None,
                 Some(doc) => {
                     let mut text = doc.source.to_string();
                     apply_content_changes(&mut text, changes);
                     doc.source = Arc::from(text);
                     doc.version = version;
                     doc.cached_decor = None;
-                    true
+                    Some(doc.clone())
                 }
                 None => {
                     let mut text = String::new();
                     apply_content_changes(&mut text, changes);
-                    docs.insert(
-                        uri.clone(),
-                        OpenDocument {
-                            source: Arc::from(text),
-                            version,
-                            cached_decor: None,
-                        },
-                    );
-                    true
+                    let doc = OpenDocument {
+                        source: Arc::from(text),
+                        version,
+                        cached_decor: None,
+                    };
+                    docs.insert(uri.clone(), doc.clone());
+                    Some(doc)
                 }
             }
         };
-        if !updated {
+        let Some(doc) = updated_doc else {
             return;
-        }
-        let _update = self.updates.lock().await;
-        self.refresh(RefreshMode::FastForUri(uri)).await;
+        };
+
+        let open_versions = self.open_versions().await;
+        let updates = {
+            let mut state = self.state.lock().await;
+            let fs_path = uri.to_file_path().ok();
+            let Some(rel) = state.register_uri(&uri, fs_path) else {
+                return;
+            };
+            let old_anchors = if !rel.ends_with(".not") {
+                state
+                    .session
+                    .document_summary(&rel)
+                    .map(|s| s.anchors.clone())
+            } else {
+                None
+            };
+            state.session.set_file(&rel, Arc::clone(&doc.source));
+            state.load_reachable_disk_deps(&rel);
+
+            let mut targets = vec![rel.clone()];
+            if rel.ends_with(".not") {
+                targets.extend(state.dependents_of_not(&rel));
+            } else {
+                let new_anchors = state
+                    .session
+                    .document_summary(&rel)
+                    .map(|s| s.anchors.clone());
+                if old_anchors != new_anchors {
+                    targets.extend(state.linkers_to_file(&rel));
+                }
+            }
+
+            state.collect_diagnostic_updates(
+                targets,
+                Some((&uri, Some(doc.version))),
+                &open_versions,
+            )
+        };
+
+        self.publish_updates(updates).await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        let uri = params.text_document.uri;
         {
-            self.documents
-                .lock()
-                .await
-                .remove(&params.text_document.uri);
+            self.documents.lock().await.remove(&uri);
         }
-        let _update = self.updates.lock().await;
-        self.refresh(RefreshMode::FullDisk).await;
-        self.client
-            .publish_diagnostics(params.text_document.uri, vec![], None)
-            .await;
+
+        let open_versions = self.open_versions().await;
+        let workspace_root = self.workspace_root.lock().await.clone();
+        let updates = {
+            let mut state = self.state.lock().await;
+            let Some(rel) = state.uri_to_rel.get(&uri).cloned() else {
+                return;
+            };
+
+            let disk_path = uri.to_file_path().ok();
+            let keep_on_disk = disk_path.as_ref().is_some_and(|p| {
+                p.is_file()
+                    && workspace_root
+                        .as_ref()
+                        .is_none_or(|root| path_within_root(root, p))
+            });
+
+            if keep_on_disk
+                && let Some(path) = disk_path
+                && let Ok(disk_text) = std::fs::read_to_string(&path)
+            {
+                // Revert closed overlay back to its on-disk content and preserve
+                // real disk diagnostics instead of clearing them.
+                let old_anchors = if !rel.ends_with(".not") {
+                    state
+                        .session
+                        .document_summary(&rel)
+                        .map(|s| s.anchors.clone())
+                } else {
+                    None
+                };
+                state.session.set_file(&rel, disk_text);
+                let mut targets = vec![rel.clone()];
+                if rel.ends_with(".not") {
+                    targets.extend(state.dependents_of_not(&rel));
+                } else {
+                    let new_anchors = state
+                        .session
+                        .document_summary(&rel)
+                        .map(|s| s.anchors.clone());
+                    if old_anchors != new_anchors {
+                        targets.extend(state.linkers_to_file(&rel));
+                    }
+                }
+                state.collect_diagnostic_updates(targets, Some((&uri, None)), &open_versions)
+            } else {
+                // File was deleted or is a virtual unsaved buffer -> remove and clear diagnostics.
+                let affected = if rel.ends_with(".not") {
+                    state.dependents_of_not(&rel)
+                } else {
+                    state.linkers_to_file(&rel)
+                };
+                state.session.remove_file(&rel);
+                state.files.remove(&rel);
+                state.uri_to_rel.remove(&uri);
+                state.published.remove(&uri);
+
+                let mut out = vec![(uri, Vec::new(), None)];
+                out.extend(state.collect_diagnostic_updates(affected, None, &open_versions));
+                out
+            }
+        };
+
+        self.publish_updates(updates).await;
     }
 
     async fn did_change_watched_files(&self, _: DidChangeWatchedFilesParams) {
-        let _update = self.updates.lock().await;
-        self.refresh(RefreshMode::FullDiskAndData).await;
+        let Some(root) = self.workspace_root.lock().await.clone() else {
+            return;
+        };
+        sync_vault_from_disk(
+            &self.client,
+            &self.state,
+            &self.documents,
+            &root,
+            self.config_path.as_deref(),
+            false,
+        )
+        .await;
     }
 
     async fn document_symbol(
@@ -322,18 +753,22 @@ impl LanguageServer for Backend {
         params: DocumentSymbolParams,
     ) -> Result<Option<DocumentSymbolResponse>> {
         let uri = params.text_document.uri;
-        let snap = self.current_snapshot().await;
-        let Some(rel) = snap.uri_to_rel.get(&uri) else {
+        let state = self.state.lock().await;
+        let Some(rel) = state.uri_to_rel.get(&uri) else {
             return Ok(None);
         };
-        let Some(file) = snap.files.get(rel) else {
+        let Some(source) = state.session.get_file(rel) else {
             return Ok(None);
         };
-        let symbols = snap
-            .analysis
-            .document_symbols(rel)
+        let lines = state
+            .session
+            .line_index(rel)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        let symbols = state
+            .session
+            .file_symbols(rel)
             .iter()
-            .map(|sym| to_lsp_symbol(sym, &file.source, &file.lines))
+            .map(|sym| to_lsp_symbol(sym, &source, &lines))
             .collect();
         Ok(Some(DocumentSymbolResponse::Nested(symbols)))
     }
@@ -341,23 +776,27 @@ impl LanguageServer for Backend {
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
-        let snap = self.current_snapshot().await;
-        let Some(rel) = snap.uri_to_rel.get(uri) else {
+        let state = self.state.lock().await;
+        let Some(rel) = state.uri_to_rel.get(uri) else {
             return Ok(None);
         };
-        let Some(file) = snap.files.get(rel) else {
+        let Some(source) = state.session.get_file(rel) else {
             return Ok(None);
         };
-        let offset = file.lines.offset(&file.source, from_lsp_position(position)) as u32;
-        let Some(hover) = snap.analysis.hover(rel, offset) else {
+        let lines = state
+            .session
+            .line_index(rel)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        let offset = lines.offset(&source, from_lsp_position(position)) as u32;
+        let Some(hover) = state.session.file_hover(rel, offset) else {
             return Ok(None);
         };
         Ok(Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: hover.contents.clone(),
+                value: hover.contents,
             }),
-            range: Some(to_lsp_range(&file.lines, &file.source, hover.span)),
+            range: Some(to_lsp_range(&lines, &source, hover.span)),
         }))
     }
 
@@ -367,23 +806,34 @@ impl LanguageServer for Backend {
     ) -> Result<Option<GotoDefinitionResponse>> {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
-        let snap = self.current_snapshot().await;
-        let Some(rel) = snap.uri_to_rel.get(uri) else {
+        let state = self.state.lock().await;
+        let Some(rel) = state.uri_to_rel.get(uri) else {
             return Ok(None);
         };
-        let Some(file) = snap.files.get(rel) else {
+        let Some(source) = state.session.get_file(rel) else {
             return Ok(None);
         };
-        let offset = file.lines.offset(&file.source, from_lsp_position(position)) as u32;
-        let Some(target) = snap.analysis.goto_definition(rel, offset) else {
+        let lines = state
+            .session
+            .line_index(rel)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        let offset = lines.offset(&source, from_lsp_position(position)) as u32;
+        let Some(target) = state.session.file_goto_definition(rel, offset) else {
             return Ok(None);
         };
-        let Some(target_file) = snap.files.get(&target.module) else {
+        let Some(target_uri) = state.files.get(&target.module) else {
             return Ok(None);
         };
+        let Some(target_source) = state.session.get_file(&target.module) else {
+            return Ok(None);
+        };
+        let target_lines = state
+            .session
+            .line_index(&target.module)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&target_source)));
         Ok(Some(GotoDefinitionResponse::Scalar(Location {
-            uri: target_file.uri.clone(),
-            range: to_lsp_range(&target_file.lines, &target_file.source, target.span),
+            uri: target_uri.clone(),
+            range: to_lsp_range(&target_lines, &target_source, target.span),
         })))
     }
 
@@ -394,22 +844,24 @@ impl LanguageServer for Backend {
         if !path.ends_with(".not") && !path.ends_with(".md") && !path.ends_with(".markdown") {
             return Ok(None);
         }
-        let snap = self.current_snapshot().await;
-        let Some(rel) = snap.uri_to_rel.get(uri) else {
+        let state = self.state.lock().await;
+        let Some(rel) = state.uri_to_rel.get(uri) else {
             return Ok(None);
         };
-        let Some(file) = snap.files.get(rel) else {
+        let Some(source) = state.session.get_file(rel) else {
             return Ok(None);
         };
-        let offset = file
-            .lines
-            .offset(&file.source, from_lsp_position(position.position)) as u32;
-        let items = snap
-            .analysis
-            .completions(rel, offset)
+        let lines = state
+            .session
+            .line_index(rel)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        let offset = lines.offset(&source, from_lsp_position(position.position)) as u32;
+        let items = state
+            .session
+            .file_completions(rel, offset)
             .into_iter()
             .map(|c| {
-                let range = to_lsp_range(&file.lines, &file.source, c.replace_span);
+                let range = to_lsp_range(&lines, &source, c.replace_span);
                 CompletionItem {
                     label: c.label.clone(),
                     kind: Some(match c.kind {
@@ -434,10 +886,27 @@ impl LanguageServer for Backend {
 }
 
 impl Backend {
-    /// Custom LSP request `notist/editorDecor` (hot path).
+    async fn open_versions(&self) -> HashMap<Url, i32> {
+        self.documents
+            .lock()
+            .await
+            .iter()
+            .map(|(u, d)| (u.clone(), d.version))
+            .collect()
+    }
+
+    async fn publish_updates(&self, updates: Vec<(Url, Vec<Diagnostic>, Option<i32>)>) {
+        for (uri, diagnostics, version) in updates {
+            self.client
+                .publish_diagnostics(uri, diagnostics, version)
+                .await;
+        }
+    }
+
+    /// Custom LSP request `notist/editorDecor` (Lane 0 hot path).
     ///
     /// Reads directly from the in-memory open document table (or optional inline
-    /// `text` payload) without waiting on `updates` / `WorkspaceAnalysis`.
+    /// `text` payload) without ever blocking on `state` / vault scanning.
     async fn editor_decor(
         &self,
         params: EditorDecorParams,
@@ -483,7 +952,6 @@ impl Backend {
             }));
         }
 
-        // Fallback for non-open files that exist on disk.
         let Ok(fs_path) = params.uri.to_file_path() else {
             return Ok(None);
         };
@@ -497,22 +965,11 @@ impl Backend {
         }))
     }
 
-    /// Custom LSP request `notist/evalWidgets` (warm path).
-    ///
-    /// Evaluates each widget slot independently via `comemo`-memoized
-    /// `WorkspaceSession::eval_widgets`, transparently loading referenced
-    /// `read_json` / `read_text` data files from disk, and renders HTML with
-    /// host-agnostic hooks.
+    /// Custom LSP request `notist/evalWidgets` (Lane 1 warm path).
     async fn eval_widgets(
         &self,
         params: EvalWidgetsParams,
     ) -> Result<Option<EvalWidgetsResponse>> {
-        let _update = self.updates.lock().await;
-        let snap = self.snapshot.lock().await.clone();
-        let Some(rel) = snap.uri_to_rel.get(&params.uri).cloned() else {
-            return Ok(None);
-        };
-        let vroot = snap.vroot.clone();
         let version = self
             .documents
             .lock()
@@ -520,10 +977,18 @@ impl Backend {
             .get(&params.uri)
             .map(|doc| doc.version);
 
-        let doc_widgets = {
-            let mut session = self.session.lock().await;
-            let mut data_files = self.data_files.lock().await;
-            refresh_tracked_data_files(&mut session, &mut data_files);
+        let (rel, vroot, doc_widgets) = {
+            let mut state = self.state.lock().await;
+            let Some(rel) = state.uri_to_rel.get(&params.uri).cloned() else {
+                return Ok(None);
+            };
+            let vroot = state.vroot.clone();
+            let LspState {
+                session,
+                data_files,
+                ..
+            } = &mut *state;
+            refresh_tracked_data_files(session, data_files);
 
             let Some(mut evaluated) = session.eval_widgets(&rel) else {
                 return Ok(None);
@@ -534,7 +999,7 @@ impl Backend {
                 }
                 let mut loaded_any = false;
                 for data_rel in &evaluated.missing_data {
-                    if load_data_file_from_disk(&mut session, &mut data_files, &vroot, data_rel) {
+                    if load_data_file_from_disk(session, data_files, &vroot, data_rel) {
                         loaded_any = true;
                     }
                 }
@@ -546,7 +1011,7 @@ impl Backend {
                 };
                 evaluated = next;
             }
-            evaluated
+            (rel, vroot, evaluated)
         };
 
         let mut custom_nodes: BTreeSet<(String, String)> = BTreeSet::new();
@@ -638,207 +1103,186 @@ impl Backend {
             components,
         }))
     }
-
-    async fn current_snapshot(&self) -> Arc<WorkspaceSnapshot> {
-        let _update = self.updates.lock().await;
-        self.snapshot.lock().await.clone()
-    }
-
-    async fn refresh(&self, mode: RefreshMode) {
-        let documents = self.documents.lock().await.clone();
-        let workspace_root = self.workspace_root.lock().await.clone();
-
-        let new_snapshot = {
-            let mut session = self.session.lock().await;
-            if matches!(mode, RefreshMode::FullDiskAndData) {
-                let mut data_files = self.data_files.lock().await;
-                refresh_tracked_data_files(&mut session, &mut data_files);
-            }
-
-            let fast_snapshot = match &mode {
-                RefreshMode::FastForUri(uri) => {
-                    let prev = self.snapshot.lock().await.clone();
-                    try_fast_update_snapshot(&mut session, &prev, uri, &documents)
-                }
-                RefreshMode::FullDisk | RefreshMode::FullDiskAndData => None,
-            };
-
-            match fast_snapshot {
-                Some(snap) => snap,
-                None => build_snapshot(&mut session, workspace_root.as_deref(), &documents),
-            }
-        };
-
-        let mut published: HashMap<Url, Vec<Diagnostic>> = documents
-            .keys()
-            .map(|uri| (uri.clone(), Vec::new()))
-            .collect();
-        for uri in self.reported.lock().await.iter() {
-            published.entry(uri.clone()).or_default();
-        }
-
-        for diag in new_snapshot.analysis.diagnostics() {
-            if let Some(file) = new_snapshot.files.get(&diag.module) {
-                let phase = match diag.phase() {
-                    DiagnosticPhase::Parse => "parse",
-                    DiagnosticPhase::Type => "type",
-                };
-                published.entry(file.uri.clone()).or_default().push(Diagnostic {
-                    range: to_lsp_range(&file.lines, &file.source, diag.span()),
-                    severity: Some(DiagnosticSeverity::ERROR),
-                    source: Some(format!("notc:{phase}")),
-                    message: diag.message(),
-                    ..Default::default()
-                });
-            }
-        }
-
-        *self.reported.lock().await = published
-            .iter()
-            .filter(|(_, diags)| !diags.is_empty())
-            .map(|(uri, _)| uri.clone())
-            .collect();
-        *self.snapshot.lock().await = Arc::new(new_snapshot);
-
-        for (uri, diagnostics) in published {
-            let version = documents.get(&uri).map(|document| document.version);
-            self.client
-                .publish_diagnostics(uri, diagnostics, version)
-                .await;
-        }
-    }
 }
 
-fn try_fast_update_snapshot(
-    session: &mut WorkspaceSession,
-    prev: &WorkspaceSnapshot,
-    uri: &Url,
-    documents: &HashMap<Url, OpenDocument>,
-) -> Option<WorkspaceSnapshot> {
-    let rel = prev.uri_to_rel.get(uri)?;
-    let prev_file = prev.files.get(rel)?;
-    let doc = documents.get(uri)?;
-
-    // Check if the edited file's outgoing import / document-link graph changed,
-    // or if a previously-missing target file has since appeared on disk.
-    let new_refs = extract_file_refs(rel, &doc.source);
-    if new_refs != prev_file.refs
-        || new_refs
-            .iter()
-            .any(|r| !prev.files.contains_key(r) && prev.vroot.join(r).is_file())
-    {
-        return None;
+/// Lane 2: background / watched-file full-vault synchronization & incremental
+/// diagnostic diff publication.
+async fn sync_vault_from_disk(
+    client: &Client,
+    state_lock: &Arc<tokio::sync::Mutex<LspState>>,
+    documents_lock: &Arc<tokio::sync::Mutex<HashMap<Url, OpenDocument>>>,
+    root: &Path,
+    config_path: Option<&Path>,
+    report_progress: bool,
+) {
+    let token = NumberOrString::String("notist/vault-index".into());
+    if report_progress {
+        let _ = client
+            .send_request::<WorkDoneProgressCreate>(WorkDoneProgressCreateParams {
+                token: token.clone(),
+            })
+            .await;
+        client
+            .send_notification::<Progress>(ProgressParams {
+                token: token.clone(),
+                value: ProgressParamsValue::WorkDone(WorkDoneProgress::Begin(
+                    WorkDoneProgressBegin {
+                        title: "Indexing Notist workspace".into(),
+                        cancellable: Some(false),
+                        message: Some("Discovering files…".into()),
+                        percentage: Some(0),
+                    },
+                )),
+            })
+            .await;
     }
 
-    // Ensure every other open document is also reflected in memory (handles
-    // coalesced edits across multiple documents).
-    let mut files = prev.files.clone();
-    for (open_uri, open_doc) in documents {
-        let open_rel = prev.uri_to_rel.get(open_uri)?;
-        let entry = files.get_mut(open_rel)?;
-        if entry.source.as_ref() != open_doc.source.as_ref() {
-            let open_refs = if open_uri == uri {
-                new_refs.clone()
-            } else {
-                extract_file_refs(open_rel, &open_doc.source)
+    let root_owned = root.to_path_buf();
+    let discovered: Vec<(PathBuf, Url, String)> = tokio::task::spawn_blocking(move || {
+        let paths = discover_workspace_sources(&root_owned, &DiscoverOptions::default());
+        let mut loaded = Vec::with_capacity(paths.len());
+        for fs_path in paths {
+            let Ok(text) = std::fs::read_to_string(&fs_path) else {
+                continue;
             };
-            if open_refs != entry.refs {
-                return None;
-            }
-            session.set_file(open_rel, Arc::clone(&open_doc.source));
-            entry.source = Arc::clone(&open_doc.source);
-            entry.lines = session
-                .line_index(open_rel)
-                .unwrap_or_else(|| Arc::new(LineIndex::new(&open_doc.source)));
+            let Ok(uri) = Url::from_file_path(&fs_path) else {
+                continue;
+            };
+            loaded.push((fs_path, uri, text));
         }
-    }
-
-    let analysis = session.analyze_all();
-    Some(WorkspaceSnapshot {
-        vroot: prev.vroot.clone(),
-        analysis,
-        files,
-        uri_to_rel: prev.uri_to_rel.clone(),
-    })
-}
-
-fn build_snapshot(
-    session: &mut WorkspaceSession,
-    workspace_root: Option<&Path>,
-    documents: &HashMap<Url, OpenDocument>,
-) -> WorkspaceSnapshot {
-    let mut overlays: Vec<(PathBuf, String)> = Vec::new();
-    let mut extra_virtual: Vec<(String, String)> = Vec::new();
-    let mut uri_by_fs: HashMap<PathBuf, Url> = HashMap::new();
-    let mut uri_by_virtual: HashMap<String, Url> = HashMap::new();
-
-    for (uri, doc) in documents {
-        match uri.to_file_path() {
-            Ok(path) => {
-                uri_by_fs.insert(path.clone(), uri.clone());
-                overlays.push((path, doc.source.to_string()));
-            }
-            Err(()) => {
-                let rel = uri.path().trim_start_matches('/').to_owned();
-                if !rel.is_empty() {
-                    uri_by_virtual.insert(rel.clone(), uri.clone());
-                    extra_virtual.push((rel, doc.source.to_string()));
-                }
-            }
-        }
-    }
-
-    let mut engine = Engine::fs().with_overlays(overlays);
-    for (rel, src) in extra_virtual {
-        engine = engine.with_virtual_overlay(rel, src);
-    }
-    let (vroot, loaded) = engine.load_workspace_sources_with_root(workspace_root, true);
-
-    session.sync_source_files(
         loaded
-            .iter()
-            .map(|item| (item.virtual_path.as_str(), Arc::clone(&item.source))),
-    );
-    let analysis = session.analyze_all();
+    })
+    .await
+    .unwrap_or_default();
 
-    let mut files: HashMap<String, LoadedFile> = HashMap::with_capacity(loaded.len());
-    let mut uri_to_rel: HashMap<Url, String> = HashMap::with_capacity(loaded.len());
-
-    for item in loaded {
-        let uri = uri_by_fs
-            .get(&item.path)
-            .cloned()
-            .or_else(|| uri_by_virtual.get(&item.virtual_path).cloned())
-            .or_else(|| Url::from_file_path(&item.path).ok());
-        let Some(uri) = uri else {
-            continue;
-        };
-        let refs = extract_file_refs(&item.virtual_path, &item.source);
-        uri_to_rel.insert(uri.clone(), item.virtual_path.clone());
-        let lines = session
-            .line_index(&item.virtual_path)
-            .unwrap_or_else(|| Arc::new(LineIndex::new(&item.source)));
-        files.insert(
-            item.virtual_path,
-            LoadedFile {
-                uri,
-                source: item.source,
-                lines,
-                refs,
-            },
-        );
+    let total = discovered.len();
+    if report_progress && total > 0 {
+        client
+            .send_notification::<Progress>(ProgressParams {
+                token: token.clone(),
+                value: ProgressParamsValue::WorkDone(WorkDoneProgress::Report(
+                    WorkDoneProgressReport {
+                        cancellable: Some(false),
+                        message: Some(format!("Analyzing {total} files…")),
+                        percentage: Some(50),
+                    },
+                )),
+            })
+            .await;
     }
 
-    WorkspaceSnapshot {
-        vroot,
-        analysis,
-        files,
-        uri_to_rel,
+    let open_docs = documents_lock.lock().await.clone();
+    let open_versions: HashMap<Url, i32> = open_docs
+        .iter()
+        .map(|(u, d)| (u.clone(), d.version))
+        .collect();
+
+    let updates = {
+        let mut state = state_lock.lock().await;
+        state.vroot = root.to_path_buf();
+
+        let mut live_rels: BTreeSet<String> = BTreeSet::new();
+        let mut entries: Vec<(String, Arc<str>)> = Vec::with_capacity(total + open_docs.len());
+
+        // 1. Apply open overlays first (always take precedence over disk).
+        for (uri, doc) in &open_docs {
+            let fs_path = uri.to_file_path().ok();
+            if let Some(rel) = state.register_uri(uri, fs_path) {
+                live_rels.insert(rel.clone());
+                entries.push((rel, Arc::clone(&doc.source)));
+            }
+        }
+
+        // 2. Apply discovered disk files (skipping URIs currently open as overlays).
+        for (fs_path, uri, text) in discovered {
+            if open_docs.contains_key(&uri) {
+                continue;
+            }
+            let rel = path_to_rel_under_vroot(&state.vroot, &fs_path);
+            if rel.is_empty() || !live_rels.insert(rel.clone()) {
+                continue;
+            }
+            state.uri_to_rel.insert(uri.clone(), rel.clone());
+            state.files.insert(rel.clone(), uri);
+            entries.push((rel, Arc::from(text)));
+        }
+
+        // 3. Remove deleted files from maps and sync source files (preserving data files).
+        let stale_rels: Vec<(String, Url)> = state
+            .files
+            .iter()
+            .filter(|(rel, _)| !live_rels.contains(*rel))
+            .map(|(rel, uri)| (rel.clone(), uri.clone()))
+            .collect();
+        let mut out = Vec::new();
+        for (rel, uri) in stale_rels {
+            state.files.remove(&rel);
+            state.uri_to_rel.remove(&uri);
+            if state.published.remove(&uri).is_some() {
+                out.push((uri, Vec::new(), None));
+            }
+        }
+
+        state
+            .session
+            .sync_source_files(entries.iter().map(|(p, s)| (p.as_str(), Arc::clone(s))));
+        state.sync_replacements(root, config_path);
+        {
+            let LspState {
+                session,
+                data_files,
+                ..
+            } = &mut *state;
+            refresh_tracked_data_files(session, data_files);
+        }
+
+        let all_rels: Vec<String> = live_rels.into_iter().collect();
+        out.extend(state.collect_diagnostic_updates(all_rels, None, &open_versions));
+        state.session.evict(64);
+        out
+    };
+
+    for (uri, diagnostics, version) in updates {
+        client
+            .publish_diagnostics(uri, diagnostics, version)
+            .await;
+    }
+
+    if report_progress {
+        client
+            .send_notification::<Progress>(ProgressParams {
+                token,
+                value: ProgressParamsValue::WorkDone(WorkDoneProgress::End(WorkDoneProgressEnd {
+                    message: Some(format!("Indexed {total} files")),
+                })),
+            })
+            .await;
     }
 }
 
-fn extract_file_refs(rel: &str, source: &str) -> BTreeSet<String> {
-    notist::engine::extract_file_refs(rel, source, true)
+fn path_to_rel_under_vroot(vroot: &Path, path: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(vroot) {
+        return normalize_rel(&rel.to_string_lossy());
+    }
+    if let (Ok(canon_root), Ok(canon_path)) =
+        (std::fs::canonicalize(vroot), std::fs::canonicalize(path))
+        && let Ok(rel) = canon_path.strip_prefix(&canon_root)
+    {
+        return normalize_rel(&rel.to_string_lossy());
+    }
+    notist::engine::to_virtual_path(vroot, path)
+}
+
+fn path_within_root(root: &Path, path: &Path) -> bool {
+    if path.starts_with(root) {
+        return true;
+    }
+    if let (Ok(canon_root), Ok(canon_path)) =
+        (std::fs::canonicalize(root), std::fs::canonicalize(path))
+    {
+        return canon_path.starts_with(&canon_root);
+    }
+    false
 }
 
 fn compute_editor_decor(path: &str, text: &str) -> EditorDocument<Utf16Range> {

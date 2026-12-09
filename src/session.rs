@@ -4,22 +4,29 @@
 //! `WorkspaceSession` tracks in-memory source & data files using globally
 //! unique revision IDs (`VersionedStr`) and delegates transitive dependency
 //! tracking to [`comemo`]:
-//! - Editing a `.md` paragraph never recompiles `.not` modules or re-evaluates
-//!   unchanged widget snippets (even when byte/line offsets shift!).
-//! - Editing a `.not` module or `DataHost` file automatically invalidates only
-//!   the queries and widgets that actually read that file.
+//! - Editing a `.md` paragraph never recompiles `.not` modules, never
+//!   re-analyzes unrelated `.md` documents in the Vault, and never
+//!   re-evaluates unchanged widget snippets (even when byte/line offsets shift!).
+//! - Editing a `.not` module, `Notist.toml` replacements, or a `DataHost` file
+//!   automatically invalidates only the queries and widgets that actually read
+//!   that input.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use comemo::{Track, Tracked, memoize, track};
 use notist_core::{
-    CheckedProject, DataHost, Decl, DocumentError, EditorDocument, EvalLimits, Import, JsonValue,
-    LineIndex, Span, Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue, check_project,
-    ide::WorkspaceAnalysis, normalize_path, parse_file, parse_markdown_editor_decor,
-    resolve_import_path,
+    CheckedProject, CoreDiagnostic, DataHost, Decl, DocumentError, EditorDocument, EvalLimits,
+    Import, JsonValue, LineIndex, ReplacementSpec, Span, Utf16OffsetMap, Utf16Range,
+    WidgetSlotKind, WidgetValue, check_project,
+    ide::{
+        CompletionCandidate, DefinitionTarget, DocumentSummary, DocumentSymbol, HoverInfo,
+        LinkWarning, SharedIdeModules, SingleDocAnalysis, WorkspaceAnalysis, check_document_links,
+        extract_document_summary, resolve_local_link_target,
+    },
+    normalize_path, parse_file, parse_markdown_editor_decor, resolve_import_path,
 };
 
 static NEXT_FILE_REV: AtomicU64 = AtomicU64::new(1);
@@ -50,10 +57,51 @@ impl Hash for VersionedStr {
     }
 }
 
-#[derive(Default)]
+/// Immutable snapshot of active `Notist.toml` replacement specifications keyed
+/// by globally unique revision ID for O(1) `comemo` validation.
+#[derive(Debug, Clone)]
+struct VersionedReplacements {
+    rev: u64,
+    specs: Arc<[ReplacementSpec]>,
+}
+
+impl Default for VersionedReplacements {
+    fn default() -> Self {
+        Self {
+            rev: next_global_rev(),
+            specs: Arc::from([]),
+        }
+    }
+}
+
+impl PartialEq for VersionedReplacements {
+    fn eq(&self, other: &Self) -> bool {
+        self.rev == other.rev
+    }
+}
+
+impl Eq for VersionedReplacements {}
+
+impl Hash for VersionedReplacements {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.rev.hash(state);
+    }
+}
+
 struct WorkspaceWorld {
     files: BTreeMap<String, VersionedStr>,
     manifest_rev: u64,
+    replacements: VersionedReplacements,
+}
+
+impl Default for WorkspaceWorld {
+    fn default() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            manifest_rev: next_global_rev(),
+            replacements: VersionedReplacements::default(),
+        }
+    }
 }
 
 #[track]
@@ -71,6 +119,10 @@ impl WorkspaceWorld {
             .cloned()
             .collect();
         Arc::from(paths)
+    }
+
+    fn replacements(&self) -> VersionedReplacements {
+        self.replacements.clone()
     }
 }
 
@@ -122,7 +174,7 @@ impl WorkspaceSession {
                 max_call_depth: 64,
                 max_steps: Some(100_000),
             },
-            evict_age: 10,
+            evict_age: 64,
         }
     }
 
@@ -130,6 +182,19 @@ impl WorkspaceSession {
     pub fn with_widget_limits(mut self, limits: EvalLimits) -> Self {
         self.widget_limits = limits;
         self
+    }
+
+    /// Update active `Notist.toml` declaration replacement specifications.
+    /// Returns `true` if the effective replacement list changed.
+    pub fn set_replacements(&mut self, specs: Vec<ReplacementSpec>) -> bool {
+        if self.world.replacements.specs.as_ref() == specs.as_slice() {
+            return false;
+        }
+        self.world.replacements = VersionedReplacements {
+            rev: next_global_rev(),
+            specs: Arc::from(specs),
+        };
+        true
     }
 
     /// Insert or update a file (source or data) by relative POSIX path.
@@ -230,6 +295,22 @@ impl WorkspaceSession {
         self.world.files.get(&norm).map(|v| Arc::clone(&v.text))
     }
 
+    /// Check whether a file (source or data) is present in this session.
+    pub fn has_file(&self, path: &str) -> bool {
+        let norm = normalize_virtual_path(path);
+        self.world.files.contains_key(&norm)
+    }
+
+    /// Return all registered `.not` / `.md` / `.markdown` virtual paths in sorted order.
+    pub fn source_paths(&self) -> Vec<String> {
+        self.world
+            .files
+            .keys()
+            .filter(|p| is_source_path(p))
+            .cloned()
+            .collect()
+    }
+
     /// Return normalized relative `.not` import paths reachable from `path`
     /// that have not yet been loaded into this session.
     pub fn list_missing_imports(&self, path: &str) -> Vec<String> {
@@ -251,10 +332,141 @@ impl WorkspaceSession {
         memo_editor_decor(self.world.track(), &norm).map(|c| Arc::clone(&c.utf16_map))
     }
 
+    /// Return the memoized lightweight [`DocumentSummary`] (imports, outline,
+    /// static anchors, and static links) for `path`.
+    pub fn document_summary(&self, path: &str) -> Option<Arc<DocumentSummary>> {
+        let norm = normalize_virtual_path(path);
+        memo_document_summary(self.world.track(), &norm)
+    }
+
     /// Hot path: return UTF-16 source-mapped [`EditorDocument`] for `path`.
     pub fn editor_decors(&self, path: &str) -> Option<Arc<EditorDocument<Utf16Range>>> {
         let norm = normalize_virtual_path(path);
         memo_editor_decor(self.world.track(), &norm).map(|c| Arc::clone(&c.utf16_doc))
+    }
+
+    /// Per-file incremental static diagnostics (syntax + type) for `path`.
+    ///
+    /// - For `.md` / `.markdown`: analyzes only `path` against its transitive
+    ///   `.not` closure via [`SharedIdeModules::analyze_document`], never
+    ///   touching unrelated documents in the workspace.
+    /// - For `.not`: analyzes only `path`'s transitive `.not` closure.
+    pub fn file_diagnostics(&self, path: &str) -> Vec<CoreDiagnostic> {
+        let norm = normalize_virtual_path(path);
+        if !self.world.files.contains_key(&norm) {
+            return Vec::new();
+        }
+        let tracked = self.world.track();
+        if norm.ends_with(".not") {
+            let shared = shared_ide_for_not_file(tracked, &norm);
+            shared
+                .diagnostics_for(&norm)
+                .into_iter()
+                .cloned()
+                .collect()
+        } else {
+            memo_single_doc_analysis(tracked, &norm)
+                .map(|a| a.diagnostics().to_vec())
+                .unwrap_or_default()
+        }
+    }
+
+    /// Per-file incremental static link & anchor warnings for `path`.
+    ///
+    /// `extra_exists` is queried only when a local link points to a path not
+    /// registered as a source file in this session (e.g. a local PDF or image
+    /// on disk).
+    pub fn file_link_warnings(
+        &self,
+        path: &str,
+        extra_exists: impl Fn(&str) -> bool,
+    ) -> Vec<LinkWarning> {
+        let norm = normalize_virtual_path(path);
+        if norm.ends_with(".not") {
+            return Vec::new();
+        }
+        let tracked = self.world.track();
+        let Some(summary) = memo_document_summary(tracked, &norm) else {
+            return Vec::new();
+        };
+        if summary.links.is_empty() {
+            return Vec::new();
+        }
+
+        let mut target_summaries: HashMap<String, Arc<DocumentSummary>> = HashMap::new();
+        for link in &summary.links {
+            if let Some(Ok((target_rel, _))) = resolve_local_link_target(&norm, &link.target)
+                && !target_summaries.contains_key(&target_rel)
+                && !target_rel.ends_with(".not")
+                && let Some(target_summary) = memo_document_summary(tracked, &target_rel)
+            {
+                target_summaries.insert(target_rel, target_summary);
+            }
+        }
+
+        check_document_links(
+            &norm,
+            &summary.links,
+            |target_rel| target_summaries.get(target_rel).map(|s| &s.anchors),
+            |target_rel| self.world.files.contains_key(target_rel) || extra_exists(target_rel),
+        )
+    }
+
+    /// Per-file document symbols (outline headings for `.md`, functions/methods for `.not`).
+    pub fn file_symbols(&self, path: &str) -> Vec<DocumentSymbol> {
+        let norm = normalize_virtual_path(path);
+        memo_document_summary(self.world.track(), &norm)
+            .map(|s| s.outline.clone())
+            .unwrap_or_default()
+    }
+
+    /// Per-file hover info at UTF-8 `byte_offset`.
+    pub fn file_hover(&self, path: &str, byte_offset: u32) -> Option<HoverInfo> {
+        let norm = normalize_virtual_path(path);
+        if !self.world.files.contains_key(&norm) {
+            return None;
+        }
+        let tracked = self.world.track();
+        if norm.ends_with(".not") {
+            let shared = shared_ide_for_not_file(tracked, &norm);
+            shared.hover(&norm, byte_offset).cloned()
+        } else {
+            memo_single_doc_analysis(tracked, &norm)?.hover(byte_offset).cloned()
+        }
+    }
+
+    /// Per-file go-to-definition target at UTF-8 `byte_offset`.
+    pub fn file_goto_definition(&self, path: &str, byte_offset: u32) -> Option<DefinitionTarget> {
+        let norm = normalize_virtual_path(path);
+        if !self.world.files.contains_key(&norm) {
+            return None;
+        }
+        let tracked = self.world.track();
+        if norm.ends_with(".not") {
+            let shared = shared_ide_for_not_file(tracked, &norm);
+            shared.goto_definition(&norm, byte_offset)
+        } else {
+            memo_single_doc_analysis(tracked, &norm)?.goto_definition(byte_offset)
+        }
+    }
+
+    /// Per-file completions at UTF-8 `byte_offset`.
+    pub fn file_completions(&self, path: &str, byte_offset: u32) -> Vec<CompletionCandidate> {
+        let norm = normalize_virtual_path(path);
+        if !self.world.files.contains_key(&norm) {
+            return Vec::new();
+        }
+        let tracked = self.world.track();
+        if norm.ends_with(".not") {
+            let shared = shared_ide_for_not_file(tracked, &norm);
+            shared.completions(&norm, byte_offset)
+        } else {
+            let (present, _) = collect_not_closure(tracked, &norm);
+            let shared = memo_shared_ide_modules(tracked, Arc::from(present));
+            memo_single_doc_analysis(tracked, &norm)
+                .map(|doc| doc.completions(&shared, byte_offset))
+                .unwrap_or_default()
+        }
     }
 
     /// Warm path: evaluate every widget slot in `path` independently with
@@ -302,8 +514,6 @@ impl WorkspaceSession {
             });
         }
 
-        comemo::evict(self.evict_age);
-
         Some(DocumentWidgets {
             widgets,
             missing_imports,
@@ -312,7 +522,7 @@ impl WorkspaceSession {
     }
 
     /// Analyze a single document together with its transitive `.not` imports
-    /// (ideal for single-tab editor IDE features).
+    /// (legacy combined `WorkspaceAnalysis` view for single-tab callers).
     pub fn analyze_doc(&self, path: &str) -> Arc<WorkspaceAnalysis> {
         let norm = normalize_virtual_path(path);
         let tracked = self.world.track();
@@ -320,13 +530,11 @@ impl WorkspaceSession {
         if !closure.iter().any(|p| p == &norm) {
             closure.insert(0, norm);
         }
-        let analysis = memo_workspace_analysis(tracked, Arc::from(closure));
-        comemo::evict(self.evict_age);
-        analysis
+        memo_workspace_analysis(tracked, Arc::from(closure))
     }
 
     /// Analyze all `.not` / `.md` / `.markdown` files currently registered in
-    /// the session (ideal for `notist lsp`).
+    /// the session as a single combined [`WorkspaceAnalysis`].
     pub fn analyze_all(&self) -> Arc<WorkspaceAnalysis> {
         let tracked = self.world.track();
         let paths = tracked.all_source_paths();
@@ -345,6 +553,15 @@ fn normalize_virtual_path(path: &str) -> String {
     normalize_path(path).unwrap_or_else(|| path.replace('\\', "/"))
 }
 
+fn shared_ide_for_not_file(world: Tracked<WorkspaceWorld>, norm: &str) -> Arc<SharedIdeModules> {
+    let (mut present, _) = collect_not_closure(world, norm);
+    if !present.iter().any(|p| p == norm) {
+        present.push(norm.to_owned());
+        present.sort();
+    }
+    memo_shared_ide_modules(world, Arc::from(present))
+}
+
 #[derive(Clone)]
 struct CachedEditorDecor {
     byte_doc: Arc<EditorDocument<Span>>,
@@ -356,6 +573,19 @@ struct CachedEditorDecor {
 fn memo_line_index(world: Tracked<WorkspaceWorld>, path: &str) -> Option<Arc<LineIndex>> {
     let file = world.file(path)?;
     Some(Arc::new(LineIndex::new(&file.text)))
+}
+
+#[memoize]
+fn memo_document_summary(
+    world: Tracked<WorkspaceWorld>,
+    path: &str,
+) -> Option<Arc<DocumentSummary>> {
+    let file = world.file(path)?;
+    let parsed = parse_file(path, &file.text);
+    Some(Arc::new(extract_document_summary(
+        path,
+        &parsed.program.root,
+    )))
 }
 
 #[memoize]
@@ -429,6 +659,49 @@ fn collect_not_closure(
     (present.into_iter().collect(), missing.into_iter().collect())
 }
 
+#[memoize]
+fn memo_shared_ide_modules(
+    world: Tracked<WorkspaceWorld>,
+    not_paths: Arc<[String]>,
+) -> Arc<SharedIdeModules> {
+    let mut sources: Vec<(String, Arc<str>)> = Vec::with_capacity(not_paths.len());
+    for path in not_paths.iter() {
+        if let Some(file) = world.file(path) {
+            sources.push((path.clone(), file.text));
+        }
+    }
+    let pairs: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_ref()))
+        .collect();
+    Arc::new(SharedIdeModules::analyze(&pairs))
+}
+
+#[memoize]
+fn memo_single_doc_analysis(
+    world: Tracked<WorkspaceWorld>,
+    doc_path: &str,
+) -> Option<Arc<SingleDocAnalysis>> {
+    let file = world.file(doc_path)?;
+    let (present, _) = collect_not_closure(world, doc_path);
+    let shared = memo_shared_ide_modules(world, Arc::from(present));
+
+    let analysis = shared.analyze_document(doc_path, &file.text, |target_rel, anchor| {
+        if world.file(target_rel).is_none() {
+            return None;
+        }
+        let span = if let Some(anchor_name) = anchor {
+            memo_document_summary(world, target_rel)
+                .and_then(|s| s.anchors.get(anchor_name).copied())
+                .unwrap_or(Span::new(0, 0))
+        } else {
+            Span::new(0, 0)
+        };
+        Some((target_rel.to_owned(), span))
+    });
+    Some(Arc::new(analysis))
+}
+
 #[derive(Clone)]
 struct SharedProjectCache {
     project: Arc<CheckedProject>,
@@ -439,10 +712,37 @@ fn memo_shared_project(
     world: Tracked<WorkspaceWorld>,
     not_paths: Arc<[String]>,
 ) -> Arc<SharedProjectCache> {
-    let mut sources: Vec<(String, Arc<str>)> = Vec::with_capacity(not_paths.len());
-    for path in not_paths.iter() {
-        if let Some(file) = world.file(path) {
-            sources.push((path.clone(), file.text));
+    let reps = world.replacements();
+    let mut path_set: BTreeSet<String> = not_paths.iter().cloned().collect();
+    // Ensure any `.not` modules referenced by active `Notist.toml` replacement
+    // rules (and their transitive imports) are included in the shared project.
+    let mut rep_queue: VecDeque<String> = VecDeque::new();
+    for spec in reps.specs.iter() {
+        for m in [&spec.from_module, &spec.to_module] {
+            if m == "notist" {
+                continue;
+            }
+            let norm = normalize_virtual_path(m);
+            if world.file(&norm).is_some() && path_set.insert(norm.clone()) {
+                rep_queue.push_back(norm);
+            }
+        }
+    }
+    while let Some(cur) = rep_queue.pop_front() {
+        for imp in memo_file_imports(world, &cur).iter() {
+            if let Ok(target) = resolve_import_path(&cur, &imp.path)
+                && world.file(&target).is_some()
+                && path_set.insert(target.clone())
+            {
+                rep_queue.push_back(target);
+            }
+        }
+    }
+
+    let mut sources: Vec<(String, Arc<str>)> = Vec::with_capacity(path_set.len());
+    for path in path_set {
+        if let Some(file) = world.file(&path) {
+            sources.push((path, file.text));
         }
     }
 
@@ -452,6 +752,11 @@ fn memo_shared_project(
         .collect();
 
     if let Ok(project) = check_project(&pairs) {
+        let project = if reps.specs.is_empty() {
+            project
+        } else {
+            project.with_replacements(&reps.specs).unwrap_or(project)
+        };
         return Arc::new(SharedProjectCache {
             project: Arc::new(project),
         });
@@ -471,6 +776,11 @@ fn memo_shared_project(
         .collect();
     let project = check_project(&valid_pairs)
         .unwrap_or_else(|_| check_project(&[]).expect("empty project always checks"));
+    let project = if reps.specs.is_empty() {
+        project
+    } else {
+        project.with_replacements(&reps.specs).unwrap_or(project)
+    };
     Arc::new(SharedProjectCache {
         project: Arc::new(project),
     })
@@ -698,6 +1008,77 @@ fn banner() -> Block {
         assert!(matches!(
             &fourth.widgets[0].value,
             Ok(WidgetValue::Inline(i)) if i.plain_text() == "v3.0"
+        ));
+    }
+
+    #[test]
+    fn per_file_ide_queries_auto_heading_slugs_link_warnings_and_replacements() {
+        let mut session = WorkspaceSession::new();
+        session.set_file(
+            "lib/ui.not",
+            "fn badge[label: Inline] -> Inline { strong(label) }\n",
+        );
+        session.set_file(
+            "lib/custom_math.not",
+            r#"fn math<C: Type = Inline>(source: String) -> C
+where C == Inline || C == Block
+{
+    match C {
+        Inline => strong(text(source)),
+        Block => para(strong(text(source))),
+        _ => compile_error("unreachable"),
+    }
+}
+"#,
+        );
+        session.set_file(
+            "notes/target.md",
+            "# Guide\n\n## System Architecture\n\nDetails.\n",
+        );
+        session.set_file(
+            "notes/index.md",
+            r#"#import "../lib/ui.not" as ui
+
+# Home
+
+See [arch](./target.md#system-architecture), [bad anchor](./target.md#nope), [missing](./gone.md), and [pdf](./slides.pdf).
+
+#ui.badge[OK] and $x^2$
+"#,
+        );
+
+        // No syntax/type errors in `notes/index.md`
+        let diags = session.file_diagnostics("notes/index.md");
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:#?}");
+
+        // Broken link + missing anchor warnings (while existing `slides.pdf` is accepted)
+        let warnings = session.file_link_warnings("notes/index.md", |p| p == "notes/slides.pdf");
+        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        assert!(warnings[0].message.contains("missing anchor `nope`"));
+        assert!(warnings[1].message.contains("broken link `./gone.md`"));
+
+        // Goto-definition on `[arch](./target.md#system-architecture)` jumps to line 2 heading
+        let src = session.get_file("notes/index.md").unwrap();
+        let link_pos = src.find("[arch]").unwrap() as u32 + 2;
+        let def = session
+            .file_goto_definition("notes/index.md", link_pos)
+            .expect("goto heading slug");
+        assert_eq!(def.module, "notes/target.md");
+        let target_src = session.get_file("notes/target.md").unwrap();
+        assert!(target_src[def.span.start as usize..].starts_with("## System Architecture"));
+
+        // Applying `Notist.toml` replacement redirects `notist.math` -> `lib/custom_math.not::math`
+        assert!(session.set_replacements(vec![ReplacementSpec {
+            from_module: "notist".into(),
+            from_name: "math".into(),
+            to_module: "lib/custom_math.not".into(),
+            to_name: "math".into(),
+        }]));
+        let widgets = session.eval_widgets("notes/index.md").expect("widgets");
+        assert_eq!(widgets.widgets.len(), 2);
+        assert!(matches!(
+            &widgets.widgets[1].value,
+            Ok(WidgetValue::Inline(i)) if matches!(i.node().kind, InlineKind::Strong(_)) && i.plain_text() == "x^2"
         ));
     }
 }

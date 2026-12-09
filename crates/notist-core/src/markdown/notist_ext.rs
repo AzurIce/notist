@@ -41,8 +41,9 @@ impl PrettyPrint for NotistBlock {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct NotistBlockParser {
+    pub source: Arc<str>,
     pub allow_bare_ident: bool,
     pub allow_top_level_directives: bool,
 }
@@ -109,14 +110,22 @@ impl BlockParser for NotistBlockParser {
                         ));
                     }
                     CallScan::Incomplete => {
+                        let closes_later = matches!(
+                            scan_call_end(
+                                &self.source.as_bytes()[start..],
+                                hash_rel,
+                                self.allow_bare_ident,
+                            ),
+                            CallScan::Complete(_)
+                        );
                         reader.advance_to_eol();
                         return Some((
                             make_block(
                                 arena,
                                 NotistBlockKind::AttributedCall,
-                                raw,
+                                if closes_later { raw } else { trimmed },
                                 start,
-                                false,
+                                !closes_later,
                             ),
                             State::NO_CHILDREN,
                         ));
@@ -150,9 +159,23 @@ impl BlockParser for NotistBlockParser {
                     ));
                 }
                 CallScan::Incomplete => {
+                    let closes_later = matches!(
+                        scan_call_end(
+                            &self.source.as_bytes()[start..],
+                            0,
+                            self.allow_bare_ident,
+                        ),
+                        CallScan::Complete(_)
+                    );
                     reader.advance_to_eol();
                     return Some((
-                        make_block(arena, NotistBlockKind::Call, raw, start, false),
+                        make_block(
+                            arena,
+                            NotistBlockKind::Call,
+                            if closes_later { raw } else { trimmed },
+                            start,
+                            !closes_later,
+                        ),
                         State::NO_CHILDREN,
                     ));
                 }

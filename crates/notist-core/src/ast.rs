@@ -4,7 +4,8 @@
 pub const DOC_ENTRY: &str = "__doc__";
 
 /// Byte range `[start, end)` within a single source string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Span {
     pub start: u32,
     pub end: u32,
@@ -59,7 +60,7 @@ pub enum Decl {
     Method(Method),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Import {
     pub path: String,
     pub path_span: Span,
@@ -67,7 +68,7 @@ pub struct Import {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ImportKind {
     /// `import "./math.not";` — alias derived from file stem.
     Default,
@@ -79,7 +80,7 @@ pub enum ImportKind {
     Wildcard { span: Span },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImportMember {
     pub name: String,
     pub name_span: Span,
@@ -238,6 +239,7 @@ pub struct AttrEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TableAlign {
     #[default]
     None,

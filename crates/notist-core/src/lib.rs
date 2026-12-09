@@ -10,6 +10,7 @@ mod attrs;
 mod builtin;
 mod check;
 pub mod content;
+pub mod editor;
 mod eval;
 pub mod frontend;
 pub mod ide;
@@ -18,6 +19,7 @@ mod lexer;
 mod markdown;
 mod module;
 mod parser;
+pub mod text;
 
 pub use ast::{
     AttrEntry, AttrLiteral, BinaryOp, BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Function,
@@ -32,18 +34,24 @@ pub use content::{
     AttrValue, Attrs, Block, BlockKind, BlockNode, CustomNode, CustomValue, Inline, InlineKind,
     InlineNode,
 };
+pub use editor::{
+    EditorDecor, EditorDecorKind, EditorDocument, EditorFrontend, TaskCheckbox, WidgetSlot,
+    WidgetSlotKind,
+};
 pub use eval::{EvalLimits, ExecutionError, FromValue, FunctionValue, IntoArgs, Value};
 pub use frontend::{
     DocumentFrontend, MarkdownFrontend, build_document_module, embedded, parse_markdown_document,
 };
 pub use json::{DataHost, JsonData, JsonValue, NoDataHost};
 pub use lexer::ParseDiagnostic;
+pub use markdown::parse_markdown_editor_decor;
 pub use module::{
     CheckedDocument, CheckedProject, CoreDiagnostic, DiagnosticPhase, DocumentError,
     ProjectDiagnostic, ProjectDiagnosticKind, ReplacementError, ReplacementErrorKind,
-    ReplacementSpec, check_parsed_modules, check_project, eval_expr, format_replacement_error,
-    normalize_path, resolve_import_path,
+    ReplacementSpec, WidgetValue, check_parsed_modules, check_project, eval_expr,
+    format_replacement_error, normalize_path, resolve_import_path,
 };
 pub use parser::{
     ParseResult, parse, parse_document, parse_expr, parse_file, parse_file_with_frontends,
 };
+pub use text::{LineIndex, Utf16OffsetMap, Utf16Position, Utf16Range};

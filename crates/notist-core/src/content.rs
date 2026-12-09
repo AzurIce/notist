@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AttrValue {
     Bool(bool),
     Int(i64),
@@ -17,6 +18,7 @@ pub enum AttrValue {
 
 /// Immutable ordered key-value attributes attached to a content node.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Attrs(Arc<[(Arc<str>, AttrValue)]>);
 
 impl Attrs {
@@ -61,6 +63,7 @@ impl Attrs {
 
 /// Renderer-agnostic value stored in an external/custom content node property.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CustomValue {
     Unit,
     Bool(bool),
@@ -216,6 +219,7 @@ impl CustomValue {
 /// (`fn name(params...)[slot: Block] -> Inline | Block;`). Completely decoupled
 /// from any output renderer (HTML, Web Components, PDF, etc.).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CustomNode {
     pub module: Arc<str>,
     pub name: Arc<str>,
@@ -225,9 +229,11 @@ pub struct CustomNode {
 
 /// Shared immutable inline content node.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Inline(Arc<InlineNode>);
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InlineNode {
     pub kind: InlineKind,
     pub attrs: Attrs,
@@ -241,6 +247,7 @@ impl PartialEq for InlineNode {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum InlineKind {
     Fragment(Arc<[Inline]>),
     Text(Arc<str>),
@@ -568,9 +575,11 @@ impl Inline {
 
 /// Shared immutable block content node.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Block(Arc<BlockNode>);
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BlockNode {
     pub kind: BlockKind,
     pub attrs: Attrs,
@@ -584,6 +593,7 @@ impl PartialEq for BlockNode {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BlockKind {
     Fragment(Arc<[Block]>),
     Paragraph(Inline),

@@ -28,3 +28,48 @@ pub fn code_language(info: &str) -> Option<&str> {
         .next()
         .filter(|language| !language.is_empty())
 }
+
+/// Sanitize a path/identifier fragment for use inside a custom HTML element tag.
+pub fn sanitize_tag_part(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "mod".into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Compute the canonical custom element tag (`notist-<module-dir>-<name>`) for
+/// an external Web Component declared in `module_rel`.
+pub fn web_component_tag(module_rel: &str, name: &str) -> String {
+    let norm = module_rel.replace('\\', "/");
+    let mod_rel_dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    format!(
+        "notist-{}-{}",
+        sanitize_tag_part(mod_rel_dir),
+        sanitize_tag_part(name)
+    )
+}
+
+/// Convention script candidate paths (`<dir>/<name>.js`, `<dir>/<name>/index.js`)
+/// relative to the workspace root for a Web Component declared in `module_rel`.
+pub fn web_component_script_candidates(module_rel: &str, name: &str) -> Vec<String> {
+    let norm = module_rel.replace('\\', "/");
+    let dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    if dir.is_empty() {
+        vec![format!("{name}.js"), format!("{name}/index.js")]
+    } else {
+        vec![
+            format!("{dir}/{name}.js"),
+            format!("{dir}/{name}/index.js"),
+        ]
+    }
+}

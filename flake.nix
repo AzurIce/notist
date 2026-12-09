@@ -93,6 +93,9 @@
               wasm-bindgen-cli
               miniserve
             ];
+            shellHook = ''
+              export PATH="$PATH:$PWD/target/release:$PWD/target/debug"
+            '';
           };
         }
       );

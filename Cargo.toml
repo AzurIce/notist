@@ -22,8 +22,9 @@ fs = ["dep:cap-std"]
 parallel = ["dep:rayon"]
 
 [dependencies]
+comemo = "0.5"
 globset = "0.4"
-notist-core = { path = "crates/notist-core" }
+notist-core = { path = "crates/notist-core", features = ["serde"] }
 notist-observe = { path = "crates/notist-observe" }
 serde = { version = "1", features = ["derive"] }
 

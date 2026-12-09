@@ -5,5 +5,10 @@ edition = "2024"
 description = "Notist's pure-library .not language core, frontend-agnostic content IR, and built-in Markdown document frontend"
 publish = false
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
 rushdown = "0.18"
+serde = { version = "1", features = ["derive", "rc"], optional = true }

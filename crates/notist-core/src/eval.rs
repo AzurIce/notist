@@ -280,7 +280,7 @@ impl_into_args_tuple!(
 );
 
 /// Configurable execution safety limits for sandboxed evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EvalLimits {
     pub max_call_depth: usize,
     pub max_steps: Option<usize>,

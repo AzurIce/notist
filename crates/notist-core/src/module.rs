@@ -7,17 +7,19 @@
 //! 2. Topological import resolution and per-module body checking (`check_module_bodies`);
 //! 3. Reachability-driven specialization & lowering to a dense executable `CheckedProgram`.
 
-use crate::ast::{DOC_ENTRY, Decl, Import, ImportKind, Module, Span, Type};
+use crate::ast::{BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Import, ImportKind, InlinePiece, Module, Span, Type};
 use crate::builtin::notist_builtins;
 use crate::check::{
     Binding, CheckedDecl, CheckedExpr, CheckedFunction, CheckedProgram, DeclId, FunctionSig,
     InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleScope, SharedLowered, SignatureMismatch,
-    TypeError, check_module_bodies, check_standalone_expr, collect_module_interface,
-    format_type_error, specialize_document_against_shared, specialize_roots,
-    specialize_shared_modules, validate_replacement_signatures,
+    TypeError, check_module_bodies, check_standalone_expr, check_standalone_expr_expected,
+    collect_module_interface, format_type_error, specialize_document_against_shared,
+    specialize_roots, specialize_shared_modules, validate_replacement_signatures,
 };
-use crate::content::Block;
+use crate::content::{Block, Inline};
+use crate::editor::WidgetSlotKind;
 use crate::eval::{EvalLimits, ExecutionError, Value, eval_expr_with_shared_limits};
+use crate::frontend::{embedded, parse_markdown_document};
 use crate::lexer::ParseDiagnostic;
 use crate::parser::{parse_expr, parse_file};
 use std::collections::HashMap;
@@ -29,10 +31,18 @@ pub enum DiagnosticPhase {
     Type,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentError {
     Diagnostics(Vec<ProjectDiagnostic>),
     Execution(ExecutionError),
+}
+
+/// Evaluated Content IR payload produced for an isolated live-preview widget slot.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum WidgetValue {
+    Block(Block),
+    Inline(Inline),
 }
 
 /// Unified core diagnostic used across both strict compilation and IDE analysis.
@@ -911,6 +921,284 @@ impl CheckedProject {
         self.eval_checked_document(&checked, host)
             .map_err(DocumentError::Execution)
     }
+
+    /// Evaluate a single isolated widget source snippet (e.g. a `#call(...)`,
+    /// `$$...$$`, `$x^2$`, GFM table, or image) in the tolerant import scope of
+    /// `doc_path` + `doc_imports`, without requiring the rest of the document
+    /// or unrelated imports to be error-free.
+    pub fn eval_widget_snippet(
+        &self,
+        doc_path: &str,
+        doc_imports: &[Import],
+        snippet: &str,
+        kind: WidgetSlotKind,
+        host: &dyn crate::json::DataHost,
+        limits: EvalLimits,
+    ) -> Result<WidgetValue, DocumentError> {
+        let doc_path_norm = normalize_path(doc_path).unwrap_or_else(|| doc_path.to_owned());
+        let is_block = matches!(
+            kind,
+            WidgetSlotKind::NotistBlockExpr | WidgetSlotKind::MathBlock | WidgetSlotKind::Table
+        );
+
+        let expr = match kind {
+            WidgetSlotKind::NotistBlockExpr | WidgetSlotKind::NotistInlineExpr => {
+                let trimmed = snippet.trim();
+                let body = trimmed.strip_prefix('#').unwrap_or(trimmed);
+                let mut diags = Vec::new();
+                let parsed = if body.starts_with('(') {
+                    embedded::parse_expr(body, 0, &mut diags).map(|(e, _)| e)
+                } else {
+                    embedded::parse_postfix(body, 0, &mut diags).map(|(e, _)| e)
+                };
+                if !diags.is_empty() {
+                    return Err(DocumentError::Diagnostics(
+                        diags
+                            .into_iter()
+                            .map(|d| ProjectDiagnostic {
+                                module: doc_path_norm.clone(),
+                                kind: ProjectDiagnosticKind::Parse(d),
+                            })
+                            .collect(),
+                    ));
+                }
+                parsed.ok_or_else(|| {
+                    DocumentError::Diagnostics(vec![ProjectDiagnostic {
+                        module: doc_path_norm.clone(),
+                        kind: ProjectDiagnosticKind::Parse(ParseDiagnostic {
+                            span: Span::new(0, snippet.len() as u32),
+                            message: "incomplete Notist expression".into(),
+                        }),
+                    }])
+                })?
+            }
+            WidgetSlotKind::MathBlock | WidgetSlotKind::Table => {
+                let parsed = parse_markdown_document(snippet);
+                if !parsed.diagnostics.is_empty() {
+                    return Err(DocumentError::Diagnostics(
+                        parsed
+                            .diagnostics
+                            .into_iter()
+                            .map(|d| ProjectDiagnostic {
+                                module: doc_path_norm.clone(),
+                                kind: ProjectDiagnosticKind::Parse(d),
+                            })
+                            .collect(),
+                    ));
+                }
+                extract_doc_body_expr(parsed.program.root).ok_or_else(|| {
+                    DocumentError::Diagnostics(vec![ProjectDiagnostic {
+                        module: doc_path_norm.clone(),
+                        kind: ProjectDiagnosticKind::Parse(ParseDiagnostic {
+                            span: Span::new(0, snippet.len() as u32),
+                            message: "empty block widget snippet".into(),
+                        }),
+                    }])
+                })?
+            }
+            WidgetSlotKind::MathInline | WidgetSlotKind::Image => {
+                const PREFIX: &str = "x ";
+                const SUFFIX: &str = " x";
+                let wrapped = format!("{PREFIX}{snippet}{SUFFIX}");
+                let parsed = parse_markdown_document(&wrapped);
+                if !parsed.diagnostics.is_empty() {
+                    return Err(DocumentError::Diagnostics(
+                        parsed
+                            .diagnostics
+                            .into_iter()
+                            .map(|d| ProjectDiagnostic {
+                                module: doc_path_norm.clone(),
+                                kind: ProjectDiagnosticKind::Parse(d),
+                            })
+                            .collect(),
+                    ));
+                }
+                let inlines = extract_wrapped_inline_pieces(parsed.program.root, PREFIX, SUFFIX);
+                Expr::new(ExprKind::InlineLiteral(inlines), Span::new(0, snippet.len() as u32))
+            }
+        };
+
+        self.eval_widget_expr(&doc_path_norm, doc_imports, &expr, is_block, host, limits)
+    }
+
+    /// Type-check, specialize, and evaluate a single isolated [`Expr`] in the
+    /// tolerant import scope of `doc_path` + `doc_imports`, reusing pre-lowered
+    /// shared functions from this [`CheckedProject`].
+    pub fn eval_widget_expr(
+        &self,
+        doc_path: &str,
+        doc_imports: &[Import],
+        expr: &Expr,
+        is_block: bool,
+        host: &dyn crate::json::DataHost,
+        limits: EvalLimits,
+    ) -> Result<WidgetValue, DocumentError> {
+        let inner = &self.inner;
+        let doc_path_norm = normalize_path(doc_path).unwrap_or_else(|| doc_path.to_owned());
+
+        let mut resolved_edges: Vec<(&Import, ModuleId)> = Vec::new();
+        for import in doc_imports {
+            if let Ok(target_path) = resolve_import_path(&doc_path_norm, &import.path)
+                && let Some(&id) = inner.module_ids.get(&target_path)
+            {
+                resolved_edges.push((import, id));
+            }
+        }
+        let mut ignored_import_diags = Vec::new();
+        let empty_methods = HashMap::new();
+        let scope = bind_module_imports(
+            &doc_path_norm,
+            HashMap::new(),
+            &empty_methods,
+            &resolved_edges,
+            &inner.module_paths,
+            &inner.exports,
+            &inner.local_methods,
+            &mut ignored_import_diags,
+        );
+
+        let expected = if is_block { Type::Block } else { Type::Inline };
+        let view = InterfaceView {
+            module_paths: &inner.module_paths,
+            exports: &inner.exports,
+            signatures: &inner.signatures,
+            extra_signatures: None,
+        };
+        let checked_expr =
+            check_standalone_expr_expected(&doc_path_norm, expr, &expected, &scope, &view)
+                .map_err(|diag| {
+                    DocumentError::Diagnostics(vec![ProjectDiagnostic {
+                        module: doc_path_norm.clone(),
+                        kind: ProjectDiagnosticKind::Type {
+                            declaration: diag.declaration,
+                            span: diag.span,
+                            error: diag.error,
+                        },
+                    }])
+                })?;
+
+        let synth_decl = CheckedDecl {
+            name: "<widget>".into(),
+            type_params: Vec::new(),
+            params: Vec::new(),
+            default_slot: None,
+            returns: expected,
+            where_clause: None,
+            required: 0,
+            defaults: Vec::new(),
+            default_slot_default: None,
+            body: checked_expr,
+        };
+        let doc_id = ModuleId(inner.module_paths.len());
+        let doc_decls = [synth_decl];
+        let lowered = specialize_document_against_shared(
+            &inner.decls,
+            &self.shared_lowered,
+            &doc_decls,
+            InstanceKey {
+                decl: DeclId {
+                    module: doc_id,
+                    index: 0,
+                },
+                type_args: Vec::new(),
+            },
+            &self.replacements,
+        )
+        .map_err(|spec_errors| {
+            DocumentError::Diagnostics(
+                spec_errors
+                    .into_iter()
+                    .map(|(module_id, diag)| {
+                        let module = if module_id == doc_id {
+                            doc_path_norm.clone()
+                        } else {
+                            module_label(&inner.module_paths, module_id)
+                        };
+                        ProjectDiagnostic {
+                            module,
+                            kind: ProjectDiagnosticKind::Type {
+                                declaration: diag.declaration,
+                                span: diag.span,
+                                error: diag.error,
+                            },
+                        }
+                    })
+                    .collect(),
+            )
+        })?;
+
+        let value = eval_expr_with_shared_limits(
+            &self.shared_lowered.functions,
+            &lowered.extra_functions,
+            &lowered.entry_body,
+            &doc_path_norm,
+            host,
+            limits,
+        )
+        .map_err(DocumentError::Execution)?;
+
+        match value {
+            Value::Block(b) => Ok(WidgetValue::Block(b)),
+            Value::Inline(i) => Ok(WidgetValue::Inline(i)),
+            _ => Err(DocumentError::Execution(ExecutionError::UnknownEntry(
+                format!("{doc_path_norm}::<widget>"),
+            ))),
+        }
+    }
+}
+
+fn extract_doc_body_expr(module: Module) -> Option<Expr> {
+    for decl in module.declarations {
+        if let Decl::Function(f) = decl
+            && f.name == DOC_ENTRY
+        {
+            return f.body;
+        }
+    }
+    None
+}
+
+fn extract_wrapped_inline_pieces(module: Module, prefix: &str, suffix: &str) -> Vec<InlinePiece> {
+    let Some(body) = extract_doc_body_expr(module) else {
+        return Vec::new();
+    };
+    let blocks = match body.kind {
+        ExprKind::BlockLiteral(b) => b,
+        ExprKind::AttachAttrs(_, inner) => match inner.kind {
+            ExprKind::BlockLiteral(b) => b,
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    let mut inlines = Vec::new();
+    for block in blocks {
+        if let BlockPiece::Paragraph {
+            inlines: para_inlines,
+            ..
+        } = block
+        {
+            inlines.extend(para_inlines);
+        }
+    }
+    if let Some(InlinePiece::Text(text, _)) = inlines.first_mut()
+        && let Some(stripped) = text.strip_prefix(prefix)
+    {
+        if stripped.is_empty() {
+            inlines.remove(0);
+        } else {
+            *text = stripped.to_owned();
+        }
+    }
+    if let Some(InlinePiece::Text(text, _)) = inlines.last_mut()
+        && let Some(stripped) = text.strip_suffix(suffix)
+    {
+        if stripped.is_empty() {
+            inlines.pop();
+        } else {
+            *text = stripped.to_owned();
+        }
+    }
+    inlines
 }
 
 /// Parse, statically check, and evaluate a standalone `.not` expression against

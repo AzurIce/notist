@@ -4,6 +4,7 @@
 //! documents and `[...]` content literals inside `.not` code lower directly
 //! into `notist-core`'s frontend-agnostic AST IR (`BlockPiece` / `InlinePiece` / `Module`).
 
+mod editor;
 mod math;
 mod notist_ext;
 mod wikilink;
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use rushdown::ast::{Arena, KindData, Node, NodeRef, TableCellAlignment, TextQualifier};
 use rushdown::parser::{
     AnyBlockParser, InlineParser, NoParserOptions, Options, Parser, ParserExtension,
-    gfm_strikethrough, gfm_table, parser_extension,
+    gfm_strikethrough, gfm_table, gfm_task_list_item, parser_extension,
 };
 use rushdown::text::BasicReader;
 use rushdown::util::{resolve_entity_references, resolve_numeric_references};
@@ -22,6 +23,7 @@ use crate::ast::{
     AttrEntry, BlockPiece, Decl, Expr, ExprKind, InlinePiece, Program, Span, TableAlign,
 };
 use crate::attrs::{attach_block_attrs, attach_inline_attrs};
+use crate::editor::{EditorDocument, EditorFrontend};
 use crate::frontend::{DocumentFrontend, build_document_module, embedded};
 use crate::lexer::ParseDiagnostic;
 use crate::markdown::math::{MathBlock, MathBlockParser, MathInline, MathInlineParser};
@@ -31,6 +33,8 @@ use crate::markdown::notist_ext::{
 };
 use crate::markdown::wikilink::{WikiLink, WikiLinkParser};
 use crate::parser::{ParseResult, parse_embedded_expr, parse_embedded_postfix};
+
+pub use crate::markdown::editor::parse_markdown_editor_decor;
 
 /// Built-in CommonMark + GFM + Notist-extension document frontend for `.md` / `.markdown` files.
 #[derive(Debug, Default, Clone, Copy)]
@@ -43,6 +47,12 @@ impl DocumentFrontend for MarkdownFrontend {
 
     fn parse_document(&self, source: &str) -> ParseResult {
         parse_markdown_document(source)
+    }
+}
+
+impl EditorFrontend for MarkdownFrontend {
+    fn parse_editor_decor(&self, source: &str) -> EditorDocument<Span> {
+        parse_markdown_editor_decor(source)
     }
 }
 
@@ -232,7 +242,7 @@ fn dedent_block_literal(inner: &str, base: usize) -> (String, Vec<(usize, usize)
     (out, line_map)
 }
 
-fn parse_with_rushdown(
+pub(super) fn parse_with_rushdown(
     source_arc: Arc<str>,
     allow_bare_ident: bool,
     allow_top_level_directives: bool,
@@ -243,17 +253,20 @@ fn parse_with_rushdown(
         allow_bare_ident,
     };
     let block_ext = NotistBlockParser {
+        source: Arc::clone(&source_arc),
         allow_bare_ident,
         allow_top_level_directives,
     };
 
     let extension = gfm_table()
         .and(gfm_strikethrough())
+        .and(gfm_task_list_item())
         .and(parser_extension(move |p| {
             let inline_ext = inline_ext.clone();
+            let block_ext = block_ext.clone();
             if !inline_only {
                 p.add_block_parser(
-                    move || AnyBlockParser::Extension(Box::new(block_ext)),
+                    move || AnyBlockParser::Extension(Box::new(block_ext.clone())),
                     NoParserOptions,
                     350,
                 );
@@ -840,7 +853,7 @@ impl<'a> Lowerer<'a> {
     }
 }
 
-fn decode_md_text(src: &str) -> String {
+pub(super) fn decode_md_text(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut chars = src.char_indices().peekable();
     while let Some((start, ch)) = chars.next() {

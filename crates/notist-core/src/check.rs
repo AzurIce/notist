@@ -1466,6 +1466,33 @@ pub(crate) fn check_standalone_expr(
     })
 }
 
+pub(crate) fn check_standalone_expr_expected(
+    module_path: &str,
+    expr: &Expr,
+    expected: &Type,
+    scope: &ModuleScope,
+    view: &InterfaceView<'_>,
+) -> Result<ModuleExpr, Diagnostic> {
+    let mut checker = Checker {
+        module_path,
+        source: None,
+        scope,
+        view,
+        type_params: &[],
+        type_subst: HashMap::new(),
+        locals: HashMap::new(),
+        depth: 0,
+        sink: None,
+    };
+    checker
+        .expect_expr(expr, expected)
+        .map_err(|(span, error)| Diagnostic {
+            declaration: "<expr>".into(),
+            span,
+            error,
+        })
+}
+
 /// Layer 2: check every function and method body in a single module using only
 /// its resolved `ModuleScope` and project `InterfaceView` (never reading other
 /// modules' bodies).

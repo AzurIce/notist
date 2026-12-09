@@ -455,6 +455,36 @@ impl Engine {
         Ok(self.run_analysis(vroot, entry_rel, loaded))
     }
 
+    /// Discover workspace sources with unsaved overlays applied, returning both
+    /// the common virtual root directory and the loaded source files (used by
+    /// `notist lsp` to sync disk & overlay state into [`crate::WorkspaceSession`]).
+    #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+    pub fn load_workspace_sources_with_root(
+        &self,
+        workspace_root: Option<&Path>,
+        follow_doc_links: bool,
+    ) -> (PathBuf, Vec<LoadedSource>) {
+        load_graph_with_overlays(
+            workspace_root,
+            &self.overlays,
+            &self.virtual_overlays,
+            follow_doc_links,
+            &self.frontends,
+        )
+    }
+
+    /// Discover workspace sources with unsaved overlays applied (used by
+    /// `notist lsp` to sync disk & overlay state into [`crate::WorkspaceSession`]).
+    #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+    pub fn load_workspace_sources(
+        &self,
+        workspace_root: Option<&Path>,
+        follow_doc_links: bool,
+    ) -> Vec<LoadedSource> {
+        self.load_workspace_sources_with_root(workspace_root, follow_doc_links)
+            .1
+    }
+
     /// Build an error-tolerant workspace analysis seeded with configured
     /// overlays (`with_overlay` / `with_virtual_overlay`), transitively
     /// discovering imported `.not` modules and optionally linked Markdown
@@ -1621,6 +1651,32 @@ fn glob_resources(resources: &dyn Resources, pattern: &str) -> Result<Vec<String
         .into_iter()
         .filter(|rel| matcher.is_match(rel))
         .collect())
+}
+
+/// Extract all normalized virtual paths referenced by `#import` declarations
+/// (and optionally Markdown document links) in `source`.
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+pub fn extract_file_refs(rel: &str, source: &str, follow_doc_links: bool) -> BTreeSet<String> {
+    let parsed = parse_file_with_frontends(rel, source, &[]);
+    let mut raw_refs: Vec<String> = Vec::new();
+    for decl in &parsed.program.root.declarations {
+        match decl {
+            Decl::Import(import) => raw_refs.push(import.path.clone()),
+            Decl::Function(func) if follow_doc_links && !rel.ends_with(".not") => {
+                if let Some(body) = &func.body {
+                    collect_link_paths(body, &mut raw_refs);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut resolved = BTreeSet::new();
+    for raw in raw_refs {
+        if let Ok(target) = resolve_import_path(rel, &raw) {
+            resolved.insert(target);
+        }
+    }
+    resolved
 }
 
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]

@@ -52,6 +52,15 @@ impl Lsp {
             init["result"]["capabilities"]["completionProvider"]["triggerCharacters"],
             json!(["#", "."])
         );
+        assert_eq!(init["result"]["capabilities"]["textDocumentSync"], json!(2));
+        assert_eq!(
+            init["result"]["capabilities"]["experimental"]["notist"],
+            json!({
+                "protocolVersion": 1,
+                "editorDecor": true,
+                "evalWidgets": true
+            })
+        );
         server.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
         server
     }
@@ -116,6 +125,18 @@ impl Lsp {
             "params": {
                 "textDocument": { "uri": uri, "version": version },
                 "contentChanges": [{ "text": text }]
+            }
+        }));
+        self.diagnostics(uri, version)
+    }
+
+    fn change_incremental(&mut self, uri: &str, version: i32, changes: Value) -> Value {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": changes
             }
         }));
         self.diagnostics(uri, version)
@@ -355,4 +376,227 @@ fn document_outline_and_cross_document_anchor_definition() {
     );
     assert_eq!(outline["result"][0]["name"], "Guide");
     assert_eq!(outline["result"][0]["children"][0]["name"], "Target Section");
+}
+
+#[test]
+fn incremental_sync_and_editor_decor_custom_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc_uri = url::Url::from_file_path(temp.path().join("note.md"))
+        .unwrap()
+        .to_string();
+    let mod_uri = url::Url::from_file_path(temp.path().join("lib.not"))
+        .unwrap()
+        .to_string();
+
+    let mut server = Lsp::initialized(temp.path());
+    server.open(&doc_uri, 1, "# 标题\n\n😀 **bold** text\n");
+
+    let decor1 = server.request(2, "notist/editorDecor", json!({ "uri": doc_uri }));
+    assert_eq!(decor1["result"]["version"], 1);
+    let decors1 = decor1["result"]["decors"].as_array().unwrap();
+    assert!(decors1.iter().any(|d| d["kind"]["type"] == "heading"));
+    let strong1 = decors1
+        .iter()
+        .find(|d| d["kind"]["type"] == "strong")
+        .expect("strong decor");
+    // `# 标题\n\n` = 6 UTF-16 units; `😀 ` = 3 UTF-16 units -> `**bold**` starts at 9
+    assert_eq!(strong1["span"], json!({ "from": 9, "to": 17 }));
+
+    // Incremental UTF-16 edit: replace `bold` (line 2, chars 5..9) with `粗体`
+    let diags = server.change_incremental(
+        &doc_uri,
+        2,
+        json!([{
+            "range": {
+                "start": { "line": 2, "character": 5 },
+                "end": { "line": 2, "character": 9 }
+            },
+            "text": "粗体"
+        }]),
+    );
+    assert!(diags["params"]["diagnostics"].as_array().unwrap().is_empty());
+
+    let decor2 = server.request(3, "notist/editorDecor", json!({ "uri": doc_uri }));
+    assert_eq!(decor2["result"]["version"], 2);
+    let strong2 = decor2["result"]["decors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["kind"]["type"] == "strong")
+        .expect("updated strong decor");
+    // `**粗体**` is 6 UTF-16 units -> [9, 15)
+    assert_eq!(strong2["span"], json!({ "from": 9, "to": 15 }));
+
+    // Inline text override works without touching open document state
+    let inline_decor = server.request(
+        4,
+        "notist/editorDecor",
+        json!({ "uri": doc_uri, "text": "*emph* $x^2$" }),
+    );
+    assert!(inline_decor["result"]["version"].is_null());
+    assert!(
+        inline_decor["result"]["decors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["kind"]["type"] == "emph")
+    );
+    assert_eq!(
+        inline_decor["result"]["widget_slots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // `.not` module files return empty decors
+    server.open(&mod_uri, 1, "fn foo() -> Inline { text(\"ok\") }\n");
+    let mod_decor = server.request(5, "notist/editorDecor", json!({ "uri": mod_uri }));
+    assert_eq!(mod_decor["result"]["version"], 1);
+    assert!(mod_decor["result"]["decors"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn eval_widgets_handles_disk_data_components_assets_and_isolation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    std::fs::create_dir_all(root.join("modules/pele")).unwrap();
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+
+    std::fs::write(
+        root.join("modules/pele/lib.not"),
+        r#"fn diagram(src: String) -> Block;
+fn missing_js(src: String) -> Block;
+
+fn show_ver() -> Inline {
+    let v = read_text("../data/version.txt");
+    strong(text(v))
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("modules/pele/diagram.js"),
+        "export default class PeleDiagram extends HTMLElement {}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("data/version.txt"), "v1.0").unwrap();
+
+    let doc_path = root.join("notes/arch.md");
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized(root);
+    server.open(
+        &doc_uri,
+        1,
+        r#"#import "../modules/pele/lib.not" as pele
+
+# Architecture
+
+![Diagram](<../assets/arch 图.png>)
+
+Status: #pele.show_ver()
+
+$$E = mc^2$$
+
+#pele.diagram("A -> B")
+
+#pele.missing_js("X")
+
+#pele.unknown_fn()
+"#,
+    );
+
+    let res = server.request(
+        2,
+        "notist/evalWidgets",
+        json!({
+            "uri": doc_uri,
+            "render": {
+                "assetBaseUrl": "celestite-file://workspace/",
+                "mathMode": "raw"
+            }
+        }),
+    );
+    let body = &res["result"];
+    assert_eq!(body["version"], 1);
+
+    let widgets = body["widgets"].as_array().unwrap();
+    assert_eq!(widgets.len(), 6);
+
+    // 1. Local image rewritten with assetBaseUrl + data-notist-asset
+    let img_html = widgets[0]["html"].as_str().unwrap();
+    assert!(
+        img_html.contains("src=\"celestite-file://workspace/assets/arch%20%E5%9B%BE.png\""),
+        "img html: {img_html}"
+    );
+    assert!(img_html.contains("data-notist-asset=\"assets/arch 图.png\""));
+    assert!(img_html.contains("data-notist-src=\"../assets/arch 图.png\""));
+
+    // 2. Inline function reading disk data file transparently
+    let ver_html = widgets[1]["html"].as_str().unwrap();
+    assert!(ver_html.contains("<strong>v1.0</strong>"), "ver html: {ver_html}");
+
+    // 3. Block math in raw mode
+    let math_html = widgets[2]["html"].as_str().unwrap();
+    assert!(math_html.contains("class=\"notist-math\""));
+    assert!(math_html.contains("data-math-block=\"true\""));
+    assert!(math_html.contains("E = mc^2"));
+
+    // 4. Web Component with existing JS entry on disk
+    let diag_html = widgets[3]["html"].as_str().unwrap();
+    assert!(
+        diag_html.contains("<notist-modules-pele-diagram"),
+        "diag html: {diag_html}"
+    );
+
+    // 5. Web Component without JS entry on disk still renders canonical tag
+    let missing_js_html = widgets[4]["html"].as_str().unwrap();
+    assert!(
+        missing_js_html.contains("<notist-modules-pele-missing-js"),
+        "missing_js html: {missing_js_html}"
+    );
+
+    // 6. Broken sibling call reports isolated error without breaking widgets 1..5
+    assert!(widgets[5]["html"].is_null());
+    assert!(widgets[5]["error"].as_str().unwrap().contains("unknown_fn"));
+
+    // Components metadata reports canonical tags & disk entryPath discovery
+    let components = body["components"].as_array().unwrap();
+    assert_eq!(components.len(), 2);
+    let diagram_comp = components
+        .iter()
+        .find(|c| c["name"] == "diagram")
+        .expect("diagram component");
+    assert_eq!(diagram_comp["tag"], "notist-modules-pele-diagram");
+    assert_eq!(diagram_comp["entryPath"], "modules/pele/diagram.js");
+    assert_eq!(
+        diagram_comp["scriptCandidates"],
+        json!(["modules/pele/diagram.js", "modules/pele/diagram/index.js"])
+    );
+
+    let missing_comp = components
+        .iter()
+        .find(|c| c["name"] == "missing_js")
+        .expect("missing_js component");
+    assert_eq!(missing_comp["tag"], "notist-modules-pele-missing-js");
+    assert!(missing_comp["entryPath"].is_null());
+
+    // Mutating the on-disk data file is reflected on the next `notist/evalWidgets`
+    // call (even without editing the document).
+    std::fs::write(root.join("data/version.txt"), "v2.5-updated").unwrap();
+    let res2 = server.request(3, "notist/evalWidgets", json!({ "uri": doc_uri }));
+    let widgets2 = res2["result"]["widgets"].as_array().unwrap();
+    // Without `assetBaseUrl`, relative image keeps original target in `src`
+    let img2 = widgets2[0]["html"].as_str().unwrap();
+    assert!(img2.contains("src=\"../assets/arch 图.png\""), "img2: {img2}");
+    assert!(img2.contains("data-notist-asset=\"assets/arch 图.png\""));
+    // Updated data file is reflected
+    let ver2 = widgets2[1]["html"].as_str().unwrap();
+    assert!(
+        ver2.contains("<strong>v2.5-updated</strong>"),
+        "ver2: {ver2}"
+    );
 }

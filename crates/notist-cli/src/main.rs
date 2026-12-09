@@ -697,24 +697,6 @@ fn collect_local_images(block: &notist_core::Block, out: &mut std::collections::
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn sanitize_tag_part(raw: &str) -> String {
-    let mut out = String::new();
-    for ch in raw.chars().flat_map(char::to_lowercase) {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-        } else if !out.is_empty() && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        "mod".into()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn copy_dir_recursive(src_dir: &Path, dst_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst_dir)?;
     for entry in std::fs::read_dir(src_dir)? {
@@ -819,12 +801,7 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
         } else {
             continue;
         };
-        let mod_rel_dir = Path::new(module_rel).parent().unwrap_or(Path::new(""));
-        let tag = format!(
-            "notist-{}-{}",
-            sanitize_tag_part(&mod_rel_dir.to_string_lossy()),
-            sanitize_tag_part(name)
-        );
+        let tag = notist_html::web_component_tag(module_rel, name);
         let import_rel = notist::engine::to_virtual_path(Path::new("_notist"), &entry_out);
         let _ = std::fmt::Write::write_fmt(
             &mut page_registrations,

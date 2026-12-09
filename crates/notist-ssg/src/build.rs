@@ -1112,11 +1112,7 @@ fn resolve_ssg_web_component<R: Resources>(
         file_out
     };
 
-    let tag = format!(
-        "notist-{}-{}",
-        sanitize_tag_part(mod_rel_dir.to_string_lossy().as_ref()),
-        sanitize_tag_part(name)
-    );
+    let tag = notist_html::web_component_tag(module_rel, name);
     Ok(Some((tag, entry_out)))
 }
 
@@ -1131,23 +1127,6 @@ fn copy_component_dir<R: Resources>(
         assets.copy(resources, src_dir, out_dir)?;
     }
     Ok(())
-}
-
-fn sanitize_tag_part(raw: &str) -> String {
-    let mut out = String::new();
-    for ch in raw.chars().flat_map(char::to_lowercase) {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-        } else if !out.is_empty() && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        "mod".into()
-    } else {
-        trimmed.to_owned()
-    }
 }
 
 /// Thread-safe cached data host for `notist-core` evaluation inside `notist-ssg`.

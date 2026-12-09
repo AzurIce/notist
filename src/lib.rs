@@ -13,6 +13,7 @@ pub mod engine;
 pub mod execution;
 pub mod inputs;
 pub mod resources;
+pub mod session;
 
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub use engine::FsDataHost;
@@ -22,9 +23,16 @@ pub use engine::{
 };
 pub use execution::Executor;
 pub use inputs::{InputError, InputRead};
+pub use notist_core::ide::{
+    CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSymbol, HoverInfo, SymbolKind,
+    WorkspaceAnalysis,
+};
 pub use notist_core::{
     AttrValue, Attrs, Block, BlockKind, BlockNode, CoreDiagnostic, CustomNode, CustomValue,
-    DataHost, DiagnosticPhase, DocumentFrontend, EvalLimits, FromValue, Inline, InlineKind,
-    InlineNode, IntoArgs, JsonValue, NoDataHost, ReplacementError, ReplacementSpec, Span, Value,
+    DataHost, DiagnosticPhase, DocumentFrontend, EditorDecor, EditorDecorKind, EditorDocument,
+    EditorFrontend, EvalLimits, FromValue, Inline, InlineKind, InlineNode, IntoArgs, JsonValue,
+    LineIndex, NoDataHost, ReplacementError, ReplacementSpec, Span, TaskCheckbox, Utf16OffsetMap,
+    Utf16Position, Utf16Range, Value, WidgetSlot, WidgetSlotKind, WidgetValue,
 };
 pub use resources::{FsResources, MemoryResources, OverlayResources, ResourceError, Resources};
+pub use session::{DocumentWidgets, EvaluatedWidget, WorkspaceSession};

@@ -19,12 +19,14 @@ use std::sync::{Arc, Mutex};
 use comemo::{Track, Tracked, memoize, track};
 use notist_core::{
     CheckedProject, CoreDiagnostic, DataHost, Decl, DocumentError, EditorDocument, EvalLimits,
-    Import, JsonValue, LineIndex, ReplacementSpec, Span, Utf16OffsetMap, Utf16Range,
-    WidgetSlotKind, WidgetValue, check_project,
+    Import, JsonValue, LineIndex, ProjectDiagnosticKind, ReplacementSpec, Span, TypeError,
+    Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue, check_project,
     ide::{
-        CompletionCandidate, DefinitionTarget, DocumentSummary, DocumentSymbol, HoverInfo,
-        LinkWarning, SharedIdeModules, SingleDocAnalysis, WorkspaceAnalysis, check_document_links,
-        extract_document_summary, resolve_local_link_target,
+        CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
+        HoverInfo, LinkWarning, SemanticToken, SharedIdeModules, SignatureHelpInfo,
+        SingleDocAnalysis, SymbolKind, WorkspaceAnalysis, check_document_links,
+        extract_document_summary, is_valid_anchor_id, is_valid_ident, relative_posix_path,
+        resolve_local_link_target,
     },
     normalize_path, parse_file, parse_markdown_editor_decor, resolve_import_path,
 };
@@ -151,6 +153,47 @@ pub struct DocumentWidgets {
     /// Normalized relative data paths requested by `read_json`/`read_text`
     /// that are not yet present in the session.
     pub missing_data: Vec<String>,
+}
+
+/// A cross-workspace reference or Markdown backlink location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceLocation {
+    pub module: String,
+    pub span: Span,
+}
+
+/// A flattened workspace-wide symbol returned for `workspace/symbol`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSymbolItem {
+    pub module: String,
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: SymbolKind,
+    pub span: Span,
+    pub container_name: Option<String>,
+}
+
+/// Range and current text of a renameable symbol returned by `prepareRename`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareRenameInfo {
+    pub span: Span,
+    pub placeholder: String,
+}
+
+/// A single byte-span replacement edit in a workspace file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextReplacement {
+    pub module: String,
+    pub span: Span,
+    pub new_text: String,
+}
+
+/// A quick-fix code action suggestion (e.g. auto-import for an unresolved symbol).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeActionSuggestion {
+    pub title: String,
+    pub is_preferred: bool,
+    pub edits: Vec<TextReplacement>,
 }
 
 /// Incremental, pure-memory workspace session backed by [`comemo`].
@@ -450,13 +493,24 @@ impl WorkspaceSession {
         }
     }
 
-    /// Per-file completions at UTF-8 `byte_offset`.
+    /// Per-file completions at UTF-8 `byte_offset` (covering `#import` paths,
+    /// Markdown link paths & `#anchor`s, and `.not`/Notist code symbols).
     pub fn file_completions(&self, path: &str, byte_offset: u32) -> Vec<CompletionCandidate> {
         let norm = normalize_virtual_path(path);
-        if !self.world.files.contains_key(&norm) {
+        let Some(file) = self.world.files.get(&norm) else {
             return Vec::new();
-        }
+        };
         let tracked = self.world.track();
+
+        if let Some(items) = self.try_path_or_anchor_completions(
+            tracked,
+            &norm,
+            &file.text,
+            byte_offset as usize,
+        ) {
+            return items;
+        }
+
         if norm.ends_with(".not") {
             let shared = shared_ide_for_not_file(tracked, &norm);
             shared.completions(&norm, byte_offset)
@@ -467,6 +521,763 @@ impl WorkspaceSession {
                 .map(|doc| doc.completions(&shared, byte_offset))
                 .unwrap_or_default()
         }
+    }
+
+    /// Per-file call signature help at UTF-8 `byte_offset`.
+    pub fn file_signature_help(&self, path: &str, byte_offset: u32) -> Option<SignatureHelpInfo> {
+        let norm = normalize_virtual_path(path);
+        if !self.world.files.contains_key(&norm) {
+            return None;
+        }
+        let tracked = self.world.track();
+        if norm.ends_with(".not") {
+            let shared = shared_ide_for_not_file(tracked, &norm);
+            shared.signature_help(&norm, byte_offset)
+        } else {
+            let (present, _) = collect_not_closure(tracked, &norm);
+            let shared = memo_shared_ide_modules(tracked, Arc::from(present));
+            memo_single_doc_analysis(tracked, &norm)?.signature_help(&shared, byte_offset)
+        }
+    }
+
+    /// Per-file semantic highlight tokens (keywords, types, functions, methods,
+    /// namespaces, parameters, variables, strings, numbers, comments).
+    pub fn file_semantic_tokens(&self, path: &str) -> Vec<SemanticToken> {
+        let norm = normalize_virtual_path(path);
+        if !self.world.files.contains_key(&norm) {
+            return Vec::new();
+        }
+        let tracked = self.world.track();
+        if norm.ends_with(".not") {
+            let shared = shared_ide_for_not_file(tracked, &norm);
+            shared.semantic_tokens(&norm).to_vec()
+        } else {
+            memo_single_doc_analysis(tracked, &norm)
+                .map(|doc| doc.semantic_tokens().to_vec())
+                .unwrap_or_default()
+        }
+    }
+
+    /// Workspace-wide find-references & Markdown heading/document backlinks.
+    ///
+    /// - On a local variable / parameter: returns all occurrences within `path`.
+    /// - On a Markdown heading or `@(id)` anchor: returns all incoming links
+    ///   (backlinks) across the workspace pointing to that anchor (and
+    ///   whole-document links when positioned on the first heading).
+    /// - On a `.not` function / method / module (declaration or usage): returns
+    ///   all references across `target_module` and every importing file.
+    pub fn file_references(
+        &self,
+        path: &str,
+        byte_offset: u32,
+        include_declaration: bool,
+    ) -> Vec<ReferenceLocation> {
+        let norm = normalize_virtual_path(path);
+        if !self.world.files.contains_key(&norm) {
+            return Vec::new();
+        }
+        let tracked = self.world.track();
+
+        // 1. Local variable / parameter references (within the same file)
+        let local_refs = if norm.ends_with(".not") {
+            let shared = shared_ide_for_not_file(tracked, &norm);
+            shared.local_references_at(&norm, byte_offset, include_declaration)
+        } else {
+            memo_single_doc_analysis(tracked, &norm)
+                .and_then(|doc| doc.local_references_at(byte_offset, include_declaration))
+        };
+        if let Some(spans) = local_refs {
+            return spans
+                .into_iter()
+                .map(|span| ReferenceLocation {
+                    module: norm.clone(),
+                    span,
+                })
+                .collect();
+        }
+
+        // 2. Markdown heading / anchor backlinks across all workspace `.md` files
+        if !norm.ends_with(".not")
+            && let Some(summary) = memo_document_summary(tracked, &norm)
+        {
+            let matched_anchors: Vec<(&String, Span)> = summary
+                .anchors
+                .iter()
+                .filter(|(_, span)| !span.is_empty() && span.contains_inclusive(byte_offset))
+                .map(|(id, span)| (id, *span))
+                .collect();
+            if !matched_anchors.is_empty() {
+                let first_heading_span = summary.outline.first().map(|s| s.span);
+                let is_doc_title =
+                    first_heading_span.is_some_and(|s| s.contains_inclusive(byte_offset));
+                let anchor_ids: BTreeSet<&str> =
+                    matched_anchors.iter().map(|(id, _)| id.as_str()).collect();
+                let mut refs = Vec::new();
+                if include_declaration {
+                    refs.push(ReferenceLocation {
+                        module: norm.clone(),
+                        span: matched_anchors[0].1,
+                    });
+                }
+                for candidate in self.source_paths() {
+                    if candidate.ends_with(".not") {
+                        continue;
+                    }
+                    let Some(cand_summary) = memo_document_summary(tracked, &candidate) else {
+                        continue;
+                    };
+                    for link in &cand_summary.links {
+                        if let Some(Ok((target_rel, anchor))) =
+                            resolve_local_link_target(&candidate, &link.target)
+                            && target_rel == norm
+                        {
+                            let matches = match anchor.as_deref() {
+                                Some(a) => anchor_ids.contains(a),
+                                None => is_doc_title,
+                            };
+                            if matches {
+                                refs.push(ReferenceLocation {
+                                    module: candidate.clone(),
+                                    span: link.span,
+                                });
+                            }
+                        }
+                    }
+                }
+                dedup_references(&mut refs);
+                return refs;
+            }
+        }
+
+        // 3. `.not` declaration / call / module references across the workspace
+        let target = if norm.ends_with(".not") {
+            let shared = shared_ide_for_not_file(tracked, &norm);
+            shared.symbol_target_at(&norm, byte_offset)
+        } else {
+            memo_single_doc_analysis(tracked, &norm).and_then(|doc| doc.goto_definition(byte_offset))
+        };
+        let Some(target) = target else {
+            return Vec::new();
+        };
+
+        // If a Markdown link pointed at another `.md` file / heading, return its backlinks too.
+        if !target.module.ends_with(".not") {
+            return self.file_references(&target.module, target.span.start, include_declaration);
+        }
+
+        let mut refs = Vec::new();
+        if include_declaration && !target.span.is_empty() {
+            refs.push(ReferenceLocation {
+                module: target.module.clone(),
+                span: target.span,
+            });
+        }
+
+        // Collect all files in the workspace that can reference `target.module`
+        // (itself + transitive importers).
+        let candidates = self.importers_of_module(tracked, &target.module);
+        for candidate in candidates {
+            let spans = if candidate.ends_with(".not") {
+                let shared = shared_ide_for_not_file(tracked, &candidate);
+                shared.definitions_to(&candidate, &target.module, target.span)
+            } else {
+                memo_single_doc_analysis(tracked, &candidate)
+                    .map(|doc| doc.definitions_to(&target.module, target.span))
+                    .unwrap_or_default()
+            };
+            for span in spans {
+                refs.push(ReferenceLocation {
+                    module: candidate.clone(),
+                    span,
+                });
+            }
+        }
+
+        dedup_references(&mut refs);
+        refs
+    }
+
+    /// Search headings, functions, and methods across all workspace files.
+    pub fn workspace_symbols(&self, query: &str, limit: usize) -> Vec<WorkspaceSymbolItem> {
+        let query_lower = query.trim().to_lowercase();
+        let tracked = self.world.track();
+        let mut results = Vec::new();
+
+        for path in self.source_paths() {
+            if results.len() >= limit {
+                break;
+            }
+            let Some(summary) = memo_document_summary(tracked, &path) else {
+                continue;
+            };
+            collect_matching_symbols(
+                &path,
+                &summary.outline,
+                None,
+                &query_lower,
+                limit,
+                &mut results,
+            );
+        }
+        results
+    }
+
+    /// Check whether the symbol/anchor at `byte_offset` in `path` supports safe
+    /// workspace rename, returning its exact editable span and current name.
+    pub fn prepare_rename(&self, path: &str, byte_offset: u32) -> Option<PrepareRenameInfo> {
+        let target = self.resolve_rename_target(path, byte_offset)?;
+        Some(match target {
+            RenameTarget::Local {
+                placeholder_span,
+                old_name,
+                ..
+            }
+            | RenameTarget::Symbol {
+                placeholder_span,
+                old_name,
+                ..
+            } => PrepareRenameInfo {
+                span: placeholder_span,
+                placeholder: old_name,
+            },
+            RenameTarget::ExplicitAnchor {
+                placeholder_span,
+                anchor_id,
+                ..
+            } => PrepareRenameInfo {
+                span: placeholder_span,
+                placeholder: anchor_id,
+            },
+        })
+    }
+
+    /// Compute workspace-wide edits to safely rename a local variable/parameter,
+    /// user `.not` function/method, or explicit `@(id: "...")` anchor.
+    pub fn rename(
+        &self,
+        path: &str,
+        byte_offset: u32,
+        new_name: &str,
+    ) -> Result<Vec<TextReplacement>, String> {
+        let Some(target) = self.resolve_rename_target(path, byte_offset) else {
+            return Err("symbol at cursor cannot be renamed".into());
+        };
+        let tracked = self.world.track();
+        let mut edits = Vec::new();
+
+        match target {
+            RenameTarget::Local {
+                module,
+                old_name,
+                ..
+            } => {
+                if !is_valid_ident(new_name) {
+                    return Err(format!("`{new_name}` is not a valid Notist identifier"));
+                }
+                let src = self
+                    .world
+                    .files
+                    .get(&module)
+                    .map(|f| Arc::clone(&f.text))
+                    .ok_or_else(|| "source file not loaded".to_owned())?;
+                let refs = self.file_references(&module, byte_offset, true);
+                for r in refs {
+                    if r.module == module && slice_matches(&src, r.span, &old_name) {
+                        edits.push(TextReplacement {
+                            module: module.clone(),
+                            span: r.span,
+                            new_text: new_name.to_owned(),
+                        });
+                    }
+                }
+            }
+            RenameTarget::Symbol { old_name, .. } => {
+                if !is_valid_ident(new_name) {
+                    return Err(format!("`{new_name}` is not a valid Notist identifier"));
+                }
+                let refs = self.file_references(path, byte_offset, true);
+                for r in refs {
+                    let Some(file) = self.world.files.get(&r.module) else {
+                        continue;
+                    };
+                    // Guard: skip aliased member imports (`foo as bar`) where the
+                    // source slice is the alias rather than `old_name`.
+                    if slice_matches(&file.text, r.span, &old_name) {
+                        edits.push(TextReplacement {
+                            module: r.module,
+                            span: r.span,
+                            new_text: new_name.to_owned(),
+                        });
+                    }
+                }
+            }
+            RenameTarget::ExplicitAnchor {
+                target_module,
+                anchor_id,
+                decl_value_span,
+                ..
+            } => {
+                if !is_valid_anchor_id(new_name) {
+                    return Err(format!("`{new_name}` is not a valid anchor id"));
+                }
+                edits.push(TextReplacement {
+                    module: target_module.clone(),
+                    span: decl_value_span,
+                    new_text: new_name.to_owned(),
+                });
+                for cand in self.source_paths() {
+                    if cand.ends_with(".not") {
+                        continue;
+                    }
+                    let Some(cand_file) = self.world.files.get(&cand) else {
+                        continue;
+                    };
+                    let Some(cand_summary) = memo_document_summary(tracked, &cand) else {
+                        continue;
+                    };
+                    for link in &cand_summary.links {
+                        if let Some(Ok((t_rel, Some(anchor)))) =
+                            resolve_local_link_target(&cand, &link.target)
+                            && t_rel == target_module
+                            && anchor == anchor_id
+                            && let Some(frag_span) =
+                                extract_link_anchor_span(&cand_file.text, link.span, &anchor_id)
+                        {
+                            edits.push(TextReplacement {
+                                module: cand.clone(),
+                                span: frag_span,
+                                new_text: new_name.to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        edits.sort_by(|a, b| {
+            a.module
+                .cmp(&b.module)
+                .then_with(|| a.span.start.cmp(&b.span.start))
+                .then_with(|| a.span.end.cmp(&b.span.end))
+        });
+        edits.dedup();
+        Ok(edits)
+    }
+
+    /// Quick-fix code actions overlapping `range` in `path` (auto-import for
+    /// unresolved module namespaces and exported `.not` functions).
+    pub fn file_code_actions(&self, path: &str, range: Span) -> Vec<CodeActionSuggestion> {
+        let norm = normalize_virtual_path(path);
+        let Some(file) = self.world.files.get(&norm) else {
+            return Vec::new();
+        };
+        let tracked = self.world.track();
+        let is_not = norm.ends_with(".not");
+        let already_imported: BTreeSet<String> = memo_document_summary(tracked, &norm)
+            .map(|s| s.imports.iter().cloned().collect())
+            .unwrap_or_default();
+
+        let mut missing_names: Vec<String> = Vec::new();
+        for diag in self.file_diagnostics(&norm) {
+            if diag.module != norm {
+                continue;
+            }
+            let span = diag.span();
+            if span.start <= range.end && range.start <= span.end
+                && let ProjectDiagnosticKind::Type {
+                    error: TypeError::UnknownName(name),
+                    ..
+                } = &diag.kind
+                && !missing_names.contains(name)
+            {
+                missing_names.push(name.clone());
+            }
+        }
+        if missing_names.is_empty() {
+            return Vec::new();
+        }
+
+        let (insert_offset, extra_blank_line) = find_import_insert_position(&file.text, is_not);
+        let insert_span = Span::new(insert_offset as u32, insert_offset as u32);
+        let not_files: Vec<String> = self
+            .source_paths()
+            .into_iter()
+            .filter(|p| p.ends_with(".not") && p != &norm)
+            .collect();
+
+        let mut actions = Vec::new();
+        let mut seen_titles = BTreeSet::new();
+        for missing in &missing_names {
+            // 1. Module alias matches (e.g. `modules/pele/lib.not` -> `pele`, `lib/ui.not` -> `ui`)
+            for cand in &not_files {
+                if already_imported.contains(cand) {
+                    continue;
+                }
+                if default_module_alias_for_path(cand).as_deref() == Some(missing.as_str()) {
+                    let rel = relative_posix_path(&norm, cand);
+                    let mut line = if is_not {
+                        format!("import \"{rel}\" as {missing};\n")
+                    } else {
+                        format!("#import \"{rel}\" as {missing}\n")
+                    };
+                    if extra_blank_line {
+                        line.push('\n');
+                    }
+                    let title = format!("Import module `{missing}` from \"{rel}\"");
+                    if seen_titles.insert(title.clone()) {
+                        actions.push(CodeActionSuggestion {
+                            title,
+                            is_preferred: true,
+                            edits: vec![TextReplacement {
+                                module: norm.clone(),
+                                span: insert_span,
+                                new_text: line,
+                            }],
+                        });
+                    }
+                }
+            }
+
+            // 2. Direct exported function matches (`#import "./lib.not": fn_name`)
+            for cand in &not_files {
+                let Some(summary) = memo_document_summary(tracked, cand) else {
+                    continue;
+                };
+                let exports_fn = summary
+                    .outline
+                    .iter()
+                    .any(|sym| sym.kind == SymbolKind::Function && sym.name == *missing);
+                if exports_fn {
+                    let rel = relative_posix_path(&norm, cand);
+                    let mut line = if is_not {
+                        format!("import \"{rel}\": {missing};\n")
+                    } else {
+                        format!("#import \"{rel}\": {missing}\n")
+                    };
+                    if extra_blank_line {
+                        line.push('\n');
+                    }
+                    let title = format!("Import `{missing}` from \"{rel}\"");
+                    if seen_titles.insert(title.clone()) {
+                        actions.push(CodeActionSuggestion {
+                            title,
+                            is_preferred: false,
+                            edits: vec![TextReplacement {
+                                module: norm.clone(),
+                                span: insert_span,
+                                new_text: line,
+                            }],
+                        });
+                    }
+                }
+            }
+        }
+        actions
+    }
+
+    fn resolve_rename_target(&self, path: &str, byte_offset: u32) -> Option<RenameTarget> {
+        let norm = normalize_virtual_path(path);
+        let file = self.world.files.get(&norm)?;
+        let tracked = self.world.track();
+
+        // 1. Local variable / parameter
+        let local_refs = if norm.ends_with(".not") {
+            let shared = shared_ide_for_not_file(tracked, &norm);
+            shared.local_references_at(&norm, byte_offset, true)
+        } else {
+            memo_single_doc_analysis(tracked, &norm)
+                .and_then(|doc| doc.local_references_at(byte_offset, true))
+        };
+        if let Some(spans) = local_refs
+            && let Some(placeholder_span) = spans
+                .iter()
+                .copied()
+                .find(|s| !s.is_empty() && s.contains_inclusive(byte_offset))
+        {
+            let old_name = slice_span(&file.text, placeholder_span)?.to_owned();
+            if is_valid_ident(&old_name) {
+                return Some(RenameTarget::Local {
+                    module: norm,
+                    placeholder_span,
+                    old_name,
+                });
+            }
+        }
+
+        // 2. Explicit `@(id: "...")` anchor in Markdown (either at `@(id: "...")` or on a link `#id`)
+        if !norm.ends_with(".not")
+            && let Some(summary) = memo_document_summary(tracked, &norm)
+        {
+            // 2a. Cursor on `@(id: "...")` declaration itself
+            for (anchor_id, &entry_span) in &summary.explicit_anchor_spans {
+                if !entry_span.is_empty()
+                    && entry_span.contains_inclusive(byte_offset)
+                    && let Some(val_span) =
+                        extract_quoted_value_span(&file.text, entry_span, anchor_id)
+                {
+                    return Some(RenameTarget::ExplicitAnchor {
+                        target_module: norm,
+                        anchor_id: anchor_id.clone(),
+                        decl_value_span: val_span,
+                        placeholder_span: val_span,
+                    });
+                }
+            }
+            // 2b. Cursor on a link `[...](...#anchor)` pointing to an explicit `@(id: "...")`
+            for link in &summary.links {
+                if !link.span.is_empty()
+                    && link.span.contains_inclusive(byte_offset)
+                    && let Some(Ok((target_rel, Some(anchor_id)))) =
+                        resolve_local_link_target(&norm, &link.target)
+                    && let Some(target_file) = self.world.files.get(&target_rel)
+                    && let Some(target_summary) = memo_document_summary(tracked, &target_rel)
+                    && let Some(&entry_span) = target_summary.explicit_anchor_spans.get(&anchor_id)
+                    && let Some(decl_value_span) =
+                        extract_quoted_value_span(&target_file.text, entry_span, &anchor_id)
+                    && let Some(frag_span) =
+                        extract_link_anchor_span(&file.text, link.span, &anchor_id)
+                {
+                    return Some(RenameTarget::ExplicitAnchor {
+                        target_module: target_rel,
+                        anchor_id,
+                        decl_value_span,
+                        placeholder_span: frag_span,
+                    });
+                }
+            }
+        }
+
+        // 3. `.not` function / method declaration or call reference
+        let target = if norm.ends_with(".not") {
+            let shared = shared_ide_for_not_file(tracked, &norm);
+            shared.symbol_target_at(&norm, byte_offset)?
+        } else {
+            memo_single_doc_analysis(tracked, &norm)?.goto_definition(byte_offset)?
+        };
+        // Only user `.not` declarations with non-empty `name_span` can be renamed (not module paths or built-ins).
+        if !target.module.ends_with(".not") || target.span.is_empty() {
+            return None;
+        }
+        let target_file = self.world.files.get(&target.module)?;
+        let old_name = slice_span(&target_file.text, target.span)?.to_owned();
+        if !is_valid_ident(&old_name) {
+            return None;
+        }
+        let placeholder_span = self
+            .file_references(&norm, byte_offset, true)
+            .into_iter()
+            .find(|r| {
+                r.module == norm
+                    && !r.span.is_empty()
+                    && r.span.contains_inclusive(byte_offset)
+                    && slice_matches(&file.text, r.span, &old_name)
+            })?
+            .span;
+
+        Some(RenameTarget::Symbol {
+            placeholder_span,
+            old_name,
+        })
+    }
+
+    fn try_path_or_anchor_completions(
+        &self,
+        tracked: Tracked<WorkspaceWorld>,
+        norm: &str,
+        source: &str,
+        offset: usize,
+    ) -> Option<Vec<CompletionCandidate>> {
+        let offset = offset.min(source.len());
+        let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = source[offset..]
+            .find('\n')
+            .map_or(source.len(), |i| offset + i);
+        let before = &source[line_start..offset];
+        let trimmed = before.trim_start();
+
+        // 1. `#import "..."` (in `.md`) or `import "..."` (in `.not`)
+        let import_prefix = if norm.ends_with(".not") {
+            trimmed.strip_prefix("import")
+        } else {
+            trimmed.strip_prefix("#import")
+        };
+        if let Some(rest) = import_prefix
+            && rest.starts_with(|c: char| c.is_ascii_whitespace())
+            && let Some(rel_q) = before.find('"')
+        {
+            let q_abs = line_start + rel_q;
+            if offset > q_abs && !source[q_abs + 1..offset].contains('"') {
+                let path_start = q_abs + 1;
+                let path_end = source[offset..line_end]
+                    .find('"')
+                    .map_or(offset, |i| offset + i);
+                let partial = &source[path_start..offset];
+                let replace_span = Span::new(path_start as u32, path_end as u32);
+                let mut candidates: Vec<(bool, String, String)> = self
+                    .source_paths()
+                    .into_iter()
+                    .filter(|p| p.ends_with(".not") && p != norm)
+                    .filter_map(|p| {
+                        let rel = relative_posix_path(norm, &p);
+                        let is_prefix = rel.starts_with(partial);
+                        if partial.is_empty()
+                            || is_prefix
+                            || rel.to_lowercase().contains(&partial.to_lowercase())
+                        {
+                            Some((!is_prefix, rel, p))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                candidates.sort();
+                return Some(
+                    candidates
+                        .into_iter()
+                        .map(|(_, rel, full)| CompletionCandidate {
+                            label: rel,
+                            kind: CompletionKind::File,
+                            detail: Some(full),
+                            replace_span,
+                        })
+                        .collect(),
+                );
+            }
+        }
+
+        // 2. Markdown link path `[label](<path>` and anchor `[label](<path>#<anchor>`
+        if !norm.ends_with(".not")
+            && let Some(rel_open) = before.rfind("](")
+        {
+            let dest_start = line_start + rel_open + 2;
+            let dest_before = &source[dest_start..offset];
+            if !dest_before.contains(')') && !dest_before.contains('\n') {
+                let dest_end = source[offset..line_end]
+                    .find(|c: char| c == ')' || c.is_whitespace())
+                    .map_or(offset, |i| offset + i);
+                if let Some(hash_rel) = dest_before.find('#') {
+                    // Anchor completion
+                    let path_part = &dest_before[..hash_rel];
+                    let anchor_start = dest_start + hash_rel + 1;
+                    let partial = &dest_before[hash_rel + 1..];
+                    let replace_span = Span::new(anchor_start as u32, dest_end as u32);
+                    let target_doc = if path_part.is_empty() {
+                        norm.to_owned()
+                    } else {
+                        match resolve_local_link_target(norm, path_part) {
+                            Some(Ok((rel, _))) => rel,
+                            _ => return Some(Vec::new()),
+                        }
+                    };
+                    let Some(summary) = memo_document_summary(tracked, &target_doc) else {
+                        return Some(Vec::new());
+                    };
+                    let partial_lower = partial.to_lowercase();
+                    let mut items: Vec<(bool, String)> = summary
+                        .anchors
+                        .keys()
+                        .filter_map(|id| {
+                            let is_prefix = id.starts_with(partial);
+                            if partial.is_empty()
+                                || is_prefix
+                                || id.to_lowercase().contains(&partial_lower)
+                            {
+                                Some((!is_prefix, id.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    items.sort();
+                    return Some(
+                        items
+                            .into_iter()
+                            .map(|(_, id)| CompletionCandidate {
+                                label: id,
+                                kind: CompletionKind::Anchor,
+                                detail: Some(format!("anchor in {target_doc}")),
+                                replace_span,
+                            })
+                            .collect(),
+                    );
+                } else {
+                    // File path completion inside `](...)`
+                    let partial = dest_before;
+                    if partial.contains("://") || partial.starts_with("mailto:") {
+                        return Some(Vec::new());
+                    }
+                    let path_end = source[offset..dest_end]
+                        .find('#')
+                        .map_or(dest_end, |i| offset + i);
+                    let replace_span = Span::new(dest_start as u32, path_end as u32);
+                    let partial_lower = partial.to_lowercase();
+                    let mut candidates: Vec<(bool, String, String)> = self
+                        .source_paths()
+                        .into_iter()
+                        .filter(|p| p != norm)
+                        .filter_map(|p| {
+                            let rel = relative_posix_path(norm, &p);
+                            let is_prefix = rel.starts_with(partial);
+                            if partial.is_empty()
+                                || is_prefix
+                                || rel.to_lowercase().contains(&partial_lower)
+                            {
+                                Some((!is_prefix, rel, p))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    candidates.sort();
+                    return Some(
+                        candidates
+                            .into_iter()
+                            .map(|(_, rel, full)| CompletionCandidate {
+                                label: rel,
+                                kind: CompletionKind::File,
+                                detail: Some(full),
+                                replace_span,
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
+
+        None
+    }
+
+    fn importers_of_module(
+        &self,
+        tracked: Tracked<WorkspaceWorld>,
+        target_not: &str,
+    ) -> Vec<String> {
+        let mut reverse: HashMap<String, Vec<String>> = HashMap::new();
+        for path in self.source_paths() {
+            if let Some(summary) = memo_document_summary(tracked, &path) {
+                for imp in &summary.imports {
+                    reverse.entry(imp.clone()).or_default().push(path.clone());
+                }
+            }
+        }
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        visited.insert(target_not.to_owned());
+        queue.push_back(target_not.to_owned());
+        let mut out = vec![target_not.to_owned()];
+        while let Some(cur) = queue.pop_front() {
+            if let Some(parents) = reverse.get(&cur) {
+                for parent in parents {
+                    if visited.insert(parent.clone()) {
+                        out.push(parent.clone());
+                        if parent.ends_with(".not") {
+                            queue.push_back(parent.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Warm path: evaluate every widget slot in `path` independently with
@@ -551,6 +1362,166 @@ impl WorkspaceSession {
 
 fn normalize_virtual_path(path: &str) -> String {
     normalize_path(path).unwrap_or_else(|| path.replace('\\', "/"))
+}
+
+enum RenameTarget {
+    Local {
+        module: String,
+        placeholder_span: Span,
+        old_name: String,
+    },
+    Symbol {
+        placeholder_span: Span,
+        old_name: String,
+    },
+    ExplicitAnchor {
+        target_module: String,
+        anchor_id: String,
+        decl_value_span: Span,
+        placeholder_span: Span,
+    },
+}
+
+fn slice_span(source: &str, span: Span) -> Option<&str> {
+    let start = span.start as usize;
+    let end = span.end as usize;
+    if start <= end
+        && end <= source.len()
+        && source.is_char_boundary(start)
+        && source.is_char_boundary(end)
+    {
+        Some(&source[start..end])
+    } else {
+        None
+    }
+}
+
+fn slice_matches(source: &str, span: Span, expected: &str) -> bool {
+    slice_span(source, span) == Some(expected)
+}
+
+/// Find the exact inner byte span of `"expected"` inside an attribute entry span
+/// (e.g. `id: "sec"` -> span of `sec`).
+fn extract_quoted_value_span(source: &str, entry_span: Span, expected: &str) -> Option<Span> {
+    let slice = slice_span(source, entry_span)?;
+    let needle = format!("\"{expected}\"");
+    let rel = slice.find(&needle)?;
+    let inner_start = entry_span.start + (rel as u32) + 1;
+    let inner_end = inner_start + (expected.len() as u32);
+    Some(Span::new(inner_start, inner_end))
+}
+
+/// Find the exact byte span of `#expected_anchor` (excluding `#`) inside a
+/// Markdown link span `[label](dest#expected_anchor)`.
+fn extract_link_anchor_span(source: &str, link_span: Span, expected_anchor: &str) -> Option<Span> {
+    let slice = slice_span(source, link_span)?;
+    let open = slice.find("](")? + 2;
+    let dest = &slice[open..];
+    let hash_rel = dest.find('#')?;
+    let after_hash = &dest[hash_rel + 1..];
+    if after_hash.starts_with(expected_anchor) {
+        let rest = &after_hash[expected_anchor.len()..];
+        if rest.is_empty() || rest.starts_with([')', '>', ' ', '\t']) {
+            let start = link_span.start + (open + hash_rel + 1) as u32;
+            let end = start + expected_anchor.len() as u32;
+            return Some(Span::new(start, end));
+        }
+    }
+    None
+}
+
+/// Derive the conventional module alias for a `.not` file path:
+/// `modules/pele/lib.not` -> `Some("pele")`, `lib/ui.not` -> `Some("ui")`.
+fn default_module_alias_for_path(path: &str) -> Option<String> {
+    let stripped = path.strip_suffix(".not")?;
+    let (dir, stem) = match stripped.rsplit_once('/') {
+        Some((d, s)) => (d, s),
+        None => ("", stripped),
+    };
+    let alias = if stem == "lib" {
+        dir.rsplit('/').next().filter(|s| !s.is_empty())?
+    } else {
+        stem
+    };
+    if is_valid_ident(alias) {
+        Some(alias.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Compute `(insert_byte_offset, add_trailing_blank_line)` for inserting a new
+/// `#import` / `import` directive at the top of `source`.
+fn find_import_insert_position(source: &str, is_not: bool) -> (usize, bool) {
+    let prefix = if is_not { "import" } else { "#import" };
+    let mut last_import_end: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            offset += line.len();
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && rest.starts_with(|c: char| c.is_ascii_whitespace())
+        {
+            offset += line.len();
+            last_import_end = Some(offset);
+            continue;
+        }
+        break;
+    }
+    if let Some(pos) = last_import_end {
+        (pos, false)
+    } else {
+        let needs_blank = !is_not && !source.is_empty() && !source.starts_with('\n');
+        (0, needs_blank)
+    }
+}
+
+fn dedup_references(refs: &mut Vec<ReferenceLocation>) {
+    refs.sort_by(|a, b| {
+        a.module
+            .cmp(&b.module)
+            .then_with(|| a.span.start.cmp(&b.span.start))
+            .then_with(|| a.span.end.cmp(&b.span.end))
+    });
+    refs.dedup();
+}
+
+fn collect_matching_symbols(
+    module: &str,
+    symbols: &[DocumentSymbol],
+    container: Option<&str>,
+    query_lower: &str,
+    limit: usize,
+    out: &mut Vec<WorkspaceSymbolItem>,
+) {
+    for sym in symbols {
+        if out.len() >= limit {
+            return;
+        }
+        if query_lower.is_empty() || sym.name.to_lowercase().contains(query_lower) {
+            out.push(WorkspaceSymbolItem {
+                module: module.to_owned(),
+                name: sym.name.clone(),
+                detail: sym.detail.clone(),
+                kind: sym.kind,
+                span: sym.span,
+                container_name: Some(container.unwrap_or(module).to_owned()),
+            });
+        }
+        if !sym.children.is_empty() {
+            collect_matching_symbols(
+                module,
+                &sym.children,
+                Some(&sym.name),
+                query_lower,
+                limit,
+                out,
+            );
+        }
+    }
 }
 
 fn shared_ide_for_not_file(world: Tracked<WorkspaceWorld>, norm: &str) -> Arc<SharedIdeModules> {

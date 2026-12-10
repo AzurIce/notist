@@ -110,6 +110,16 @@ pub(crate) struct Token {
 }
 
 pub(crate) fn lex(source: &str) -> (Vec<Token>, Vec<ParseDiagnostic>) {
+    lex_inner(source, None)
+}
+
+pub(crate) fn lex_with_comments(source: &str) -> (Vec<Token>, Vec<Span>) {
+    let mut comments = Vec::new();
+    let (tokens, _) = lex_inner(source, Some(&mut comments));
+    (tokens, comments)
+}
+
+fn lex_inner(source: &str, mut comments: Option<&mut Vec<Span>>) -> (Vec<Token>, Vec<ParseDiagnostic>) {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut tokens = Vec::with_capacity(len / 4 + 1);
@@ -123,9 +133,13 @@ pub(crate) fn lex(source: &str) -> (Vec<Token>, Vec<ParseDiagnostic>) {
                 i += 1;
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                let start = i;
                 i += 2;
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
+                }
+                if let Some(ref mut out) = comments {
+                    out.push(span(start, i));
                 }
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
@@ -142,6 +156,9 @@ pub(crate) fn lex(source: &str) -> (Vec<Token>, Vec<ParseDiagnostic>) {
                     } else {
                         i += 1;
                     }
+                }
+                if let Some(ref mut out) = comments {
+                    out.push(span(start, i));
                 }
                 if depth > 0 {
                     diagnostics.push(ParseDiagnostic {

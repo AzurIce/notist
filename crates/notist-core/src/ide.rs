@@ -15,6 +15,7 @@ use crate::check::{
     ModuleScope, SemanticSink, SharedLowered, TypeError, check_module_bodies_with_sink, format_type,
     specialize_document_against_shared, specialize_roots, substitute_type,
 };
+use crate::lexer::{TokenKind, lex_with_comments};
 use crate::module::{
     ProjectDiagnostic, ProjectDiagnosticKind, analyze_shared_modules, bind_standalone_document,
     normalize_path, resolve_import_path, resolve_module_graph,
@@ -65,6 +66,8 @@ pub enum CompletionKind {
     Module,
     Keyword,
     Type,
+    File,
+    Anchor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,8 +94,12 @@ pub struct DocumentSummary {
     pub imports: Vec<String>,
     /// Nested heading outline (`.md`) or function/method declarations (`.not`).
     pub outline: Vec<DocumentSymbol>,
-    /// Static anchor IDs (explicit `@(id)` + auto-generated `heading_slug`s).
+    /// Static anchor IDs (explicit `@(id)` + auto-generated `heading_slug`s) mapped
+    /// to their owning block/heading span.
     pub anchors: BTreeMap<String, Span>,
+    /// Explicit `@(id: "...")` attribute entry spans (covering `id: "..."`) for
+    /// exact anchor rename refactoring.
+    pub explicit_anchor_spans: BTreeMap<String, Span>,
     /// Static links appearing in the document body (dynamic expressions skipped).
     pub links: Vec<StaticLink>,
 }
@@ -103,6 +110,48 @@ pub struct LinkWarning {
     pub span: Span,
     pub target: String,
     pub message: String,
+}
+
+/// Single parameter label inside a [`SignatureHelpInfo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParameterHelp {
+    pub label: String,
+}
+
+/// Active function/method call signature hint returned for `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureHelpInfo {
+    pub label: String,
+    pub parameters: Vec<ParameterHelp>,
+    pub active_parameter: u32,
+}
+
+/// Semantic token classification aligned with standard LSP semantic token types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SemanticTokenKind {
+    Keyword = 0,
+    Type = 1,
+    Function = 2,
+    Method = 3,
+    Namespace = 4,
+    Parameter = 5,
+    Variable = 6,
+    String = 7,
+    Number = 8,
+    Comment = 9,
+    Operator = 10,
+}
+
+pub const SEMANTIC_MOD_DECLARATION: u32 = 1 << 0;
+pub const SEMANTIC_MOD_DEFAULT_LIBRARY: u32 = 1 << 1;
+
+/// Byte-span semantic highlight token for a `.not` module or `.md` document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemanticToken {
+    pub span: Span,
+    pub kind: SemanticTokenKind,
+    pub modifiers: u32,
 }
 
 /// Extract a lightweight [`DocumentSummary`] from a single file's source text.
@@ -118,6 +167,7 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
     let mut imports = Vec::new();
     let mut outline = Vec::new();
     let mut anchors = BTreeMap::new();
+    let mut explicit_anchor_spans = BTreeMap::new();
     let mut links = Vec::new();
 
     for decl in &module.declarations {
@@ -134,6 +184,7 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
                             body,
                             &mut outline,
                             &mut anchors,
+                            &mut explicit_anchor_spans,
                             &mut links,
                         );
                     }
@@ -165,6 +216,7 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
         imports,
         outline,
         anchors,
+        explicit_anchor_spans,
         links,
     }
 }
@@ -331,10 +383,14 @@ struct ModuleIndex {
     source: String,
     is_document: bool,
     symbols: Vec<DocumentSymbol>,
+    decl_name_spans: Vec<Span>,
     hovers: Vec<HoverInfo>,
     definitions: Vec<DefinitionLink>,
+    local_defs: Vec<Span>,
+    local_refs: Vec<(Span, Span)>,
     local_scopes: Vec<LocalScopeEntry>,
     expr_types: Vec<(Span, Type)>,
+    semantic_tokens: Vec<SemanticToken>,
     scope: ModuleScope,
 }
 
@@ -519,27 +575,20 @@ impl WorkspaceAnalysis {
         let mut modules = Vec::with_capacity(count);
         for (idx, sink) in sinks.into_iter().enumerate() {
             let scope = scopes[idx].take().expect("scope present");
-            let (hovers, definitions, local_scopes, expr_types) = build_module_semantic_index(
+            modules.push(build_module_semantic_index(
                 &module_paths[idx],
+                sources[idx].clone(),
+                !module_paths[idx].ends_with(".not"),
                 &parsed_modules[idx],
                 &resolved_imports[idx],
+                std::mem::take(&mut module_symbols[idx]),
+                scope,
                 sink,
                 &view,
                 &decl_locations,
                 None,
                 &resolve_link,
-            );
-
-            modules.push(ModuleIndex {
-                source: sources[idx].clone(),
-                is_document: !module_paths[idx].ends_with(".not"),
-                symbols: std::mem::take(&mut module_symbols[idx]),
-                hovers,
-                definitions,
-                local_scopes,
-                expr_types,
-                scope,
-            });
+            ));
         }
 
         Self {
@@ -595,6 +644,57 @@ impl WorkspaceAnalysis {
             extra_decl_locations: None,
         };
         compute_completions(&self.modules[idx], offset, &lookup)
+    }
+
+    pub fn signature_help(&self, path: &str, offset: u32) -> Option<SignatureHelpInfo> {
+        let idx = self.find_module(path)?;
+        let lookup = IdeLookup {
+            module_paths: &self.module_paths,
+            exports: &self.exports,
+            signatures: &self.signatures,
+            decl_locations: &self.decl_locations,
+            extra_signatures: None,
+            extra_decl_locations: None,
+        };
+        compute_signature_help(&self.modules[idx], offset, &lookup)
+    }
+
+    pub fn semantic_tokens(&self, path: &str) -> &[SemanticToken] {
+        let Some(idx) = self.find_module(path) else {
+            return &[];
+        };
+        &self.modules[idx].semantic_tokens
+    }
+
+    /// Resolve a reference target at `offset` in `path`, matching either a
+    /// declaration header in `path` itself or a reference's `goto_definition` target.
+    pub fn symbol_target_at(&self, path: &str, offset: u32) -> Option<DefinitionTarget> {
+        let idx = self.find_module(path)?;
+        let module_path = &self.module_paths[idx];
+        decl_target_in_module(&self.modules[idx], module_path, offset)
+            .or_else(|| goto_definition_in_module(&self.modules[idx], offset))
+    }
+
+    pub fn local_references_at(
+        &self,
+        path: &str,
+        offset: u32,
+        include_declaration: bool,
+    ) -> Option<Vec<Span>> {
+        let idx = self.find_module(path)?;
+        local_references_in_module(&self.modules[idx], offset, include_declaration)
+    }
+
+    pub fn definitions_to(
+        &self,
+        path: &str,
+        target_module: &str,
+        target_span: Span,
+    ) -> Vec<Span> {
+        let Some(idx) = self.find_module(path) else {
+            return Vec::new();
+        };
+        definitions_to_in_module(&self.modules[idx], target_module, target_span)
     }
 
     fn find_module(&self, path: &str) -> Option<usize> {
@@ -667,6 +767,34 @@ impl SingleDocAnalysis {
         };
         compute_completions(&self.module, offset, &lookup)
     }
+
+    pub fn signature_help(
+        &self,
+        shared: &SharedIdeModules,
+        offset: u32,
+    ) -> Option<SignatureHelpInfo> {
+        let lookup = IdeLookup {
+            module_paths: &shared.module_paths,
+            exports: &shared.exports,
+            signatures: &shared.signatures,
+            decl_locations: &shared.decl_locations,
+            extra_signatures: Some(&self.extra_signatures),
+            extra_decl_locations: Some(&self.extra_decl_locations),
+        };
+        compute_signature_help(&self.module, offset, &lookup)
+    }
+
+    pub fn semantic_tokens(&self) -> &[SemanticToken] {
+        &self.module.semantic_tokens
+    }
+
+    pub fn local_references_at(&self, offset: u32, include_declaration: bool) -> Option<Vec<Span>> {
+        local_references_in_module(&self.module, offset, include_declaration)
+    }
+
+    pub fn definitions_to(&self, target_module: &str, target_span: Span) -> Vec<Span> {
+        definitions_to_in_module(&self.module, target_module, target_span)
+    }
 }
 
 impl SharedIdeModules {
@@ -722,26 +850,20 @@ impl SharedIdeModules {
             .enumerate()
         {
             let orig_idx = analyzed.kept_indices[idx];
-            let (hovers, definitions, local_scopes, expr_types) = build_module_semantic_index(
+            modules.push(build_module_semantic_index(
                 &analyzed.module_paths[idx],
+                parsed_files[orig_idx].1.to_owned(),
+                false,
                 &parsed_files[orig_idx].2,
                 &analyzed.resolved_imports[idx],
+                std::mem::take(&mut module_symbols[idx]),
+                scope,
                 sink,
                 &view,
                 &decl_locations,
                 None,
                 &no_doc_link,
-            );
-            modules.push(ModuleIndex {
-                source: parsed_files[orig_idx].1.to_owned(),
-                is_document: false,
-                symbols: std::mem::take(&mut module_symbols[idx]),
-                hovers,
-                definitions,
-                local_scopes,
-                expr_types,
-                scope,
-            });
+            ));
         }
 
         Self {
@@ -801,6 +923,57 @@ impl SharedIdeModules {
             extra_decl_locations: None,
         };
         compute_completions(&self.modules[idx], offset, &lookup)
+    }
+
+    pub fn signature_help(&self, path: &str, offset: u32) -> Option<SignatureHelpInfo> {
+        let idx = self.find_module(path)?;
+        let lookup = IdeLookup {
+            module_paths: &self.module_paths,
+            exports: &self.exports,
+            signatures: &self.signatures,
+            decl_locations: &self.decl_locations,
+            extra_signatures: None,
+            extra_decl_locations: None,
+        };
+        compute_signature_help(&self.modules[idx], offset, &lookup)
+    }
+
+    pub fn semantic_tokens(&self, path: &str) -> &[SemanticToken] {
+        let Some(idx) = self.find_module(path) else {
+            return &[];
+        };
+        &self.modules[idx].semantic_tokens
+    }
+
+    /// Resolve a reference target at `offset` in `path`, matching either a
+    /// declaration header in `path` itself or a reference's `goto_definition` target.
+    pub fn symbol_target_at(&self, path: &str, offset: u32) -> Option<DefinitionTarget> {
+        let idx = self.find_module(path)?;
+        let module_path = &self.module_paths[idx];
+        decl_target_in_module(&self.modules[idx], module_path, offset)
+            .or_else(|| goto_definition_in_module(&self.modules[idx], offset))
+    }
+
+    pub fn local_references_at(
+        &self,
+        path: &str,
+        offset: u32,
+        include_declaration: bool,
+    ) -> Option<Vec<Span>> {
+        let idx = self.find_module(path)?;
+        local_references_in_module(&self.modules[idx], offset, include_declaration)
+    }
+
+    pub fn definitions_to(
+        &self,
+        path: &str,
+        target_module: &str,
+        target_span: Span,
+    ) -> Vec<Span> {
+        let Some(idx) = self.find_module(path) else {
+            return Vec::new();
+        };
+        definitions_to_in_module(&self.modules[idx], target_module, target_span)
     }
 
     /// Analyze a single standalone document (`.md` / `.markdown`) against this
@@ -908,27 +1081,20 @@ impl SharedIdeModules {
             }
         }
 
-        let (hovers, definitions, local_scopes, expr_types) = build_module_semantic_index(
+        let module = build_module_semantic_index(
             &doc_path_norm,
+            source.to_owned(),
+            !doc_path_norm.ends_with(".not"),
             doc_module,
             &bound.resolved_edges,
+            summary.outline.clone(),
+            bound.scope,
             sink,
             &view,
             &self.decl_locations,
             Some(&extra_decl_locations),
             &resolve_link_target,
         );
-
-        let module = ModuleIndex {
-            source: source.to_owned(),
-            is_document: !doc_path_norm.ends_with(".not"),
-            symbols: summary.outline.clone(),
-            hovers,
-            definitions,
-            local_scopes,
-            expr_types,
-            scope: bound.scope,
-        };
 
         SingleDocAnalysis {
             diagnostics,
@@ -1046,6 +1212,394 @@ fn goto_definition_in_module(module: &ModuleIndex, offset: u32) -> Option<Defini
         module: link.target_module.clone(),
         span: link.target_span,
     })
+}
+
+fn decl_target_in_module(
+    module: &ModuleIndex,
+    module_path: &str,
+    offset: u32,
+) -> Option<DefinitionTarget> {
+    let span = module
+        .decl_name_spans
+        .iter()
+        .copied()
+        .find(|s| !s.is_empty() && s.contains_inclusive(offset))?;
+    Some(DefinitionTarget {
+        module: module_path.to_owned(),
+        span,
+    })
+}
+
+fn local_references_in_module(
+    module: &ModuleIndex,
+    offset: u32,
+    include_declaration: bool,
+) -> Option<Vec<Span>> {
+    let def_span = module
+        .local_defs
+        .iter()
+        .copied()
+        .find(|s| !s.is_empty() && s.contains_inclusive(offset))
+        .or_else(|| {
+            module
+                .local_refs
+                .iter()
+                .find(|(origin, _)| !origin.is_empty() && origin.contains_inclusive(offset))
+                .map(|(_, def)| *def)
+        })?;
+    let mut out = Vec::new();
+    if include_declaration && !def_span.is_empty() {
+        out.push(def_span);
+    }
+    for &(origin, def) in &module.local_refs {
+        if def == def_span && !origin.is_empty() {
+            out.push(origin);
+        }
+    }
+    out.sort_by_key(|s| (s.start, s.end));
+    out.dedup();
+    Some(out)
+}
+
+fn definitions_to_in_module(
+    module: &ModuleIndex,
+    target_module: &str,
+    target_span: Span,
+) -> Vec<Span> {
+    let mut out: Vec<Span> = module
+        .definitions
+        .iter()
+        .filter(|d| d.target_module == target_module && d.target_span == target_span)
+        .map(|d| d.origin_span)
+        .collect();
+    out.sort_by_key(|s| (s.start, s.end));
+    out.dedup();
+    out
+}
+
+struct ActiveCall {
+    callee_text: String,
+    lparen_offset: usize,
+    active_param: u32,
+}
+
+/// Forward-scan `source[..offset]` to locate the innermost enclosing unclosed `(`
+/// call expression, accurately skipping strings, comments (in `.not`), and
+/// nested `()` / `[]` / `{}`.
+fn find_active_call(source: &str, offset: usize, is_document: bool) -> Option<ActiveCall> {
+    let bytes = source.as_bytes();
+    let limit = offset.min(bytes.len());
+    // Stack entries: (delimiter_byte, open_pos, comma_count)
+    let mut stack: Vec<(u8, usize, u32)> = Vec::new();
+    let mut i = 0usize;
+    while i < limit {
+        let b = bytes[i];
+        // Skip line/block comments in `.not` files
+        if !is_document && b == b'/' && i + 1 < limit {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < limit && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            } else if bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < limit && depth > 0 {
+                    if i + 1 < limit && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < limit && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
+        // Skip double-quoted string literals inside code expressions
+        if b == b'"' && (!is_document || !stack.is_empty()) {
+            i += 1;
+            while i < limit {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(limit);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => {
+                stack.push((b, i, 0));
+                i += 1;
+            }
+            b')' => {
+                if let Some(pos) = stack.iter().rposition(|(d, _, _)| *d == b'(') {
+                    stack.truncate(pos);
+                }
+                i += 1;
+            }
+            b']' => {
+                if let Some(pos) = stack.iter().rposition(|(d, _, _)| *d == b'[') {
+                    stack.truncate(pos);
+                }
+                i += 1;
+            }
+            b'}' => {
+                if let Some(pos) = stack.iter().rposition(|(d, _, _)| *d == b'{') {
+                    stack.truncate(pos);
+                }
+                i += 1;
+            }
+            b',' => {
+                if let Some(top) = stack.last_mut()
+                    && top.0 == b'('
+                {
+                    top.2 += 1;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    // Find the innermost open `(` whose preceding token is a callable expression.
+    for &(delim, open_pos, commas) in stack.iter().rev() {
+        if delim != b'(' {
+            continue;
+        }
+        let mut callee_end = open_pos;
+        while callee_end > 0 && matches!(bytes[callee_end - 1], b' ' | b'\t') {
+            callee_end -= 1;
+        }
+        // Skip optional generic type arguments `<...>` immediately before `(`.
+        if callee_end > 0 && bytes[callee_end - 1] == b'>' {
+            let mut depth = 0usize;
+            let mut j = callee_end;
+            while j > 0 {
+                j -= 1;
+                match bytes[j] {
+                    b'>' => depth += 1,
+                    b'<' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            callee_end = j;
+                            break;
+                        }
+                    }
+                    b'\n' => break,
+                    _ => {}
+                }
+            }
+        }
+        let callee_start = scan_receiver_start(bytes, callee_end);
+        let callee_text = source[callee_start..callee_end].trim();
+        if callee_text.is_empty() {
+            continue;
+        }
+        // In Markdown documents, only trigger for `#call(...)` or calls inside `#(...)`.
+        if is_document
+            && !preceded_by_hash(bytes, callee_start)
+            && !inside_hash_parens(&source[..callee_start])
+        {
+            continue;
+        }
+        return Some(ActiveCall {
+            callee_text: callee_text.to_owned(),
+            lparen_offset: open_pos,
+            active_param: commas,
+        });
+    }
+    None
+}
+
+fn compute_signature_help(
+    module: &ModuleIndex,
+    offset: u32,
+    lookup: &IdeLookup<'_>,
+) -> Option<SignatureHelpInfo> {
+    let call = find_active_call(&module.source, offset as usize, module.is_document)?;
+    let (label, is_method) = resolve_callee_display_signature(module, &call, offset, lookup)?;
+    let mut params = extract_signature_params(&label);
+    if is_method && params.first().is_some_and(|p| p.label.starts_with("self")) {
+        params.remove(0);
+    }
+    let active_parameter = if params.is_empty() {
+        0
+    } else {
+        call.active_param.min((params.len() - 1) as u32)
+    };
+    Some(SignatureHelpInfo {
+        label,
+        parameters: params,
+        active_parameter,
+    })
+}
+
+fn resolve_callee_display_signature(
+    module: &ModuleIndex,
+    call: &ActiveCall,
+    cursor_offset: u32,
+    lookup: &IdeLookup<'_>,
+) -> Option<(String, bool)> {
+    if let Some((receiver, member)) = call.callee_text.rsplit_once('.') {
+        let member = member.trim();
+        if let Some(target_mod) = lookup.resolve_namespace_chain(module, receiver)
+            && let Some(&Binding::Function(decl_id)) = lookup.exports_for(target_mod).get(member)
+        {
+            return Some((lookup.display_signature_for(decl_id).to_owned(), false));
+        }
+
+        let dot_offset = call
+            .lparen_offset
+            .saturating_sub(member.len() + 1) as u32;
+        let recv_ty = infer_receiver_type(module, receiver, dot_offset, cursor_offset)?;
+        if let Some(sig) = module.scope.methods.get(&(recv_ty.clone(), member.to_owned())) {
+            return Some((lookup.display_signature_for(sig.id).to_owned(), true));
+        }
+        for (name, _, params, ret) in builtin_methods_for_type(&recv_ty) {
+            if name == member {
+                let params_str = params
+                    .iter()
+                    .map(format_type)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let label = format!(
+                    "fn {}.{name}(self{}) -> {}",
+                    format_type(&recv_ty),
+                    if params_str.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {params_str}")
+                    },
+                    format_type(&ret)
+                );
+                return Some((label, true));
+            }
+        }
+        return None;
+    }
+
+    let name = call.callee_text.as_str();
+    let decl_id = match module.scope.bindings.get(name) {
+        Some(&Binding::Function(id)) => Some(id),
+        Some(_) => None,
+        None => match notist_builtins().exports.get(name) {
+            Some(&Binding::Function(id)) => Some(id),
+            _ => None,
+        },
+    }?;
+    Some((lookup.display_signature_for(decl_id).to_owned(), false))
+}
+
+/// Extract top-level parameter segments (including an optional trailing
+/// `[slot: Type]` default content slot, which Notist allows passing positionally)
+/// from a formatted signature string such as
+/// `fn foo<C: Type>(a: String, b: Int = 1)[body: Block] -> Block`.
+fn extract_signature_params(signature: &str) -> Vec<ParameterHelp> {
+    let bytes = signature.as_bytes();
+    let mut angle_depth = 0usize;
+    let mut open_paren = None;
+    let mut open_bracket = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => angle_depth += 1,
+            b'>' => angle_depth = angle_depth.saturating_sub(1),
+            b'(' if angle_depth == 0 && open_paren.is_none() => {
+                open_paren = Some(i);
+                // Jump past matching `)` so we can inspect a trailing `[slot: ...]`.
+                let mut depth = 0usize;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'(' | b'[' | b'{' | b'<' => depth += 1,
+                        b')' | b']' | b'}' | b'>' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 && bytes[i] == b')' {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            b'[' if angle_depth == 0 => {
+                open_bracket = Some(i);
+                break;
+            }
+            b'-' if angle_depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'>' => break,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut params = Vec::new();
+    if let Some(start) = open_paren {
+        if let Some(end) = find_matching_delim(bytes, start, b'(', b')') {
+            let inner = signature[start + 1..end].trim();
+            if !inner.is_empty() {
+                let mut seg_start = 0usize;
+                let mut nested = 0usize;
+                for (idx, &b) in inner.as_bytes().iter().enumerate() {
+                    match b {
+                        b'(' | b'[' | b'{' | b'<' => nested += 1,
+                        b')' | b']' | b'}' | b'>' => nested = nested.saturating_sub(1),
+                        b',' if nested == 0 => {
+                            let seg = inner[seg_start..idx].trim();
+                            if !seg.is_empty() {
+                                params.push(ParameterHelp {
+                                    label: seg.to_owned(),
+                                });
+                            }
+                            seg_start = idx + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                let tail = inner[seg_start..].trim();
+                if !tail.is_empty() {
+                    params.push(ParameterHelp {
+                        label: tail.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(b_start) = open_bracket
+        && let Some(b_end) = find_matching_delim(bytes, b_start, b'[', b']')
+    {
+        let slot = signature[b_start + 1..b_end].trim();
+        if !slot.is_empty() {
+            params.push(ParameterHelp {
+                label: slot.to_owned(),
+            });
+        }
+    }
+    params
+}
+
+fn find_matching_delim(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    for (rel, &b) in bytes[start..].iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && b == close && bytes[start] == open {
+                    return Some(start + rel);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn infer_receiver_type(
@@ -1468,21 +2022,22 @@ fn inside_hash_parens(prefix: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn build_module_semantic_index(
     module_path: &str,
+    source: String,
+    is_document: bool,
     module: &Module,
     imports: &[(&Import, ModuleId)],
+    symbols: Vec<DocumentSymbol>,
+    scope: ModuleScope,
     sink: SemanticSink,
     view: &InterfaceView<'_>,
     decl_locations: &[Vec<DeclLocation>],
     extra_decl_locations: Option<&[DeclLocation]>,
     resolve_doc_link: &dyn Fn(&str, Option<&str>) -> Option<(String, Span)>,
-) -> (
-    Vec<HoverInfo>,
-    Vec<DefinitionLink>,
-    Vec<LocalScopeEntry>,
-    Vec<(Span, Type)>,
-) {
+) -> ModuleIndex {
     let mut hovers = Vec::new();
     let mut definitions = Vec::new();
+    let mut decl_name_spans = Vec::new();
+    let mut semantic_tokens = Vec::new();
 
     // 1. Imports
     for &(import, target_id) in imports {
@@ -1496,6 +2051,13 @@ fn build_module_semantic_index(
             span: import.path_span,
             contents: format!("```not\nmodule \"{target_path}\"\n```"),
         });
+        if !import.path_span.is_empty() {
+            semantic_tokens.push(SemanticToken {
+                span: import.path_span,
+                kind: SemanticTokenKind::String,
+                modifiers: 0,
+            });
+        }
         match &import.kind {
             ImportKind::Alias { alias, span } => {
                 definitions.push(DefinitionLink {
@@ -1507,6 +2069,13 @@ fn build_module_semantic_index(
                     span: *span,
                     contents: format!("```not\nmodule {alias} = \"{target_path}\"\n```"),
                 });
+                if !span.is_empty() {
+                    semantic_tokens.push(SemanticToken {
+                        span: *span,
+                        kind: SemanticTokenKind::Namespace,
+                        modifiers: SEMANTIC_MOD_DECLARATION,
+                    });
+                }
             }
             ImportKind::Members(members) => {
                 let target_exports = &view.exports[target_id.0];
@@ -1521,6 +2090,7 @@ fn build_module_semantic_index(
                             &mut hovers,
                             &mut definitions,
                         );
+                        push_binding_semantic_token(member.name_span, binding, 0, &mut semantic_tokens);
                         if member.alias_span != member.name_span {
                             push_binding_info(
                                 member.alias_span,
@@ -1531,6 +2101,12 @@ fn build_module_semantic_index(
                                 &mut hovers,
                                 &mut definitions,
                             );
+                            push_binding_semantic_token(
+                                member.alias_span,
+                                binding,
+                                SEMANTIC_MOD_DECLARATION,
+                                &mut semantic_tokens,
+                            );
                         }
                     }
                 }
@@ -1539,36 +2115,72 @@ fn build_module_semantic_index(
         }
     }
 
-    // 2. Declaration header hovers
+    // 2. Declaration headers
+    let mut type_param_names: HashSet<&str> = HashSet::new();
     for decl in &module.declarations {
         match decl {
             Decl::Import(_) => {}
             Decl::Function(func) => {
+                for tp in &func.type_params {
+                    type_param_names.insert(tp.name.as_str());
+                }
                 if !func.name_span.is_empty() {
+                    decl_name_spans.push(func.name_span);
                     hovers.push(HoverInfo {
                         span: func.name_span,
                         contents: format!("```not\n{}\n```", format_function_signature(func)),
                     });
+                    semantic_tokens.push(SemanticToken {
+                        span: func.name_span,
+                        kind: SemanticTokenKind::Function,
+                        modifiers: SEMANTIC_MOD_DECLARATION,
+                    });
                 }
             }
             Decl::Method(method) => {
-                hovers.push(HoverInfo {
-                    span: method.name_span,
-                    contents: format!("```not\n{}\n```", format_method_signature(method)),
-                });
+                if !method.name_span.is_empty() {
+                    decl_name_spans.push(method.name_span);
+                    hovers.push(HoverInfo {
+                        span: method.name_span,
+                        contents: format!("```not\n{}\n```", format_method_signature(method)),
+                    });
+                    semantic_tokens.push(SemanticToken {
+                        span: method.name_span,
+                        kind: SemanticTokenKind::Method,
+                        modifiers: SEMANTIC_MOD_DECLARATION,
+                    });
+                }
             }
         }
     }
 
     // 3. Semantic events recorded directly by `check::Checker`
+    let mut local_defs = Vec::with_capacity(sink.local_defs.len());
+    let mut param_def_spans: HashSet<Span> = HashSet::new();
     for (span, name, ty, is_let) in sink.local_defs {
         let prefix = if is_let { "let " } else { "" };
         hovers.push(HoverInfo {
             span,
             contents: format!("```not\n{prefix}{name}: {}\n```", format_type(&ty)),
         });
+        if !span.is_empty() {
+            local_defs.push(span);
+            if !is_let {
+                param_def_spans.insert(span);
+            }
+            semantic_tokens.push(SemanticToken {
+                span,
+                kind: if is_let {
+                    SemanticTokenKind::Variable
+                } else {
+                    SemanticTokenKind::Parameter
+                },
+                modifiers: SEMANTIC_MOD_DECLARATION,
+            });
+        }
     }
 
+    let mut local_refs = Vec::with_capacity(sink.local_refs.len());
     for (origin_span, name, ty, def_span) in sink.local_refs {
         definitions.push(DefinitionLink {
             origin_span,
@@ -1579,6 +2191,18 @@ fn build_module_semantic_index(
             span: origin_span,
             contents: format!("```not\n{name}: {}\n```", format_type(&ty)),
         });
+        if !origin_span.is_empty() {
+            local_refs.push((origin_span, def_span));
+            semantic_tokens.push(SemanticToken {
+                span: origin_span,
+                kind: if param_def_spans.contains(&def_span) {
+                    SemanticTokenKind::Parameter
+                } else {
+                    SemanticTokenKind::Variable
+                },
+                modifiers: 0,
+            });
+        }
     }
 
     for (span, binding) in sink.binding_refs {
@@ -1591,6 +2215,7 @@ fn build_module_semantic_index(
             &mut hovers,
             &mut definitions,
         );
+        push_binding_semantic_token(span, binding, 0, &mut semantic_tokens);
     }
 
     for (span, decl_id) in sink.method_refs {
@@ -1604,6 +2229,13 @@ fn build_module_semantic_index(
             span,
             contents: format!("```not\n{}\n```", loc.signature),
         });
+        if !span.is_empty() {
+            semantic_tokens.push(SemanticToken {
+                span,
+                kind: SemanticTokenKind::Method,
+                modifiers: 0,
+            });
+        }
     }
 
     for (span, recv_ty, method_name, params, ret) in sink.builtin_method_refs {
@@ -1625,10 +2257,118 @@ fn build_module_semantic_index(
                 format_type(&ret)
             ),
         });
+        if !span.is_empty() {
+            semantic_tokens.push(SemanticToken {
+                span,
+                kind: SemanticTokenKind::Method,
+                modifiers: SEMANTIC_MOD_DEFAULT_LIBRARY,
+            });
+        }
     }
 
     for (span, target) in sink.doc_links {
         push_doc_link(module_path, &target, span, resolve_doc_link, &mut definitions);
+    }
+
+    // 4. Lexical tokens for `.not` code modules (keywords, types, strings, numbers, comments)
+    if !is_document {
+        let covered: HashSet<Span> = semantic_tokens.iter().map(|t| t.span).collect();
+        let (lex_tokens, comments) = lex_with_comments(&source);
+        for comment_span in comments {
+            if !comment_span.is_empty() {
+                semantic_tokens.push(SemanticToken {
+                    span: comment_span,
+                    kind: SemanticTokenKind::Comment,
+                    modifiers: 0,
+                });
+            }
+        }
+        for tok in lex_tokens {
+            if tok.span.is_empty() || covered.contains(&tok.span) {
+                continue;
+            }
+            match tok.kind {
+                TokenKind::Import
+                | TokenKind::As
+                | TokenKind::Fn
+                | TokenKind::Where
+                | TokenKind::Match
+                | TokenKind::Let
+                | TokenKind::For
+                | TokenKind::In
+                | TokenKind::If
+                | TokenKind::Else
+                | TokenKind::True
+                | TokenKind::False => semantic_tokens.push(SemanticToken {
+                    span: tok.span,
+                    kind: SemanticTokenKind::Keyword,
+                    modifiers: 0,
+                }),
+                TokenKind::Int | TokenKind::Float => semantic_tokens.push(SemanticToken {
+                    span: tok.span,
+                    kind: SemanticTokenKind::Number,
+                    modifiers: 0,
+                }),
+                TokenKind::String => semantic_tokens.push(SemanticToken {
+                    span: tok.span,
+                    kind: SemanticTokenKind::String,
+                    modifiers: 0,
+                }),
+                TokenKind::Arrow
+                | TokenKind::FatArrow
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::LtEq
+                | TokenKind::GtEq
+                | TokenKind::AndAnd
+                | TokenKind::OrOr => semantic_tokens.push(SemanticToken {
+                    span: tok.span,
+                    kind: SemanticTokenKind::Operator,
+                    modifiers: 0,
+                }),
+                TokenKind::Ident => {
+                    let text = &source[tok.span.start as usize..tok.span.end as usize];
+                    if matches!(
+                        text,
+                        "Unit" | "Bool" | "Int" | "Float" | "String" | "Inline" | "Block" | "Type"
+                    ) {
+                        semantic_tokens.push(SemanticToken {
+                            span: tok.span,
+                            kind: SemanticTokenKind::Type,
+                            modifiers: SEMANTIC_MOD_DEFAULT_LIBRARY,
+                        });
+                    } else if text == "compile_error" {
+                        semantic_tokens.push(SemanticToken {
+                            span: tok.span,
+                            kind: SemanticTokenKind::Keyword,
+                            modifiers: 0,
+                        });
+                    } else if type_param_names.contains(text) {
+                        semantic_tokens.push(SemanticToken {
+                            span: tok.span,
+                            kind: SemanticTokenKind::Type,
+                            modifiers: 0,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Sort and eliminate overlapping semantic tokens (earlier/narrower semantic tokens win).
+    semantic_tokens.sort_by_key(|t| (t.span.start, t.span.end));
+    let mut normalized_tokens: Vec<SemanticToken> = Vec::with_capacity(semantic_tokens.len());
+    for tok in semantic_tokens {
+        if tok.span.is_empty() {
+            continue;
+        }
+        if let Some(prev) = normalized_tokens.last()
+            && tok.span.start < prev.span.end
+        {
+            continue;
+        }
+        normalized_tokens.push(tok);
     }
 
     let local_scopes = sink
@@ -1641,7 +2381,55 @@ fn build_module_semantic_index(
         })
         .collect();
 
-    (hovers, definitions, local_scopes, sink.expr_types)
+    ModuleIndex {
+        source,
+        is_document,
+        symbols,
+        decl_name_spans,
+        hovers,
+        definitions,
+        local_defs,
+        local_refs,
+        local_scopes,
+        expr_types: sink.expr_types,
+        semantic_tokens: normalized_tokens,
+        scope,
+    }
+}
+
+fn push_binding_semantic_token(
+    span: Span,
+    binding: Binding,
+    extra_modifiers: u32,
+    out: &mut Vec<SemanticToken>,
+) {
+    if span.is_empty() {
+        return;
+    }
+    match binding {
+        Binding::Function(decl_id) => {
+            let mut modifiers = extra_modifiers;
+            if decl_id.module == ModuleId::NOTIST {
+                modifiers |= SEMANTIC_MOD_DEFAULT_LIBRARY;
+            }
+            out.push(SemanticToken {
+                span,
+                kind: SemanticTokenKind::Function,
+                modifiers,
+            });
+        }
+        Binding::Namespace(module_id) => {
+            let mut modifiers = extra_modifiers;
+            if module_id == ModuleId::NOTIST {
+                modifiers |= SEMANTIC_MOD_DEFAULT_LIBRARY;
+            }
+            out.push(SemanticToken {
+                span,
+                kind: SemanticTokenKind::Namespace,
+                modifiers,
+            });
+        }
+    }
 }
 
 fn lookup_decl_location<'a>(
@@ -1900,6 +2688,7 @@ fn extract_document_outline_and_links(
     body: &Expr,
     symbols: &mut Vec<DocumentSymbol>,
     anchors: &mut BTreeMap<String, Span>,
+    explicit_anchor_spans: &mut BTreeMap<String, Span>,
     links: &mut Vec<StaticLink>,
 ) {
     let blocks = match &body.kind {
@@ -1915,7 +2704,7 @@ fn extract_document_outline_and_links(
     // heading slugs never collide with explicit IDs later in the document
     // (matching `notist-ssg::document::Document::from_block`).
     for block in blocks {
-        collect_explicit_ids(block, anchors);
+        collect_explicit_ids(block, anchors, explicit_anchor_spans);
     }
 
     // Pass 2: collect headings (with auto `heading_slug` dedup) and static links.
@@ -1945,7 +2734,11 @@ fn extract_document_outline_and_links(
     }
 }
 
-fn collect_explicit_ids(block: &BlockPiece, anchors: &mut BTreeMap<String, Span>) {
+fn collect_explicit_ids(
+    block: &BlockPiece,
+    anchors: &mut BTreeMap<String, Span>,
+    explicit_anchor_spans: &mut BTreeMap<String, Span>,
+) {
     match block {
         BlockPiece::Attr { .. } => {}
         BlockPiece::Paragraph { attrs, span, .. }
@@ -1955,20 +2748,20 @@ fn collect_explicit_ids(block: &BlockPiece, anchors: &mut BTreeMap<String, Span>
         | BlockPiece::Math { attrs, span, .. }
         | BlockPiece::Divider { attrs, span }
         | BlockPiece::Expr { attrs, span, .. } => {
-            record_attr_id(attrs, *span, anchors);
+            record_attr_id(attrs, *span, anchors, explicit_anchor_spans);
         }
         BlockPiece::List { items, attrs, span, .. } => {
-            record_attr_id(attrs, *span, anchors);
+            record_attr_id(attrs, *span, anchors, explicit_anchor_spans);
             for item in items {
                 for child in item {
-                    collect_explicit_ids(child, anchors);
+                    collect_explicit_ids(child, anchors, explicit_anchor_spans);
                 }
             }
         }
         BlockPiece::Quote { body, attrs, span } => {
-            record_attr_id(attrs, *span, anchors);
+            record_attr_id(attrs, *span, anchors, explicit_anchor_spans);
             for child in body {
-                collect_explicit_ids(child, anchors);
+                collect_explicit_ids(child, anchors, explicit_anchor_spans);
             }
         }
     }
@@ -2095,14 +2888,75 @@ fn record_attr_id(
     attrs: &[crate::ast::AttrEntry],
     span: Span,
     ids: &mut BTreeMap<String, Span>,
+    explicit_anchor_spans: &mut BTreeMap<String, Span>,
 ) {
     for entry in attrs {
         if entry.key == "id"
             && let AttrLiteral::String(id) = &entry.value
         {
             ids.entry(id.clone()).or_insert(span);
+            explicit_anchor_spans
+                .entry(id.clone())
+                .or_insert(entry.span);
         }
     }
+}
+
+/// Compute a clean relative POSIX path (`./...` or `../...`) from `from_file`
+/// to `to_file` (both normalized workspace-relative POSIX paths).
+pub fn relative_posix_path(from_file: &str, to_file: &str) -> String {
+    let from_dir = from_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let from_segs: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to_segs: Vec<&str> = to_file.split('/').filter(|s| !s.is_empty()).collect();
+    let common = from_segs
+        .iter()
+        .zip(to_segs.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let ups = from_segs.len() - common;
+    let tail = to_segs[common..].join("/");
+    if ups == 0 {
+        format!("./{tail}")
+    } else {
+        format!("{}{tail}", "../".repeat(ups))
+    }
+}
+
+/// Returns `true` if `name` is a valid non-keyword Notist identifier.
+pub fn is_valid_ident(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    !matches!(
+        name,
+        "fn" | "let"
+            | "if"
+            | "else"
+            | "match"
+            | "where"
+            | "import"
+            | "as"
+            | "for"
+            | "in"
+            | "true"
+            | "false"
+            | "compile_error"
+    )
+}
+
+/// Returns `true` if `name` is a valid explicit `@(id: "...")` anchor identifier.
+pub fn is_valid_anchor_id(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '#' | '"' | '\\' | '?' | '/'))
 }
 
 fn inline_pieces_plain_text(pieces: &[InlinePiece]) -> String {

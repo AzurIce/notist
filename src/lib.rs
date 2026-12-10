@@ -33,9 +33,15 @@ pub use execution::Executor;
 pub use inputs::{InputError, InputRead};
 pub use notist_core::ide::{
     CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
-    HoverInfo, LinkWarning, SharedIdeModules, SingleDocAnalysis, StaticLink, SymbolKind,
-    WorkspaceAnalysis, check_document_links, extract_document_summary, resolve_local_link_target,
+    HoverInfo, LinkWarning, ParameterHelp, SEMANTIC_MOD_DECLARATION, SEMANTIC_MOD_DEFAULT_LIBRARY,
+    SemanticToken, SemanticTokenKind, SharedIdeModules, SignatureHelpInfo, SingleDocAnalysis,
+    StaticLink, SymbolKind, WorkspaceAnalysis, check_document_links, extract_document_summary,
+    is_valid_anchor_id, is_valid_ident, relative_posix_path, resolve_local_link_target,
     summarize_source,
+};
+pub use session::{
+    CodeActionSuggestion, DocumentWidgets, EvaluatedWidget, PrepareRenameInfo, ReferenceLocation,
+    TextReplacement, WorkspaceSession, WorkspaceSymbolItem,
 };
 pub use notist_core::{
     AttrValue, Attrs, Block, BlockKind, BlockNode, CoreDiagnostic, CustomNode, CustomValue,
@@ -45,4 +51,3 @@ pub use notist_core::{
     Utf16Position, Utf16Range, Value, WidgetSlot, WidgetSlotKind, WidgetValue, heading_slug,
 };
 pub use resources::{FsResources, MemoryResources, OverlayResources, ResourceError, Resources};
-pub use session::{DocumentWidgets, EvaluatedWidget, WorkspaceSession};

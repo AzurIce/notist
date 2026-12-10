@@ -19,18 +19,26 @@ use notist_html::{
     web_component_tag, write_common_attrs,
 };
 use serde::{Deserialize, Serialize};
-use tower_lsp::jsonrpc::Result;
+use tower_lsp::jsonrpc::{Error as RpcError, Result};
 use tower_lsp::lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
-    CompletionTextEdit, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams,
-    DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, GotoDefinitionParams,
-    GotoDefinitionResponse, Hover, HoverContents, HoverParams, HoverProviderCapability,
-    InitializeParams, InitializeResult, InitializedParams, Location, MarkupContent, MarkupKind,
-    NumberOrString, OneOf, Position, ProgressParams, ProgressParamsValue, Range,
-    ServerCapabilities, SymbolKind, TextDocumentContentChangeEvent, TextDocumentSyncCapability,
+    CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
+    CodeActionProviderCapability, CodeActionResponse, CompletionItem, CompletionItemKind,
+    CompletionOptions, CompletionParams, CompletionResponse, CompletionTextEdit, Diagnostic,
+    DiagnosticSeverity, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DocumentSymbol, DocumentSymbolParams,
+    DocumentSymbolResponse, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents,
+    HoverParams, HoverProviderCapability, InitializeParams, InitializeResult, InitializedParams,
+    Location, MarkupContent, MarkupKind, NumberOrString, OneOf, ParameterInformation,
+    ParameterLabel, Position, PrepareRenameResponse, ProgressParams, ProgressParamsValue, Range,
+    ReferenceParams, RenameOptions, RenameParams, SemanticToken as LspSemanticToken,
+    SemanticTokenModifier, SemanticTokenType, SemanticTokens, SemanticTokensFullOptions,
+    SemanticTokensLegend, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
+    SemanticTokensServerCapabilities, ServerCapabilities, SignatureHelp, SignatureHelpOptions,
+    SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind,
+    TextDocumentContentChangeEvent, TextDocumentPositionParams, TextDocumentSyncCapability,
     TextDocumentSyncKind, TextEdit, Url, WorkDoneProgress, WorkDoneProgressBegin,
-    WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressReport,
+    WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressReport, WorkspaceEdit,
+    WorkspaceSymbolParams,
     notification::Progress,
     request::WorkDoneProgressCreate,
 };
@@ -479,10 +487,36 @@ impl LanguageServer for Backend {
                     TextDocumentSyncKind::INCREMENTAL,
                 )),
                 document_symbol_provider: Some(OneOf::Left(true)),
+                workspace_symbol_provider: Some(OneOf::Left(true)),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 definition_provider: Some(OneOf::Left(true)),
+                references_provider: Some(OneOf::Left(true)),
+                rename_provider: Some(OneOf::Right(RenameOptions {
+                    prepare_provider: Some(true),
+                    work_done_progress_options: Default::default(),
+                })),
+                code_action_provider: Some(CodeActionProviderCapability::Options(
+                    CodeActionOptions {
+                        code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
+                        ..Default::default()
+                    },
+                )),
+                signature_help_provider: Some(SignatureHelpOptions {
+                    trigger_characters: Some(vec!["(".into(), ",".into()]),
+                    retrigger_characters: Some(vec![",".into()]),
+                    ..Default::default()
+                }),
+                semantic_tokens_provider: Some(
+                    SemanticTokensServerCapabilities::SemanticTokensOptions(
+                        SemanticTokensOptions {
+                            legend: semantic_tokens_legend(),
+                            full: Some(SemanticTokensFullOptions::Bool(true)),
+                            ..Default::default()
+                        },
+                    ),
+                ),
                 completion_provider: Some(CompletionOptions {
-                    trigger_characters: Some(vec!["#".into(), ".".into()]),
+                    trigger_characters: Some(vec!["#".into(), ".".into(), "/".into()]),
                     ..Default::default()
                 }),
                 experimental: Some(serde_json::json!({
@@ -871,6 +905,8 @@ impl LanguageServer for Backend {
                         CompletionKind::Module => CompletionItemKind::MODULE,
                         CompletionKind::Keyword => CompletionItemKind::KEYWORD,
                         CompletionKind::Type => CompletionItemKind::CLASS,
+                        CompletionKind::File => CompletionItemKind::FILE,
+                        CompletionKind::Anchor => CompletionItemKind::REFERENCE,
                     }),
                     detail: c.detail,
                     text_edit: Some(CompletionTextEdit::Edit(TextEdit {
@@ -882,6 +918,227 @@ impl LanguageServer for Backend {
             })
             .collect();
         Ok(Some(CompletionResponse::Array(items)))
+    }
+
+    async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
+        let uri = &params.text_document_position.text_document.uri;
+        let position = params.text_document_position.position;
+        let include_declaration = params.context.include_declaration;
+        let state = self.state.lock().await;
+        let Some(rel) = state.uri_to_rel.get(uri) else {
+            return Ok(None);
+        };
+        let Some(source) = state.session.get_file(rel) else {
+            return Ok(None);
+        };
+        let lines = state
+            .session
+            .line_index(rel)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        let offset = lines.offset(&source, from_lsp_position(position)) as u32;
+        let refs = state
+            .session
+            .file_references(rel, offset, include_declaration);
+        let mut locations = Vec::with_capacity(refs.len());
+        for r in refs {
+            let Some(target_uri) = state.files.get(&r.module) else {
+                continue;
+            };
+            let Some(target_source) = state.session.get_file(&r.module) else {
+                continue;
+            };
+            let target_lines = state
+                .session
+                .line_index(&r.module)
+                .unwrap_or_else(|| Arc::new(LineIndex::new(&target_source)));
+            locations.push(Location {
+                uri: target_uri.clone(),
+                range: to_lsp_range(&target_lines, &target_source, r.span),
+            });
+        }
+        Ok(Some(locations))
+    }
+
+    async fn symbol(
+        &self,
+        params: WorkspaceSymbolParams,
+    ) -> Result<Option<Vec<SymbolInformation>>> {
+        let state = self.state.lock().await;
+        let items = state.session.workspace_symbols(&params.query, 200);
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(uri) = state.files.get(&item.module) else {
+                continue;
+            };
+            let Some(source) = state.session.get_file(&item.module) else {
+                continue;
+            };
+            let lines = state
+                .session
+                .line_index(&item.module)
+                .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+            #[allow(deprecated)]
+            out.push(SymbolInformation {
+                name: item.name,
+                kind: match item.kind {
+                    NotcSymbolKind::Function => SymbolKind::FUNCTION,
+                    NotcSymbolKind::Method => SymbolKind::METHOD,
+                    NotcSymbolKind::Heading => SymbolKind::STRING,
+                },
+                tags: None,
+                deprecated: None,
+                location: Location {
+                    uri: uri.clone(),
+                    range: to_lsp_range(&lines, &source, item.span),
+                },
+                container_name: item.container_name,
+            });
+        }
+        Ok(Some(out))
+    }
+
+    async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
+        let uri = &params.text_document_position_params.text_document.uri;
+        let position = params.text_document_position_params.position;
+        let state = self.state.lock().await;
+        let Some(rel) = state.uri_to_rel.get(uri) else {
+            return Ok(None);
+        };
+        let Some(source) = state.session.get_file(rel) else {
+            return Ok(None);
+        };
+        let lines = state
+            .session
+            .line_index(rel)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        let offset = lines.offset(&source, from_lsp_position(position)) as u32;
+        let Some(info) = state.session.file_signature_help(rel, offset) else {
+            return Ok(None);
+        };
+        let parameters = info
+            .parameters
+            .into_iter()
+            .map(|p| ParameterInformation {
+                label: ParameterLabel::Simple(p.label),
+                documentation: None,
+            })
+            .collect();
+        Ok(Some(SignatureHelp {
+            signatures: vec![SignatureInformation {
+                label: info.label,
+                documentation: None,
+                parameters: Some(parameters),
+                active_parameter: Some(info.active_parameter),
+            }],
+            active_signature: Some(0),
+            active_parameter: Some(info.active_parameter),
+        }))
+    }
+
+    async fn semantic_tokens_full(
+        &self,
+        params: SemanticTokensParams,
+    ) -> Result<Option<SemanticTokensResult>> {
+        let uri = &params.text_document.uri;
+        let state = self.state.lock().await;
+        let Some(rel) = state.uri_to_rel.get(uri) else {
+            return Ok(None);
+        };
+        let Some(source) = state.session.get_file(rel) else {
+            return Ok(None);
+        };
+        let lines = state
+            .session
+            .line_index(rel)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        let raw_tokens = state.session.file_semantic_tokens(rel);
+        let data = encode_semantic_tokens(&source, &lines, &raw_tokens);
+        Ok(Some(SemanticTokensResult::Tokens(SemanticTokens {
+            result_id: None,
+            data,
+        })))
+    }
+
+    async fn prepare_rename(
+        &self,
+        params: TextDocumentPositionParams,
+    ) -> Result<Option<PrepareRenameResponse>> {
+        let uri = &params.text_document.uri;
+        let state = self.state.lock().await;
+        let Some(rel) = state.uri_to_rel.get(uri) else {
+            return Ok(None);
+        };
+        let Some(source) = state.session.get_file(rel) else {
+            return Ok(None);
+        };
+        let lines = state
+            .session
+            .line_index(rel)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        let offset = lines.offset(&source, from_lsp_position(params.position)) as u32;
+        let Some(info) = state.session.prepare_rename(rel, offset) else {
+            return Ok(None);
+        };
+        Ok(Some(PrepareRenameResponse::RangeWithPlaceholder {
+            range: to_lsp_range(&lines, &source, info.span),
+            placeholder: info.placeholder,
+        }))
+    }
+
+    async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
+        let uri = &params.text_document_position.text_document.uri;
+        let position = params.text_document_position.position;
+        let state = self.state.lock().await;
+        let Some(rel) = state.uri_to_rel.get(uri) else {
+            return Ok(None);
+        };
+        let Some(source) = state.session.get_file(rel) else {
+            return Ok(None);
+        };
+        let lines = state
+            .session
+            .line_index(rel)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        let offset = lines.offset(&source, from_lsp_position(position)) as u32;
+        let replacements = state
+            .session
+            .rename(rel, offset, &params.new_name)
+            .map_err(RpcError::invalid_params)?;
+        Ok(Some(replacements_to_workspace_edit(&state, replacements)))
+    }
+
+    async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+        let uri = &params.text_document.uri;
+        let state = self.state.lock().await;
+        let Some(rel) = state.uri_to_rel.get(uri) else {
+            return Ok(None);
+        };
+        let Some(source) = state.session.get_file(rel) else {
+            return Ok(None);
+        };
+        let lines = state
+            .session
+            .line_index(rel)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        let start = lines.offset(&source, from_lsp_position(params.range.start)) as u32;
+        let end = (lines.offset(&source, from_lsp_position(params.range.end)) as u32).max(start);
+        let suggestions = state
+            .session
+            .file_code_actions(rel, Span::new(start, end));
+        let actions: Vec<CodeActionOrCommand> = suggestions
+            .into_iter()
+            .map(|act| {
+                let edit = replacements_to_workspace_edit(&state, act.edits);
+                CodeActionOrCommand::CodeAction(CodeAction {
+                    title: act.title,
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    is_preferred: Some(act.is_preferred),
+                    edit: Some(edit),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        Ok(Some(actions))
     }
 }
 
@@ -1563,6 +1820,109 @@ fn to_lsp_position(position: Utf16Position) -> Position {
 fn to_lsp_range(lines: &LineIndex, source: &str, span: Span) -> Range {
     let (start, end) = lines.range(source, span);
     Range::new(to_lsp_position(start), to_lsp_position(end))
+}
+
+fn replacements_to_workspace_edit(
+    state: &LspState,
+    replacements: Vec<notist::TextReplacement>,
+) -> WorkspaceEdit {
+    let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+    for rep in replacements {
+        let Some(uri) = state.files.get(&rep.module) else {
+            continue;
+        };
+        let Some(source) = state.session.get_file(&rep.module) else {
+            continue;
+        };
+        let lines = state
+            .session
+            .line_index(&rep.module)
+            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        changes.entry(uri.clone()).or_default().push(TextEdit {
+            range: to_lsp_range(&lines, &source, rep.span),
+            new_text: rep.new_text,
+        });
+    }
+    WorkspaceEdit {
+        changes: Some(changes),
+        ..Default::default()
+    }
+}
+
+fn semantic_tokens_legend() -> SemanticTokensLegend {
+    SemanticTokensLegend {
+        token_types: vec![
+            SemanticTokenType::KEYWORD,
+            SemanticTokenType::TYPE,
+            SemanticTokenType::FUNCTION,
+            SemanticTokenType::METHOD,
+            SemanticTokenType::NAMESPACE,
+            SemanticTokenType::PARAMETER,
+            SemanticTokenType::VARIABLE,
+            SemanticTokenType::STRING,
+            SemanticTokenType::NUMBER,
+            SemanticTokenType::COMMENT,
+            SemanticTokenType::OPERATOR,
+        ],
+        token_modifiers: vec![
+            SemanticTokenModifier::DECLARATION,
+            SemanticTokenModifier::DEFAULT_LIBRARY,
+        ],
+    }
+}
+
+fn encode_semantic_tokens(
+    source: &str,
+    lines: &LineIndex,
+    tokens: &[notist::SemanticToken],
+) -> Vec<LspSemanticToken> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut prev_line = 0u32;
+    let mut prev_start = 0u32;
+
+    for tok in tokens {
+        let start = (tok.span.start as usize).min(source.len());
+        let end = (tok.span.end as usize).min(source.len());
+        if end <= start || !source.is_char_boundary(start) || !source.is_char_boundary(end) {
+            continue;
+        }
+        // LSP semantic tokens cannot span multiple lines: split on `\n`.
+        let mut seg_start = start;
+        while seg_start < end {
+            let nl = source[seg_start..end]
+                .find('\n')
+                .map(|rel| seg_start + rel)
+                .unwrap_or(end);
+            let mut seg_end = nl;
+            if seg_end > seg_start && source.as_bytes()[seg_end - 1] == b'\r' {
+                seg_end -= 1;
+            }
+            if seg_end > seg_start {
+                let start_pos = lines.position(source, seg_start);
+                let end_pos = lines.position(source, seg_end);
+                let length = end_pos.character.saturating_sub(start_pos.character);
+                if length > 0 {
+                    let delta_line = start_pos.line.saturating_sub(prev_line);
+                    let delta_start = if delta_line == 0 {
+                        start_pos.character.saturating_sub(prev_start)
+                    } else {
+                        start_pos.character
+                    };
+                    out.push(LspSemanticToken {
+                        delta_line,
+                        delta_start,
+                        length,
+                        token_type: tok.kind as u32,
+                        token_modifiers_bitset: tok.modifiers,
+                    });
+                    prev_line = start_pos.line;
+                    prev_start = start_pos.character;
+                }
+            }
+            seg_start = if nl < end { nl + 1 } else { end };
+        }
+    }
+    out
 }
 
 fn to_lsp_symbol(sym: &NotcSymbol, source: &str, lines: &LineIndex) -> DocumentSymbol {

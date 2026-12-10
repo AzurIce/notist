@@ -54,9 +54,27 @@ impl Lsp {
         );
         assert_eq!(
             init["result"]["capabilities"]["completionProvider"]["triggerCharacters"],
-            json!(["#", "."])
+            json!(["#", ".", "/"])
         );
         assert_eq!(init["result"]["capabilities"]["textDocumentSync"], json!(2));
+        assert_eq!(init["result"]["capabilities"]["referencesProvider"], json!(true));
+        assert_eq!(init["result"]["capabilities"]["workspaceSymbolProvider"], json!(true));
+        assert_eq!(
+            init["result"]["capabilities"]["renameProvider"]["prepareProvider"],
+            json!(true)
+        );
+        assert_eq!(
+            init["result"]["capabilities"]["codeActionProvider"]["codeActionKinds"],
+            json!(["quickfix"])
+        );
+        assert_eq!(
+            init["result"]["capabilities"]["signatureHelpProvider"]["triggerCharacters"],
+            json!(["(", ","])
+        );
+        assert_eq!(
+            init["result"]["capabilities"]["semanticTokensProvider"]["full"],
+            json!(true)
+        );
         assert_eq!(
             init["result"]["capabilities"]["experimental"]["notist"],
             json!({
@@ -824,5 +842,467 @@ where C == Inline || C == Block
     assert!(
         html.contains("<strong>a + b</strong>"),
         "expected replaced math output, got: {html}"
+    );
+}
+
+#[test]
+fn references_backlinks_and_workspace_symbols() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let lib_path = root.join("lib.not");
+    std::fs::write(
+        &lib_path,
+        "fn badge(kind: String, label: Inline) -> Inline {\n    let tag = kind;\n    strong(text(tag))\n}\n",
+    )
+    .unwrap();
+    let guide_path = root.join("guide.md");
+    std::fs::write(
+        &guide_path,
+        "# Guide\n\n## Architecture\n\nDetails here.\n",
+    )
+    .unwrap();
+    let a_path = root.join("a.md");
+    std::fs::write(
+        &a_path,
+        "#import \"./lib.not\" as lib\n\nSee [Guide](./guide.md) and [Arch](./guide.md#architecture).\n\n#lib.badge(\"info\", [A])\n",
+    )
+    .unwrap();
+    let b_path = root.join("b.md");
+    std::fs::write(
+        &b_path,
+        "#import \"./lib.not\" as lib\n\nAlso [Arch](./guide.md#architecture) and #lib.badge(\"ok\", [B]).\n",
+    )
+    .unwrap();
+
+    let lib_uri = url::Url::from_file_path(&lib_path).unwrap().to_string();
+    let guide_uri = url::Url::from_file_path(&guide_path).unwrap().to_string();
+    let a_uri = url::Url::from_file_path(&a_path).unwrap().to_string();
+    let b_uri = url::Url::from_file_path(&b_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized_with_capabilities(
+        root,
+        json!({ "window": { "workDoneProgress": true } }),
+    );
+    server.until(|m| m["method"] == "$/progress" && m["params"]["value"]["kind"] == "end");
+
+    // 1. Find references on `fn badge` declaration in `lib.not` (with & without declaration)
+    let refs_with_decl = server.request(
+        2,
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": lib_uri },
+            "position": { "line": 0, "character": 4 },
+            "context": { "includeDeclaration": true }
+        }),
+    );
+    let locs = refs_with_decl["result"].as_array().unwrap();
+    assert_eq!(locs.len(), 3, "expected decl + 2 calls: {locs:?}");
+    assert!(locs.iter().any(|l| l["uri"] == lib_uri));
+    assert!(locs.iter().any(|l| l["uri"] == a_uri));
+    assert!(locs.iter().any(|l| l["uri"] == b_uri));
+
+    let refs_no_decl = server.request(
+        3,
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": lib_uri },
+            "position": { "line": 0, "character": 4 },
+            "context": { "includeDeclaration": false }
+        }),
+    );
+    let locs_no_decl = refs_no_decl["result"].as_array().unwrap();
+    assert_eq!(locs_no_decl.len(), 2, "expected only 2 calls: {locs_no_decl:?}");
+    assert!(!locs_no_decl.iter().any(|l| l["uri"] == lib_uri));
+
+    // 2. Find references on local variable `tag` inside `lib.not`
+    let local_refs = server.request(
+        4,
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": lib_uri },
+            "position": { "line": 1, "character": 9 },
+            "context": { "includeDeclaration": true }
+        }),
+    );
+    let local_locs = local_refs["result"].as_array().unwrap();
+    assert_eq!(local_locs.len(), 2, "expected let def + use: {local_locs:?}");
+    assert!(local_locs.iter().all(|l| l["uri"] == lib_uri));
+
+    // 3. Backlinks on `## Architecture` in `guide.md` -> finds links in both `a.md` and `b.md`
+    let arch_backlinks = server.request(
+        5,
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": guide_uri },
+            "position": { "line": 2, "character": 4 },
+            "context": { "includeDeclaration": false }
+        }),
+    );
+    let arch_locs = arch_backlinks["result"].as_array().unwrap();
+    assert_eq!(arch_locs.len(), 2, "expected 2 backlinks to #architecture: {arch_locs:?}");
+    assert!(arch_locs.iter().any(|l| l["uri"] == a_uri));
+    assert!(arch_locs.iter().any(|l| l["uri"] == b_uri));
+
+    // 4. Backlinks on H1 `# Guide` -> includes whole-doc link `[Guide](./guide.md)` from `a.md`
+    let doc_backlinks = server.request(
+        6,
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": guide_uri },
+            "position": { "line": 0, "character": 3 },
+            "context": { "includeDeclaration": false }
+        }),
+    );
+    let doc_locs = doc_backlinks["result"].as_array().unwrap();
+    assert_eq!(doc_locs.len(), 1, "expected 1 doc backlink: {doc_locs:?}");
+    assert_eq!(doc_locs[0]["uri"], a_uri);
+
+    // 5. `workspace/symbol` searches both Markdown headings and `.not` functions
+    let sym_arch = server.request(7, "workspace/symbol", json!({ "query": "arch" }));
+    let arch_items = sym_arch["result"].as_array().unwrap();
+    assert!(
+        arch_items
+            .iter()
+            .any(|s| s["name"] == "Architecture" && s["location"]["uri"] == guide_uri),
+        "arch workspace symbols: {arch_items:?}"
+    );
+
+    let sym_badge = server.request(8, "workspace/symbol", json!({ "query": "badge" }));
+    let badge_items = sym_badge["result"].as_array().unwrap();
+    assert!(
+        badge_items
+            .iter()
+            .any(|s| s["name"] == "badge" && s["location"]["uri"] == lib_uri),
+        "badge workspace symbols: {badge_items:?}"
+    );
+}
+
+#[test]
+fn signature_help_and_semantic_tokens_for_not_and_markdown() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let ui_path = root.join("ui.not");
+    let ui_src = "// UI helpers\nfn card(kind: String, title: String)[body: Block] -> Block {\n    let k = kind;\n    callout(k, body)\n}\n";
+    std::fs::write(&ui_path, ui_src).unwrap();
+    let ui_uri = url::Url::from_file_path(&ui_path).unwrap().to_string();
+    let doc_uri = url::Url::from_file_path(root.join("doc.md"))
+        .unwrap()
+        .to_string();
+
+    let mut server = Lsp::initialized(root);
+    let doc_src = "#import \"./ui.not\" as ui\n\nPlain prose (hello, world).\n\n#ui.card(\"tip\", \n";
+    server.open(&doc_uri, 1, doc_src);
+    server.open(&ui_uri, 1, ui_src);
+
+    // 1. Signature help inside `#ui.card("tip", ` -> activeParameter == 1 (`title: String`)
+    let sig = server.request(
+        2,
+        "textDocument/signatureHelp",
+        json!({"textDocument":{"uri":doc_uri},"position":{"line":4,"character":16}}),
+    );
+    let sig_info = &sig["result"]["signatures"][0];
+    assert!(
+        sig_info["label"]
+            .as_str()
+            .unwrap()
+            .contains("fn card(kind: String, title: String)"),
+        "label: {:?}",
+        sig_info["label"]
+    );
+    assert_eq!(sig["result"]["activeParameter"], 1);
+    assert_eq!(sig_info["parameters"].as_array().unwrap().len(), 3);
+    assert_eq!(sig_info["parameters"][1]["label"], "title: String");
+    assert_eq!(sig_info["parameters"][2]["label"], "body: Block");
+
+    // 2. Plain Markdown parenthetical prose must NOT trigger signature help
+    let prose_sig = server.request(
+        3,
+        "textDocument/signatureHelp",
+        json!({"textDocument":{"uri":doc_uri},"position":{"line":2,"character":20}}),
+    );
+    assert!(prose_sig["result"].is_null());
+
+    // 3. Signature help inside `.not` for built-in `callout(k, body)` at 2nd arg
+    let not_sig = server.request(
+        4,
+        "textDocument/signatureHelp",
+        json!({"textDocument":{"uri":ui_uri},"position":{"line":3,"character":16}}),
+    );
+    assert!(
+        not_sig["result"]["signatures"][0]["label"]
+            .as_str()
+            .unwrap()
+            .contains("callout")
+    );
+    assert_eq!(not_sig["result"]["activeParameter"], 1);
+
+    // 4. Semantic tokens for `.not` include comment (9), keyword (0), function (2),
+    //    type (1), parameter (5), variable (6)
+    let ui_tokens = server.request(
+        5,
+        "textDocument/semanticTokens/full",
+        json!({"textDocument":{"uri":ui_uri}}),
+    );
+    let ui_data = ui_tokens["result"]["data"].as_array().unwrap();
+    assert!(!ui_data.is_empty() && ui_data.len() % 5 == 0);
+    let token_types: Vec<u64> = ui_data
+        .chunks_exact(5)
+        .map(|c| c[3].as_u64().unwrap())
+        .collect();
+    assert!(token_types.contains(&9), "expected COMMENT token: {token_types:?}");
+    assert!(token_types.contains(&0), "expected KEYWORD token: {token_types:?}");
+    assert!(token_types.contains(&2), "expected FUNCTION token: {token_types:?}");
+    assert!(token_types.contains(&1), "expected TYPE token: {token_types:?}");
+    assert!(token_types.contains(&5), "expected PARAMETER token: {token_types:?}");
+    assert!(token_types.contains(&6), "expected VARIABLE token: {token_types:?}");
+
+    // 5. Semantic tokens for `.md` highlight `#import` alias & `#ui.card` call
+    server.change(
+        &doc_uri,
+        2,
+        "#import \"./ui.not\" as ui\n\n#ui.card(\"tip\", \"Title\")[\nHello\n]\n",
+    );
+    let md_tokens = server.request(
+        6,
+        "textDocument/semanticTokens/full",
+        json!({"textDocument":{"uri":doc_uri}}),
+    );
+    let md_data = md_tokens["result"]["data"].as_array().unwrap();
+    let md_types: Vec<u64> = md_data
+        .chunks_exact(5)
+        .map(|c| c[3].as_u64().unwrap())
+        .collect();
+    assert!(md_types.contains(&4), "expected NAMESPACE token in .md: {md_types:?}");
+    assert!(md_types.contains(&2), "expected FUNCTION token in .md: {md_types:?}");
+}
+
+#[test]
+fn path_import_and_anchor_completions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    std::fs::create_dir_all(root.join("modules/pele")).unwrap();
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+    std::fs::write(
+        root.join("modules/pele/lib.not"),
+        "fn diagram(src: String) -> Block;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("notes/guide.md"),
+        "# Guide\n\n@(id: \"custom-sec\")\n## Custom\n\n## System Architecture\n",
+    )
+    .unwrap();
+    let doc_path = root.join("notes/doc.md");
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized_with_capabilities(
+        root,
+        json!({ "window": { "workDoneProgress": true } }),
+    );
+    server.until(|m| m["method"] == "$/progress" && m["params"]["value"]["kind"] == "end");
+
+    // 1. `#import "../` suggests `../modules/pele/lib.not` (kind FILE == 17)
+    server.open(&doc_uri, 1, "#import \"../\"\n\nSee [Guide](./) and [Arch](./guide.md#)\n");
+    let import_items = server.request(
+        2,
+        "textDocument/completion",
+        json!({"textDocument":{"uri":doc_uri},"position":{"line":0,"character":12}}),
+    );
+    let import_arr = import_items["result"].as_array().unwrap();
+    let pele_item = import_arr
+        .iter()
+        .find(|i| i["label"] == "../modules/pele/lib.not")
+        .expect("expected relative .not path completion");
+    assert_eq!(pele_item["kind"], 17); // FILE
+
+    // 2. `[Guide](./` suggests `./guide.md` (kind FILE == 17)
+    let link_items = server.request(
+        3,
+        "textDocument/completion",
+        json!({"textDocument":{"uri":doc_uri},"position":{"line":2,"character":14}}),
+    );
+    let link_arr = link_items["result"].as_array().unwrap();
+    assert!(
+        link_arr
+            .iter()
+            .any(|i| i["label"] == "./guide.md" && i["kind"] == 17),
+        "link path items: {link_arr:?}"
+    );
+
+    // 3. `[Arch](./guide.md#` suggests both `@(id: "custom-sec")` and auto `system-architecture`
+    let anchor_items = server.request(
+        4,
+        "textDocument/completion",
+        json!({"textDocument":{"uri":doc_uri},"position":{"line":2,"character":38}}),
+    );
+    let anchor_arr = anchor_items["result"].as_array().unwrap();
+    assert!(
+        anchor_arr
+            .iter()
+            .any(|i| i["label"] == "custom-sec" && i["kind"] == 18),
+        "expected custom-sec anchor: {anchor_arr:?}"
+    );
+    assert!(
+        anchor_arr
+            .iter()
+            .any(|i| i["label"] == "system-architecture" && i["kind"] == 18),
+        "expected system-architecture anchor: {anchor_arr:?}"
+    );
+    // Must not mix in `#` code builtins like `strong`
+    assert!(!anchor_arr.iter().any(|i| i["label"] == "strong"));
+}
+
+#[test]
+fn rename_and_auto_import_code_actions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    std::fs::create_dir_all(root.join("modules/pele")).unwrap();
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+
+    let pele_path = root.join("modules/pele/lib.not");
+    std::fs::write(
+        &pele_path,
+        "fn diagram(src: String) -> Block;\n",
+    )
+    .unwrap();
+    let guide_path = root.join("notes/guide.md");
+    std::fs::write(
+        &guide_path,
+        "# Guide\n\n@(id: \"old-sec\")\n## Section\n",
+    )
+    .unwrap();
+    let a_path = root.join("notes/a.md");
+    std::fs::write(
+        &a_path,
+        "#import \"../modules/pele/lib.not\" as pele\n\nSee [sec](./guide.md#old-sec).\n\n#pele.diagram(\"A\")\n",
+    )
+    .unwrap();
+    let b_path = root.join("notes/b.md");
+    std::fs::write(&b_path, "# Draft\n\n#pele.diagram(\"B\")\n").unwrap();
+    let c_path = root.join("notes/c.md");
+    std::fs::write(&c_path, "# Draft C\n\n#diagram(\"C\")\n").unwrap();
+
+    let pele_uri = url::Url::from_file_path(&pele_path).unwrap().to_string();
+    let guide_uri = url::Url::from_file_path(&guide_path).unwrap().to_string();
+    let a_uri = url::Url::from_file_path(&a_path).unwrap().to_string();
+    let b_uri = url::Url::from_file_path(&b_path).unwrap().to_string();
+    let c_uri = url::Url::from_file_path(&c_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized_with_capabilities(
+        root,
+        json!({ "window": { "workDoneProgress": true } }),
+    );
+    server.until(|m| m["method"] == "$/progress" && m["params"]["value"]["kind"] == "end");
+
+    // 1. `prepareRename` + `rename` on `fn diagram` in `modules/pele/lib.not`
+    let prep = server.request(
+        2,
+        "textDocument/prepareRename",
+        json!({"textDocument":{"uri":pele_uri},"position":{"line":0,"character":5}}),
+    );
+    assert_eq!(prep["result"]["placeholder"], "diagram");
+
+    let renamed = server.request(
+        3,
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": pele_uri },
+            "position": { "line": 0, "character": 5 },
+            "newName": "chart"
+        }),
+    );
+    let changes = renamed["result"]["changes"].as_object().unwrap();
+    assert_eq!(changes[&pele_uri][0]["newText"], "chart");
+    assert_eq!(changes[&a_uri][0]["newText"], "chart");
+
+    // Invalid identifier is rejected cleanly with JSON-RPC error
+    let bad_rename = server.request(
+        4,
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": pele_uri },
+            "position": { "line": 0, "character": 5 },
+            "newName": "fn"
+        }),
+    );
+    assert!(bad_rename["error"].is_object());
+
+    // 2. `prepareRename` + `rename` on explicit `@(id: "old-sec")` updates both `guide.md` and `a.md`
+    let prep_anchor = server.request(
+        5,
+        "textDocument/prepareRename",
+        json!({"textDocument":{"uri":guide_uri},"position":{"line":2,"character":9}}),
+    );
+    assert_eq!(prep_anchor["result"]["placeholder"], "old-sec");
+
+    let renamed_anchor = server.request(
+        6,
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": guide_uri },
+            "position": { "line": 2, "character": 9 },
+            "newName": "new-sec"
+        }),
+    );
+    let anchor_changes = renamed_anchor["result"]["changes"].as_object().unwrap();
+    assert_eq!(anchor_changes[&guide_uri][0]["newText"], "new-sec");
+    assert_eq!(anchor_changes[&a_uri][0]["newText"], "new-sec");
+
+    // 3. Auto-import `codeAction` for unknown module `#pele.diagram("B")` in `notes/b.md`
+    let actions_mod = server.request(
+        7,
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": b_uri },
+            "range": {
+                "start": { "line": 2, "character": 1 },
+                "end": { "line": 2, "character": 5 }
+            },
+            "context": { "diagnostics": [] }
+        }),
+    );
+    let mod_acts = actions_mod["result"].as_array().unwrap();
+    let import_pele = mod_acts
+        .iter()
+        .find(|a| a["title"].as_str().unwrap().contains("Import module `pele`"))
+        .expect("expected auto-import module quickfix");
+    assert_eq!(import_pele["kind"], "quickfix");
+    assert_eq!(import_pele["isPreferred"], true);
+    let edit_text = import_pele["edit"]["changes"][&b_uri][0]["newText"]
+        .as_str()
+        .unwrap();
+    assert!(
+        edit_text.contains("#import \"../modules/pele/lib.not\" as pele"),
+        "edit_text: {edit_text:?}"
+    );
+
+    // 4. Auto-import `codeAction` for unknown function `#diagram("C")` in `notes/c.md`
+    let actions_fn = server.request(
+        8,
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": c_uri },
+            "range": {
+                "start": { "line": 2, "character": 1 },
+                "end": { "line": 2, "character": 8 }
+            },
+            "context": { "diagnostics": [] }
+        }),
+    );
+    let fn_acts = actions_fn["result"].as_array().unwrap();
+    let import_fn = fn_acts
+        .iter()
+        .find(|a| a["title"].as_str().unwrap().contains("Import `diagram`"))
+        .expect("expected auto-import function quickfix");
+    let fn_edit_text = import_fn["edit"]["changes"][&c_uri][0]["newText"]
+        .as_str()
+        .unwrap();
+    assert!(
+        fn_edit_text.contains("#import \"../modules/pele/lib.not\": diagram"),
+        "fn_edit_text: {fn_edit_text:?}"
     );
 }

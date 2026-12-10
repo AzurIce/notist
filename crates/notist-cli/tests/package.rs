@@ -638,8 +638,9 @@ content = "content"
         "# Demo\n\nInline $a + b$.\n\n$$\nc = d\n$$\n",
     );
 
-    // Site check & build
+    // Static check, dry-run build, and full site build
     success(run(root, &["check"]));
+    success(run(root, &["build", "--dry-run"]));
     success(run(root, &["build"]));
     let site_html = std::fs::read_to_string(root.join("notist-output/math-demo/index.html")).unwrap();
     assert!(site_html.contains(r#"<notist-modules-katex-math notist-content="inline""#));

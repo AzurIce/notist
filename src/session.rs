@@ -18,15 +18,16 @@ use std::sync::{Arc, Mutex};
 
 use comemo::{Track, Tracked, memoize, track};
 use notist_core::{
-    CheckedProject, CoreDiagnostic, DataHost, Decl, DocumentError, EditorDocument, EvalLimits,
-    Import, JsonValue, LineIndex, ProjectDiagnosticKind, ReplacementSpec, Span, TypeError,
-    Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue, check_project,
+    CheckedProject, CoreDiagnostic, DataHost, Decl, DiagnosticPhase, DocumentError, EditorDocument,
+    EvalLimits, Import, JsonValue, LineIndex, ProjectDiagnosticKind, ReplacementErrorKind,
+    ReplacementSpec, Span, TypeError, Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue,
+    check_project, format_replacement_error,
     ide::{
         CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
         HoverInfo, LinkWarning, SemanticToken, SharedIdeModules, SignatureHelpInfo,
-        SingleDocAnalysis, SymbolKind, WorkspaceAnalysis, check_document_links,
-        extract_document_summary, is_valid_anchor_id, is_valid_ident, relative_posix_path,
-        resolve_local_link_target,
+        SingleDocAnalysis, SymbolKind, WorkspaceAnalysis, check_document_images,
+        check_document_links, extract_document_summary, is_valid_anchor_id, is_valid_ident,
+        relative_posix_path, resolve_local_link_target,
     },
     normalize_path, parse_file, parse_markdown_editor_decor, resolve_import_path,
 };
@@ -186,6 +187,58 @@ pub struct TextReplacement {
     pub module: String,
     pub span: Span,
     pub new_text: String,
+}
+
+/// Severity of a unified workspace diagnostic (shared by `notist check` and `notist lsp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+}
+
+/// Origin category of a unified workspace diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkspaceDiagnosticKind {
+    Parse,
+    Type,
+    Link,
+    Image,
+    Replacement,
+}
+
+impl WorkspaceDiagnosticKind {
+    /// Short code label rendered by `notist check` (`codespan-reporting`).
+    pub fn cli_code(self) -> &'static str {
+        match self {
+            Self::Parse => "syntax",
+            Self::Type => "type",
+            Self::Link => "link",
+            Self::Image => "image",
+            Self::Replacement => "replacement",
+        }
+    }
+
+    /// Diagnostic source string reported by `notist lsp`.
+    pub fn lsp_source(self) -> &'static str {
+        match self {
+            Self::Parse => "notc:parse",
+            Self::Type => "notc:type",
+            Self::Link => "notist:link",
+            Self::Image => "notist:image",
+            Self::Replacement => "notist:replacement",
+        }
+    }
+}
+
+/// Unified static diagnostic emitted by [`WorkspaceSession`] and consumed
+/// identically by both `notist check` and `notist lsp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceDiagnostic {
+    pub module: String,
+    pub span: Span,
+    pub severity: DiagnosticSeverity,
+    pub kind: WorkspaceDiagnosticKind,
+    pub message: String,
 }
 
 /// A quick-fix code action suggestion (e.g. auto-import for an unresolved symbol).
@@ -453,6 +506,94 @@ impl WorkspaceSession {
             |target_rel| target_summaries.get(target_rel).map(|s| &s.anchors),
             |target_rel| self.world.files.contains_key(target_rel) || extra_exists(target_rel),
         )
+    }
+
+    /// Per-file incremental static image diagnostics for `path`.
+    pub fn file_image_errors(
+        &self,
+        path: &str,
+        extra_exists: impl Fn(&str) -> bool,
+    ) -> Vec<LinkWarning> {
+        let norm = normalize_virtual_path(path);
+        if norm.ends_with(".not") {
+            return Vec::new();
+        }
+        let tracked = self.world.track();
+        let Some(summary) = memo_document_summary(tracked, &norm) else {
+            return Vec::new();
+        };
+        if summary.images.is_empty() {
+            return Vec::new();
+        }
+        check_document_images(&norm, &summary.images, |target_rel| {
+            self.world.files.contains_key(target_rel) || extra_exists(target_rel)
+        })
+    }
+
+    /// Memoized static diagnostics for active `Notist.toml` replacement rules.
+    pub fn replacement_diagnostics(&self) -> Vec<WorkspaceDiagnostic> {
+        memo_replacement_diagnostics(self.world.track()).to_vec()
+    }
+
+    /// Unified per-file static diagnostics shared by `notist check` and `notist lsp`:
+    /// - Syntax / type / specialization errors (`DiagnosticSeverity::Error`)
+    /// - Static local image errors (`DiagnosticSeverity::Error`, aligned with Typst)
+    /// - Static local link & anchor warnings (`DiagnosticSeverity::Warning`)
+    /// - Active `Notist.toml` replacement diagnostics attributed to `path` (`DiagnosticSeverity::Error`)
+    pub fn check_file(
+        &self,
+        path: &str,
+        extra_exists: impl Fn(&str) -> bool,
+    ) -> Vec<WorkspaceDiagnostic> {
+        let norm = normalize_virtual_path(path);
+        if !self.world.files.contains_key(&norm) {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        for diag in self.file_diagnostics(&norm) {
+            let kind = match diag.phase() {
+                DiagnosticPhase::Parse => WorkspaceDiagnosticKind::Parse,
+                DiagnosticPhase::Type => WorkspaceDiagnosticKind::Type,
+            };
+            out.push(WorkspaceDiagnostic {
+                module: diag.module.clone(),
+                span: diag.span(),
+                severity: DiagnosticSeverity::Error,
+                kind,
+                message: diag.message(),
+            });
+        }
+
+        if !norm.ends_with(".not") {
+            for warn in self.file_link_warnings(&norm, &extra_exists) {
+                out.push(WorkspaceDiagnostic {
+                    module: norm.clone(),
+                    span: warn.span,
+                    severity: DiagnosticSeverity::Warning,
+                    kind: WorkspaceDiagnosticKind::Link,
+                    message: warn.message,
+                });
+            }
+            for err in self.file_image_errors(&norm, &extra_exists) {
+                out.push(WorkspaceDiagnostic {
+                    module: norm.clone(),
+                    span: err.span,
+                    severity: DiagnosticSeverity::Error,
+                    kind: WorkspaceDiagnosticKind::Image,
+                    message: err.message,
+                });
+            }
+        }
+
+        for diag in self.replacement_diagnostics() {
+            if diag.module == norm {
+                out.push(diag);
+            }
+        }
+
+        dedup_diagnostics(&mut out);
+        out
     }
 
     /// Per-file document symbols (outline headings for `.md`, functions/methods for `.not`).
@@ -1489,6 +1630,20 @@ fn dedup_references(refs: &mut Vec<ReferenceLocation>) {
     refs.dedup();
 }
 
+fn dedup_diagnostics(diags: &mut Vec<WorkspaceDiagnostic>) {
+    let mut seen = BTreeSet::new();
+    diags.retain(|d| {
+        seen.insert((
+            d.module.clone(),
+            d.span.start,
+            d.span.end,
+            d.severity,
+            d.kind,
+            d.message.clone(),
+        ))
+    });
+}
+
 fn collect_matching_symbols(
     module: &str,
     symbols: &[DocumentSymbol],
@@ -1671,6 +1826,106 @@ fn memo_single_doc_analysis(
         Some((target_rel.to_owned(), span))
     });
     Some(Arc::new(analysis))
+}
+
+#[memoize]
+fn memo_replacement_diagnostics(world: Tracked<WorkspaceWorld>) -> Arc<[WorkspaceDiagnostic]> {
+    let reps = world.replacements();
+    if reps.specs.is_empty() {
+        return Arc::from([]);
+    }
+
+    let mut path_set: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for spec in reps.specs.iter() {
+        for m in [&spec.from_module, &spec.to_module] {
+            if m == "notist" {
+                continue;
+            }
+            let norm = normalize_virtual_path(m);
+            if world.file(&norm).is_some() && path_set.insert(norm.clone()) {
+                queue.push_back(norm);
+            }
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        for imp in memo_file_imports(world, &cur).iter() {
+            if let Ok(target) = resolve_import_path(&cur, &imp.path)
+                && world.file(&target).is_some()
+                && path_set.insert(target.clone())
+            {
+                queue.push_back(target);
+            }
+        }
+    }
+
+    let mut sources: Vec<(String, Arc<str>)> = Vec::with_capacity(path_set.len());
+    for path in path_set {
+        if let Some(file) = world.file(&path) {
+            sources.push((path, file.text));
+        }
+    }
+    let pairs: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_ref()))
+        .collect();
+
+    let mut out = Vec::new();
+    match check_project(&pairs) {
+        Ok(project) => {
+            if let Err(errs) = project.with_replacements(&reps.specs) {
+                for err in errs {
+                    let (module, span) = match &err.kind {
+                        ReplacementErrorKind::SpecializationDiagnostic(diag) => {
+                            (diag.module.clone(), diag.span())
+                        }
+                        ReplacementErrorKind::UnknownModule { .. } => {
+                            ("Notist.toml".to_owned(), Span::new(0, 0))
+                        }
+                        _ => {
+                            let target = reps
+                                .specs
+                                .get(err.index)
+                                .and_then(|spec| {
+                                    [&spec.to_module, &spec.from_module]
+                                        .into_iter()
+                                        .find(|m| m.as_str() != "notist")
+                                        .map(|m| normalize_virtual_path(m))
+                                        .filter(|m| world.file(m).is_some())
+                                })
+                                .unwrap_or_else(|| "Notist.toml".to_owned());
+                            (target, Span::new(0, 0))
+                        }
+                    };
+                    out.push(WorkspaceDiagnostic {
+                        module,
+                        span,
+                        severity: DiagnosticSeverity::Error,
+                        kind: WorkspaceDiagnosticKind::Replacement,
+                        message: format_replacement_error(&err),
+                    });
+                }
+            }
+        }
+        Err(diags) => {
+            for diag in diags {
+                let kind = match diag.phase() {
+                    DiagnosticPhase::Parse => WorkspaceDiagnosticKind::Parse,
+                    DiagnosticPhase::Type => WorkspaceDiagnosticKind::Type,
+                };
+                out.push(WorkspaceDiagnostic {
+                    module: diag.module.clone(),
+                    span: diag.span(),
+                    severity: DiagnosticSeverity::Error,
+                    kind,
+                    message: diag.message(),
+                });
+            }
+        }
+    }
+
+    dedup_diagnostics(&mut out);
+    Arc::from(out)
 }
 
 #[derive(Clone)]
@@ -2051,5 +2306,65 @@ See [arch](./target.md#system-architecture), [bad anchor](./target.md#nope), [mi
             &widgets.widgets[1].value,
             Ok(WidgetValue::Inline(i)) if matches!(i.node().kind, InlineKind::Strong(_)) && i.plain_text() == "x^2"
         ));
+    }
+
+    #[test]
+    fn unified_check_file_reports_links_images_cross_module_compile_error_and_replacements() {
+        let mut session = WorkspaceSession::new();
+        session.set_file(
+            "lib/check.not",
+            r#"fn strict<C: Type>() -> Inline {
+    match C {
+        Inline => text("ok"),
+        _ => compile_error("bad type arg"),
+    }
+}
+"#,
+        );
+        session.set_file(
+            "notes/index.md",
+            r#"#import "../lib/check.not" as c
+
+# Home
+
+![ok](./logo.png)
+![missing](./gone.png)
+[broken](./nope.md)
+
+#c.strict<Int>()
+"#,
+        );
+
+        let diags = session.check_file("notes/index.md", |p| p == "notes/logo.png");
+        assert!(diags.iter().any(|d| {
+            d.severity == DiagnosticSeverity::Error
+                && d.kind == WorkspaceDiagnosticKind::Image
+                && d.message.contains("gone.png")
+        }));
+        assert!(!diags.iter().any(|d| d.message.contains("logo.png")));
+        assert!(diags.iter().any(|d| {
+            d.severity == DiagnosticSeverity::Warning
+                && d.kind == WorkspaceDiagnosticKind::Link
+                && d.message.contains("nope.md")
+        }));
+        assert!(diags.iter().any(|d| {
+            d.severity == DiagnosticSeverity::Error
+                && d.kind == WorkspaceDiagnosticKind::Type
+                && d.module == "lib/check.not"
+                && d.message.contains("bad type arg")
+        }));
+
+        // Replacement errors surface via `replacement_diagnostics`
+        session.set_replacements(vec![ReplacementSpec {
+            from_module: "notist".into(),
+            from_name: "math".into(),
+            to_module: "lib/missing.not".into(),
+            to_name: "math".into(),
+        }]);
+        let rep_diags = session.replacement_diagnostics();
+        assert_eq!(rep_diags.len(), 1);
+        assert_eq!(rep_diags[0].kind, WorkspaceDiagnosticKind::Replacement);
+        assert_eq!(rep_diags[0].severity, DiagnosticSeverity::Error);
+        assert!(rep_diags[0].message.contains("lib/missing.not"));
     }
 }

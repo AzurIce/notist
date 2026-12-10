@@ -1306,3 +1306,108 @@ fn rename_and_auto_import_code_actions() {
         "fn_edit_text: {fn_edit_text:?}"
     );
 }
+
+#[test]
+fn lsp_diagnostics_align_with_check_for_images_compile_error_and_replacements() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    std::fs::write(root.join("ok.png"), "png").unwrap();
+    std::fs::write(
+        root.join("lib.not"),
+        r#"fn only_inline<C: Type>() -> Inline {
+    match C {
+        Inline => text("ok"),
+        _ => compile_error("only Inline supported"),
+    }
+}
+"#,
+    )
+    .unwrap();
+    let manifest_path = root.join("Notist.toml");
+    std::fs::write(
+        &manifest_path,
+        r#"[package]
+name = "diag-demo"
+
+[[extensions]]
+kind = "replace"
+imports = { bad = "./missing_rep.not" }
+from = "notist.math"
+to = "bad.math"
+"#,
+    )
+    .unwrap();
+
+    let doc_path = root.join("doc.md");
+    let doc_src = r#"#import "./lib.not" as lib
+
+# Demo
+
+![ok](./ok.png)
+![missing](./gone.png)
+[broken](./nope.md)
+
+#lib.only_inline<Int>()
+"#;
+    std::fs::write(&doc_path, doc_src).unwrap();
+
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let lib_uri = url::Url::from_file_path(root.join("lib.not"))
+        .unwrap()
+        .to_string();
+    let manifest_uri = url::Url::from_file_path(&manifest_path)
+        .unwrap()
+        .to_string();
+
+    let mut server = Lsp::initialized(root);
+    let doc_notif = server.open(&doc_uri, 1, doc_src);
+    let diags = doc_notif["params"]["diagnostics"].as_array().unwrap();
+
+    // 1. Missing image -> Error (severity 1, source "notist:image"), existing ok.png is clean
+    assert!(
+        diags.iter().any(|d| d["severity"] == 1
+            && d["source"] == "notist:image"
+            && d["message"].as_str().unwrap().contains("gone.png")),
+        "expected missing image error in {diags:?}"
+    );
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d["message"].as_str().unwrap().contains("ok.png")),
+        "existing image must not produce diagnostic: {diags:?}"
+    );
+
+    // 2. Broken local link -> Warning (severity 2, source "notist:link")
+    assert!(
+        diags.iter().any(|d| d["severity"] == 2
+            && d["source"] == "notist:link"
+            && d["message"].as_str().unwrap().contains("nope.md")),
+        "expected broken link warning in {diags:?}"
+    );
+
+    // 3. Cross-module specialization `compile_error` -> Error with relatedInformation to `lib.not`
+    let spec_diag = diags
+        .iter()
+        .find(|d| {
+            d["severity"] == 1
+                && d["source"] == "notc:type"
+                && d["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only Inline supported")
+        })
+        .unwrap_or_else(|| panic!("expected cross-module compile_error in {diags:?}"));
+    let related = spec_diag["relatedInformation"].as_array().unwrap();
+    assert_eq!(related[0]["location"]["uri"], lib_uri);
+
+    // 4. Invalid `Notist.toml` replacement -> Error published on `Notist.toml`
+    let manifest_notif = server.diagnostics_any_version(&manifest_uri);
+    let manifest_diags = manifest_notif["params"]["diagnostics"].as_array().unwrap();
+    assert!(
+        manifest_diags.iter().any(|d| d["severity"] == 1
+            && d["source"] == "notist:replacement"
+            && d["message"].as_str().unwrap().contains("missing_rep.not")),
+        "expected replacement error on Notist.toml, got: {manifest_diags:?}"
+    );
+}

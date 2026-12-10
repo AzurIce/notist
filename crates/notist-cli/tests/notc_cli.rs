@@ -276,7 +276,7 @@ fn banner(txt_path: String, json_path: String) -> Block {
 }
 
 #[test]
-fn check_without_file_dry_runs_site_without_writing_output() {
+fn build_dry_run_validates_site_without_writing_output() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(
@@ -288,7 +288,7 @@ fn check_without_file_dry_runs_site_without_writing_output() {
 
     let ok = Command::new(notist_bin())
         .current_dir(root)
-        .args(["check"])
+        .args(["build", "--dry-run"])
         .output()
         .unwrap();
     assert!(
@@ -300,17 +300,93 @@ fn check_without_file_dry_runs_site_without_writing_output() {
     assert!(String::from_utf8_lossy(&ok.stderr).contains("missing local reference"));
     assert!(
         !root.join("public").exists(),
-        "dry-run check must not write site output"
+        "dry-run build must not write site output"
     );
 
-    // Missing embedded image is a site-level error caught by `notist check`.
+    // Missing embedded image is a site-level error caught by `notist build --dry-run`.
     write(root, "content/index.md", "# Home\n\n![Missing](./gone.png)\n");
     let bad = Command::new(notist_bin())
         .current_dir(root)
-        .args(["check"])
+        .args(["build", "--dry-run"])
         .output()
         .unwrap();
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("gone.png"));
     assert!(!root.join("public").exists());
+}
+
+#[test]
+fn check_uses_lsp_pipeline_with_typst_severities_and_no_ssg_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Works without any `Notist.toml`: broken links warn (exit 0), missing images error (exit 1).
+    write(root, "target.md", "# Guide\n\n## Intro\n\nBody.\n");
+    write(
+        root,
+        "index.md",
+        "# Home\n\nSee [ok](./target.md#intro), [bad anchor](./target.md#nope), and [broken](./missing.md).\n",
+    );
+
+    let warn_only = Command::new(notist_bin())
+        .current_dir(root)
+        .args(["check"])
+        .output()
+        .unwrap();
+    let warn_stderr = String::from_utf8_lossy(&warn_only.stderr);
+    assert!(
+        warn_only.status.success(),
+        "warnings alone must exit 0, stderr: {warn_stderr}"
+    );
+    assert!(warn_stderr.contains("warning[link]"), "stderr: {warn_stderr}");
+    assert!(warn_stderr.contains("missing anchor `nope`"), "stderr: {warn_stderr}");
+    assert!(warn_stderr.contains("broken link `./missing.md`"), "stderr: {warn_stderr}");
+
+    // Existing local image passes; missing local image fails with error[image].
+    write(root, "assets/logo.png", "png");
+    write(
+        root,
+        "index.md",
+        "# Home\n\n![ok](./assets/logo.png)\n\n![gone](./assets/missing.png)\n",
+    );
+    let img_err = Command::new(notist_bin())
+        .current_dir(root)
+        .args(["check", "index.md"])
+        .output()
+        .unwrap();
+    let img_stderr = String::from_utf8_lossy(&img_err.stderr);
+    assert!(!img_err.status.success(), "missing image must fail check");
+    assert!(img_stderr.contains("error[image]"), "stderr: {img_stderr}");
+    assert!(img_stderr.contains("assets/missing.png"), "stderr: {img_stderr}");
+    assert!(!img_stderr.contains("assets/logo.png"), "stderr: {img_stderr}");
+    assert!(img_stderr.contains("check: 1 error"), "stderr: {img_stderr}");
+
+    // Cross-module specialization `compile_error` is reported on the `.not` module and fails check.
+    write(
+        root,
+        "lib.not",
+        r#"fn only_inline<C: Type>() -> Inline {
+    match C {
+        Inline => text("ok"),
+        _ => compile_error("only Inline supported"),
+    }
+}
+"#,
+    );
+    write(
+        root,
+        "index.md",
+        "#import \"./lib.not\" as lib\n\n#lib.only_inline<Int>()\n",
+    );
+    let spec_err = Command::new(notist_bin())
+        .current_dir(root)
+        .args(["check", "index.md"])
+        .output()
+        .unwrap();
+    let spec_stderr = String::from_utf8_lossy(&spec_err.stderr);
+    assert!(!spec_err.status.success());
+    assert!(
+        spec_stderr.contains("only Inline supported"),
+        "stderr: {spec_stderr}"
+    );
 }

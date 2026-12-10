@@ -153,15 +153,15 @@ fn resolve_extension_target(
     Ok((Some(normalize(&base_dir.join(rel_path))), name.to_owned()))
 }
 
-/// Load `[[extensions]]` replacement rules from an explicit `--config` manifest
-/// or from the nearest ancestor `Notist.toml` containing `file`.
-pub(crate) fn load_document_replacements(
+/// Locate the nearest `Notist.toml` for `file` (or use explicit `config`).
+pub(crate) fn locate_manifest(
     file: &Path,
     config: Option<&Path>,
-) -> Result<Vec<ReplacementRule>, String> {
-    let manifest_path = match config {
+) -> Result<Option<PathBuf>, String> {
+    match config {
         Some(path) => std::fs::canonicalize(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?,
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display())),
         None => {
             let abs = std::fs::canonicalize(file).unwrap_or_else(|_| {
                 if file.is_absolute() {
@@ -175,16 +175,34 @@ pub(crate) fn load_document_replacements(
             } else {
                 abs.parent().unwrap_or(Path::new("."))
             };
-            let Some(found) = start_dir
+            Ok(start_dir
                 .ancestors()
                 .map(|dir| dir.join(CONFIG_FILE))
-                .find(|p| p.is_file())
-            else {
-                return Ok(Vec::new());
-            };
-            found
+                .find(|p| p.is_file()))
         }
+    }
+}
+
+/// Load `[[extensions]]` replacement rules along with the resolved `Notist.toml`
+/// path (if any) from an explicit `--config` manifest or the nearest ancestor
+/// `Notist.toml` containing `file`.
+pub(crate) fn load_document_replacements_with_manifest(
+    file: &Path,
+    config: Option<&Path>,
+) -> Result<(Option<PathBuf>, Vec<ReplacementRule>), String> {
+    let Some(manifest_path) = locate_manifest(file, config)? else {
+        return Ok((None, Vec::new()));
     };
     let manifest = read(&manifest_path)?;
-    resolve_extensions(&manifest_path, &manifest.extensions)
+    let rules = resolve_extensions(&manifest_path, &manifest.extensions)?;
+    Ok((Some(manifest_path), rules))
+}
+
+/// Load `[[extensions]]` replacement rules from an explicit `--config` manifest
+/// or from the nearest ancestor `Notist.toml` containing `file`.
+pub(crate) fn load_document_replacements(
+    file: &Path,
+    config: Option<&Path>,
+) -> Result<Vec<ReplacementRule>, String> {
+    load_document_replacements_with_manifest(file, config).map(|(_, rules)| rules)
 }

@@ -102,6 +102,8 @@ pub struct DocumentSummary {
     pub explicit_anchor_spans: BTreeMap<String, Span>,
     /// Static links appearing in the document body (dynamic expressions skipped).
     pub links: Vec<StaticLink>,
+    /// Static embedded images appearing in the document body (dynamic expressions skipped).
+    pub images: Vec<StaticLink>,
 }
 
 /// Warning emitted for a broken local link or missing `#anchor`.
@@ -169,6 +171,7 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
     let mut anchors = BTreeMap::new();
     let mut explicit_anchor_spans = BTreeMap::new();
     let mut links = Vec::new();
+    let mut images = Vec::new();
 
     for decl in &module.declarations {
         match decl {
@@ -186,6 +189,7 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
                             &mut anchors,
                             &mut explicit_anchor_spans,
                             &mut links,
+                            &mut images,
                         );
                     }
                 } else {
@@ -218,6 +222,7 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
         anchors,
         explicit_anchor_spans,
         links,
+        images,
     }
 }
 
@@ -227,6 +232,14 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
 pub fn resolve_local_link_target(
     from_path: &str,
     target: &str,
+) -> Option<Result<(String, Option<String>), String>> {
+    resolve_local_target_with_kind(from_path, target, "link")
+}
+
+fn resolve_local_target_with_kind(
+    from_path: &str,
+    target: &str,
+    kind: &str,
 ) -> Option<Result<(String, Option<String>), String>> {
     if target.starts_with("//")
         || target
@@ -245,10 +258,10 @@ pub fn resolve_local_link_target(
         .map_or((before, None), |(p, q)| (p, Some(q)));
     let decoded_path = match percent_decode_utf8(raw_path) {
         Ok(p) => p,
-        Err(()) => return Some(Err("invalid UTF-8 in link path".into())),
+        Err(()) => return Some(Err(format!("invalid UTF-8 in {kind} path"))),
     };
     if decoded_path.contains(['\\', '\0']) {
-        return Some(Err("invalid local link path".into()));
+        return Some(Err(format!("invalid local {kind} path")));
     }
     let target_rel = if decoded_path.is_empty() {
         normalize_path(from_path).unwrap_or_else(|| from_path.to_owned())
@@ -257,7 +270,7 @@ pub fn resolve_local_link_target(
             Some(p) => p,
             None => {
                 return Some(Err(format!(
-                    "link `{target}` escapes the workspace root"
+                    "{kind} `{target}` escapes the workspace root"
                 )));
             }
         }
@@ -266,7 +279,7 @@ pub fn resolve_local_link_target(
             Ok(p) => p,
             Err(_) => {
                 return Some(Err(format!(
-                    "link `{target}` escapes the workspace root"
+                    "{kind} `{target}` escapes the workspace root"
                 )));
             }
         }
@@ -291,7 +304,7 @@ pub fn check_document_links<'a>(
 ) -> Vec<LinkWarning> {
     let mut warnings = Vec::new();
     for link in links {
-        let Some(resolved) = resolve_local_link_target(from_path, &link.target) else {
+        let Some(resolved) = resolve_local_target_with_kind(from_path, &link.target, "link") else {
             continue;
         };
         let (target_rel, anchor) = match resolved {
@@ -324,6 +337,50 @@ pub fn check_document_links<'a>(
         }
     }
     warnings
+}
+
+/// Validate all static embedded images in `from_path` against workspace file
+/// existence, emitting issues for missing or invalid local image targets.
+pub fn check_document_images(
+    from_path: &str,
+    images: &[StaticLink],
+    file_exists: impl Fn(&str) -> bool,
+) -> Vec<LinkWarning> {
+    let mut issues = Vec::new();
+    for image in images {
+        let Some(resolved) = resolve_local_target_with_kind(from_path, &image.target, "image")
+        else {
+            continue;
+        };
+        let raw_path = image.target.split(['?', '#']).next().unwrap_or("");
+        if raw_path.trim().is_empty() {
+            issues.push(LinkWarning {
+                span: image.span,
+                target: image.target.clone(),
+                message: "missing image target path".into(),
+            });
+            continue;
+        }
+        let (target_rel, _) = match resolved {
+            Ok(pair) => pair,
+            Err(message) => {
+                issues.push(LinkWarning {
+                    span: image.span,
+                    target: image.target.clone(),
+                    message,
+                });
+                continue;
+            }
+        };
+        if !file_exists(&target_rel) {
+            issues.push(LinkWarning {
+                span: image.span,
+                target: image.target.clone(),
+                message: format!("missing image `{}`: `{target_rel}` not found", image.target),
+            });
+        }
+    }
+    issues
 }
 
 fn percent_decode_utf8(input: &str) -> Result<String, ()> {
@@ -2690,6 +2747,7 @@ fn extract_document_outline_and_links(
     anchors: &mut BTreeMap<String, Span>,
     explicit_anchor_spans: &mut BTreeMap<String, Span>,
     links: &mut Vec<StaticLink>,
+    images: &mut Vec<StaticLink>,
 ) {
     let blocks = match &body.kind {
         ExprKind::BlockLiteral(blocks) => blocks,
@@ -2707,10 +2765,10 @@ fn extract_document_outline_and_links(
         collect_explicit_ids(block, anchors, explicit_anchor_spans);
     }
 
-    // Pass 2: collect headings (with auto `heading_slug` dedup) and static links.
+    // Pass 2: collect headings (with auto `heading_slug` dedup) and static links/images.
     let mut flat_headings: Vec<(u8, DocumentSymbol)> = Vec::new();
     for block in blocks {
-        collect_block_outline_and_links(block, &mut flat_headings, anchors, links);
+        collect_block_outline_and_links(block, &mut flat_headings, anchors, links, images);
     }
 
     // Nest heading symbols by level.
@@ -2772,6 +2830,7 @@ fn collect_block_outline_and_links(
     headings: &mut Vec<(u8, DocumentSymbol)>,
     anchors: &mut BTreeMap<String, Span>,
     links: &mut Vec<StaticLink>,
+    images: &mut Vec<StaticLink>,
 ) {
     match block {
         BlockPiece::Attr { .. }
@@ -2780,27 +2839,27 @@ fn collect_block_outline_and_links(
         | BlockPiece::Divider { .. }
         | BlockPiece::Expr { .. } => {}
         BlockPiece::Paragraph { inlines, .. } => {
-            collect_inline_links(inlines, links);
+            collect_inline_links(inlines, links, images);
         }
         BlockPiece::List { items, .. } => {
             for item in items {
                 for child in item {
-                    collect_block_outline_and_links(child, headings, anchors, links);
+                    collect_block_outline_and_links(child, headings, anchors, links, images);
                 }
             }
         }
         BlockPiece::Quote { body, .. } => {
             for child in body {
-                collect_block_outline_and_links(child, headings, anchors, links);
+                collect_block_outline_and_links(child, headings, anchors, links, images);
             }
         }
         BlockPiece::Table { headers, rows, .. } => {
             for cell in headers {
-                collect_inline_links(cell, links);
+                collect_inline_links(cell, links, images);
             }
             for row in rows {
                 for cell in row {
-                    collect_inline_links(cell, links);
+                    collect_inline_links(cell, links, images);
                 }
             }
         }
@@ -2810,7 +2869,7 @@ fn collect_block_outline_and_links(
             attrs,
             span,
         } => {
-            collect_inline_links(title, links);
+            collect_inline_links(title, links, images);
             let title_text = inline_pieces_plain_text(title);
             let has_explicit_id = attrs
                 .iter()
@@ -2840,7 +2899,11 @@ fn collect_block_outline_and_links(
     }
 }
 
-fn collect_inline_links(pieces: &[InlinePiece], out: &mut Vec<StaticLink>) {
+fn collect_inline_links(
+    pieces: &[InlinePiece],
+    links: &mut Vec<StaticLink>,
+    images: &mut Vec<StaticLink>,
+) {
     for piece in pieces {
         match piece {
             InlinePiece::Link {
@@ -2848,22 +2911,27 @@ fn collect_inline_links(pieces: &[InlinePiece], out: &mut Vec<StaticLink>) {
                 label,
                 span,
             } => {
-                out.push(StaticLink {
+                links.push(StaticLink {
                     target: target.clone(),
                     span: *span,
                 });
-                collect_inline_links(label, out);
+                collect_inline_links(label, links, images);
+            }
+            InlinePiece::Image { target, span, .. } => {
+                images.push(StaticLink {
+                    target: target.clone(),
+                    span: *span,
+                });
             }
             InlinePiece::Strong(xs, _) | InlinePiece::Emph(xs, _) | InlinePiece::Strike(xs, _) => {
-                collect_inline_links(xs, out);
+                collect_inline_links(xs, links, images);
             }
             InlinePiece::Attributed { target, .. } => {
-                collect_inline_links(std::slice::from_ref(target), out);
+                collect_inline_links(std::slice::from_ref(target), links, images);
             }
             InlinePiece::Text(_, _)
             | InlinePiece::Raw(_, _)
             | InlinePiece::Math(_, _)
-            | InlinePiece::Image { .. }
             | InlinePiece::Expr(_, _)
             | InlinePiece::Attr { .. } => {}
         }

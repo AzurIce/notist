@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use notist::{
-    Attrs, Block, BlockKind, CustomNode, DiagnosticPhase, DiscoverOptions, EditorDocument, Inline,
-    LineIndex, ReplacementSpec, Span, Utf16OffsetMap, Utf16Position, Utf16Range, WidgetSlotKind,
-    WidgetValue, WorkspaceSession, discover_workspace_sources,
+    Attrs, Block, BlockKind, CustomNode, DiagnosticSeverity as CoreSeverity, DiscoverOptions,
+    EditorDocument, Inline, LineIndex, ReplacementSpec, Span, Utf16OffsetMap, Utf16Position,
+    Utf16Range, WidgetSlotKind, WidgetValue, WorkspaceSession, discover_workspace_sources,
 };
 use notist_core::ide::{
     CompletionKind, DocumentSymbol as NotcSymbol, SymbolKind as NotcSymbolKind,
@@ -24,7 +24,8 @@ use tower_lsp::lsp_types::{
     CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
     CodeActionProviderCapability, CodeActionResponse, CompletionItem, CompletionItemKind,
     CompletionOptions, CompletionParams, CompletionResponse, CompletionTextEdit, Diagnostic,
-    DiagnosticSeverity, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
+    DiagnosticRelatedInformation, DiagnosticSeverity, DidChangeTextDocumentParams,
+    DidChangeWatchedFilesParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DocumentSymbol, DocumentSymbolParams,
     DocumentSymbolResponse, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents,
     HoverParams, HoverProviderCapability, InitializeParams, InitializeResult, InitializedParams,
@@ -103,6 +104,8 @@ struct LspState {
     files: HashMap<String, Url>,
     uri_to_rel: HashMap<Url, String>,
     data_files: HashMap<String, TrackedDiskFile>,
+    manifest_uri: Option<Url>,
+    manifest_error: Option<String>,
     published: HashMap<Url, Vec<Diagnostic>>,
 }
 
@@ -114,6 +117,8 @@ impl LspState {
             files: HashMap::new(),
             uri_to_rel: HashMap::new(),
             data_files: HashMap::new(),
+            manifest_uri: None,
+            manifest_error: None,
             published: HashMap::new(),
         }
     }
@@ -198,9 +203,21 @@ impl LspState {
     /// Load `Notist.toml` replacement rules relative to `vroot` and ensure any
     /// replacement target `.not` modules on disk are loaded into `session`.
     fn sync_replacements(&mut self, search_root: &Path, config_path: Option<&Path>) -> bool {
-        let Ok(rules) = config::load_document_replacements(search_root, config_path) else {
-            return false;
-        };
+        let (manifest_path, rules) =
+            match config::load_document_replacements_with_manifest(search_root, config_path) {
+                Ok(pair) => {
+                    self.manifest_error = None;
+                    pair
+                }
+                Err(err) => {
+                    self.manifest_error = Some(err);
+                    if let Ok(Some(path)) = config::locate_manifest(search_root, config_path) {
+                        self.manifest_uri = Url::from_file_path(&path).ok();
+                    }
+                    return self.session.set_replacements(Vec::new());
+                }
+            };
+        self.manifest_uri = manifest_path.and_then(|p| Url::from_file_path(&p).ok());
         let mut specs = Vec::with_capacity(rules.len());
         let mut module_paths: Vec<PathBuf> = Vec::new();
         for rule in rules {
@@ -241,7 +258,8 @@ impl LspState {
         self.session.set_replacements(specs)
     }
 
-    /// Compute LSP diagnostics (syntax/type errors + static link warnings) for `rel`.
+    /// Compute LSP diagnostics for `rel` via the unified [`WorkspaceSession::check_file`]
+    /// pipeline shared with `notist check`.
     fn compute_file_diagnostics(&self, rel: &str) -> Vec<Diagnostic> {
         let Some(source) = self.session.get_file(rel) else {
             return Vec::new();
@@ -250,35 +268,49 @@ impl LspState {
             .session
             .line_index(rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+        let vroot = &self.vroot;
 
         let mut out = Vec::new();
-        for diag in self.session.file_diagnostics(rel) {
-            if diag.module != rel {
-                continue;
-            }
-            let phase = match diag.phase() {
-                DiagnosticPhase::Parse => "parse",
-                DiagnosticPhase::Type => "type",
+        for diag in self.session.check_file(rel, |target_rel| {
+            is_safe_rel_path(target_rel) && vroot.join(target_rel).exists()
+        }) {
+            let severity = match diag.severity {
+                CoreSeverity::Error => DiagnosticSeverity::ERROR,
+                CoreSeverity::Warning => DiagnosticSeverity::WARNING,
             };
-            out.push(Diagnostic {
-                range: to_lsp_range(&lines, &source, diag.span()),
-                severity: Some(DiagnosticSeverity::ERROR),
-                source: Some(format!("notc:{phase}")),
-                message: diag.message(),
-                ..Default::default()
-            });
-        }
-
-        if !rel.ends_with(".not") {
-            let vroot = &self.vroot;
-            for warn in self.session.file_link_warnings(rel, |target_rel| {
-                is_safe_rel_path(target_rel) && vroot.join(target_rel).exists()
-            }) {
+            let source_label = Some(diag.kind.lsp_source().to_owned());
+            if diag.module == rel {
                 out.push(Diagnostic {
-                    range: to_lsp_range(&lines, &source, warn.span),
-                    severity: Some(DiagnosticSeverity::WARNING),
-                    source: Some("notist:link".into()),
-                    message: warn.message,
+                    range: to_lsp_range(&lines, &source, diag.span),
+                    severity: Some(severity),
+                    source: source_label,
+                    message: diag.message,
+                    ..Default::default()
+                });
+            } else {
+                let related = self
+                    .files
+                    .get(&diag.module)
+                    .and_then(|target_uri| {
+                        let target_src = self.session.get_file(&diag.module)?;
+                        let target_lines = self
+                            .session
+                            .line_index(&diag.module)
+                            .unwrap_or_else(|| Arc::new(LineIndex::new(&target_src)));
+                        Some(vec![DiagnosticRelatedInformation {
+                            location: Location {
+                                uri: target_uri.clone(),
+                                range: to_lsp_range(&target_lines, &target_src, diag.span),
+                            },
+                            message: diag.message.clone(),
+                        }])
+                    });
+                out.push(Diagnostic {
+                    range: Range::default(),
+                    severity: Some(severity),
+                    source: source_label,
+                    message: format!("in `{}`: {}", diag.module, diag.message),
+                    related_information: related,
                     ..Default::default()
                 });
             }
@@ -378,6 +410,47 @@ impl LspState {
                 updates.push((uri, diags, version));
             }
         }
+
+        if let Some(manifest_uri) = self.manifest_uri.clone() {
+            let mut manifest_diags = Vec::new();
+            if let Some(err) = &self.manifest_error {
+                manifest_diags.push(Diagnostic {
+                    range: Range::default(),
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    source: Some("notist:replacement".into()),
+                    message: err.clone(),
+                    ..Default::default()
+                });
+            } else {
+                for diag in self.session.replacement_diagnostics() {
+                    if diag.module == "Notist.toml" || !self.files.contains_key(&diag.module) {
+                        manifest_diags.push(Diagnostic {
+                            range: Range::default(),
+                            severity: Some(DiagnosticSeverity::ERROR),
+                            source: Some(diag.kind.lsp_source().to_owned()),
+                            message: diag.message,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            let prev = self.published.get(&manifest_uri);
+            let changed = match prev {
+                Some(old) => old != &manifest_diags,
+                None => !manifest_diags.is_empty(),
+            };
+            if changed {
+                if manifest_diags.is_empty() {
+                    self.published.remove(&manifest_uri);
+                } else {
+                    self.published
+                        .insert(manifest_uri.clone(), manifest_diags.clone());
+                }
+                let version = open_versions.get(&manifest_uri).copied();
+                updates.push((manifest_uri, manifest_diags, version));
+            }
+        }
+
         updates
     }
 }

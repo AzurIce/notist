@@ -1,4 +1,4 @@
-#import "../../modules/katex/lib.notc" as katex;
+#import "../../../modules/katex/lib.not" as katex;
 # IR Transforms 与内置内容的 Package 呈现
 
 2026-10-05 · 状态：内置 replace 与 package 作用域已实现；条件筛选待讨论 · 范围：IR 转换、项目配置、内置 replace、package 组件、宿主扩展边界

@@ -1,4 +1,4 @@
-#import "../../modules/mermaid/lib.notc" as mermaid;
+#import "../../../modules/mermaid/lib.not" as mermaid;
 # .notc 声明模块与 Package / Plugin 扩展
 
 2026-10-04 · 更新：Markup / Code 划分与统一函数注册 · 状态：已实现并验收 · 范围：语法、定义模型、core、package、配置、HTML、工具链

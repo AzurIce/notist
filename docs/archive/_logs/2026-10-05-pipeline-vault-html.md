@@ -1,4 +1,4 @@
-#import "../../modules/mermaid/lib.notc" as mermaid;
+#import "../../../modules/mermaid/lib.not" as mermaid;
 # 管线与 Vault 装配边界
 
 2026-10-05 · 更新：pipeline 提取与统一 package 环境 · 状态：本轮重构已实现 · 范围：crate 组织、声明装配、Vault、HTML、库 API、宿主接入

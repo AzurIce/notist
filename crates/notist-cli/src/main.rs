@@ -20,8 +20,22 @@ use codespan_reporting::files::SimpleFile;
 use codespan_reporting::term::termcolor::{ColorChoice, StandardStream};
 use codespan_reporting::term::{self, Config};
 
+fn format_version(pkg_version: &str, build_sha: Option<&str>) -> String {
+    match build_sha.map(str::trim).filter(|sha| !sha.is_empty()) {
+        Some(sha) => format!("{pkg_version} ({sha})"),
+        None => pkg_version.to_string(),
+    }
+}
+
+fn cli_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| format_version(env!("CARGO_PKG_VERSION"), option_env!("NOTIST_BUILD_SHA")))
+        .as_str()
+}
+
 #[derive(Parser)]
-#[command(name = "notist", version, about = "the Notist document toolchain", long_about = None)]
+#[command(name = "notist", version = cli_version(), about = "the Notist document toolchain", long_about = None)]
 struct Cli {
     /// Record stage timings (html by default; use --timings=html,json)
     #[arg(long, global = true, num_args = 0..=1, require_equals = true,
@@ -141,6 +155,14 @@ mod jobs_tests {
         for value in ["0", "-1", "invalid"] {
             assert!(Cli::try_parse_from(["notist", "build", "--jobs", value]).is_err());
         }
+    }
+
+    #[test]
+    fn format_version_includes_optional_build_sha() {
+        assert_eq!(format_version("0.1.0", None), "0.1.0");
+        assert_eq!(format_version("0.1.0", Some("")), "0.1.0");
+        assert_eq!(format_version("0.1.0", Some("   ")), "0.1.0");
+        assert_eq!(format_version("0.1.0", Some("02bcb89")), "0.1.0 (02bcb89)");
     }
 }
 

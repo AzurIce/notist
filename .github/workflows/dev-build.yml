@@ -30,17 +30,20 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             bin: notist
-            asset: notist-linux-x86_64
+            asset: notist-linux-x86_64.tar.gz
+            archive_format: tar.gz
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             bin: notist
-            asset: notist-macos-arm64
+            asset: notist-macos-arm64.tar.gz
+            archive_format: tar.gz
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: notist.exe
-            asset: notist-windows-x86_64.exe
+            asset: notist-windows-x86_64.zip
+            archive_format: zip
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -58,24 +61,106 @@ jobs:
         with:
           key: dev-build-${{ matrix.target }}
 
-      - name: Build notist CLI
+      - name: Build and package notist CLI
         shell: bash
         run: |
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA:0:7}"
           NOTIST_BUILD_SHA="$SHORT_SHA" cargo build --locked --release -p notist-cli --bin notist --target "${{ matrix.target }}"
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+
+          rm -rf stage dist
+          mkdir -p stage dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "stage/${{ matrix.bin }}"
           if [ "${{ runner.os }}" != "Windows" ]; then
-            chmod +x "dist/${{ matrix.asset }}"
+            chmod 0755 "stage/${{ matrix.bin }}"
+          fi
+          if command -v file >/dev/null 2>&1; then
+            file "stage/${{ matrix.bin }}"
+          fi
+
+          if [ "${{ matrix.archive_format }}" = "tar.gz" ]; then
+            COPYFILE_DISABLE=1 tar -C stage -czf "dist/${{ matrix.asset }}" "${{ matrix.bin }}"
+            tar -tzvf "dist/${{ matrix.asset }}"
+          elif [ "${{ matrix.archive_format }}" = "zip" ]; then
+            SRC_BIN="$(cygpath -wa "stage/${{ matrix.bin }}")" \
+            OUT_ARCHIVE="$(cygpath -wa "dist/${{ matrix.asset }}")" \
+            pwsh -NoProfile -Command '
+              Compress-Archive -LiteralPath $env:SRC_BIN -DestinationPath $env:OUT_ARCHIVE -Force
+            '
+          else
+            echo "Unsupported archive format: ${{ matrix.archive_format }}" >&2
+            exit 1
           fi
           ls -lh "dist/${{ matrix.asset }}"
-          if command -v file >/dev/null 2>&1; then
-            file "dist/${{ matrix.asset }}"
-          fi
-          "./dist/${{ matrix.asset }}" --version
 
-      - name: Upload binary artifact
+      - name: Smoke test packaged archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+
+          if [ "${{ matrix.archive_format }}" = "tar.gz" ]; then
+            ENTRIES="$(tar -tzf "dist/${{ matrix.asset }}")"
+            if [ "$ENTRIES" != "${{ matrix.bin }}" ]; then
+              echo "Expected flat tar.gz containing only '${{ matrix.bin }}', got:" >&2
+              printf '%s\n' "$ENTRIES" >&2
+              exit 1
+            fi
+            tar -xzf "dist/${{ matrix.asset }}" -C "$SMOKE_DIR"
+          elif [ "${{ matrix.archive_format }}" = "zip" ]; then
+            WIN_ARCHIVE="$(cygpath -wa "dist/${{ matrix.asset }}")"
+            WIN_SMOKE_DIR="$(cygpath -wa "$SMOKE_DIR")"
+            ENTRIES="$(ARCHIVE_PATH="$WIN_ARCHIVE" pwsh -NoProfile -Command '
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              $zip = [System.IO.Compression.ZipFile]::OpenRead($env:ARCHIVE_PATH)
+              try {
+                $zip.Entries | ForEach-Object { $_.FullName }
+              } finally {
+                $zip.Dispose()
+              }
+            ' | tr -d '\r')"
+            if [ "$ENTRIES" != "${{ matrix.bin }}" ]; then
+              echo "Expected flat zip containing only '${{ matrix.bin }}', got:" >&2
+              printf '%s\n' "$ENTRIES" >&2
+              exit 1
+            fi
+            ARCHIVE_PATH="$WIN_ARCHIVE" DEST_DIR="$WIN_SMOKE_DIR" pwsh -NoProfile -Command '
+              Expand-Archive -LiteralPath $env:ARCHIVE_PATH -DestinationPath $env:DEST_DIR -Force
+            '
+          else
+            echo "Unsupported archive format: ${{ matrix.archive_format }}" >&2
+            exit 1
+          fi
+
+          EXTRACTED_ENTRIES="$(cd "$SMOKE_DIR" && find . -mindepth 1 | sed 's|^\./||' | sort)"
+          if [ "$EXTRACTED_ENTRIES" != "${{ matrix.bin }}" ]; then
+            echo "Expected flat extraction with only '${{ matrix.bin }}', got:" >&2
+            printf '%s\n' "$EXTRACTED_ENTRIES" >&2
+            exit 1
+          fi
+          test -f "$SMOKE_DIR/${{ matrix.bin }}"
+
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            test -x "$SMOKE_DIR/${{ matrix.bin }}" || {
+              echo "Extracted binary is not executable without chmod: $SMOKE_DIR/${{ matrix.bin }}" >&2
+              ls -la "$SMOKE_DIR" >&2
+              exit 1
+            }
+          fi
+
+          VERSION_OUTPUT="$("$SMOKE_DIR/${{ matrix.bin }}" --version | tr -d '\r')"
+          echo "$VERSION_OUTPUT"
+          case "$VERSION_OUTPUT" in
+            *"$SHORT_SHA"*) ;;
+            *)
+              echo "Expected --version output to include short commit SHA '$SHORT_SHA', got: $VERSION_OUTPUT" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Upload archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
@@ -94,7 +179,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download built binaries
+      - name: Download built archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: notist-*
@@ -105,10 +190,10 @@ jobs:
         working-directory: release-assets
         run: |
           set -euo pipefail
-          for bin in notist-linux-x86_64 notist-macos-arm64 notist-windows-x86_64.exe; do
-            test -f "$bin" || { echo "Missing expected binary: $bin" >&2; exit 1; }
+          for archive in notist-linux-x86_64.tar.gz notist-macos-arm64.tar.gz notist-windows-x86_64.zip; do
+            test -f "$archive" || { echo "Missing expected archive: $archive" >&2; exit 1; }
           done
-          sha256sum notist-linux-x86_64 notist-macos-arm64 notist-windows-x86_64.exe > SHA256SUMS.txt
+          sha256sum notist-linux-x86_64.tar.gz notist-macos-arm64.tar.gz notist-windows-x86_64.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Move rolling dev tag to built commit
@@ -135,32 +220,33 @@ jobs:
 
           ## Assets
 
-          | Platform | Binary |
+          | Platform | Asset |
           | --- | --- |
-          | Linux x86_64 (static musl) | \`notist-linux-x86_64\` |
-          | macOS arm64 (Apple Silicon) | \`notist-macos-arm64\` |
-          | Windows x86_64 | \`notist-windows-x86_64.exe\` |
+          | Linux x86_64 (static musl) | \`notist-linux-x86_64.tar.gz\` |
+          | macOS arm64 (Apple Silicon) | \`notist-macos-arm64.tar.gz\` |
+          | Windows x86_64 | \`notist-windows-x86_64.zip\` |
           | Checksums | \`SHA256SUMS.txt\` |
 
           ## Quick Usage
 
           ### Linux (x86_64)
           \`\`\`sh
-          curl -fsSLO "https://github.com/${REPO}/releases/download/dev/notist-linux-x86_64"
-          chmod +x notist-linux-x86_64
-          ./notist-linux-x86_64 --version
+          curl -fsSLO "https://github.com/${REPO}/releases/download/dev/notist-linux-x86_64.tar.gz"
+          tar -xzf notist-linux-x86_64.tar.gz
+          ./notist --version
           \`\`\`
 
           ### macOS (arm64)
           \`\`\`sh
-          curl -fsSLO "https://github.com/${REPO}/releases/download/dev/notist-macos-arm64"
-          chmod +x notist-macos-arm64
-          ./notist-macos-arm64 --version
+          curl -fsSLO "https://github.com/${REPO}/releases/download/dev/notist-macos-arm64.tar.gz"
+          tar -xzf notist-macos-arm64.tar.gz
+          ./notist --version
           \`\`\`
 
           ### Windows (x86_64, PowerShell)
           \`\`\`powershell
-          Invoke-WebRequest -Uri "https://github.com/${REPO}/releases/download/dev/notist-windows-x86_64.exe" -OutFile "notist.exe"
+          Invoke-WebRequest -Uri "https://github.com/${REPO}/releases/download/dev/notist-windows-x86_64.zip" -OutFile "notist-windows-x86_64.zip"
+          Expand-Archive -Path "notist-windows-x86_64.zip" -DestinationPath "." -Force
           .\notist.exe --version
           \`\`\`
           EOF
@@ -176,7 +262,38 @@ jobs:
           fail_on_unmatched_files: true
           body_path: release-body.md
           files: |
-            release-assets/notist-linux-x86_64
-            release-assets/notist-macos-arm64
-            release-assets/notist-windows-x86_64.exe
+            release-assets/notist-linux-x86_64.tar.gz
+            release-assets/notist-macos-arm64.tar.gz
+            release-assets/notist-windows-x86_64.zip
             release-assets/SHA256SUMS.txt
+
+      - name: Clean up stale release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ERR_FILE="$(mktemp)"
+          trap 'rm -f "$ERR_FILE"' EXIT
+
+          if ! ASSETS="$(gh release view dev --json assets --jq '.assets[].name' 2>"$ERR_FILE")"; then
+            if grep -qi "release not found" "$ERR_FILE"; then
+              echo "No existing 'dev' release found; skipping stale-asset cleanup."
+              exit 0
+            fi
+            cat "$ERR_FILE" >&2
+            exit 1
+          fi
+
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            case "$asset" in
+              notist-linux-x86_64.tar.gz|notist-macos-arm64.tar.gz|notist-windows-x86_64.zip|SHA256SUMS.txt)
+                echo "Keeping expected asset: $asset"
+                ;;
+              *)
+                echo "Deleting stale asset: $asset"
+                gh release delete-asset dev "$asset" --yes < /dev/null
+                ;;
+            esac
+          done <<< "$ASSETS"

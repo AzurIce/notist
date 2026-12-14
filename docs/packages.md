@@ -161,12 +161,16 @@ URL 规范化会统一剥离末尾 `.git` 与多余 `/`、小写协议与主机�
 - **原子组件 `CustomNode` 身份**：同样锚定在 `PackageId` 与包内模块路径上。
 - 即使包 A 以 `pele` 引入、包 B 以 `diag = { package = "pele", ... }` 重命名引入，两处构造的 `Data::Struct` 拥有完全相同的 `TypeId`（`==`、`.attrs<T>()`、JSON `$type` 均无缝互通），且 `CustomNode` 映射到同一个 Web Component 定义。
 
-### 3.4 包模块中的 `Path`（`p"..."`）行为约定
+### 3.4 包模块中的 `Path`（`p"..."`）定义点锚定与按需发布
 
-`ResourcePath` 始终表达**消费方 Workspace 逻辑根下的资源路径**（而非依赖包自身的内部 `FileTree` 路径），以维持包私有文件隔离与可移植性（Git 缓存 / Nix Store / 内置虚拟模块均同构）：
+`ResourcePath` 按**词法定义点**显式区分两种逻辑根：`ResourceRoot::Workspace`（消费方工作区根）与 `ResourceRoot::Package(PackageId)`（定义所在包的独立逻辑根），使所有包在 `Builtin`、`path`、`git` 与 WASM 环境下完全自包含且同构：
 
-- **禁止包内相对路径字面量**：在规范外部包或内置包模块（`git+...`、`path+...`、`notist/.../*.not`）中书写相对路径 `p"./..."` / `p"../..."` / `p"."` 会触发静态错误（`PathError::RelativeInPackage`），杜绝跨包根逃逸或拼接出无效的包键路径；
-- **推荐通过 `Path` 参数传递或使用根路径 `p"/..."`**：包内函数、POD `struct` 与外部原子组件应优先接收调用方传入的 `Path` 参数（在调用方 `.md` / `.not` 所在目录静态锚定后透传进包内，在 SSG 与 LSP 中自动完成资产收集、URL 解析与 `/_notist/pkgs/<pkg-slug>/...` 组件挂载），或使用以 `/` 开头的 Workspace 逻辑根路径（如 `p"/assets/default.png"`）作为默认值。
+- **定义点锚定（含包内 `p"/..."`）**：
+  - 在消费方工作区文件（如 `docs/page.md`）中，`p"./banner.png"` 锚定为 `Workspace("docs/banner.png")`，`p"/assets/logo.png"` 锚定为 `Workspace("assets/logo.png")`；
+  - 在规范包模块（如 `git+https://...#foo/sub/mod.not`、`path+vendor/foo/lib.not`、`notist/ssg/lib.not`）中，`p"./icon.png"` 锚定为 `Package { package: foo, rel: "sub/icon.png" }`，**`p"/assets/logo.png"` 同样锚定为该包自身根下的 `Package { package: foo, rel: "assets/logo.png" }`**（绝不会静默穿透窥探消费方 Workspace；若包函数需要操作消费方工作区文件，应由调用方通过 `Path` 参数传入）；
+  - 逃逸所属逻辑根（如包内 `p"../../outside.png"`）静态报错 `PathError::EscapesRoot`；`.join(rel)` 始终保持接收者的逻辑根不变；`==`/`!=` 同时比较逻辑根与相对路径（`Workspace("logo.png") != Package(foo, "logo.png")`）。
+- **包内纯内存数据读取**：当 `read_json(Path)` / `read_text(Path)` 收到 `ResourceRoot::Package(foo)` 路径时，`notist-core` 直接从 `foo` 的内存 `FileTree` 读取，零文件系统依赖且 100% 兼容 WASM；收到 `ResourceRoot::Workspace` 路径时仍委托给宿主 `DataHost`。
+- **按需资产发布与 URL 改写**：当文档或组件经 `image(p"...", alt)`、`link(p"...")[...]`、`CustomValue::Path` 或 `Data::Path` 引用 `Package { package: foo, rel }` 时，`notist-ssg` 与 `notist html` 仅从 `foo` 的 `FileTree` 精准拷贝该被引用的单个文件至 `_notist/pkgs/<pkg-slug>/<rel>`（与 `components/` 共用包相对布局，绝不碰撞且不泄漏 `tests/`、`README.md` 或仅用于构建期 `read_json`/`read_text` 的数据文件），并通过 `RenderHooks::resolve_path` 改写 HTML URL；`WorkspaceSession` 与 `notist lsp` 直接针对 `foo` 的 `FileTree` 校验包内路径存在性，并在 `notist/renderDocument` 预览中解析至 `<assetBaseUrl>/_notist/pkgs/<pkg-slug>/<rel>`。
 
 ---
 

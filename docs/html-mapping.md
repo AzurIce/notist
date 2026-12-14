@@ -32,10 +32,12 @@ flowchart LR
 | :--- | :--- | :--- |
 | `next_heading_id()` | 返回 `None` | 按前序喂入去重后的标题/章节 `id` |
 | `web_component_tag(custom)` | 返回 `None`（走语义回退标签） | 映射 `(module, name)` 到自定义元素标签名（如 `notist-pele-diagram`） |
-| `resolve_path(path)` | 返回 `None`（不泄露内部逻辑路径） | 将 `ResourcePath` 解析为宿主公开 URL：SSG 按 `directory_urls` 解析 `.md` 路由或 `content/` 静态资源相对 URL（拒绝 `content/` 外私有文件）；LSP/Celestite 按 `assetBaseUrl` 拼出 percent-encoded URL |
+| `resolve_path(path)` | 返回 `None`（不泄露内部逻辑路径） | 将 `ResourcePath`（`Workspace` 与 `Package`）解析为宿主公开 URL：SSG 对 Workspace 路径按 `directory_urls` 解析 `.md` 路由或 `content/` 静态资源相对 URL（拒绝 `content/` 外私有文件），对 Package 路径按需发布至 `_notist/pkgs/<pkg-slug>/<rel>` 并计算相对 URL；`notist html` 与 LSP/Celestite 同样将 Package 路径映射至 `_notist/pkgs/<pkg-slug>/<rel>` |
 | `is_safe_resolved_url(url)` | 默认调用 `is_safe_url(url)` | 校验 `resolve_path` 返回值安全性；桌面预览宿主可显式放行自身可信协议（如 `celestite-file://`）并仍拒绝 `javascript:`/`vbscript:`/`data:` |
 | `render_link(target, label, attrs, out)` | 经 `is_safe_url` 校验后输出 `<a href="...">` | SSG 内部 `.md` 路由改写、相对路径计算 |
+| `render_link_path(target, label, attrs, out)` | 经 `resolve_path` 与安全校验后输出 `<a href="...">`；未映射时仅渲染 `label` | `link(p"...")[...]` 类型化路径链接改写 |
 | `render_image(target, alt, attrs, out)` | 经 `is_safe_url` 校验后输出 `<img ... loading="lazy" decoding="async">` | SSG/Vite 静态资源路径改写 |
+| `render_image_path(target, alt, attrs, out)` | 经 `resolve_path` 与安全校验后输出 `<img ... loading="lazy" decoding="async">`；未映射时跳过 | `image(p"...", alt)` 类型化路径图片改写 |
 | `render_math(expr, is_block, attrs, out)` | 输出 `<div/span class="notist-math">` | 编辑器或 KaTeX/MathML 自定义渲染 |
 | `render_block_math(expr, attrs, span, out)` | 默认转发给 `render_math(..., true, ...)` | 编辑器块级数学源码 span 同步 |
 | `write_block_span_attrs(span, out)` | 空实现 | 编辑器预览输出 `data-notist-line` / `data-notist-start` 同步锚点 |
@@ -95,7 +97,9 @@ flowchart LR
 | `Raw(code)` | `<code ...>{escaped}</code>` | 透传白名单通用属性 |
 | `Math(expr)` | 委托 `hooks.render_math(expr, false, ...)` | 默认 `<span class="notist-math" ...>{escaped}</span>` |
 | `Link { target, label }` | 委托 `hooks.render_link(...)` | 默认 `<a href="{target}" ...>...label...</a>` |
+| `LinkPath { target, label }` | 委托 `hooks.render_link_path(...)` | 经 `hooks.resolve_path(target)` 解析并校验；未映射时仅渲染 `label` |
 | `Image { target, alt }` | 委托 `hooks.render_image(...)` | 默认 `<img src="{target}" alt="{alt}" loading="lazy" decoding="async" ...>` |
+| `ImagePath { target, alt }` | 委托 `hooks.render_image_path(...)` | 经 `hooks.resolve_path(target)` 解析并校验；未映射时跳过 |
 | `Custom(custom)` | 见第 5 节 **HTML Slot ABI** | `notist-content="inline"` 或 `<span>` 回退 |
 
 ---

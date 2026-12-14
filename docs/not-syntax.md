@@ -37,7 +37,7 @@ Notist 对三种括号做了严格正交分工，避免语法歧义：
 | `Int` | `0`、`42`、`1_000` | 64 位有符号整数（`i64`） |
 | `Float` | `3.14`、`1.0e-3` | 64 位浮点数（`f64`） |
 | `String` | `"hello\n"`、`"""..."""`、`r#"raw "text""#` | 支持常规转义字符串、三引号多行字符串与原始字符串（任意数量 `#`，支持单行/多行） |
-| `Path` | `p"./data.json"`、`p"/assets/logo.png"`、`p"."` | 单行逻辑资源路径字面量（`p` 非保留字）；与 `String` 严格隔离无隐式互转；相对路径按所在源文件目录锚定，`/` 相对 workspace 逻辑根；纯词法归一化并禁止 `..` 逃逸；`?`/`#`/`%` 视为普通文件名字符，静态拒绝空串、`\`、控制字符、URL 协议与 Windows 盘符 |
+| `Path` | `p"./data.json"`、`p"/assets/logo.png"`、`p"."` | 单行逻辑资源路径字面量（`p` 非保留字）；与 `String` 严格隔离无隐式互转；按定义点静态锚定（消费方 Workspace 文件锚定至 `Workspace` 逻辑根，外部/内置包模块锚定至所属包的 `Package(PackageId)` 逻辑根，包括包内 `p"/..."` 锚定到该包自身根）；纯词法归一化并禁止 `..` 逃逸所属逻辑根；`?`/`#`/`%` 视为普通文件名字符，静态拒绝空串、`\`、控制字符、URL 协议与 Windows 盘符 |
 
 ### 列表字面量
 
@@ -550,8 +550,8 @@ panel("标题", true, existing_block)  // 全量普通参数后可追加 1 个�
 | | `fn strong[body: Inline] -> Inline`、`fn emph[body: Inline] -> Inline` |
 | | `fn strike[body: Inline] -> Inline`、`fn underline[body: Inline] -> Inline` |
 | | `fn raw(text: String) -> Inline`、`fn inlines(items: List<Inline>) -> Inline` |
-| | `fn link(target: String)[label: Inline] -> Inline` |
-| | `fn image(target: String, alt: String) -> Inline` |
+| | `fn link<T: Type = String>(target: T)[label: Inline] -> Inline where T == String \|\| T == Path` |
+| | `fn image<T: Type = String>(target: T, alt: String) -> Inline where T == String \|\| T == Path` |
 | **数学** | `fn math<C: Type = Inline>(text: String) -> C where C == Inline \|\| C == Block` |
 | | `fn display_math(text: String) -> Block` |
 | **块级构造** | `fn para[body: Inline] -> Block`、`fn heading(level: Int)[title: Inline] -> Block` |
@@ -571,7 +571,7 @@ panel("标题", true, existing_block)  // 全量普通参数后可追加 1 个�
 | :--- | :--- |
 | `Int` / `Float` / `Bool` | `.to_string() -> String` |
 | `String` | `.starts_with(s) -> Bool`、`.ends_with(s) -> Bool`、`.contains(s) -> Bool`、`.replace(from, to) -> String`、`.trim() -> String` |
-| `Path` | `.join(relative: String) -> Path`（以接收者为目录追加非空相对路径并词法归一化；拒绝 `/` 开头、空串、`\`、控制字符、URL、盘符及 `..` 逃逸） |
+| `Path` | `.join(relative: String) -> Path`（保持接收者所属逻辑根 `Workspace` 或 `Package(PackageId)` 不变，以接收者为目录追加非空相对路径并词法归一化；拒绝 `/` 开头、空串、`\`、控制字符、URL、盘符及 `..` 逃逸所属逻辑根） |
 | `List<T>` | `.len() -> Int` |
 | `Data`（别名 `Json`） | `.get(key) -> Data`、`.at(idx) -> Data`、`.as_string(def) -> String`、`.as_int(def) -> Int`、`.as_bool(def) -> Bool`、`.as_list() -> List<Data>`、`.len() -> Int`、`.is_null() -> Bool` |
 | `Inline` | `.plain_text() -> String`、`.rewrite(fn(Inline) -> Inline) -> Inline` |

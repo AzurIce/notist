@@ -70,7 +70,7 @@ pub enum Data {
     Int(i64),
     Float(f64),
     String(Arc<str>),
-    Path(ResourcePath), // 规范化 workspace 相对逻辑路径（POSIX `/` 分隔）
+    Path(ResourcePath), // 定义点静态锚定的逻辑资源路径（Workspace 或 Package(PackageId)）
     List(Arc<[Data]>),
     Dict(Arc<[(Arc<str>, Data)]>),
     Struct(TypeId, StructFields),
@@ -78,10 +78,10 @@ pub enum Data {
 ```
 
 - **保留名义身份、永不拍平**：`Data::Struct(type_id, fields)` 完整保留源头 `TypeId` 与结构体形态（`Unit` / `Tuple` / `Named`），不会在进入 `Data` 或 `Attrs` 时退化为匿名 `Dict`。
-- **一等逻辑路径 `ResourcePath`**：`Data::Path(ResourcePath)` 持有词法归一化后的 workspace 相对逻辑路径（POSIX `/` 分隔，不含前导 `/`、`..` 或协议头）；在内存 IR 中与 `Data::String` 严格隔离（例如 `data(p"...").as_string("fallback")` 返回 `"fallback"`，且 `notist-html` 仅对 `Data::Path` 调用 `RenderHooks::resolve_path`）。`read_json(...)` / `Data::parse(...)` 仅产出标准 JSON 变体，绝不凭空产出 `Data::Path`。
+- **一等逻辑路径 `ResourcePath`**：`ResourcePath` 显式区分所属逻辑根 `ResourceRoot::Workspace`（消费方工作区根）与 `ResourceRoot::Package(PackageId)`（定义所在包的逻辑根），并持有 POSIX `/` 分隔、无前导 `/` 与 `..` 的规范化相对路径；`==`/`!=` 同时比较逻辑根与相对路径（因此 `Workspace("logo.png") != Package(foo, "logo.png")`）。在内存 IR 中与 `Data::String` 严格隔离（例如 `data(p"...").as_string("fallback")` 返回 `"fallback"`，且 `notist-html` 仅对 `Data::Path` / `CustomValue::Path` / `LinkPath` / `ImagePath` 调用 `RenderHooks::resolve_path`）。`read_json(...)` / `Data::parse(...)` 仅产出标准 JSON 变体，绝不凭空产出 `Data::Path`。
 - **JSON 序列化与反序列化格式（`Data::to_json_string()` / `serde` / `notist query`）**：
   - `Data::Unit` → `null`；标量与 `Data::List` 对应标准 JSON 标量与数组；
-  - `Data::Path` → 直接输出规范化路径字符串（如 `"docs/item-assembly.json.gz"`，无 `$path` 包装；跨纯 JSON 边界反序列化回 `Data` 时会作为普通 `Data::String` 读入，需要类型化路径语义的 Rust 宿主应直接反序列化为 `ResourcePath` 或消费内存 IR）；
+  - `Data::Path` → `Workspace` 路径直接输出规范化路径字符串（如 `"docs/item-assembly.json.gz"`，无 `$path` 包装）；`Package` 路径输出无歧义且支持 `ResourcePath` 无损往返反序列化的双字段对象 `{"package":"<PackageId>","path":"<rel>"}`（跨纯 JSON 边界反序列化回 `Data` 时会作为普通 `Data::String` / `Data::Dict` 读入，需要类型化路径语义的 Rust 宿主应直接反序列化为 `ResourcePath` 或消费内存 IR）；
   - `Data::Dict` → 普通 JSON 对象 `{"title":"hello","count":3}`；
   - `Data::Struct` → 带名义类型标签的固定三字段信封对象，并在启用 `serde` 时支持无损反序列化回 `Data::Struct`：
     ```json
@@ -138,7 +138,7 @@ pub enum CustomValue {
 
 ## 3. `Inline` 节点（`InlineKind`）
 
-`Inline` 封装 `Arc<InlineNode { kind: InlineKind, attrs: Attrs, span: Span }>`，共 11 种节点：
+`Inline` 封装 `Arc<InlineNode { kind: InlineKind, attrs: Attrs, span: Span }>`，共 13 种节点：
 
 | 变体 | 字段 | 语义 |
 | :--- | :--- | :--- |
@@ -150,8 +150,10 @@ pub enum CustomValue {
 | `Underline` | `Inline` | 下划线 |
 | `Raw` | `Arc<str>` | 行内代码 |
 | `Math` | `Arc<str>` | 行内数学公式源码 |
-| `Link` | `{ target: Arc<str>, label: Inline }` | 超链接（目标 URL/相对路径 + 行内标签） |
-| `Image` | `{ target: Arc<str>, alt: Arc<str> }` | 图片（目标路径/URL + 替代文本） |
+| `Link` | `{ target: Arc<str>, label: Inline }` | 字符串目标超链接（URL / 相对路径 + 行内标签） |
+| `LinkPath` | `{ target: ResourcePath, label: Inline }` | 类型化 `Path` 目标超链接（经宿主 `resolve_path` 映射为公开 URL） |
+| `Image` | `{ target: Arc<str>, alt: Arc<str> }` | 字符串目标图片（URL / 相对路径 + 替代文本） |
+| `ImagePath` | `{ target: ResourcePath, alt: Arc<str> }` | 类型化 `Path` 目标图片（经宿主 `resolve_path` 映射为公开 URL） |
 | `Custom` | `CustomNode` | 行内外部原子组件 |
 
 ---

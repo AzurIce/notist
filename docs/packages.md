@@ -40,7 +40,7 @@ pub trait PackageResolver: Send + Sync {
 #pele.diagram(r#"""
 flowchart TB
     subgraph sources["三种平等依赖来源"]
-        builtin["Builtin\ninclude_dir! 内置\nnotist / notist/*"]
+        builtin["Builtin\n统一内置包 `notist`\n宿主挂载虚拟子模块 (如 notist/ssg, notist/ssg/book)"]
         path["path 依赖\n本地目录 / Nix Store\n实时直读、无缓存"]
         git["git 依赖\nWorkspace 成员发现\n系统 git + XDG 缓存"]
     end
@@ -70,17 +70,20 @@ flowchart TB
 
 ## 2. 三种平等的依赖来源
 
-### 2.1 `Builtin`（内置于 `notist` 二进制，WASM 安全）
+### 2.1 `Builtin`（统一内置包 `notist` 与可注入虚拟子模块，WASM 安全）
 
-内置包在编译期通过 `include_dir!` 打包进 `notist` 二进制，天然零 IO、支持 WASM：
+所有内置能力统一归属单一的保留内置包 **`notist`**（规范 `PackageId` 为 `"notist"`，免清单声明即可直接访问，且禁止第三方包将 `[package].name` 或 `[dependencies]` 键声明为 `"notist"`）：
 
-- **核心 prelude：`notist`**：类比 Rust `core`，提供内置标量/内容构造器、基础类型方法与 `data(x)`，所有 `.not` / `.md` 默认可用，也可通过保留命名空间 `notist.*` 显式限定。
-- **官方协议包：`notist/*` 保留命名空间**：
-  - 存放跨工具共享的轻量 POD `struct` 协议定义，例如 `notist/ssg`（如 `Page` 页面元数据协议）与 `notist/book`（如 `Collapsed` 目录折叠标记）；
-  - **免清单声明即可直接导入**，降低写作门槛：
+- **核心语言 prelude：`notist` 根命名空间**：类比 Rust `core`，提供内置标量/内容构造器（`heading`、`para`、`math`、`data`、`read_json` 等）与基础类型方法；所有 `.not` / `.md` 默认可用，也可通过 `notist.*` 显式限定（不引入多余的 `notist/core` 中间层）。
+- **可注入的虚拟子模块挂载机制（`notist-core` 零下游耦合）**：
+  - `notist-core` 本身**不硬编码任何 SSG 或 Book 协议定义**，仅在 `"notist"` 包上提供纯内存的虚拟 `.not` 文件挂载接口（`PackageImportContext::mount_notist_modules` / `Engine::with_notist_modules` / `WorkspaceSession::mount_notist_modules` / `load_package_graph_with_notist_modules`）。
+  - 下游工具按需将自己的轻量 POD `struct` 协议挂载到 `"notist"` 包树中。例如 **`notist-ssg`** 拥有并注册以下两个虚拟子模块（`notist-cli` 与 `notist lsp` 同样自动挂载它们）：
+    - `notist/ssg` → `ssg/lib.not`（定义 `struct Page { title: String = "", template: String = "", draft: Bool = false }`，规范 `TypeId` 为 `notist/ssg/lib.not::Page`）；
+    - `notist/ssg/book` → `ssg/book.not`（定义 `struct Collapsed;`，规范 `TypeId` 为 `notist/ssg/book.not::Collapsed`）。
+  - 写作端无需在 `Notist.toml` 声明依赖即可直接导入：
     ```markdown
     #import "notist/ssg": Page
-    #import "notist/book": Collapsed
+    #import "notist/ssg/book": Collapsed
 
     @!Page { title: "包与组件系统" }
     ```
@@ -124,18 +127,18 @@ legacy = { git = "https://example.com/team/widgets", rev = "a1b2c3d4...", subdir
 
 ## 3. 导入语法与规范 `PackageId`
 
-### 3.1 包内路径 vs 裸包标识符
+### 3.1 包内路径 vs 统一裸包与子模块解析
 
-`import` / `#import` 沿用统一语法，仅根据字符串前缀严格区分两类解析路径：
+`import` / `#import` 沿用统一语法，仅根据字符串前缀严格区分两类解析路径，**所有裸包标识符（内置 `notist` 与外部 `path`/`git` 包完全一致）均统一按第一个 `/` 拆分**：
 
 | 导入写法 | 前缀规则 | 解析方式 |
 | :--- | :--- | :--- |
 | `import "./utils.not" as u;` / `import "../common.not": Tag;` | 以 `./` 或 `../` 开头 | **包内相对路径**：在当前包的 `FileTree` 内解析，禁止越出包根 |
-| `import "notist/book": Collapsed;` | `notist/*` 保留前缀 | **内置协议包**：直接解析到内置 `Builtin` 包入口 `lib.not` |
-| `import "pele" as pele;` / `#import "diag": diagram` | 裸包名（无 `./` / `../`） | **依赖包入口**：查当前包 `[dependencies]` 别名表，定位到目标包 `lib.not` |
-| `import "pele/shapes.not" as shapes;` | `<pkg>/<relpath>` | **依赖包内子模块**：先定位目标包，再在其 `FileTree` 内解析相对路径 |
+| `import "pele" as pele;` / `#import "diag": diagram` | `<pkg>`（无 `/`） | **包入口**：定位目标包（`"notist"` 或当前包 `[dependencies]` 别名），解析到其入口（默认 `lib.not` 或清单 `entry`） |
+| `import "notist/ssg": Page;` / `import "ui/card" as card;` / `import "notist/ssg/book": Collapsed;` / `import "ui/layout/grid" as grid;` | `<pkg>/<subpath>`（无 `.not` 后缀） | **统一子模块解析**：先定位包 `<pkg>`，再在其 `FileTree` 中**同时检查 `<subpath>.not` 与 `<subpath>/lib.not`**（恰有一个存在则解析之；两者同时存在报歧义硬错误；均不存在报 `MissingModule`） |
+| `import "pele/shapes.not" as shapes;` / `import "notist/ssg/book.not": Collapsed;` | `<pkg>/<subpath>.not` | **精确子模块文件**：定位包 `<pkg>` 后直接精确查找 `<subpath>.not` |
 
-- 默认命名空间别名推导：对于 `import "pele";` 或 `import "notist/book";`，未写 `as` 时取最后一段包名（`pele`、`book`）。
+- 默认命名空间别名推导：对于 `import "pele";`、`import "notist/ssg";`、`import "notist/ssg/book";` 或 `import "ui/layout/grid";`，未写 `as` 时统一取最后一段名称（`pele`、`ssg`、`book`、`grid`）。
 - 导出成员（函数、POD `struct`、原子组件声明、关联类型方法）遵循与包内模块完全一致的语义。
 
 ### 3.2 规范 `PackageId` 规则
@@ -144,7 +147,7 @@ legacy = { git = "https://example.com/team/widgets", rev = "a1b2c3d4...", subdir
 
 | 来源 | 规范 `PackageId` 格式 | 示例 |
 | :--- | :--- | :--- |
-| `Builtin` | `notist` 或 `notist/<name>` | `notist`、`notist/book`、`notist/ssg` |
+| `Builtin` | 唯一规范身份 `notist` | `notist`（子模块挂载于 `notist/ssg/lib.not`、`notist/ssg/book.not` 等） |
 | `git` | `git+<normalized_url>#<package.name>`（无 `[package]` 走 `subdir` 时为 `#<subdir>`） | `git+https://github.com/AzurIce/notist#pele` |
 | `path` | `path+<canonical_local_id>`（Workspace 内为相对根路径，外部为规范路径标识） | `path+modules/pele` |
 
@@ -154,7 +157,7 @@ URL 规范化会统一剥离末尾 `.git` 与多余 `/`、小写协议与主机�
 
 正因为 `PackageId` 与本地别名解耦：
 
-- **POD `struct` 名义身份 `TypeId`**：锚定为 `<PackageId>/<module_rel_path>::<StructName>`（例如 `notist/book/lib.not::Collapsed`、`git+https://github.com/AzurIce/notist#pele/lib.not::DiagramTheme`）。
+- **POD `struct` 名义身份 `TypeId`**：锚定为 `<PackageId>/<module_rel_path>::<StructName>`（例如 `notist/ssg/lib.not::Page`、`notist/ssg/book.not::Collapsed`、`git+https://github.com/AzurIce/notist#pele/lib.not::DiagramTheme`）。
 - **原子组件 `CustomNode` 身份**：同样锚定在 `PackageId` 与包内模块路径上。
 - 即使包 A 以 `pele` 引入、包 B 以 `diag = { package = "pele", ... }` 重命名引入，两处构造的 `Data::Struct` 拥有完全相同的 `TypeId`（`==`、`.attrs<T>()`、JSON `$type` 均无缝互通），且 `CustomNode` 映射到同一个 Web Component 定义。
 
@@ -320,7 +323,7 @@ V1 刻意将 `[[component]]` 限制为**仅 `name` 与 `path` 两个字段**（�
 | 阶段 | 范围与核心交付物 | 关键验证标准 |
 | :--- | :--- | :--- |
 | **Phase 1：统一清单与纯内存内核抽象** | 抽取共享 `Notist.toml` 解析模块（统一 `notist-cli` 与 `notist-ssg`）；在 `notist-core` 引入 `PackageId`、`FileTree`、`Package`、`PackageResolver` trait 与基于包边界的模块图解析 | `notist-core` 保持零 FS/网络依赖且通过 `wasm32-unknown-unknown` 编译检查 |
-| **Phase 2：`Builtin` 协议包与 `path` 依赖** | 通过 `include_dir!` 打包 `notist/ssg` 与 `notist/book`（免声明直接导入）；支持 `[dependencies]` `path` 解析（含 Nix 只读路径）；将 `Data::Struct` `TypeId` 与 `CustomNode` 锚定到规范 `PackageId` | 跨别名/重命名导入同一包产出一致 `TypeId` 与 `CustomNode`；`path` 依赖修改即时生效 |
+| **Phase 2：统一 `notist` 内置包、子模块解析与 `path` 依赖** | 在 `notist-core` 提供统一 `"notist"` 虚拟子模块挂载与全包通用 `<pkg>/<subpath>`（`.not` / `/lib.not` 歧义检测）解析；由 `notist-ssg` 拥有并挂载 `notist/ssg` 与 `notist/ssg/book`；支持 `[dependencies]` `path` 解析（含 Nix 只读路径）；将 `Data::Struct` `TypeId` 与 `CustomNode` 锚定到规范 `PackageId` | `notist-core` 零 SSG/Book 硬编码；跨别名/重命名导入同一包产出一致 `TypeId` 与 `CustomNode`；`path` 依赖修改即时生效 |
 | **Phase 3：`git` 依赖、`Notist.lock` 与离线控制** | 实现系统 `git` 拉取、Cargo 风格 Workspace 成员发现、`subdir` 回退、`$XDG_CACHE_HOME/notist/git/<url-hash>/` 全局缓存；实现 Workspace 共享 `Notist.lock`、传递依赖别名隔离与环检测；新增 `notist fetch` / `notist update` / `--offline` | 离线模式与 `notist lsp` 零网络请求；缓存缺失产出清晰诊断；重复依赖共享单份缓存 |
 | **Phase 4：Web Component 自动发现与统一挂载** | 实现 `components/<name>.js` & `components/<name>/index.js` 自动发现、歧义报错与 `[[component]]` 极简覆写；在 `notist-ssg` 与 `notist-cli lsp` 统一挂载 `/_notist/pkgs/<pkg-slug>/...` 并启用 `PackageId + name` 确定性标签名 | SSG 静态站与 LSP 实时预览加载同一套 ESM 路径；`tests/`/`README.md`/`src/` 零泄漏；同名跨包组件零冲突 |
-| **Phase 5：官方组件包迁移与生态收尾** | 将仓库内 `modules/pele`、`modules/mermaid`、`modules/shader`、`modules/katex`、`modules/grammar` 迁移为标准 `Notist.toml` + `components/` 包结构并纳入根 `[workspace]`；更新示例与文档 | 全仓库 `cargo test` 与文档站构建通过，文档内 `#import "pele"` / `#import "notist/book"` 端到端可用 |
+| **Phase 5：官方组件包迁移与生态收尾** | 将仓库内 `modules/pele`、`modules/mermaid`、`modules/shader`、`modules/katex`、`modules/grammar` 迁移为标准 `Notist.toml` + `components/` 包结构并纳入根 `[workspace]`；更新示例与文档 | 全仓库 `cargo test` 与文档站构建通过，文档内 `#import "pele"` / `#import "notist/ssg/book"` 端到端可用 |

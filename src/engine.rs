@@ -20,7 +20,7 @@ use notist_core::{
     Block, CheckedDocument, CheckedProgram, CheckedProject, CoreDiagnostic, DataHost, Decl,
     DiagnosticPhase, DocumentError, DocumentFrontend, EvalLimits, ExecutionError, FromValue,
     IntoArgs, JsonValue, Module, NoDataHost, PackageImportContext, ProjectDiagnosticKind,
-    ReplacementError, ReplacementSpec, Span, check_parsed_modules_with_context,
+    ReplacementError, ReplacementSpec, ResourcePath, Span, check_parsed_modules_with_context,
     format_replacement_error,
     ide::{
         CompletionCandidate, DefinitionTarget, DocumentSymbol, HoverInfo, WorkspaceAnalysis,
@@ -1235,16 +1235,17 @@ impl ResourcesDataHost {
         Self { resources }
     }
 
-    fn resolve_target(&self, from_doc: &str, rel_path: &str) -> Result<PathBuf, String> {
-        let resolved = resolve_import_path(from_doc, rel_path)
-            .map_err(|err| notist_core::format_type_error(&err))?;
-        Ok(self.resources.root().join(resolved))
+    fn resolve_target(&self, path: &ResourcePath) -> Result<PathBuf, String> {
+        if path.is_root() {
+            return Err("cannot read workspace root directory as a file".into());
+        }
+        Ok(self.resources.root().join(path.as_str()))
     }
 }
 
 impl DataHost for ResourcesDataHost {
-    fn read_json(&self, from_doc: &str, rel_path: &str) -> Result<JsonValue, String> {
-        let target = self.resolve_target(from_doc, rel_path)?;
+    fn read_json(&self, path: &ResourcePath) -> Result<JsonValue, String> {
+        let target = self.resolve_target(path)?;
         let text = self
             .resources
             .source(&target)
@@ -1252,8 +1253,8 @@ impl DataHost for ResourcesDataHost {
         JsonValue::parse(&text)
     }
 
-    fn read_text(&self, from_doc: &str, rel_path: &str) -> Result<String, String> {
-        let target = self.resolve_target(from_doc, rel_path)?;
+    fn read_text(&self, path: &ResourcePath) -> Result<String, String> {
+        let target = self.resolve_target(path)?;
         self.resources
             .source(&target)
             .map_err(|err| err.to_string())
@@ -1273,35 +1274,32 @@ impl FsDataHost {
         Self { vroot }
     }
 
-    fn read_regular_text(&self, from_doc: &str, rel_path: &str, kind: &str) -> Result<String, String> {
-        let target_fs = if rel_path.starts_with('/') {
-            normalize(&self.vroot.join(rel_path.trim_start_matches('/')))
-        } else {
-            let doc_fs = self.vroot.join(from_doc);
-            let parent = doc_fs.parent().unwrap_or(&self.vroot);
-            normalize(&parent.join(rel_path))
-        };
+    fn read_regular_text(&self, path: &ResourcePath, kind: &str) -> Result<String, String> {
+        if path.is_root() {
+            return Err(format!("{kind} `{path}` must be a regular file"));
+        }
+        let target_fs = normalize(&self.vroot.join(path.as_str()));
         let meta = std::fs::symlink_metadata(&target_fs)
-            .map_err(|err| format!("failed to read {kind} `{rel_path}`: {err}"))?;
+            .map_err(|err| format!("failed to read {kind} `{path}`: {err}"))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!(
-                "{kind} `{rel_path}` must be a regular file (symlinks and directories are not allowed)"
+                "{kind} `{path}` must be a regular file (symlinks and directories are not allowed)"
             ));
         }
         std::fs::read_to_string(&target_fs)
-            .map_err(|err| format!("failed to read {kind} `{rel_path}`: {err}"))
+            .map_err(|err| format!("failed to read {kind} `{path}`: {err}"))
     }
 }
 
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 impl DataHost for FsDataHost {
-    fn read_text(&self, from_doc: &str, rel_path: &str) -> Result<String, String> {
-        self.read_regular_text(from_doc, rel_path, "text")
+    fn read_text(&self, path: &ResourcePath) -> Result<String, String> {
+        self.read_regular_text(path, "text")
     }
 
-    fn read_json(&self, from_doc: &str, rel_path: &str) -> Result<JsonValue, String> {
-        let text = self.read_regular_text(from_doc, rel_path, "JSON")?;
-        JsonValue::parse(&text).map_err(|err| format!("invalid JSON in `{rel_path}`: {err}"))
+    fn read_json(&self, path: &ResourcePath) -> Result<JsonValue, String> {
+        let text = self.read_regular_text(path, "JSON")?;
+        JsonValue::parse(&text).map_err(|err| format!("invalid JSON in `{path}`: {err}"))
     }
 }
 

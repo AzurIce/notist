@@ -3,6 +3,7 @@ use crate::builtin::BuiltinFn;
 use crate::check::{CheckedExpr, CheckedFunction, CheckedProgram, FunctionId, format_type};
 use crate::content::{Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind};
 use crate::data::{Data, DataHost, NoDataHost, StructFields, StructValue};
+use crate::path::ResourcePath;
 use std::cell::Cell;
 use std::fmt;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ pub enum Value {
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Path(ResourcePath),
     Inline(Inline),
     Block(Block),
     Data(Data),
@@ -68,6 +70,12 @@ impl From<String> for Value {
 impl From<Arc<str>> for Value {
     fn from(v: Arc<str>) -> Self {
         Self::String(v)
+    }
+}
+
+impl From<ResourcePath> for Value {
+    fn from(v: ResourcePath) -> Self {
+        Self::Path(v)
     }
 }
 
@@ -173,6 +181,19 @@ impl TryFrom<Value> for Arc<str> {
             Value::String(v) => Ok(v),
             other => Err(ExecutionError::InvalidReturnType {
                 expected: "String".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+impl TryFrom<Value> for ResourcePath {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Path(v) => Ok(v),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "Path".into(),
                 actual: value_type_name(&other),
             }),
         }
@@ -339,6 +360,10 @@ pub enum ExecutionError {
     StepLimitExceeded,
     IntegerOverflow,
     DivisionByZero,
+    InvalidPath {
+        message: String,
+        span: Span,
+    },
     HostError(String),
     Panic(String),
 }
@@ -377,6 +402,7 @@ impl fmt::Display for ExecutionError {
             Self::StepLimitExceeded => f.write_str("maximum evaluation step limit exceeded"),
             Self::IntegerOverflow => f.write_str("integer arithmetic overflow"),
             Self::DivisionByZero => f.write_str("division by zero"),
+            Self::InvalidPath { message, .. } => write!(f, "invalid path: {message}"),
             Self::HostError(msg) => write!(f, "host error: {msg}"),
             Self::Panic(msg) => write!(f, "panic: {msg}"),
         }
@@ -417,6 +443,7 @@ impl_from_value_via_try_from!(
     f64,
     String,
     Arc<str>,
+    ResourcePath,
     Inline,
     Block,
     Data,
@@ -438,7 +465,6 @@ impl<T: FromValue> FromValue for Vec<T> {
 struct EvalCtx<'a> {
     shared_functions: &'a [CheckedFunction],
     extra_functions: &'a [CheckedFunction],
-    doc_path: &'a str,
     host: &'a dyn DataHost,
     limits: EvalLimits,
     steps: Cell<usize>,
@@ -471,14 +497,13 @@ pub(crate) fn eval_expr_with_shared_limits(
     shared_functions: &[CheckedFunction],
     extra_functions: &[CheckedFunction],
     body: &CheckedExpr,
-    doc_path: &str,
+    _doc_path: &str,
     host: &dyn DataHost,
     limits: EvalLimits,
 ) -> Result<Value, ExecutionError> {
     let ctx = EvalCtx {
         shared_functions,
         extra_functions,
-        doc_path,
         host,
         limits,
         steps: Cell::new(0),
@@ -537,7 +562,7 @@ impl CheckedProgram {
         &self,
         entry: &str,
         args: &[Value],
-        doc_path: &str,
+        _doc_path: &str,
         host: &dyn DataHost,
         limits: EvalLimits,
     ) -> Result<Value, ExecutionError> {
@@ -587,7 +612,6 @@ impl CheckedProgram {
         let ctx = EvalCtx {
             shared_functions: &self.functions,
             extra_functions: &[],
-            doc_path,
             host,
             limits,
             steps: Cell::new(0),
@@ -611,6 +635,7 @@ fn value_matches_type(value: &Value, expected: &Type, functions: &[CheckedFuncti
         | (Type::Int, Value::Int(_))
         | (Type::Float, Value::Float(_))
         | (Type::String, Value::String(_))
+        | (Type::Path, Value::Path(_))
         | (Type::Inline, Value::Inline(_))
         | (Type::Block, Value::Block(_))
         | (Type::Data, Value::Data(_)) => true,
@@ -638,6 +663,7 @@ fn value_type_name(value: &Value) -> String {
         Value::Int(_) => "Int".into(),
         Value::Float(_) => "Float".into(),
         Value::String(_) => "String".into(),
+        Value::Path(_) => "Path".into(),
         Value::Inline(_) => "Inline".into(),
         Value::Block(_) => "Block".into(),
         Value::Data(_) => "Data".into(),
@@ -654,6 +680,7 @@ fn value_to_data(val: Value) -> Data {
         Value::Int(n) => Data::Int(n),
         Value::Float(f) => Data::Float(f),
         Value::String(s) => Data::String(s),
+        Value::Path(p) => Data::Path(p),
         Value::Data(d) => d,
         Value::Struct(sv) => sv.to_data(),
         Value::List(items) => Data::List(
@@ -690,6 +717,10 @@ fn data_to_typed_value(data: &Data, ty: &Type) -> Value {
             Data::String(s) => Value::String(Arc::clone(s)),
             _ => unreachable!("checked String field"),
         },
+        Type::Path => match data {
+            Data::Path(p) => Value::Path(p.clone()),
+            _ => unreachable!("checked Path field"),
+        },
         Type::List(elem) => match data {
             Data::List(items) => Value::List(
                 items
@@ -718,6 +749,7 @@ fn value_to_custom_value(val: Value) -> CustomValue {
         Value::Int(n) => CustomValue::Int(n),
         Value::Float(f) => CustomValue::Float(f),
         Value::String(s) => CustomValue::String(s),
+        Value::Path(p) => CustomValue::Path(p),
         Value::Inline(i) => CustomValue::Inline(i),
         Value::Block(b) => CustomValue::Block(b),
         Value::Data(d) => CustomValue::Data(d),
@@ -771,6 +803,7 @@ fn evaluate(
         C::Int(n) => Ok(Value::Int(*n)),
         C::Float(f) => Ok(Value::Float(*f)),
         C::String(s) => Ok(Value::String(Arc::clone(s))),
+        C::Path(p) => Ok(Value::Path(p.clone())),
         C::Local(slot) => Ok(stack[base + slot].clone()),
         C::Function(id) => Ok(Value::Function(FunctionValue(*id))),
         C::Builtin(builtin, span) => Ok(Value::Builtin(*builtin, *span)),
@@ -1225,6 +1258,12 @@ fn eval_builtin(
             _ => unreachable!("checked string builtin argument"),
         }
     };
+    let take_path = |args: &mut std::vec::IntoIter<Value>| -> ResourcePath {
+        match args.next() {
+            Some(Value::Path(p)) => p,
+            _ => unreachable!("checked path builtin argument"),
+        }
+    };
     let take_int = |args: &mut std::vec::IntoIter<Value>| -> i64 {
         match args.next() {
             Some(Value::Int(n)) => n,
@@ -1450,18 +1489,18 @@ fn eval_builtin(
             Value::Block(Block::fragment(items, Attrs::empty(), span))
         }
         BuiltinFn::ReadJson => {
-            let path = take_string(&mut args);
+            let path = take_path(&mut args);
             let data = ctx
                 .host
-                .read_json(ctx.doc_path, &path)
+                .read_json(&path)
                 .map_err(ExecutionError::HostError)?;
             Value::Data(data)
         }
         BuiltinFn::ReadText => {
-            let path = take_string(&mut args);
+            let path = take_path(&mut args);
             let text = ctx
                 .host
-                .read_text(ctx.doc_path, &path)
+                .read_text(&path)
                 .map_err(ExecutionError::HostError)?;
             Value::String(Arc::from(text))
         }
@@ -1498,6 +1537,17 @@ fn eval_builtin(
             Value::String(Arc::from(text.replace(&*from, &*to)))
         }
         BuiltinFn::StringTrim => Value::String(Arc::from(take_string(&mut args).trim())),
+        BuiltinFn::PathJoin => {
+            let base = take_path(&mut args);
+            let rel = take_string(&mut args);
+            let joined = base
+                .join(&rel)
+                .map_err(|err| ExecutionError::InvalidPath {
+                    message: err.to_string(),
+                    span,
+                })?;
+            Value::Path(joined)
+        }
         BuiltinFn::ListLen => Value::Int(take_list(&mut args).len() as i64),
         BuiltinFn::DataGet => {
             let data = take_data(&mut args);
@@ -1656,6 +1706,7 @@ fn value_eq(a: &Value, b: &Value) -> bool {
         (Value::Int(x), Value::Int(y)) => x == y,
         (Value::Float(x), Value::Float(y)) => x == y,
         (Value::String(x), Value::String(y)) => x == y,
+        (Value::Path(x), Value::Path(y)) => x == y,
         (Value::Inline(x), Value::Inline(y)) => x == y,
         (Value::Block(x), Value::Block(y)) => x == y,
         (Value::Data(x), Value::Data(y)) => x == y,

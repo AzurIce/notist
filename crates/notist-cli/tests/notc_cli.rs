@@ -27,7 +27,7 @@ fn badge(label: String) -> Inline {
     strong(text(label))
 }
 
-fn item_title(source: String) -> Block {
+fn item_title(source: Path) -> Block {
     let data = read_json(source);
     let name = data.get("name").as_string("unknown");
     heading(1, text(name))
@@ -46,7 +46,7 @@ fn main() -> Int {
         r#"@!{ title: "CLI Demo" }
 #import "../lib/ui.not" as ui
 
-#ui.item_title("../data/item.json")
+#ui.item_title(p"../data/item.json")
 
 @{ id: "intro", tags: "alpha, beta" }
 Hello #ui.badge("Notist") ![logo](./pic.svg)
@@ -213,7 +213,7 @@ fn serve_rebuilds_live_on_external_notc_and_hidden_data_file_changes() {
         root,
         "modules/ui.not",
         r#"
-fn banner(txt_path: String, json_path: String) -> Block {
+fn banner(txt_path: Path, json_path: Path) -> Block {
     let raw = read_text(txt_path);
     let data = read_json(json_path);
     let tag = data.get("tag").as_string("none");
@@ -232,7 +232,7 @@ Intro text.
 
 #import "../modules/ui.not" as ui
 
-#ui.banner("./.data/value.txt", "./.data/value.json")
+#ui.banner(p"./.data/value.txt", p"./.data/value.json")
 "#,
     );
 
@@ -259,7 +259,7 @@ Intro text.
         root,
         "modules/ui.not",
         r#"
-fn banner(txt_path: String, json_path: String) -> Block {
+fn banner(txt_path: Path, json_path: Path) -> Block {
     let raw = read_text(txt_path);
     let data = read_json(json_path);
     let tag = data.get("tag").as_string("none");
@@ -389,4 +389,55 @@ fn check_uses_lsp_pipeline_with_typst_severities_and_no_ssg_dependency() {
         spec_stderr.contains("only Inline supported"),
         "stderr: {spec_stderr}"
     );
+}
+
+#[test]
+fn query_json_serializes_path_values_as_normalized_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write(
+        root,
+        "components/assembly.not",
+        r#"
+struct AssetMeta {
+    source: Path,
+}
+
+fn view(source: Path, meta: AssetMeta) -> Block;
+"#,
+    );
+    write(root, "docs/item-assembly.json.gz", "gz");
+    write(
+        root,
+        "docs/render-inventory.md",
+        r#"@!{ bundle: p"./item-assembly.json.gz" }
+#import "../components/assembly.not" as assembly
+
+@{ id: "viewer", src: p"./item-assembly.json.gz" }
+#assembly.view(p"./item-assembly.json.gz", assembly.AssetMeta { source: p"/docs/item-assembly.json.gz" })
+"#,
+    );
+
+    let out = Command::new(notist_bin())
+        .current_dir(root)
+        .args(["query", "docs/render-inventory.md", "ctor:view"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
+    let arr = parsed.as_array().expect("array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["attrs"]["src"], "docs/item-assembly.json.gz");
+    assert_eq!(arr[0]["props"]["source"], "docs/item-assembly.json.gz");
+    assert_eq!(
+        arr[0]["props"]["meta"]["fields"]["source"],
+        "docs/item-assembly.json.gz"
+    );
+    assert!(!stdout.contains("$path"), "unexpected $path wrapper: {stdout}");
 }

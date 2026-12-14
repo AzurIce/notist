@@ -20,17 +20,19 @@ use comemo::{Track, Tracked, memoize, track};
 use notist_core::{
     Block, CheckedProject, CoreDiagnostic, DataHost, Decl, DiagnosticPhase, DocumentError,
     EditorDocument, EvalLimits, Import, JsonValue, LineIndex, PackageImportContext, ParseResult,
-    ProjectDiagnosticKind, ReplacementErrorKind, ReplacementSpec, Span, TypeError, Utf16OffsetMap,
-    Utf16Range, WidgetSlotKind, WidgetValue, check_project_with_context, format_replacement_error,
+    ProjectDiagnosticKind, ReplacementErrorKind, ReplacementSpec, ResourcePath, Span, TypeError,
+    Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue, check_project_with_context,
+    format_replacement_error,
     ide::{
         CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
         HoverInfo, LinkWarning, SemanticToken, SharedIdeModules, SignatureHelpInfo,
         SingleDocAnalysis, SymbolKind, WorkspaceAnalysis, check_document_images,
-        check_document_links, extract_document_summary_with_context, is_valid_anchor_id,
+        check_document_links, check_document_paths, extract_document_summary_with_context,
+        is_valid_anchor_id,
         is_valid_ident, relative_posix_path, resolve_local_link_target,
     },
     is_canonical_package_module, normalize_module_key, normalize_path, parse_document, parse_file,
-    parse_markdown_editor_decor, resolve_import_path,
+    parse_markdown_editor_decor,
 };
 
 static NEXT_FILE_REV: AtomicU64 = AtomicU64::new(1);
@@ -263,6 +265,7 @@ pub enum WorkspaceDiagnosticKind {
     Type,
     Link,
     Image,
+    Path,
     Replacement,
 }
 
@@ -274,6 +277,7 @@ impl WorkspaceDiagnosticKind {
             Self::Type => "type",
             Self::Link => "link",
             Self::Image => "image",
+            Self::Path => "path",
             Self::Replacement => "replacement",
         }
     }
@@ -285,6 +289,7 @@ impl WorkspaceDiagnosticKind {
             Self::Type => "notc:type",
             Self::Link => "notist:link",
             Self::Image => "notist:image",
+            Self::Path => "notist:path",
             Self::Replacement => "notist:replacement",
         }
     }
@@ -664,6 +669,38 @@ impl WorkspaceSession {
         })
     }
 
+    /// Check whether a workspace-relative path (file or directory) exists in
+    /// this session or according to `extra_exists`.
+    fn workspace_path_exists(&self, target_rel: &str, extra_exists: &impl Fn(&str) -> bool) -> bool {
+        if target_rel.is_empty() || self.world.files.contains_key(target_rel) {
+            return true;
+        }
+        let dir_prefix = format!("{target_rel}/");
+        if self.world.files.keys().any(|k| k.starts_with(&dir_prefix)) {
+            return true;
+        }
+        extra_exists(target_rel)
+    }
+
+    /// Per-file incremental static `p"..."` path literal warnings for `path`.
+    pub fn file_path_warnings(
+        &self,
+        path: &str,
+        extra_exists: impl Fn(&str) -> bool,
+    ) -> Vec<LinkWarning> {
+        let norm = normalize_virtual_path(path);
+        let tracked = self.world.track();
+        let Some(summary) = memo_document_summary(tracked, &norm) else {
+            return Vec::new();
+        };
+        if summary.paths.is_empty() {
+            return Vec::new();
+        }
+        check_document_paths(&norm, &summary.paths, |target_rel| {
+            self.workspace_path_exists(target_rel, &extra_exists)
+        })
+    }
+
     /// Memoized static diagnostics for active `Notist.toml` replacement rules.
     pub fn replacement_diagnostics(&self) -> Vec<WorkspaceDiagnostic> {
         memo_replacement_diagnostics(self.world.track()).to_vec()
@@ -720,6 +757,16 @@ impl WorkspaceSession {
             }
         }
 
+        for warn in self.file_path_warnings(&norm, &extra_exists) {
+            out.push(WorkspaceDiagnostic {
+                module: norm.clone(),
+                span: warn.span,
+                severity: DiagnosticSeverity::Warning,
+                kind: WorkspaceDiagnosticKind::Path,
+                message: warn.message,
+            });
+        }
+
         for diag in self.replacement_diagnostics() {
             if diag.module == norm {
                 out.push(diag);
@@ -740,11 +787,39 @@ impl WorkspaceSession {
 
     /// Per-file hover info at UTF-8 `byte_offset`.
     pub fn file_hover(&self, path: &str, byte_offset: u32) -> Option<HoverInfo> {
+        self.file_hover_with_exists(path, byte_offset, |_| false)
+    }
+
+    /// Per-file hover info at UTF-8 `byte_offset`, enriching `p"..."` path
+    /// literals with target existence status via `extra_exists`.
+    pub fn file_hover_with_exists(
+        &self,
+        path: &str,
+        byte_offset: u32,
+        extra_exists: impl Fn(&str) -> bool,
+    ) -> Option<HoverInfo> {
         let norm = normalize_virtual_path(path);
         if !self.world.files.contains_key(&norm) {
             return None;
         }
         let tracked = self.world.track();
+        if let Some(summary) = memo_document_summary(tracked, &norm)
+            && let Some(item) = summary
+                .paths
+                .iter()
+                .find(|p| p.span.contains_inclusive(byte_offset))
+            && !item.raw.is_empty()
+            && let Ok(resolved) = ResourcePath::resolve(&norm, &item.raw)
+        {
+            let exists = resolved.is_root() || self.workspace_path_exists(resolved.as_str(), &extra_exists);
+            let status = if exists { "exists" } else { "not found" };
+            return Some(HoverInfo {
+                span: item.span,
+                contents: format!(
+                    "```not\nPath: {resolved}\n```\n\nWorkspace path: `{resolved}` ({status})"
+                ),
+            });
+        }
         if norm.ends_with(".not") {
             let shared = shared_ide_for_not_file(tracked, &norm);
             shared.hover(&norm, byte_offset).cloned()
@@ -768,9 +843,21 @@ impl WorkspaceSession {
         }
     }
 
-    /// Per-file completions at UTF-8 `byte_offset` (covering `#import` paths,
-    /// Markdown link paths & `#anchor`s, and `.not`/Notist code symbols).
+    /// Per-file completions at UTF-8 `byte_offset` (covering `p"..."` paths,
+    /// `#import` paths, Markdown link paths & `#anchor`s, and `.not`/Notist code symbols).
     pub fn file_completions(&self, path: &str, byte_offset: u32) -> Vec<CompletionCandidate> {
+        self.file_completions_with_extra_paths(path, byte_offset, &[])
+    }
+
+    /// Per-file completions at UTF-8 `byte_offset`, supplying additional
+    /// workspace-relative file paths (e.g. non-source assets on disk) for
+    /// `p"..."` path literal completions.
+    pub fn file_completions_with_extra_paths(
+        &self,
+        path: &str,
+        byte_offset: u32,
+        extra_paths: &[String],
+    ) -> Vec<CompletionCandidate> {
         let norm = normalize_virtual_path(path);
         let Some(file) = self.world.files.get(&norm) else {
             return Vec::new();
@@ -782,6 +869,7 @@ impl WorkspaceSession {
             &norm,
             &file.text,
             byte_offset as usize,
+            extra_paths,
         ) {
             return items;
         }
@@ -1361,6 +1449,7 @@ impl WorkspaceSession {
         norm: &str,
         source: &str,
         offset: usize,
+        extra_paths: &[String],
     ) -> Option<Vec<CompletionCandidate>> {
         let offset = offset.min(source.len());
         let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
@@ -1369,6 +1458,97 @@ impl WorkspaceSession {
             .map_or(source.len(), |i| offset + i);
         let before = &source[line_start..offset];
         let trimmed = before.trim_start();
+
+        // 0. Path literal `p"..."` completion (works in both `.not` and `.md`,
+        //    supporting both relative and `/`-anchored workspace root paths)
+        if let Some(content_start_rel) = find_active_path_literal(before) {
+            let path_start = line_start + content_start_rel;
+            let path_end = find_closing_quote(&source[offset..line_end])
+                .map_or(offset, |rel| offset + rel);
+            let partial = &source[path_start..offset];
+            let replace_span = Span::new(path_start as u32, path_end as u32);
+            let root_relative = partial.starts_with('/');
+
+            let mut all_files: BTreeSet<String> = self.world.files.keys().cloned().collect();
+            for extra in extra_paths {
+                let norm_extra = normalize_virtual_path(extra);
+                if !norm_extra.is_empty() {
+                    all_files.insert(norm_extra);
+                }
+            }
+            let mut all_dirs: BTreeSet<String> = BTreeSet::new();
+            for p in &all_files {
+                let mut cur = p.as_str();
+                while let Some((dir, _)) = cur.rsplit_once('/') {
+                    if !dir.is_empty() {
+                        all_dirs.insert(dir.to_owned());
+                    }
+                    cur = dir;
+                }
+            }
+
+            let partial_lower = partial.to_lowercase();
+            let mut candidates: Vec<(bool, bool, String, String)> = Vec::new();
+            let mut seen_labels: BTreeSet<String> = BTreeSet::new();
+
+            let mut push_candidate = |is_dir: bool, full: String| {
+                let label = if root_relative {
+                    if is_dir {
+                        format!("/{full}/")
+                    } else {
+                        format!("/{full}")
+                    }
+                } else {
+                    let rel = relative_posix_path(norm, &full);
+                    if is_dir {
+                        if rel.ends_with('/') {
+                            rel
+                        } else {
+                            format!("{rel}/")
+                        }
+                    } else {
+                        rel
+                    }
+                };
+                if !seen_labels.insert(label.clone()) {
+                    return;
+                }
+                let stripped = label.strip_prefix("./").unwrap_or(&label);
+                let is_prefix = label.starts_with(partial)
+                    || (!root_relative && !partial.starts_with("./") && stripped.starts_with(partial));
+                if partial.is_empty()
+                    || is_prefix
+                    || label.to_lowercase().contains(&partial_lower)
+                {
+                    let detail = if is_dir {
+                        format!("{full}/")
+                    } else {
+                        full
+                    };
+                    candidates.push((!is_prefix, !is_dir, label, detail));
+                }
+            };
+
+            for dir in all_dirs {
+                push_candidate(true, dir);
+            }
+            for file in all_files {
+                push_candidate(false, file);
+            }
+
+            candidates.sort();
+            return Some(
+                candidates
+                    .into_iter()
+                    .map(|(_, _, label, detail)| CompletionCandidate {
+                        label,
+                        kind: CompletionKind::File,
+                        detail: Some(detail),
+                        replace_span,
+                    })
+                    .collect(),
+            );
+        }
 
         // 1. `#import "..."` (in `.md`) or `import "..."` (in `.not`)
         let import_prefix = if norm.ends_with(".not") {
@@ -2210,26 +2390,24 @@ impl<'a> TrackedDataHost<'a> {
             missing: Mutex::new(BTreeSet::new()),
         }
     }
-
-    fn resolve(&self, from_doc: &str, rel_path: &str) -> Result<String, String> {
-        resolve_import_path(from_doc, rel_path)
-            .map_err(|err| notist_core::format_type_error(&err))
-    }
 }
 
 impl DataHost for TrackedDataHost<'_> {
-    fn read_json(&self, from_doc: &str, rel_path: &str) -> Result<JsonValue, String> {
-        let text = self.read_text(from_doc, rel_path)?;
+    fn read_json(&self, path: &ResourcePath) -> Result<JsonValue, String> {
+        let text = self.read_text(path)?;
         JsonValue::parse(&text)
     }
 
-    fn read_text(&self, from_doc: &str, rel_path: &str) -> Result<String, String> {
-        let target = self.resolve(from_doc, rel_path)?;
-        match self.world.file(&target) {
+    fn read_text(&self, path: &ResourcePath) -> Result<String, String> {
+        if path.is_root() {
+            return Err("cannot read workspace root directory as a file".into());
+        }
+        let target = path.as_str();
+        match self.world.file(target) {
             Some(file) => Ok(file.text.to_string()),
             None => {
                 if let Ok(mut guard) = self.missing.lock() {
-                    guard.insert(target.clone());
+                    guard.insert(target.to_owned());
                 }
                 Err(format!("data resource `{target}` is not loaded"))
             }
@@ -2406,6 +2584,65 @@ fn memo_workspace_analysis(
     ))
 }
 
+/// Return `true` when UTF-8 byte `offset` in `source` lies inside a single-line
+/// `p"..."` path literal (after `p"` and before any closing `"` or newline).
+pub fn is_inside_path_literal(source: &str, offset: usize) -> bool {
+    let offset = offset.min(source.len());
+    let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+    find_active_path_literal(&source[line_start..offset]).is_some()
+}
+
+/// If the end of `line_before_cursor` is inside an open `p"..."` path literal,
+/// returns the byte offset (relative to `line_before_cursor`) immediately after
+/// the opening `"` of that literal.
+fn find_active_path_literal(line_before_cursor: &str) -> Option<usize> {
+    let bytes = line_before_cursor.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'"' {
+            let is_path = i >= 1
+                && bytes[i - 1] == b'p'
+                && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+            let content_start = i + 1;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return is_path.then_some(content_start);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn find_closing_quote(rest_of_line: &str) -> Option<usize> {
+    let bytes = rest_of_line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+        } else if bytes[i] == b'"' {
+            return Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2435,7 +2672,7 @@ mod tests {
             "lib/ui.not",
             r#"
 fn show_ver() -> Inline {
-    let v = read_text("../data/version.txt");
+    let v = read_text(p"../data/version.txt");
     strong(text(v))
 }
 

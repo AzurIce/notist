@@ -33,11 +33,11 @@ fn publication_mounts_do_not_grant_text_reading_outside_project_root() {
         ("README.md", "# Home"),
         (
             "../art/README.md",
-            "#import \"./view.not\" as view\n\n# Art\n\n#view.show(\"./private.txt\")",
+            "#import \"./view.not\" as view\n\n# Art\n\n#view.show(p\"./private.txt\")",
         ),
         (
             "../art/view.not",
-            "fn show(source: String) -> Block { para(text(read_text(source))) }",
+            "fn show(source: Path) -> Block { para(text(read_text(source))) }",
         ),
         ("../art/private.txt", "mounted private input"),
     ]);

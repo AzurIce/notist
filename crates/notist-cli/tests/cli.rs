@@ -29,11 +29,11 @@ fn read_text_and_read_json_keep_check_static_and_never_publish_private_inputs() 
     for (path, source) in [
         (
             "doc.md",
-            "#import \"./view.not\" as view\n#view.show(\"./private.txt\", \"./private.json\")",
+            "#import \"./view.not\" as view\n#view.show(p\"./private.txt\", p\"./private.json\")",
         ),
         (
             "view.not",
-            r#"fn show(txt: String, js: String) -> Block {
+            r#"fn show(txt: Path, js: Path) -> Block {
                 let raw = read_text(txt);
                 let name = read_json(js).get("name").as_string("");
                 para(text(raw + ":" + name))

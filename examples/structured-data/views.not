@@ -1,4 +1,4 @@
-fn item(source: String, id: String) -> Block {
+fn item(source: Path, id: String) -> Block {
     let items = read_json(source);
     let row = items.get(id);
     let name = row.get("name").as_string("");

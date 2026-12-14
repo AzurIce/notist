@@ -54,7 +54,7 @@ impl Lsp {
         );
         assert_eq!(
             init["result"]["capabilities"]["completionProvider"]["triggerCharacters"],
-            json!(["#", "@", ".", "/"])
+            json!(["#", "@", ".", "/", "\""])
         );
         assert_eq!(init["result"]["capabilities"]["textDocumentSync"], json!(2));
         assert_eq!(init["result"]["capabilities"]["referencesProvider"], json!(true));
@@ -526,7 +526,7 @@ fn eval_widgets_handles_disk_data_components_assets_and_isolation() {
 fn missing_js(src: String) -> Block;
 
 fn show_ver() -> Inline {
-    let v = read_text("../data/version.txt");
+    let v = read_text(p"../../data/version.txt");
     strong(text(v))
 }
 "#,
@@ -1429,7 +1429,7 @@ fn lsp_render_document_supports_live_edits_source_map_assets_components_and_inli
 fn card(title: String) -> Block;
 
 fn banner() -> Block {
-    let v = read_text("../data/version.txt");
+    let v = read_text(p"../data/version.txt");
     callout("tip", para(text("Version " + v)))
 }
 "#,
@@ -1944,4 +1944,256 @@ fn lsp_builtin_packages_hover_definition_completion_and_cache_only_git() {
     assert!(cached_labels.contains(&"cards/layout/grid"), "labels: {cached_labels:?}");
     assert!(cached_labels.contains(&"notist/ssg"), "labels: {cached_labels:?}");
     assert!(cached_labels.contains(&"notist/ssg/book"), "labels: {cached_labels:?}");
+}
+
+#[test]
+fn path_literals_work_end_to_end_in_lsp_render_eval_tokens_completion_hover_def_and_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::create_dir_all(root.join("components")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+
+    std::fs::write(
+        root.join("components/assembly.not"),
+        r#"fn view(source: Path, extra: Path = p"../assets/default.json") -> Block;
+
+fn helper() -> Path {
+    p"../assets/default.json"
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("components/view.js"),
+        "export default class AssemblyView extends HTMLElement {}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("docs/item-assembly.json.gz"), "gz").unwrap();
+    std::fs::write(root.join("docs/数据 #1?v=2 100%.json"), "{}").unwrap();
+    std::fs::write(root.join("assets/default.json"), "{}").unwrap();
+
+    let doc_path = root.join("docs/render-inventory.md");
+    let doc_src = r#"#import "../components/assembly.not" as assembly
+
+# Inventory
+
+#assembly.view(p"./item-assembly.json.gz")
+
+#assembly.view(p"./数据 #1?v=2 100%.json")
+"#;
+    std::fs::write(&doc_path, doc_src).unwrap();
+
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let mod_uri = url::Url::from_file_path(root.join("components/assembly.not"))
+        .unwrap()
+        .to_string();
+    let asset_uri = url::Url::from_file_path(root.join("docs/item-assembly.json.gz"))
+        .unwrap()
+        .to_string();
+
+    let mut server = Lsp::initialized(root);
+    let initial_diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(
+        initial_diags["params"]["diagnostics"],
+        json!([]),
+        "valid path literals should have zero diagnostics: {initial_diags}"
+    );
+
+    // 1. `notist/evalWidgets` rewrites Path props with `assetBaseUrl` (celestite-file://workspace/)
+    let eval_res = server.request(
+        10,
+        "notist/evalWidgets",
+        json!({
+            "uri": doc_uri,
+            "render": {
+                "assetBaseUrl": "celestite-file://workspace/"
+            }
+        }),
+    );
+    let widgets = eval_res["result"]["widgets"].as_array().unwrap();
+    assert_eq!(widgets.len(), 2, "widgets: {widgets:?}");
+    let w0_html = widgets[0]["html"].as_str().unwrap();
+    assert!(
+        w0_html.contains(r#"notist-source="celestite-file://workspace/docs/item-assembly.json.gz""#),
+        "w0_html: {w0_html}"
+    );
+    assert!(
+        w0_html.contains(r#"notist-extra="celestite-file://workspace/assets/default.json""#),
+        "w0_html: {w0_html}"
+    );
+    let w1_html = widgets[1]["html"].as_str().unwrap();
+    assert!(
+        w1_html.contains(r#"notist-source="celestite-file://workspace/docs/%E6%95%B0%E6%8D%AE%20%231%3Fv%3D2%20100%25.json""#),
+        "w1_html: {w1_html}"
+    );
+
+    // 2. `notist/renderDocument` with `assetBaseUrl` rewrites Path props; without it omits them.
+    let render_with_base = server.request(
+        11,
+        "notist/renderDocument",
+        json!({
+            "uri": doc_uri,
+            "render": { "assetBaseUrl": "celestite-file://workspace/" }
+        }),
+    );
+    let rendered_html = render_with_base["result"]["html"].as_str().unwrap();
+    assert!(
+        rendered_html.contains(r#"notist-source="celestite-file://workspace/docs/item-assembly.json.gz""#),
+        "rendered_html: {rendered_html}"
+    );
+
+    let render_without_base = server.request(
+        12,
+        "notist/renderDocument",
+        json!({ "uri": doc_uri }),
+    );
+    let no_base_html = render_without_base["result"]["html"].as_str().unwrap();
+    assert!(!no_base_html.contains("notist-source="), "no_base_html: {no_base_html}");
+    assert!(!no_base_html.contains("item-assembly.json.gz"), "no_base_html: {no_base_html}");
+
+    // 3. Semantic tokens emit distinct `"path"` token type (index 11) in both `.md` and `.not`.
+    let doc_tokens = server.request(
+        13,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": doc_uri } }),
+    );
+    let doc_data: Vec<u64> = doc_tokens["result"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert!(
+        doc_data.chunks_exact(5).any(|tok| tok[3] == 11),
+        "expected path semantic token (type 11) in doc: {doc_data:?}"
+    );
+
+    let mod_tokens = server.request(
+        14,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": mod_uri } }),
+    );
+    let mod_data: Vec<u64> = mod_tokens["result"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert!(
+        mod_data.chunks_exact(5).any(|tok| tok[3] == 11),
+        "expected path semantic token (type 11) in .not module: {mod_data:?}"
+    );
+
+    // 4. Hover on `p"./item-assembly.json.gz"` (line 4, col 20) shows workspace path + exists.
+    let hover = server.request(
+        15,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": doc_uri },
+            "position": { "line": 4, "character": 20 }
+        }),
+    );
+    let hover_val = hover["result"]["contents"]["value"].as_str().unwrap();
+    assert!(hover_val.contains("docs/item-assembly.json.gz"), "hover: {hover_val}");
+    assert!(hover_val.contains("exists"), "hover: {hover_val}");
+
+    // 5. Go to definition on `p"./item-assembly.json.gz"` jumps to the asset file URI.
+    let def = server.request(
+        16,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": doc_uri },
+            "position": { "line": 4, "character": 20 }
+        }),
+    );
+    assert_eq!(def["result"]["uri"], asset_uri, "def: {def}");
+
+    // 6. Completion inside `p"./"` (relative) and `p"/"` (root-relative).
+    let comp_src = "#import \"../components/assembly.not\" as assembly\n#assembly.view(p\"./\")\n#assembly.view(p\"/\")\n";
+    let _ = server.change(&doc_uri, 2, comp_src);
+
+    let rel_comp = server.request(
+        17,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": doc_uri },
+            "position": { "line": 1, "character": 19 }
+        }),
+    );
+    let rel_labels: Vec<&str> = rel_comp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(
+        rel_labels.contains(&"./item-assembly.json.gz"),
+        "rel_labels: {rel_labels:?}"
+    );
+    assert!(
+        rel_labels.contains(&"../assets/default.json"),
+        "rel_labels: {rel_labels:?}"
+    );
+
+    let root_comp = server.request(
+        18,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": doc_uri },
+            "position": { "line": 2, "character": 18 }
+        }),
+    );
+    let root_labels: Vec<&str> = root_comp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(
+        root_labels.contains(&"/docs/item-assembly.json.gz"),
+        "root_labels: {root_labels:?}"
+    );
+    assert!(
+        root_labels.contains(&"/assets/"),
+        "root_labels: {root_labels:?}"
+    );
+
+    // 7. Diagnostics: missing path -> warning (`notist:path`), escape root -> error (`notc:type`),
+    //    invalid URL scheme -> error (`notc:parse`), while `p"."` directory has no false warning.
+    let diag_src = concat!(
+        "#import \"../components/assembly.not\" as assembly\n",
+        "#assembly.view(p\"./missing.json\")\n",
+        "#assembly.view(p\"../../escape.json\")\n",
+        "#assembly.view(p\"https://example.com/a.json\")\n",
+        "#assembly.view(p\".\".join(\"item-assembly.json.gz\"))\n",
+    );
+    let diags_msg = server.change(&doc_uri, 3, diag_src);
+    let diags = diags_msg["params"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| d["source"] == "notist:path"
+            && d["severity"] == 2
+            && d["range"]["start"]["line"] == 1
+            && d["message"].as_str().unwrap_or("").contains("docs/missing.json")),
+        "expected missing path warning on line 1, got {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d["source"] == "notc:type"
+            && d["severity"] == 1
+            && d["range"]["start"]["line"] == 2
+            && d["message"].as_str().unwrap_or("").contains("escapes")),
+        "expected root escape error on line 2, got {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d["source"] == "notc:parse"
+            && d["severity"] == 1
+            && d["range"]["start"]["line"] == 3
+            && d["message"].as_str().unwrap_or("").contains("URL scheme")),
+        "expected parse error on line 3, got {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d["range"]["start"]["line"] == 4),
+        "p\".\" directory must not emit false missing diagnostic: {diags:?}"
+    );
 }

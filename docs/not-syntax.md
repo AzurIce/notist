@@ -37,6 +37,7 @@ Notist 对三种括号做了严格正交分工，避免语法歧义：
 | `Int` | `0`、`42`、`1_000` | 64 位有符号整数（`i64`） |
 | `Float` | `3.14`、`1.0e-3` | 64 位浮点数（`f64`） |
 | `String` | `"hello\n"`、`"""..."""`、`r#"raw "text""#` | 支持常规转义字符串、三引号多行字符串与原始字符串（任意数量 `#`，支持单行/多行） |
+| `Path` | `p"./data.json"`、`p"/assets/logo.png"`、`p"."` | 单行逻辑资源路径字面量（`p` 非保留字）；与 `String` 严格隔离无隐式互转；相对路径按所在源文件目录锚定，`/` 相对 workspace 逻辑根；纯词法归一化并禁止 `..` 逃逸；`?`/`#`/`%` 视为普通文件名字符，静态拒绝空串、`\`、控制字符、URL 协议与 Windows 盘符 |
 
 ### 列表字面量
 
@@ -94,20 +95,20 @@ Notist 是严格静态类型语言，**不做隐式类型转换**（例如 `Int`
 
 | 领域 | 类型写法 | 含义与边界 |
 | :--- | :--- | :--- |
-| **Code（计算与控制）** | `Unit`、`Bool`、`Int`、`Float`、`String` | 基础值类型（同时属于 POD 集合） |
+| **Code（计算与控制）** | `Unit`、`Bool`、`Int`、`Float`、`String`、`Path` | 基础值类型（同时属于 POD 集合；`Path` 为归一化后的 workspace 逻辑路径，支持 `==`/`!=` 与 `.join(...)`） |
 | | `List<T>` | 同质不可变列表（当 `T` 为 POD 时，`List<T>` 亦为 POD） |
 | | `fn(T1, T2) -> R` | 一等函数值类型（不可序列化，非 POD） |
 | | `Never` | 发散类型（`panic` 返回），可兼容任意期望类型 |
 | | `T` / `C` | 函数作用域内声明的编译期类型参数 |
 | **Content（内容树）** | `Inline`、`Block` | 不可变行内/块级内容树（可携带 `@` 注解，非 POD） |
 | **Data（纯数据模型）** | `struct`（如 `Agent`、`meta.Tag`） | 用户声明的名义 POD 结构体（按 `module::Name` 区分身份） |
-| | `Data`（兼容别名 `Json`） | 统一动态 POD 数据值（由 `Data { ... }`、`data(x)`、`read_json` 构造） |
+| | `Data`（兼容别名 `Json`） | 统一动态 POD 数据值（由 `Data { ... }`、`data(x)`、`read_json` 构造；可容纳 `Path` 与 `Struct`） |
 
-> **POD（Plain Old Data）集合**：`Unit`、`Bool`、`Int`、`Float`、`String`、`Data`、任意 POD `struct`，以及元素类型为 POD 的 `List<T>`。`Inline`、`Block`、`fn(...) -> ...`、`Never` 均不属于 POD。
+> **POD（Plain Old Data）集合**：`Unit`、`Bool`、`Int`、`Float`、`String`、`Path`、`Data`、任意 POD `struct`，以及元素类型为 POD 的 `List<T>`。`Inline`、`Block`、`fn(...) -> ...`、`Never` 均不属于 POD。
 
 #grammar.diagram(r#"""
 syntax Type ->
-  `Unit` | `Bool` | `Int` | `Float` | `String`
+  `Unit` | `Bool` | `Int` | `Float` | `String` | `Path`
   | `Inline` | `Block` | `Data` | `Json` | `Never`
   | `List` `<` Type `>`
   | `fn` `(` (Type (`,` Type)* `,`?)? `)` `->` Type
@@ -561,7 +562,7 @@ panel("标题", true, existing_block)  // 全量普通参数后可追加 1 个�
 | | `fn div[body: Block] -> Block`、`fn section[body: Block] -> Block` |
 | | `fn blocks(items: List<Block>) -> Block` |
 | **数据、宿主与控制** | `fn data<T: Type>(value: T) -> Data`（`T` 须为 POD 类型） |
-| | `fn read_json(path: String) -> Data`、`fn read_text(path: String) -> String` |
+| | `fn read_json(path: Path) -> Data`、`fn read_text(path: Path) -> String` |
 | | `fn panic(message: String) -> Never` |
 
 ### 内置方法
@@ -570,6 +571,7 @@ panel("标题", true, existing_block)  // 全量普通参数后可追加 1 个�
 | :--- | :--- |
 | `Int` / `Float` / `Bool` | `.to_string() -> String` |
 | `String` | `.starts_with(s) -> Bool`、`.ends_with(s) -> Bool`、`.contains(s) -> Bool`、`.replace(from, to) -> String`、`.trim() -> String` |
+| `Path` | `.join(relative: String) -> Path`（以接收者为目录追加非空相对路径并词法归一化；拒绝 `/` 开头、空串、`\`、控制字符、URL、盘符及 `..` 逃逸） |
 | `List<T>` | `.len() -> Int` |
 | `Data`（别名 `Json`） | `.get(key) -> Data`、`.at(idx) -> Data`、`.as_string(def) -> String`、`.as_int(def) -> Int`、`.as_bool(def) -> Bool`、`.as_list() -> List<Data>`、`.len() -> Int`、`.is_null() -> Bool` |
 | `Inline` | `.plain_text() -> String`、`.rewrite(fn(Inline) -> Inline) -> Inline` |

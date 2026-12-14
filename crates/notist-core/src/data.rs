@@ -2,6 +2,7 @@
 //! `StructValue`, RFC 8259 JSON parsing/serialization, and read-only `DataHost`
 //! trait for `notist-core`.
 
+use crate::path::ResourcePath;
 use std::fmt;
 use std::sync::Arc;
 
@@ -146,6 +147,7 @@ pub enum Data {
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Path(ResourcePath),
     List(Arc<[Data]>),
     Dict(Arc<[(Arc<str>, Data)]>),
     Struct(TypeId, StructFields),
@@ -157,13 +159,13 @@ pub type JsonValue = Data;
 /// Read-only external data host supplied by an embedder (such as `notist-ssg`)
 /// during document evaluation. `notist-core` itself performs zero filesystem IO.
 pub trait DataHost: Sync {
-    /// Read and parse a JSON document located at `rel_path` relative to `from_doc`.
-    fn read_json(&self, from_doc: &str, rel_path: &str) -> Result<Data, String>;
+    /// Read and parse a JSON document at the workspace-relative `path`.
+    fn read_json(&self, path: &ResourcePath) -> Result<Data, String>;
 
-    /// Read a UTF-8 plain-text file located at `rel_path` relative to `from_doc`.
-    fn read_text(&self, _from_doc: &str, rel_path: &str) -> Result<String, String> {
+    /// Read a UTF-8 plain-text file at the workspace-relative `path`.
+    fn read_text(&self, path: &ResourcePath) -> Result<String, String> {
         Err(format!(
-            "cannot read text `{rel_path}`: data host does not support text reads"
+            "cannot read text `{path}`: data host does not support text reads"
         ))
     }
 }
@@ -172,15 +174,15 @@ pub trait DataHost: Sync {
 pub struct NoDataHost;
 
 impl DataHost for NoDataHost {
-    fn read_json(&self, _from_doc: &str, rel_path: &str) -> Result<Data, String> {
+    fn read_json(&self, path: &ResourcePath) -> Result<Data, String> {
         Err(format!(
-            "cannot read JSON `{rel_path}`: no data host configured"
+            "cannot read JSON `{path}`: no data host configured"
         ))
     }
 
-    fn read_text(&self, _from_doc: &str, rel_path: &str) -> Result<String, String> {
+    fn read_text(&self, path: &ResourcePath) -> Result<String, String> {
         Err(format!(
-            "cannot read text `{rel_path}`: no data host configured"
+            "cannot read text `{path}`: no data host configured"
         ))
     }
 }
@@ -321,6 +323,7 @@ impl Data {
                 }
             }
             Self::String(s) => write_json_string(s, out),
+            Self::Path(p) => write_json_string(p.as_str(), out),
             Self::List(items) => {
                 out.push('[');
                 for (idx, item) in items.iter().enumerate() {
@@ -409,6 +412,7 @@ impl fmt::Display for Data {
             Self::Int(n) => write!(f, "{n}"),
             Self::Float(v) => write!(f, "{v}"),
             Self::String(s) => write!(f, "{s:?}"),
+            Self::Path(p) => write!(f, "p{:?}", p.as_str()),
             Self::List(items) => {
                 write!(f, "(")?;
                 for (idx, item) in items.iter().enumerate() {
@@ -464,6 +468,7 @@ mod serde_impl {
                     }
                 }
                 Data::String(s) => serializer.serialize_str(s),
+                Data::Path(p) => serializer.serialize_str(p.as_str()),
                 Data::List(items) => {
                     let mut seq = serializer.serialize_seq(Some(items.len()))?;
                     for item in items.iter() {

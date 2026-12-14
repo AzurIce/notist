@@ -37,15 +37,15 @@ fn text_inputs_become_body_content_without_becoming_published_assets_or_componen
     let mut vault = Vault::new(resources(&[
         (
             "README.md",
-            "#import \"./views/lib.not\" as view\n\n# Home\n\n#view.show(\"./private/input.txt\")",
+            "#import \"./views/lib.not\" as view\n\n# Home\n\n#view.show(p\"./private/input.txt\")",
         ),
         (
             "two.md",
-            "#import \"./views/lib.not\" as view\n\n# Two\n\n#view.show(\"./private/input.txt\")",
+            "#import \"./views/lib.not\" as view\n\n# Two\n\n#view.show(p\"./private/input.txt\")",
         ),
         (
             "views/lib.not",
-            "fn show(source: String) -> Block { para(text(read_text(source))) }",
+            "fn show(source: Path) -> Block { para(text(read_text(source))) }",
         ),
         ("private/input.txt", "正文 <script> & private"),
     ]));
@@ -63,8 +63,8 @@ fn text_inputs_become_body_content_without_becoming_published_assets_or_componen
 
 #[test]
 fn structured_inputs_are_shared_static_and_never_published() {
-    let page = "#import \"./views/lib.not\" as view\n#view.show(\"./private/items.json\")";
-    let module = "fn show(source: String) -> Block { let root = read_json(source); para(text(root.get(\"name\").as_string(\"\"))) }";
+    let page = "#import \"./views/lib.not\" as view\n#view.show(p\"./private/items.json\")";
+    let module = "fn show(source: Path) -> Block { let root = read_json(source); para(text(root.get(\"name\").as_string(\"\"))) }";
     let mut vault = Vault::new(resources(&[
         ("README.md", page),
         ("two.md", page),

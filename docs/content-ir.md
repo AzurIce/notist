@@ -17,9 +17,9 @@ flowchart TB
     block["Block = Arc&lt;BlockNode&gt;\n{ kind: BlockKind, attrs: Attrs, span: Span }"]
     inline["Inline = Arc&lt;InlineNode&gt;\n{ kind: InlineKind, attrs: Attrs, span: Span }"]
     attrs["Attrs = Arc&lt;[Data]&gt;\n有序注解列表（允许同类型重复）"]
-    data["Data (POD 统一数据)\nUnit | Bool | Int | Float | String\nList | Dict | Struct(TypeId, StructFields)"]
+    data["Data (POD 统一数据)\nUnit | Bool | Int | Float | String | Path\nList | Dict | Struct(TypeId, StructFields)"]
     custom["CustomNode\n{ module, name, props, default_slot }"]
-    cval["CustomValue\nUnit | Bool | Int | Float | String\nData | Inline | Block | List"]
+    cval["CustomValue\nUnit | Bool | Int | Float | String | Path\nData | Inline | Block | List"]
 
     block --> attrs
     inline --> attrs
@@ -43,9 +43,9 @@ flowchart TB
 
 ## 2. 公共底座类型
 
-### 统一 `Data`、`TypeId` 与 `StructFields`
+### 统一 `Data`、`ResourcePath`、`TypeId` 与 `StructFields`
 
-`crates/notist-core/src/data.rs` 定义了零外部依赖、不可变值语义的统一 POD 数据枚举 `Data`（Rust 层保留兼容别名 `pub type JsonValue = Data;`），同时承载外部 JSON、匿名字典 `Data { ... }` / `@{ ... }` 与名义 POD 结构体值：
+`crates/notist-core/src/data.rs` 与 `crates/notist-core/src/path.rs` 定义了零外部依赖、不可变值语义的统一 POD 数据枚举 `Data`（Rust 层保留兼容别名 `pub type JsonValue = Data;`），同时承载外部 JSON、逻辑资源路径 `ResourcePath`、匿名字典 `Data { ... }` / `@{ ... }` 与名义 POD 结构体值：
 
 ```rust
 pub struct TypeId {
@@ -70,6 +70,7 @@ pub enum Data {
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Path(ResourcePath), // 规范化 workspace 相对逻辑路径（POSIX `/` 分隔）
     List(Arc<[Data]>),
     Dict(Arc<[(Arc<str>, Data)]>),
     Struct(TypeId, StructFields),
@@ -77,8 +78,10 @@ pub enum Data {
 ```
 
 - **保留名义身份、永不拍平**：`Data::Struct(type_id, fields)` 完整保留源头 `TypeId` 与结构体形态（`Unit` / `Tuple` / `Named`），不会在进入 `Data` 或 `Attrs` 时退化为匿名 `Dict`。
+- **一等逻辑路径 `ResourcePath`**：`Data::Path(ResourcePath)` 持有词法归一化后的 workspace 相对逻辑路径（POSIX `/` 分隔，不含前导 `/`、`..` 或协议头）；`read_json(...)` 仅产出标准 JSON 变体，绝不凭空产出 `Data::Path`。
 - **JSON 序列化与反序列化格式（`Data::to_json_string()` / `serde`）**：
   - `Data::Unit` → `null`；标量与 `Data::List` 对应标准 JSON 标量与数组；
+  - `Data::Path` → 规范化路径字符串（如 `"docs/item-assembly.json.gz"`）；
   - `Data::Dict` → 普通 JSON 对象 `{"title":"hello","count":3}`；
   - `Data::Struct` → 带名义类型标签的固定三字段信封对象，并在启用 `serde` 时支持无损反序列化回 `Data::Struct`：
     ```json
@@ -118,6 +121,7 @@ pub enum CustomValue {
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Path(ResourcePath),
     Data(Data),          // Data 及 POD struct 参数均保留名义信息存于此
     Inline(Inline),
     Block(Block),

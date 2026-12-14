@@ -162,7 +162,7 @@ for line in sys.stdin:
     response = dict(version=2, event=r['event'])
     if r['event'] == 'before_compile':
         assert r['data_files'] == {}
-        response['documents'] = {'index.md': '#import "../views/lib.not" as view\n#view.show(".data/virtual.json")'}
+        response['documents'] = {'index.md': '#import "../views/lib.not" as view\n#view.show(p".data/virtual.json")'}
         response['data_files'] = {'.data/virtual.json': '{"name": "command <&>"}'}
     print(json.dumps(response), flush=True)
 "#,
@@ -170,7 +170,7 @@ for line in sys.stdin:
     fs::create_dir_all(root.path().join("views")).unwrap();
     fs::write(
         root.path().join("views/lib.not"),
-        "fn show(source: String) -> Block { para(text(read_json(source).get(\"name\").as_string(\"\"))) }",
+        "fn show(source: Path) -> Block { para(text(read_json(source).get(\"name\").as_string(\"\"))) }",
     )
     .unwrap();
     fs::write(

@@ -12,6 +12,7 @@ fn data_json(v: &Data) -> Value {
         Data::Int(n) => json!(n),
         Data::Float(f) => json!(f),
         Data::String(s) => Value::String(s.to_string()),
+        Data::Path(p) => Value::String(p.as_str().to_owned()),
         Data::List(items) => Value::Array(items.iter().map(data_json).collect()),
         Data::Dict(entries) => {
             let mut map = Map::new();
@@ -92,6 +93,7 @@ fn custom_value_json(value: &CustomValue, source: &str) -> Value {
         CustomValue::Int(n) => json!(n),
         CustomValue::Float(f) => json!(f),
         CustomValue::String(s) => Value::String(s.to_string()),
+        CustomValue::Path(p) => Value::String(p.as_str().to_owned()),
         CustomValue::Data(d) => data_json(d),
         CustomValue::Inline(inline) => serialize_inline(inline, source),
         CustomValue::Block(block) => serialize_block(block, source),

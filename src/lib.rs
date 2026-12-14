@@ -39,25 +39,25 @@ pub use notist_core::ide::{
     CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
     HoverInfo, LinkWarning, ParameterHelp, SEMANTIC_MOD_DECLARATION, SEMANTIC_MOD_DEFAULT_LIBRARY,
     SemanticToken, SemanticTokenKind, SharedIdeModules, SignatureHelpInfo, SingleDocAnalysis,
-    StaticLink, SymbolKind, WorkspaceAnalysis, check_document_images, check_document_links,
-    extract_document_summary, is_valid_anchor_id, is_valid_ident, relative_posix_path,
-    resolve_local_link_target, summarize_source,
+    StaticLink, StaticPath, SymbolKind, WorkspaceAnalysis, check_document_images,
+    check_document_links, check_document_paths, extract_document_summary, is_valid_anchor_id,
+    is_valid_ident, relative_posix_path, resolve_local_link_target, summarize_source,
 };
 pub use session::{
     CodeActionSuggestion, DiagnosticSeverity, DocumentWidgets, EvaluatedDocument, EvaluatedWidget,
     PrepareRenameInfo, ReferenceLocation, TextReplacement, WorkspaceDiagnostic,
-    WorkspaceDiagnosticKind, WorkspaceSession, WorkspaceSymbolItem,
+    WorkspaceDiagnosticKind, WorkspaceSession, WorkspaceSymbolItem, is_inside_path_literal,
 };
 pub use notist_core::{
     Attrs, Block, BlockKind, BlockNode, ComponentOverride, CoreDiagnostic, CustomNode, CustomValue,
     Data, DataHost, DiagnosticPhase, DocumentFrontend, EditorDecor, EditorDecorKind,
     EditorDocument, EditorFrontend, EvalLimits, FileTree, FromValue, Inline, InlineKind,
     InlineNode, IntoArgs, JsonValue, LineIndex, LoadedPackageGraph, MemoryFileTree, NoDataHost,
-    Package, PackageId, PackageImportContext, PackageManifest, PackageResolver, ReplacementError,
-    ReplacementSpec, ResolveError, ResolvedImport, Span, StructFields, StructValue, TaskCheckbox,
-    TypeId, Utf16OffsetMap, Utf16Position, Utf16Range, Value, WidgetSlot, WidgetSlotKind,
-    WidgetValue, heading_slug, is_canonical_package_module, load_package_graph,
-    load_package_graph_with_notist_modules, normalize_git_url, notist_virtual_package,
-    package_slug, resolve_package_subpath,
+    Package, PackageId, PackageImportContext, PackageManifest, PackageResolver, PathError,
+    ReplacementError, ReplacementSpec, ResolveError, ResolvedImport, ResourcePath, Span,
+    StructFields, StructValue, TaskCheckbox, TypeId, Utf16OffsetMap, Utf16Position, Utf16Range,
+    Value, WidgetSlot, WidgetSlotKind, WidgetValue, heading_slug, is_canonical_package_module,
+    load_package_graph, load_package_graph_with_notist_modules, normalize_git_url,
+    notist_virtual_package, package_slug, resolve_package_subpath, validate_path_literal,
 };
 pub use resources::{FsResources, MemoryResources, OverlayResources, ResourceError, Resources};

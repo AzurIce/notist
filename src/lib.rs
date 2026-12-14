@@ -17,6 +17,8 @@ pub mod inputs;
 pub mod manifest;
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub mod packages;
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+pub mod project;
 pub mod publish;
 pub mod resources;
 pub mod session;
@@ -72,5 +74,7 @@ pub use publish::{
 pub use resources::{
     FsResources, MAX_READ_BYTES, MemoryResources, OverlayResources, ResourceError, Resources,
 };
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+pub use project::{ProjectContext, ProjectKey};
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub use resources::{RootedDir, RootedIoError};

@@ -845,7 +845,12 @@ pub(crate) fn build<R: Resources + Send>(
                     .map(|(path, source)| (content.join(path), source.clone()))
                     .collect();
                 let resources = notist::OverlayResources::new(vault.resources(), &overlays);
-                SsgDataHost::new(vroot.clone(), &resources)
+                SsgDataHost::new(
+                    vroot.clone(),
+                    &resources,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    effective_pkg_env.as_ref(),
+                )
             };
             let eval_chunk_size = checked_pages.len().div_ceil(executor.jobs()).max(64);
             let eval_chunks = executor.map_chunks(
@@ -907,6 +912,9 @@ pub(crate) fn build<R: Resources + Send>(
                     errors.extend(chunk_errors);
                 }
                 documents.extend(chunk_docs);
+            }
+            for pkg_file in data_host.observed_package_files() {
+                vault.resources().observe_external(&pkg_file);
             }
             evaluation_stage.finish();
             if !errors.is_empty() {
@@ -1113,6 +1121,12 @@ pub(crate) fn build<R: Resources + Send>(
                                 && let Some(bytes) =
                                     env.read_package_resource(pkg_id, path_ref.path.rel())
                             {
+                                if pkg_id.as_str().starts_with("path+")
+                                    && let Some(fs_path) =
+                                        env.package_fs_path(pkg_id, path_ref.path.rel())
+                                {
+                                    vault.resources().observe_external(&fs_path);
+                                }
                                 let out_path = PathBuf::from(&mount_rel);
                                 if publish_plan
                                     .claim(
@@ -1481,19 +1495,50 @@ struct SsgDataHost {
     reader: Option<Arc<dyn ResourceReader>>,
     json_cache: RwLock<HashMap<PathBuf, Data>>,
     text_cache: RwLock<HashMap<PathBuf, String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pkg_roots: BTreeMap<notist_core::PackageId, PathBuf>,
+    observed_pkg_files: RwLock<BTreeSet<PathBuf>>,
 }
 
 impl SsgDataHost {
-    fn new<R: Resources>(vroot: PathBuf, resources: &R) -> Self {
+    fn new<R: Resources>(
+        vroot: PathBuf,
+        resources: &R,
+        #[cfg(not(target_arch = "wasm32"))] package_env: Option<&notist::packages::ResolvedPackageEnv>,
+    ) -> Self {
         let project_root = resources.root().to_path_buf();
         let reader = resources.read_root(&project_root).ok();
+        #[cfg(not(target_arch = "wasm32"))]
+        let pkg_roots = package_env
+            .map(|env| {
+                env.package_components
+                    .iter()
+                    .filter(|(id, _)| id.as_str().starts_with("path+"))
+                    .filter_map(|(id, comps)| {
+                        comps.fs_root.as_ref().map(|root| (id.clone(), root.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             vroot,
             project_root,
             reader,
             json_cache: RwLock::new(HashMap::new()),
             text_cache: RwLock::new(HashMap::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            pkg_roots,
+            observed_pkg_files: RwLock::new(BTreeSet::new()),
         }
+    }
+
+    fn observed_package_files(&self) -> Vec<PathBuf> {
+        self.observed_pkg_files
+            .read()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     fn resolve_target(&self, path: &ResourcePath) -> Result<PathBuf, String> {
@@ -1561,6 +1606,20 @@ impl DataHost for SsgDataHost {
             .map_err(|err| format!("invalid JSON in `{path}`: {err}"))?;
         let mut guard = self.json_cache.write().unwrap();
         Ok(guard.entry(target_fs).or_insert(parsed).clone())
+    }
+
+    fn on_package_read(&self, pkg: &notist_core::PackageId, rel: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !rel.is_empty()
+            && let Some(root) = self.pkg_roots.get(pkg)
+        {
+            self.observed_pkg_files
+                .write()
+                .unwrap()
+                .insert(normalize(&root.join(rel)));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (pkg, rel);
     }
 }
 

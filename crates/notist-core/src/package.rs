@@ -118,6 +118,20 @@ pub trait FileTree: fmt::Debug + Send + Sync {
 
     fn exists(&self, rel_path: &str) -> bool;
 
+    /// Fast check whether `rel_dir` is an existing directory inside this tree,
+    /// avoiding a full `list_files()` scan when supported by the backing store.
+    fn dir_exists(&self, rel_dir: &str) -> bool {
+        let prefix = format!("{rel_dir}/");
+        self.list_files().iter().any(|k| k.starts_with(&prefix))
+    }
+
+    /// Structural identity fingerprint for this tree so two handles pointing to
+    /// the same immutable root or identical in-memory contents compare equal
+    /// without relying on `Arc::ptr_eq`.
+    fn tree_identity(&self) -> Option<String> {
+        None
+    }
+
     /// List all normalized relative POSIX file paths in this tree, sorted.
     fn list_files(&self) -> Vec<String>;
 }
@@ -154,6 +168,34 @@ impl FileTree for MemoryFileTree {
 
     fn exists(&self, rel_path: &str) -> bool {
         normalize_path(rel_path).is_some_and(|norm| self.files.contains_key(&norm))
+    }
+
+    fn dir_exists(&self, rel_dir: &str) -> bool {
+        let Some(norm) = normalize_path(rel_dir) else {
+            return false;
+        };
+        let prefix = format!("{norm}/");
+        self.files
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
+    }
+
+    fn tree_identity(&self) -> Option<String> {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        let feed = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        for (k, v) in &self.files {
+            feed(&mut hash, k.as_bytes());
+            feed(&mut hash, &[0]);
+            feed(&mut hash, v.as_ref());
+            feed(&mut hash, &[0xff]);
+        }
+        Some(format!("mem:{}:{hash:016x}", self.files.len()))
     }
 
     fn list_files(&self) -> Vec<String> {
@@ -675,7 +717,14 @@ impl PartialEq for PackageImportContext {
                 .package_trees
                 .iter()
                 .zip(&other.package_trees)
-                .all(|((k1, v1), (k2, v2))| k1 == k2 && Arc::ptr_eq(v1, v2))
+                .all(|((k1, v1), (k2, v2))| {
+                    k1 == k2
+                        && (Arc::ptr_eq(v1, v2)
+                            || match (v1.tree_identity(), v2.tree_identity()) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => false,
+                            })
+                })
     }
 }
 
@@ -1015,15 +1064,10 @@ impl PackageImportContext {
                 || (pkg.is_builtin() && !self.notist_modules.is_empty());
         }
         let dir_prefix = format!("{rel}/");
-        if let Some(tree) = self.package_trees.get(pkg) {
-            if tree.exists(rel)
-                || tree
-                    .list_files()
-                    .iter()
-                    .any(|k| k.starts_with(&dir_prefix))
-            {
-                return true;
-            }
+        if let Some(tree) = self.package_trees.get(pkg)
+            && (tree.exists(rel) || tree.dir_exists(rel))
+        {
+            return true;
         }
         if pkg.is_builtin()
             && (self.notist_modules.contains_key(rel)

@@ -2483,6 +2483,8 @@ fn build_module_semantic_index(
     let mut definitions = Vec::new();
     let mut decl_name_spans = Vec::new();
     let mut semantic_tokens = Vec::new();
+    let mut import_alias_defs: Vec<(ModuleId, String, Span)> = Vec::new();
+    let mut member_alias_defs: Vec<(Binding, String, Span)> = Vec::new();
 
     // 1. Imports
     for &(import, target_id) in imports {
@@ -2515,6 +2517,7 @@ fn build_module_semantic_index(
                     contents: format!("```not\nmodule {alias} = \"{target_path}\"\n```"),
                 });
                 if !span.is_empty() {
+                    import_alias_defs.push((target_id, alias.clone(), *span));
                     semantic_tokens.push(SemanticToken {
                         span: *span,
                         kind: SemanticTokenKind::Namespace,
@@ -2539,6 +2542,13 @@ fn build_module_semantic_index(
                         );
                         push_binding_semantic_token(member.name_span, binding, 0, &mut semantic_tokens);
                         if member.alias_span != member.name_span {
+                            if !member.alias_span.is_empty() {
+                                member_alias_defs.push((
+                                    binding,
+                                    member.alias.clone(),
+                                    member.alias_span,
+                                ));
+                            }
                             push_binding_info(
                                 member.alias_span,
                                 binding,
@@ -2618,7 +2628,15 @@ fn build_module_semantic_index(
     }
 
     // 3. Semantic events recorded directly by `check::Checker`
-    let mut local_defs = Vec::with_capacity(sink.local_defs.len());
+    let mut local_defs = Vec::with_capacity(
+        sink.local_defs.len() + import_alias_defs.len() + member_alias_defs.len(),
+    );
+    for &(_, _, alias_span) in &import_alias_defs {
+        local_defs.push(alias_span);
+    }
+    for &(_, _, alias_span) in &member_alias_defs {
+        local_defs.push(alias_span);
+    }
     let mut param_def_spans: HashSet<Span> = HashSet::new();
     for (span, name, ty, is_let) in sink.local_defs {
         let prefix = if is_let { "let " } else { "" };
@@ -2669,6 +2687,23 @@ fn build_module_semantic_index(
     }
 
     for (span, binding) in sink.binding_refs {
+        if !span.is_empty()
+            && let Some(slice) = source.get(span.start as usize..span.end as usize)
+        {
+            if let Binding::Namespace(mod_id) = binding {
+                if let Some(&(_, _, def_span)) = import_alias_defs
+                    .iter()
+                    .find(|(m, alias, _)| *m == mod_id && alias == slice)
+                {
+                    local_refs.push((span, def_span));
+                }
+            } else if let Some(&(_, _, def_span)) = member_alias_defs
+                .iter()
+                .find(|(b, alias, _)| *b == binding && alias == slice)
+            {
+                local_refs.push((span, def_span));
+            }
+        }
         push_binding_info(
             span,
             binding,

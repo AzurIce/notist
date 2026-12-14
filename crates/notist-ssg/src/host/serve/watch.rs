@@ -89,6 +89,13 @@ impl Plan {
                     plan.files.insert(normalize(&target.root.join(mod_path)));
                 }
             }
+            // Include `Notist.lock`, external `path` package manifests, `.not`
+            // modules, and `path` package component assets discovered in `prepare()`.
+            for input in prepared.files.observed() {
+                if !plan.output(&input) {
+                    plan.files.insert(input);
+                }
+            }
         }
         for (source, _) in plan.content.clone() {
             plan.anchor(&source);

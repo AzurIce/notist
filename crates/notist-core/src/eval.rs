@@ -1910,8 +1910,16 @@ fn eval_builtin(
                     .read_json(&path)
                     .map_err(ExecutionError::HostError)?,
                 ResourceRoot::Package(pkg_id) => {
-                    let text = read_package_text(ctx.package_context, pkg_id, path.rel())
-                        .map_err(ExecutionError::HostError)?;
+                    ctx.host.on_package_read(pkg_id, path.rel());
+                    let text = match ctx
+                        .host
+                        .read_package_text(pkg_id, path.rel(), ctx.package_context)
+                    {
+                        Some(res) => res.map_err(ExecutionError::HostError)?,
+                        None => read_package_text(ctx.package_context, pkg_id, path.rel())
+                            .map_err(ExecutionError::HostError)?
+                            .to_string(),
+                    };
                     Data::parse(&text).map_err(|err| {
                         ExecutionError::HostError(format!("invalid JSON in `{path}`: {err}"))
                     })?
@@ -1927,9 +1935,16 @@ fn eval_builtin(
                     .read_text(&path)
                     .map_err(ExecutionError::HostError)?,
                 ResourceRoot::Package(pkg_id) => {
-                    read_package_text(ctx.package_context, pkg_id, path.rel())
-                        .map_err(ExecutionError::HostError)?
-                        .to_string()
+                    ctx.host.on_package_read(pkg_id, path.rel());
+                    match ctx
+                        .host
+                        .read_package_text(pkg_id, path.rel(), ctx.package_context)
+                    {
+                        Some(res) => res.map_err(ExecutionError::HostError)?,
+                        None => read_package_text(ctx.package_context, pkg_id, path.rel())
+                            .map_err(ExecutionError::HostError)?
+                            .to_string(),
+                    }
                 }
             };
             Value::String(Arc::from(text))

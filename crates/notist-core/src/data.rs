@@ -221,6 +221,27 @@ pub trait DataHost: Sync {
             "cannot read text `{path}`: data host does not support text reads"
         ))
     }
+
+    /// Optional hook to intercept or override package-anchored file reads
+    /// (`ResourceRoot::Package`) during `read_text` / `read_json`.
+    ///
+    /// Returning `None` (the default) delegates to
+    /// [`crate::PackageImportContext::read_package_str`] and notifies
+    /// [`Self::on_package_read`]. Returning `Some(result)` uses the host's
+    /// tracked or live result directly.
+    fn read_package_text(
+        &self,
+        _pkg: &crate::PackageId,
+        _rel: &str,
+        _ctx: Option<&crate::PackageImportContext>,
+    ) -> Option<Result<String, String>> {
+        None
+    }
+
+    /// Observer invoked whenever evaluation reads a package-anchored file
+    /// (including `read_text` / `read_json` inside `struct` field defaults),
+    /// enabling incremental dependency tracking and file-watch registration.
+    fn on_package_read(&self, _pkg: &crate::PackageId, _rel: &str) {}
 }
 
 /// Default `DataHost` that rejects external data reads.

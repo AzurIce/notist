@@ -123,6 +123,9 @@ pub trait Resources {
     fn source_shared(&self, path: &Path) -> Result<Arc<str>, ResourceError> {
         self.source(path).map(Arc::from)
     }
+    /// Record an observed external dependency file (e.g. a `path` package data
+    /// file, manifest, or component asset) for file watching and invalidation.
+    fn observe_external(&self, _path: &Path) {}
 }
 
 impl<R: Resources + ?Sized> Resources for &R {
@@ -155,6 +158,9 @@ impl<R: Resources + ?Sized> Resources for &R {
     }
     fn source_shared(&self, path: &Path) -> Result<Arc<str>, ResourceError> {
         (**self).source_shared(path)
+    }
+    fn observe_external(&self, path: &Path) {
+        (**self).observe_external(path);
     }
 }
 
@@ -612,6 +618,18 @@ impl RootedDir {
         self.open_regular_file(rel_path).is_ok()
     }
 
+    /// Returns `true` iff `rel_path` resolves via strictly non-symlink
+    /// components to a regular directory inside `self.dir`.
+    pub fn exists_dir(&self, rel_path: &str) -> bool {
+        let Ok((parent_opt, leaf, _)) = self.walk_parent_no_follow(rel_path) else {
+            return false;
+        };
+        let parent: &cap_std::fs::Dir = parent_opt.as_ref().unwrap_or(&self.dir);
+        parent
+            .symlink_metadata(&leaf)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+    }
+
     /// Read a regular non-symlink file inside `self.dir`, enforcing `limit` bytes.
     pub fn read_bounded(&self, rel_path: &str, limit: usize) -> Result<Vec<u8>, RootedIoError> {
         use std::io::Read;
@@ -909,6 +927,9 @@ impl<R: Resources + ?Sized> Resources for OverlayResources<'_, R> {
             sources: self.sources.clone(),
             root,
         }))
+    }
+    fn observe_external(&self, path: &Path) {
+        self.base.observe_external(path);
     }
 }
 

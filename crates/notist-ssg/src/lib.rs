@@ -25,7 +25,7 @@ pub use builtins::{
 };
 pub use config::{Mount, SiteConfig};
 pub use diag::{Diagnostic, DiagnosticCode, Phase, SourceDiagnostic, TextRange, TextSize};
-pub use document::{Heading, Page};
+pub use document::{Heading, Page, PageMetadata, extract_page_metadata};
 pub use notist::{Executor, ReplacementEndpoint, ReplacementRule, ResolvedReplacement};
 pub use routes::Route;
 pub use vault::{Vault, VaultError};

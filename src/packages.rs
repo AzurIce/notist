@@ -3,8 +3,8 @@
 //! `[[component]]` discovery, and `/_notist/pkgs/<pkg-slug>/...` asset mapping.
 
 use crate::manifest::{
-    DependencySpec, GitRefSpec, MANIFEST_FILE, Manifest, discover_workspace,
-    expand_workspace_members, locate_manifest, read_manifest,
+    DependencySpec, GitRefSpec, MANIFEST_FILE, Manifest, ManifestCache, WorkspaceDiscovery,
+    discover_workspace_with_cache, expand_workspace_members, locate_manifest,
 };
 use crate::resources::normalize;
 use notist_core::{
@@ -144,6 +144,14 @@ impl FileTree for DiskFileTree {
     fn exists(&self, rel_path: &str) -> bool {
         self.open_rooted()
             .is_ok_and(|dir| dir.exists_regular_file(rel_path))
+    }
+
+    fn dir_exists(&self, rel_dir: &str) -> bool {
+        self.open_rooted().is_ok_and(|dir| dir.exists_dir(rel_dir))
+    }
+
+    fn tree_identity(&self) -> Option<String> {
+        Some(format!("disk:{}", self.root.display()))
     }
 
     fn list_files(&self) -> Vec<String> {
@@ -1147,6 +1155,11 @@ pub struct ResolvedPackageEnv {
     pub import_context: PackageImportContext,
     pub dep_modules: Vec<LoadedPackageModule>,
     pub package_components: BTreeMap<PackageId, PackageComponents>,
+    /// Resolved 40-char git commit SHA for each git-sourced package in this graph.
+    pub package_commits: BTreeMap<PackageId, String>,
+    /// Manifest (`Notist.toml`) path for each disk-backed package in this graph
+    /// (used for SSG file watching and manifest invalidation).
+    pub package_manifests: BTreeMap<PackageId, PathBuf>,
     /// Non-fatal diagnostics (only populated in `ResolveMode::CacheOnly` for LSP).
     pub warnings: Vec<String>,
 }
@@ -1267,6 +1280,63 @@ impl ResolvedPackageEnv {
             });
         }
         Ok(out)
+    }
+
+    /// Lenient variant for `ResolveMode::CacheOnly` (LSP): resolves every healthy
+    /// extension rule while collecting per-rule errors without discarding healthy
+    /// extensions or packages.
+    pub fn resolve_structured_extensions_lenient(
+        &self,
+        manifest_path: &Path,
+        manifest: &Manifest,
+    ) -> (Vec<crate::ResolvedReplacement>, Vec<String>) {
+        let base_dir = manifest_path.parent().unwrap_or(Path::new("."));
+        let mut out = Vec::with_capacity(manifest.extensions.len());
+        let mut errors = Vec::new();
+        for (idx, ext) in manifest.extensions.iter().enumerate() {
+            if ext.kind != "replace" {
+                errors.push(format!(
+                    "{}: extension #{idx}: unsupported kind `{}` (expected \"replace\")",
+                    manifest_path.display(),
+                    ext.kind
+                ));
+                continue;
+            }
+            let from = self.resolve_endpoint(
+                manifest_path,
+                idx,
+                "from",
+                &ext.from,
+                &ext.imports,
+                base_dir,
+            );
+            let to = self.resolve_endpoint(
+                manifest_path,
+                idx,
+                "to",
+                &ext.to,
+                &ext.imports,
+                base_dir,
+            );
+            match (from, to) {
+                (Ok((from, from_name)), Ok((to, to_name))) => {
+                    out.push(crate::ResolvedReplacement {
+                        from,
+                        from_name,
+                        to,
+                        to_name,
+                    });
+                }
+                (Err(e1), Err(e2)) => {
+                    errors.push(e1);
+                    errors.push(e2);
+                }
+                (Err(e), Ok(_)) | (Ok(_), Err(e)) => {
+                    errors.push(e);
+                }
+            }
+        }
+        (out, errors)
     }
 
     /// Resolve `[[extensions]]` replacement rules from a manifest into `ReplacementSpec`s
@@ -1396,6 +1466,7 @@ fn discover_git_package_dir(
     norm_url: &str,
     alias: &str,
     dep: &DependencySpec,
+    manifest_cache: &mut ManifestCache,
 ) -> Result<(PathBuf, PackageId, Manifest), String> {
     let canon_repo = std::fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
     let target_name = dep.package.as_deref().unwrap_or(alias);
@@ -1414,7 +1485,8 @@ fn discover_git_package_dir(
         }
         let manifest_path = canon_pkg.join(MANIFEST_FILE);
         if manifest_path.is_file() {
-            let manifest = read_manifest(&manifest_path)?;
+            let (_, manifest_arc) = manifest_cache.read(&manifest_path)?;
+            let manifest = (*manifest_arc).clone();
             let pkg_name = manifest
                 .package
                 .as_ref()
@@ -1469,7 +1541,8 @@ fn discover_git_package_dir(
             "git repository `{norm_url}` has no root Notist.toml (specify `subdir` if needed)"
         ));
     }
-    let root_manifest = read_manifest(&root_manifest_path)?;
+    let (_, root_manifest_arc) = manifest_cache.read(&root_manifest_path)?;
+    let root_manifest = (*root_manifest_arc).clone();
     // Validate that no duplicate package names exist across the git workspace (`R4`).
     let mut seen_names: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut matched: Option<(PathBuf, PackageId, Manifest)> = None;
@@ -1484,7 +1557,8 @@ fn discover_git_package_dir(
     if let Some(ws) = &root_manifest.workspace {
         let members = expand_workspace_members(&canon_repo, &ws.members)?;
         for member_manifest_path in members {
-            let member_manifest = read_manifest(&member_manifest_path)?;
+            let (_, member_manifest_arc) = manifest_cache.read(&member_manifest_path)?;
+            let member_manifest = (*member_manifest_arc).clone();
             if let Some(pkg) = &member_manifest.package {
                 if let Some(prev) = seen_names.insert(pkg.name.clone(), member_manifest_path.clone())
                     && prev != member_manifest_path
@@ -1525,12 +1599,56 @@ pub fn resolve_manifest_packages(
     cache_override: Option<&Path>,
     update_filter: Option<&[String]>,
 ) -> Result<ResolvedPackageEnv, String> {
+    let mut manifest_cache = ManifestCache::new();
+    resolve_manifest_packages_cached(
+        manifest_path,
+        mode,
+        cache_override,
+        update_filter,
+        None,
+        &mut manifest_cache,
+    )
+}
+
+/// Resolve all dependencies using a shared [`ManifestCache`] and optional
+/// pre-computed [`WorkspaceDiscovery`] so each `Notist.toml` is parsed once.
+pub fn resolve_manifest_packages_cached(
+    manifest_path: &Path,
+    mode: ResolveMode,
+    cache_override: Option<&Path>,
+    update_filter: Option<&[String]>,
+    ws_discovery: Option<&WorkspaceDiscovery>,
+    manifest_cache: &mut ManifestCache,
+) -> Result<ResolvedPackageEnv, String> {
     let canon_manifest = std::fs::canonicalize(manifest_path)
         .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let ws_discovery = discover_workspace(&canon_manifest)?;
-    let workspace_root = ws_discovery.workspace_root.clone();
+    let mut early_warnings = Vec::new();
+    let workspace_root = if let Some(ws) = ws_discovery {
+        ws.workspace_root.clone()
+    } else {
+        match discover_workspace_with_cache(&canon_manifest, manifest_cache) {
+            Ok(ws) => ws.workspace_root,
+            Err(err) if mode == ResolveMode::CacheOnly => {
+                // In LSP `CacheOnly`, a broken sibling workspace member must not
+                // wipe packages for the current member.
+                early_warnings.push(err);
+                canon_manifest
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .to_path_buf()
+            }
+            Err(err) => return Err(err),
+        }
+    };
     let lock_path = workspace_root.join(LOCK_FILE);
-    let mut lock = LockFile::load(&lock_path)?;
+    let mut lock = match LockFile::load(&lock_path) {
+        Ok(lock) => lock,
+        Err(err) if mode == ResolveMode::CacheOnly => {
+            early_warnings.push(err);
+            LockFile::default()
+        }
+        Err(err) => return Err(err),
+    };
     let mut lock_dirty = false;
     let cache = match cache_override {
         Some(dir) => GitCache::new(dir.to_path_buf()),
@@ -1539,7 +1657,7 @@ pub fn resolve_manifest_packages(
     let mut remote_cache: BTreeMap<(String, LockedGitRef), String> = BTreeMap::new();
     let mut matched_updates: BTreeSet<String> = BTreeSet::new();
 
-    let env = resolve_manifest_packages_with_lock(
+    let mut env = resolve_manifest_packages_with_lock(
         &canon_manifest,
         &workspace_root,
         &lock_path,
@@ -1550,7 +1668,12 @@ pub fn resolve_manifest_packages(
         &mut lock_dirty,
         &mut remote_cache,
         &mut matched_updates,
+        manifest_cache,
     )?;
+    if !early_warnings.is_empty() {
+        early_warnings.extend(env.warnings);
+        env.warnings = early_warnings;
+    }
 
     if mode == ResolveMode::OnlineUpdate
         && let Some(filter) = update_filter
@@ -1589,8 +1712,10 @@ fn resolve_manifest_packages_with_lock(
     lock_dirty: &mut bool,
     remote_cache: &mut BTreeMap<(String, LockedGitRef), String>,
     matched_updates: &mut BTreeSet<String>,
+    manifest_cache: &mut ManifestCache,
 ) -> Result<ResolvedPackageEnv, String> {
-    let root_manifest_parsed = read_manifest(canon_manifest)?;
+    let (_, root_manifest_arc) = manifest_cache.read(canon_manifest)?;
+    let root_manifest_parsed = (*root_manifest_arc).clone();
     let root_dir = canon_manifest
         .parent()
         .ok_or("manifest has no parent directory")?
@@ -1616,6 +1741,8 @@ fn resolve_manifest_packages_with_lock(
         },
         dep_modules: Vec::new(),
         package_components: BTreeMap::new(),
+        package_commits: BTreeMap::new(),
+        package_manifests: BTreeMap::new(),
         warnings: Vec::new(),
     };
 
@@ -1639,6 +1766,7 @@ fn resolve_manifest_packages_with_lock(
         lock_dirty,
         remote_cache,
         matched_updates,
+        manifest_cache,
         &mut nodes,
         &mut visiting,
         &mut visit_stack,
@@ -1648,6 +1776,13 @@ fn resolve_manifest_packages_with_lock(
 
     // Discover & validate components on every loaded package (including root package).
     for (id, node) in &nodes {
+        if let Some(commit) = &node.git_commit {
+            env.package_commits.insert(id.clone(), commit.clone());
+        }
+        let pkg_manifest_path = node.dir.join(MANIFEST_FILE);
+        if pkg_manifest_path.is_file() {
+            env.package_manifests.insert(id.clone(), pkg_manifest_path);
+        }
         let pkg_meta = node.manifest.package.as_ref();
         let pkg_view = Package {
             id: id.clone(),
@@ -1675,8 +1810,28 @@ fn resolve_manifest_packages_with_lock(
             },
             files: Arc::clone(&node.files) as Arc<dyn FileTree>,
         };
-        let comps = discover_package_components(&pkg_view, Some(&node.dir))?;
-        env.package_components.insert(id.clone(), comps);
+        match discover_package_components(&pkg_view, Some(&node.dir)) {
+            Ok(comps) => {
+                env.package_components.insert(id.clone(), comps);
+            }
+            Err(err) if mode == ResolveMode::CacheOnly => {
+                env.warnings.push(err);
+                let pkg_slug = package_slug(id, &pkg_view.manifest.name);
+                env.package_components.insert(
+                    id.clone(),
+                    PackageComponents {
+                        pkg_id: id.clone(),
+                        pkg_name: pkg_view.manifest.name.clone(),
+                        mount_prefix: format!("_notist/pkgs/{pkg_slug}"),
+                        pkg_slug,
+                        by_name: BTreeMap::new(),
+                        fs_root: Some(node.dir.clone()),
+                        files: Some(Arc::clone(&node.files) as Arc<dyn FileTree>),
+                    },
+                );
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     // Load all `.not` modules inside dependency packages (and register structured module origins).
@@ -1699,9 +1854,13 @@ fn resolve_manifest_packages_with_lock(
                     .unwrap_or_else(|| pkg_meta.entry.clone());
                 if node.files.exists(&entry_norm) {
                     env.root_entry_fs = Some(node.dir.join(&entry_norm));
-                    env.import_context
-                        .register_package_module(id, &entry_norm)
-                        .map_err(|e| e.to_string())?;
+                    if let Err(e) = env.import_context.register_package_module(id, &entry_norm) {
+                        if mode == ResolveMode::CacheOnly {
+                            env.warnings.push(e.to_string());
+                        } else {
+                            return Err(e.to_string());
+                        }
+                    }
                 }
             }
             continue;
@@ -1711,10 +1870,14 @@ fn resolve_manifest_packages_with_lock(
                 Ok(src) => src,
                 Err(_) => continue,
             };
-            let module_key = env
-                .import_context
-                .register_package_module(id, &rel)
-                .map_err(|e| e.to_string())?;
+            let module_key = match env.import_context.register_package_module(id, &rel) {
+                Ok(key) => key,
+                Err(e) if mode == ResolveMode::CacheOnly => {
+                    env.warnings.push(e.to_string());
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            };
             env.dep_modules.push(LoadedPackageModule {
                 module_key,
                 fs_path: node.dir.join(&rel),
@@ -1743,6 +1906,7 @@ fn resolve_pkg_recursive(
     lock_dirty: &mut bool,
     remote_cache: &mut BTreeMap<(String, LockedGitRef), String>,
     matched_updates: &mut BTreeSet<String>,
+    manifest_cache: &mut ManifestCache,
     nodes: &mut BTreeMap<PackageId, LoadedPkgNode>,
     visiting: &mut BTreeSet<PackageId>,
     visit_stack: &mut Vec<PackageId>,
@@ -1823,7 +1987,8 @@ fn resolve_pkg_recursive(
                     ));
                 }
                 let child_manifest_path = target_dir.join(MANIFEST_FILE);
-                let child_manifest = read_manifest(&child_manifest_path)?;
+                let (_, child_manifest_arc) = manifest_cache.read(&child_manifest_path)?;
+                let child_manifest = (*child_manifest_arc).clone();
                 let child_pkg = child_manifest.package.as_ref().ok_or_else(|| {
                     format!(
                         "dependency `{alias}` at `{}` requires [package]",
@@ -1953,7 +2118,7 @@ fn resolve_pkg_recursive(
                 };
 
                 let (child_dir, child_id, child_manifest) =
-                    discover_git_package_dir(&repo_dir, &norm_url, alias, dep)?;
+                    discover_git_package_dir(&repo_dir, &norm_url, alias, dep, manifest_cache)?;
                 let child_name = child_manifest
                     .package
                     .as_ref()
@@ -2020,6 +2185,7 @@ fn resolve_pkg_recursive(
                     lock_dirty,
                     remote_cache,
                     matched_updates,
+                    manifest_cache,
                     nodes,
                     visiting,
                     visit_stack,
@@ -2089,7 +2255,8 @@ pub fn sync_workspace_dependencies(
 ) -> Result<Vec<ResolvedPackageEnv>, String> {
     let manifest_path = locate_manifest(start, config)?
         .ok_or_else(|| "no Notist.toml found in this directory or its ancestors".to_owned())?;
-    let ws = discover_workspace(&manifest_path)?;
+    let mut manifest_cache = ManifestCache::new();
+    let ws = discover_workspace_with_cache(&manifest_path, &mut manifest_cache)?;
     let lock_path = ws.workspace_root.join(LOCK_FILE);
     let mut lock = LockFile::load(&lock_path)?;
     let mut lock_dirty = false;
@@ -2115,6 +2282,7 @@ pub fn sync_workspace_dependencies(
             &mut lock_dirty,
             &mut remote_cache,
             &mut matched_updates,
+            &mut manifest_cache,
         )?;
         envs.push(env);
     }
@@ -2246,6 +2414,8 @@ pub fn resolve_resources_root_package(
         },
         dep_modules: Vec::new(),
         package_components: BTreeMap::new(),
+        package_commits: BTreeMap::new(),
+        package_manifests: BTreeMap::new(),
         warnings: Vec::new(),
     };
 

@@ -90,6 +90,9 @@ impl Resources for Files {
             observed: self.observed.clone(),
         }))
     }
+    fn observe_external(&self, path: &Path) {
+        self.observed.lock().unwrap().insert(normalize(path));
+    }
 }
 
 struct ObservedReader {

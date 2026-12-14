@@ -4,6 +4,7 @@
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::resources::normalize;
 
@@ -124,8 +125,9 @@ pub fn parse_manifest(source: &str, label: &Path) -> Result<Manifest, String> {
             label.display()
         ));
     }
-    let manifest: Manifest =
-        toml::from_str(source).map_err(|e| format!("{}: {e}", label.display()))?;
+    let manifest: Manifest = value
+        .try_into()
+        .map_err(|e: toml::de::Error| format!("{}: {e}", label.display()))?;
 
     if manifest.package.is_none()
         && (manifest.site.is_some()
@@ -294,6 +296,35 @@ pub fn read_manifest(path: &Path) -> Result<Manifest, String> {
     parse_manifest(&source, path)
 }
 
+/// Snapshot-scoped manifest cache guaranteeing each `Notist.toml` is read and
+/// parsed at most once across project discovery, workspace expansion, and
+/// dependency resolution.
+#[derive(Debug, Default, Clone)]
+pub struct ManifestCache {
+    entries: BTreeMap<PathBuf, Arc<Manifest>>,
+}
+
+impl ManifestCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn read(&mut self, path: &Path) -> Result<(PathBuf, Arc<Manifest>), String> {
+        let canon = std::fs::canonicalize(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(cached) = self.entries.get(&canon) {
+            return Ok((canon, Arc::clone(cached)));
+        }
+        let manifest = Arc::new(read_manifest(&canon)?);
+        self.entries.insert(canon.clone(), Arc::clone(&manifest));
+        Ok((canon, manifest))
+    }
+
+    pub fn get(&self, canonical_path: &Path) -> Option<Arc<Manifest>> {
+        self.entries.get(canonical_path).cloned()
+    }
+}
+
 /// Locate the nearest `Notist.toml` for `start` (or validate explicit `config`).
 pub fn locate_manifest(start: &Path, config: Option<&Path>) -> Result<Option<PathBuf>, String> {
     match config {
@@ -321,8 +352,48 @@ pub fn locate_manifest(start: &Path, config: Option<&Path>) -> Result<Option<Pat
     }
 }
 
+/// Locate the nearest ancestor `Notist.toml` declaring `[package]` that owns
+/// `start` (`R1`).
+///
+/// - When `config` is `Some(path)`, canonicalizes and parses that manifest once.
+///   If it declares `[package]`, returns `Ok(Some((canon_path, manifest)))`.
+/// - When `config` is `None`, walks ancestors from `start`'s directory looking
+///   for the nearest `Notist.toml`:
+///   - If it declares `[package]`, that manifest owns `start`.
+///   - If it is a virtual `[workspace]` root without `[package]`, `start` is
+///     standalone (no owning package manifest), returning `Ok(None)`.
+pub fn locate_owning_package_manifest(
+    start: &Path,
+    config: Option<&Path>,
+    cache: &mut ManifestCache,
+) -> Result<Option<(PathBuf, Arc<Manifest>)>, String> {
+    let Some(manifest_path) = locate_manifest(start, config)? else {
+        return Ok(None);
+    };
+    let (canon, manifest) = cache.read(&manifest_path)?;
+    if manifest.package.is_some() {
+        Ok(Some((canon, manifest)))
+    } else if config.is_some() {
+        // Explicit `--config` pointing at a virtual workspace root has no `[package]`.
+        Ok(None)
+    } else {
+        // Nearest `Notist.toml` is a virtual `[workspace]` root without `[package]`:
+        // files directly under it (outside any member package) are standalone.
+        Ok(None)
+    }
+}
+
 /// Find the owning `[workspace]` `Notist.toml` for `manifest`, if any.
 pub fn workspace_manifest_for(manifest: &Path, local: &Manifest) -> Option<PathBuf> {
+    let mut cache = ManifestCache::new();
+    workspace_manifest_for_cached(manifest, local, &mut cache)
+}
+
+pub fn workspace_manifest_for_cached(
+    manifest: &Path,
+    local: &Manifest,
+    cache: &mut ManifestCache,
+) -> Option<PathBuf> {
     if local.workspace.is_some() {
         return Some(manifest.to_path_buf());
     }
@@ -332,6 +403,15 @@ pub fn workspace_manifest_for(manifest: &Path, local: &Manifest) -> Option<PathB
         .skip(1)
         .find_map(|directory| {
             let path = directory.join(MANIFEST_FILE);
+            if !path.is_file() {
+                return None;
+            }
+            if let Ok((canon, parsed)) = cache.read(&path) {
+                return parsed.workspace.as_ref().map(|_| canon);
+            }
+            // If an ancestor `Notist.toml` declares `[workspace]` but has a
+            // validation error (e.g. `output = ""`), still return it so
+            // `discover_workspace_with_cache` surfaces the real workspace error!
             let text = std::fs::read_to_string(&path).ok()?;
             let value: toml::Value = toml::from_str(&text).ok()?;
             value
@@ -452,10 +532,18 @@ pub struct WorkspaceDiscovery {
 
 /// Discover the workspace (or standalone package) containing `current_manifest`.
 pub fn discover_workspace(current_manifest: &Path) -> Result<WorkspaceDiscovery, String> {
-    let current = std::fs::canonicalize(current_manifest)
-        .map_err(|e| format!("{}: {e}", current_manifest.display()))?;
-    let local = read_manifest(&current)?;
-    let workspace = workspace_manifest_for(&current, &local);
+    let mut cache = ManifestCache::new();
+    discover_workspace_with_cache(current_manifest, &mut cache)
+}
+
+/// Discover the workspace (or standalone package) containing `current_manifest`,
+/// reusing `cache` so every `Notist.toml` is parsed at most once.
+pub fn discover_workspace_with_cache(
+    current_manifest: &Path,
+    cache: &mut ManifestCache,
+) -> Result<WorkspaceDiscovery, String> {
+    let (current, local) = cache.read(current_manifest)?;
+    let workspace = workspace_manifest_for_cached(&current, &local, cache);
     let mut manifests = BTreeSet::new();
 
     let (workspace_root, output_root) = if let Some(ws_path) = &workspace {
@@ -463,24 +551,24 @@ pub fn discover_workspace(current_manifest: &Path) -> Result<WorkspaceDiscovery,
             .parent()
             .ok_or("workspace manifest missing parent directory")?
             .to_path_buf();
-        let root_manifest = read_manifest(ws_path)?;
+        let (_, root_manifest) = cache.read(ws_path)?;
         let settings = root_manifest
             .workspace
             .as_ref()
             .ok_or("workspace configuration changed; retry")?;
         let members = expand_workspace_members(&root, &settings.members)?;
         for member in members {
-            let member_manifest = read_manifest(&member)?;
-            if member != *ws_path && member_manifest.workspace.is_some() {
+            let (canon_member, member_manifest) = cache.read(&member)?;
+            if canon_member != *ws_path && member_manifest.workspace.is_some() {
                 return Err("nested workspaces are not supported".into());
             }
             if member_manifest.package.is_none() {
                 return Err(format!(
                     "workspace member {} requires [package]",
-                    member.display()
+                    canon_member.display()
                 ));
             }
-            manifests.insert(member);
+            manifests.insert(canon_member);
         }
         if root_manifest.package.is_some() {
             manifests.insert(ws_path.clone());
@@ -504,7 +592,8 @@ pub fn discover_workspace(current_manifest: &Path) -> Result<WorkspaceDiscovery,
     let mut names = BTreeSet::new();
     let mut packages = Vec::new();
     for path in manifests {
-        let manifest = read_manifest(&path)?;
+        let (_, manifest_arc) = cache.read(&path)?;
+        let manifest = (*manifest_arc).clone();
         let name = manifest
             .package
             .as_ref()

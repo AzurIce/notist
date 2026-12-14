@@ -103,6 +103,45 @@ fn data_to_json(value: &Data) -> serde_json::Value {
     }
 }
 
+/// Pure typed SSG page metadata extracted exclusively from `@!Page` (`notist/ssg`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageMetadata {
+    pub title: Option<String>,
+    pub template: Option<String>,
+    pub draft: bool,
+}
+
+/// Extract typed SSG `@!Page` metadata from `block`'s document attributes
+/// (`notist/ssg::Page`). Legacy anonymous `@!{ title, template, draft }` keys
+/// are intentionally ignored so SSG builds and LSP preview agree 100% (`D5`).
+pub fn extract_page_metadata(block: &Block) -> PageMetadata {
+    let mut meta = PageMetadata::default();
+    if let Some(doc_attrs) = block.doc_attrs() {
+        let page_type = crate::ssg_page_type_id();
+        for item in doc_attrs.items() {
+            if let Data::Struct(id, StructFields::Named(fields)) = item
+                && id == &page_type
+            {
+                for (k, v) in fields.iter() {
+                    match (k.as_ref(), v) {
+                        ("title", Data::String(s)) if !s.is_empty() => {
+                            meta.title = Some(s.to_string());
+                        }
+                        ("template", Data::String(s)) if !s.is_empty() => {
+                            meta.template = Some(s.to_string());
+                        }
+                        ("draft", Data::Bool(b)) => {
+                            meta.draft = *b;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    meta
+}
+
 impl Document {
     pub(crate) fn from_block(
         route: Route,
@@ -116,9 +155,7 @@ impl Document {
         // keys are NOT interpreted by SSG. Non-SSG anonymous metadata remains available
         // in `page.attrs` for custom templates.
         let mut attrs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-        let mut typed_title: Option<String> = None;
-        let mut typed_template: Option<String> = None;
-        let mut typed_draft = false;
+        let page_meta = extract_page_metadata(&root);
 
         if let Some(doc_attrs) = root.doc_attrs() {
             let page_type = crate::ssg_page_type_id();
@@ -132,22 +169,7 @@ impl Document {
                     Data::Struct(id, StructFields::Named(fields)) if id == &page_type => {
                         for (k, v) in fields.iter() {
                             match (k.as_ref(), v) {
-                                ("title", Data::String(s)) => {
-                                    if !s.is_empty() {
-                                        typed_title = Some(s.to_string());
-                                        attrs.insert(k.to_string(), data_to_json(v));
-                                    }
-                                }
-                                ("template", Data::String(s)) => {
-                                    if !s.is_empty() {
-                                        typed_template = Some(s.to_string());
-                                        attrs.insert(k.to_string(), data_to_json(v));
-                                    }
-                                }
-                                ("draft", Data::Bool(b)) => {
-                                    typed_draft = *b;
-                                    attrs.insert(k.to_string(), data_to_json(v));
-                                }
+                                ("title" | "template", Data::String(s)) if s.is_empty() => {}
                                 _ => {
                                     attrs.insert(k.to_string(), data_to_json(v));
                                 }
@@ -158,6 +180,9 @@ impl Document {
                 }
             }
         }
+        let typed_title = page_meta.title;
+        let typed_template = page_meta.template;
+        let typed_draft = page_meta.draft;
 
         // Collect ONLY DOM-visible anchors (`notist_html::collect_visible_anchors`).
         // Transparent nodes (`Document`, `Divider`, `CodeBlock`, compact list `Paragraph`)

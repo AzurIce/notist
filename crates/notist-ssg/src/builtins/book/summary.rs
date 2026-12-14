@@ -230,25 +230,39 @@ fn entry(item: &Block, errors: &mut Vec<Diagnostic>) -> Option<Entry> {
         unreachable!()
     };
 
-    let collapsed_attr = label_node
-        .node()
-        .attrs
-        .get("collapsed")
-        .or_else(|| {
-            inline_children(label_inline)
-                .into_iter()
-                .find(|child| !is_blank_inline(child))
-                .and_then(|child| child.node().attrs.get("collapsed"))
-        });
-    let collapsed = match collapsed_attr {
-        None => false,
-        Some(Data::Bool(value)) => *value,
-        Some(_) => {
-            errors.push(diagnostic(
-                item_span,
-                "structure entry `collapsed` must be a boolean",
-            ));
-            false
+    let first_non_blank = inline_children(label_inline)
+        .into_iter()
+        .find(|child| !is_blank_inline(child));
+    let collapsed_id = notist_core::book_collapsed_type_id();
+    let has_typed_collapsed = item.node().attrs.has_typed(&collapsed_id)
+        || label_node.node().attrs.has_typed(&collapsed_id)
+        || first_non_blank
+            .as_ref()
+            .is_some_and(|child| child.node().attrs.has_typed(&collapsed_id));
+
+    let collapsed = if has_typed_collapsed {
+        true
+    } else {
+        let collapsed_attr = item
+            .node()
+            .attrs
+            .get("collapsed")
+            .or_else(|| label_node.node().attrs.get("collapsed"))
+            .or_else(|| {
+                first_non_blank
+                    .as_ref()
+                    .and_then(|child| child.node().attrs.get("collapsed"))
+            });
+        match collapsed_attr {
+            None => false,
+            Some(Data::Bool(value)) => *value,
+            Some(_) => {
+                errors.push(diagnostic(
+                    item_span,
+                    "structure entry `collapsed` must be a boolean",
+                ));
+                false
+            }
         }
     };
 

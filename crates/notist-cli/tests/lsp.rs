@@ -1676,3 +1676,234 @@ Email foo@bar.com and contact @Alice.
         .count();
     assert_eq!(attr_count, 4, "expected 4 NotistAttr decors (@!{{}}, @Wide, @meta.Tag, @Agent), got {decors:?}");
 }
+
+#[test]
+fn lsp_builtin_packages_hover_definition_completion_and_cache_only_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repos_dir = root.join("repos");
+    let work = repos_dir.join("cards-work");
+    let bare = repos_dir.join("cards.git");
+    let cache_dir = root.join("xdg-cache");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    std::fs::write(work.join("Notist.toml"), "[package]\nname = \"cards\"\n").unwrap();
+    std::fs::write(
+        work.join("lib.not"),
+        "/// Render a card component.\nfn card(title: String) -> Block;\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(work.join("components")).unwrap();
+    std::fs::write(
+        work.join("components/card.js"),
+        "export default class Card extends HTMLElement {}\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-m", "init"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(&work)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@notist.example")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@notist.example")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+    let clone_out = Command::new("git")
+        .current_dir(&repos_dir)
+        .args(["clone", "--bare", work.to_str().unwrap(), bare.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(clone_out.status.success());
+    let repo_url = url::Url::from_directory_path(&bare).unwrap().to_string();
+
+    let proj = root.join("site");
+    std::fs::create_dir_all(proj.join("content/sub")).unwrap();
+    std::fs::write(proj.join("content/sub/README.md"), "# Sub\n").unwrap();
+    std::fs::write(
+        proj.join("Notist.toml"),
+        format!(
+            "[package]\nname = \"site\"\n\n[dependencies]\ncards = {{ git = \"{repo_url}\", branch = \"main\" }}\n"
+        ),
+    )
+    .unwrap();
+    let doc_path = proj.join("content/index.md");
+    let doc_text = "\
+@!ssg.Page { title: \"LSP Builtins\", draft: true }
+#import \"notist/ssg\" as ssg
+#import \"notist/book\": Collapsed
+#import \"cards\" as cards
+
+- @Collapsed[Part](sub/)
+
+#cards.card(\"Hello\")
+";
+    std::fs::write(&doc_path, doc_text).unwrap();
+
+    // Helper to spawn LSP with isolated XDG_CACHE_HOME
+    let spawn_lsp_with_cache = |cwd: &Path, cache: &Path| -> Lsp {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_notist"))
+            .arg("lsp")
+            .current_dir(cwd)
+            .env("XDG_CACHE_HOME", cache)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn notist lsp");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Some(msg) = read_message(&mut reader) {
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut server = Lsp {
+            child,
+            stdin,
+            messages: rx,
+        };
+        let root_uri = url::Url::from_directory_path(cwd).unwrap().to_string();
+        let init = server.request(
+            1,
+            "initialize",
+            json!({ "rootUri": root_uri, "capabilities": {} }),
+        );
+        assert!(init["result"].is_object(), "init failed: {init}");
+        server.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+        server
+    };
+
+    // 1. Before `notist fetch`, LSP MUST stay strictly offline (`CacheOnly`), report missing cache without fetching,
+    //    AND still provide hover/definition/completion for `notist/ssg` and `notist/book`!
+    let mut lsp_uncached = spawn_lsp_with_cache(&proj, &cache_dir);
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let diags_uncached = lsp_uncached.open(&doc_uri, 1, doc_text);
+    let diag_msgs: Vec<String> = diags_uncached["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["message"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        diag_msgs.iter().any(|m| m.contains("notist fetch")),
+        "expected uncached git dep hint mentioning `notist fetch`, got: {diag_msgs:?}"
+    );
+    // Confirm cache dir was NOT populated by LSP!
+    assert!(
+        !cache_dir.join("notist/git").exists(),
+        "LSP must never invoke git fetch during editing"
+    );
+
+    // Builtin hover on `Page` in `@!ssg.Page` (line 0, char 6)
+    let hover = lsp_uncached.request(
+        2,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 0, "character": 6}}),
+    );
+    let hover_val = hover["result"]["contents"]["value"].as_str().unwrap_or("");
+    assert!(hover_val.contains("struct Page"), "builtin hover: {hover_val}");
+
+    // Builtin goto-definition on `Page` -> `notist-builtin:///notist/ssg/lib.not`
+    let def = lsp_uncached.request(
+        3,
+        "textDocument/definition",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 0, "character": 6}}),
+    );
+    assert_eq!(
+        def["result"]["uri"],
+        json!("notist-builtin:///notist/ssg/lib.not"),
+        "builtin goto_definition: {def}"
+    );
+
+    // `#import ""` completion offers builtins (`notist/ssg`, `notist/book`) & declared alias `cards`
+    let imp_doc_path = proj.join("content/comp.md");
+    let imp_doc_uri = url::Url::from_file_path(&imp_doc_path).unwrap().to_string();
+    let _ = lsp_uncached.open(&imp_doc_uri, 1, "#import \"\"\n");
+    let comp = lsp_uncached.request(
+        4,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": imp_doc_uri}, "position": {"line": 0, "character": 9}}),
+    );
+    let labels: Vec<&str> = comp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"notist/ssg"), "labels: {labels:?}");
+    assert!(labels.contains(&"notist/book"), "labels: {labels:?}");
+    drop(lsp_uncached);
+
+    // 2. Run `notist fetch`, then re-open LSP: cached git dependency resolves with zero errors
+    //    and `renderDocument` reports `/_notist/pkgs/<slug>/components/card.js` + deterministic tag!
+    let fetch_out = Command::new(env!("CARGO_BIN_EXE_notist"))
+        .current_dir(&proj)
+        .arg("fetch")
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(
+        fetch_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fetch_out.stderr)
+    );
+
+    let mut lsp_cached = spawn_lsp_with_cache(&proj, &cache_dir);
+    let diags_cached = lsp_cached.open(&doc_uri, 1, doc_text);
+    assert_eq!(
+        diags_cached["params"]["diagnostics"],
+        json!([]),
+        "expected clean diagnostics after fetch: {diags_cached}"
+    );
+
+    let norm_repo = notist::normalize_git_url(&repo_url);
+    let cards_id = notist::PackageId::git(&norm_repo, "cards");
+    let cards_slug = notist::package_slug(&cards_id, "cards");
+    let expected_tag = format!("notist-{cards_slug}-card");
+    let expected_entry = format!("_notist/pkgs/{cards_slug}/components/card.js");
+
+    let rendered = lsp_cached.request(
+        5,
+        "notist/renderDocument",
+        json!({ "uri": doc_uri }),
+    );
+    let comps = rendered["result"]["components"].as_array().unwrap();
+    assert_eq!(comps.len(), 1, "components: {comps:?}");
+    assert_eq!(comps[0]["tag"], json!(expected_tag));
+    assert_eq!(comps[0]["entryPath"], json!(expected_entry));
+    assert!(
+        rendered["result"]["html"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("<{expected_tag} "))
+    );
+
+    // `#import ""` completion after `notist fetch` includes cached dependency alias `cards`!
+    let _ = lsp_cached.open(&imp_doc_uri, 1, "#import \"\"\n");
+    let comp_cached = lsp_cached.request(
+        6,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": imp_doc_uri}, "position": {"line": 0, "character": 9}}),
+    );
+    let cached_labels: Vec<&str> = comp_cached["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(cached_labels.contains(&"cards"), "labels: {cached_labels:?}");
+    assert!(cached_labels.contains(&"notist/ssg"), "labels: {cached_labels:?}");
+}

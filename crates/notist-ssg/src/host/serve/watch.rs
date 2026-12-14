@@ -312,6 +312,7 @@ mod tests {
             None,
             None,
             &Default::default(),
+            false,
         )
         .unwrap()
     }

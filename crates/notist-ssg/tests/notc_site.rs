@@ -462,3 +462,177 @@ struct Agent { human: Bool = false }
         "block html: {both_html}"
     );
 }
+
+#[test]
+fn builtin_notist_ssg_page_struct_and_fallback_defaults() {
+    let mut v = vault(&[
+        (
+            "templates/page.tera",
+            "DEFAULT|TITLE={{ page.title }}|ATTRS={{ page.attrs | json_encode() }}",
+        ),
+        (
+            "templates/custom.tera",
+            "CUSTOM|TITLE={{ page.title }}|DRAFT={{ page.attrs.draft }}",
+        ),
+        (
+            "content/custom_page.md",
+            "@!Page { title: \"Protocol Page\", template: \"custom\", draft: true }\n#import \"notist/ssg\": Page\n\nBody.\n",
+        ),
+        (
+            "content/fallback_page.md",
+            "@!ssg.Page { draft: false }\n#import \"notist/ssg\" as ssg\n\n# Heading Title\n",
+        ),
+    ]);
+
+    let out = Builder::default()
+        .build(&mut v, &SiteConfig::default())
+        .expect("notist/ssg Page builds cleanly");
+
+    let custom_html = html(&out, "custom_page.html");
+    assert_eq!(custom_html, "CUSTOM|TITLE=Protocol Page|DRAFT=true");
+
+    let fallback_html = html(&out, "fallback_page.html");
+    assert!(
+        fallback_html.starts_with("DEFAULT|TITLE=Heading Title|"),
+        "expected Heading Title + default template fallback, got: {fallback_html}"
+    );
+    assert!(fallback_html.contains("\"draft\":false"));
+}
+
+#[test]
+fn package_components_discovery_overrides_assets_and_non_leak() {
+    let mut v = vault(&[
+        (
+            "Notist.toml",
+            "[package]\nname = \"site\"\n\n[dependencies]\nwidgetpkg = { path = \"packages/widgetpkg\" }\n",
+        ),
+        (
+            "packages/widgetpkg/Notist.toml",
+            "[package]\nname = \"widgetpkg\"\n\n[[component]]\nname = \"chart\"\npath = \"dist/custom_chart.js\"\n",
+        ),
+        (
+            "packages/widgetpkg/lib.not",
+            "\
+fn card(label: String) -> Block;
+fn badge(text: String) -> Inline;
+fn chart(title: String) -> Block;
+",
+        ),
+        (
+            "packages/widgetpkg/components/card.js",
+            "import './shared.js'; export default class Card extends HTMLElement {}",
+        ),
+        (
+            "packages/widgetpkg/components/badge/index.js",
+            "export default class Badge extends HTMLElement {}",
+        ),
+        (
+            "packages/widgetpkg/components/shared.js",
+            "export const theme = 'dark';",
+        ),
+        (
+            "packages/widgetpkg/dist/custom_chart.js",
+            "import './chart_core.js'; export default class Chart extends HTMLElement {}",
+        ),
+        (
+            "packages/widgetpkg/dist/chart_core.js",
+            "export const v = 1;",
+        ),
+        ("packages/widgetpkg/tests/spec.js", "console.log('leak');"),
+        ("packages/widgetpkg/README.md", "# Private Readme"),
+        ("packages/widgetpkg/src/internal.js", "export const secret = 1;"),
+        (
+            "modules/reexport.not",
+            "import \"widgetpkg\" as wp;\nfn make_chart(t: String) -> Block { wp.chart(t) }\n",
+        ),
+        (
+            "content/index.md",
+            "\
+#import \"widgetpkg\" as w
+#import \"../modules/reexport.not\" as r
+
+#w.card(\"Alpha\")
+Hello #w.badge(\"v1\").
+#r.make_chart(\"Sales\")
+",
+        ),
+    ]);
+
+    let out = Builder::default()
+        .build(&mut v, &SiteConfig::default())
+        .expect("package components build cleanly");
+
+    let pkg_id = notist::PackageId::path("packages/widgetpkg");
+    let slug = notist::package_slug(&pkg_id, "widgetpkg");
+    let card_tag = format!("notist-{slug}-card");
+    let badge_tag = format!("notist-{slug}-badge");
+    let chart_tag = format!("notist-{slug}-chart");
+
+    let page = html(&out, "index.html");
+    assert!(page.contains(&format!("<{card_tag} ")), "page: {page}");
+    assert!(page.contains(&format!("<{badge_tag} ")), "page: {page}");
+    assert!(page.contains(&format!("<{chart_tag} ")), "page: {page}");
+
+    let reg = html(&out, "_notist/components.js");
+    assert!(reg.contains(&format!("_notist/pkgs/{slug}/components/card.js"))
+        || reg.contains(&format!("pkgs/{slug}/components/card.js")), "reg: {reg}");
+    assert!(reg.contains(&format!("pkgs/{slug}/components/badge/index.js")), "reg: {reg}");
+    assert!(reg.contains(&format!("pkgs/{slug}/dist/custom_chart.js")), "reg: {reg}");
+    assert!(reg.contains(&format!("customElements.define(\"{card_tag}\"")), "reg: {reg}");
+    assert!(reg.contains(&format!("customElements.define(\"{badge_tag}\"")), "reg: {reg}");
+    assert!(reg.contains(&format!("customElements.define(\"{chart_tag}\"")), "reg: {reg}");
+
+    // Entire `components/` tree + `dist/` parent dir for `[[component]]` travel; `tests/`, `README.md`, `src/` never leak!
+    assert!(out.files.contains_key(Path::new(&format!("_notist/pkgs/{slug}/components/card.js"))));
+    assert!(out.files.contains_key(Path::new(&format!("_notist/pkgs/{slug}/components/shared.js"))));
+    assert!(out.files.contains_key(Path::new(&format!("_notist/pkgs/{slug}/components/badge/index.js"))));
+    assert!(out.files.contains_key(Path::new(&format!("_notist/pkgs/{slug}/dist/custom_chart.js"))));
+    assert!(out.files.contains_key(Path::new(&format!("_notist/pkgs/{slug}/dist/chart_core.js"))));
+
+    for key in out.files.keys() {
+        let s = key.to_string_lossy();
+        assert!(!s.contains("tests/"), "unexpected leaked test file: {s}");
+        assert!(!s.contains("README"), "unexpected leaked readme: {s}");
+        assert!(!s.contains("src/internal"), "unexpected leaked src file: {s}");
+    }
+}
+
+#[test]
+fn package_component_ambiguity_and_missing_override_errors() {
+    // 1. Ambiguity error when both `components/dup.js` and `components/dup/index.js` exist
+    let mut amb_vault = vault(&[
+        (
+            "Notist.toml",
+            "[package]\nname = \"amb\"\n",
+        ),
+        ("lib.not", "fn dup() -> Block;\n"),
+        ("components/dup.js", "export default class A extends HTMLElement {}"),
+        ("components/dup/index.js", "export default class B extends HTMLElement {}"),
+        ("content/index.md", "# Doc\n"),
+    ]);
+    let err = Builder::default()
+        .build(&mut amb_vault, &SiteConfig::default())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("ambiguous component `dup`"),
+        "expected ambiguity error, got: {err}"
+    );
+
+    // 2. Missing `[[component]].path` is a hard error (never falls back to `components/foo.js`)
+    let mut missing_vault = vault(&[
+        (
+            "Notist.toml",
+            "[package]\nname = \"miss\"\n\n[[component]]\nname = \"foo\"\npath = \"dist/missing.js\"\n",
+        ),
+        ("lib.not", "fn foo() -> Block;\n"),
+        ("components/foo.js", "export default class Foo extends HTMLElement {}"),
+        ("content/index.md", "# Doc\n"),
+    ]);
+    let err = Builder::default()
+        .build(&mut missing_vault, &SiteConfig::default())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("dist/missing.js"),
+        "expected missing component override error, got: {err}"
+    );
+}

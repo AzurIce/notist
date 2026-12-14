@@ -45,9 +45,13 @@ pub(super) fn assemble(
         options.base_url = "/".into();
     }
     let mut vault = Vault::new(prepared.files);
-    let builder = Builder::default()
+    let mut builder = Builder::default()
         .with_executor(executor.clone())
-        .with_replacements(prepared.replacements);
+        .with_replacements(prepared.replacements)
+        .with_replacement_specs(prepared.replacement_specs);
+    if let Some(pkg_env) = prepared.packages {
+        builder = builder.with_packages(pkg_env);
+    }
     let result = if preview {
         builder.serve(&mut vault, &options)
     } else {

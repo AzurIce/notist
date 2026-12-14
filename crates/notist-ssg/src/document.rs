@@ -215,16 +215,30 @@ impl Document {
     ) -> Result<Self, Error> {
         let root = block.sectionize();
 
-        let attrs: BTreeMap<String, serde_json::Value> = root
-            .doc_attrs()
-            .map(|doc_attrs| {
-                doc_attrs
-                    .dict_entries()
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), data_to_json(&v)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut attrs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        if let Some(doc_attrs) = root.doc_attrs() {
+            let page_type = notist_core::ssg_page_type_id();
+            for item in doc_attrs.items() {
+                match item {
+                    Data::Dict(entries) => {
+                        for (k, v) in entries.iter() {
+                            attrs.insert(k.to_string(), data_to_json(v));
+                        }
+                    }
+                    Data::Struct(id, StructFields::Named(fields)) if id == &page_type => {
+                        for (k, v) in fields.iter() {
+                            if (k.as_ref() == "title" || k.as_ref() == "template")
+                                && matches!(v, Data::String(s) if s.is_empty())
+                            {
+                                continue;
+                            }
+                            attrs.insert(k.to_string(), data_to_json(v));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         for key in ["title", "template"] {
             if attrs.get(key).is_some_and(|v| !v.is_string()) {
                 return Err(Error::Message(format!(

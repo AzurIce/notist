@@ -495,11 +495,14 @@ fn render_templates(
     Ok(output)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build<R: Resources + Send>(
     vault: &mut Vault<R>,
     config: &SiteConfig,
     extensions: &[Box<dyn crate::extensions::ExtensionFactory>],
     replacements: &[crate::ReplacementRule],
+    replacement_specs: &[notist::ReplacementSpec],
+    #[cfg(not(target_arch = "wasm32"))] package_env: Option<&notist::packages::ResolvedPackageEnv>,
     recover: bool,
     executor: &notist::Executor,
 ) -> Result<BuildOutput, Error> {
@@ -650,6 +653,14 @@ pub(crate) fn build<R: Resources + Send>(
             let mut outputs: BTreeSet<_> =
                 routes.iter().map(|route| route.output.clone()).collect();
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut effective_pkg_env: Option<notist::packages::ResolvedPackageEnv> = match package_env
+            {
+                Some(env) => Some(env.clone()),
+                None => notist::packages::resolve_resources_root_package(vault.resources())
+                    .map_err(Error::Message)?,
+            };
+
             let analysis_stage = notist::progress::Span::stage("site.analyze", || {
                 format!("Analyze modules and {} documents", routes.len())
             });
@@ -658,7 +669,14 @@ pub(crate) fn build<R: Resources + Send>(
                 &routes,
                 &input.documents,
                 replacements,
+                replacement_specs,
+                #[cfg(not(target_arch = "wasm32"))]
+                effective_pkg_env.as_ref(),
             )?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(env) = &mut effective_pkg_env {
+                env.bind_vroot(&vroot);
+            }
             errors.extend(shared_errors);
             if !errors.is_empty() && !recover {
                 analysis_stage.finish();
@@ -926,16 +944,44 @@ pub(crate) fn build<R: Resources + Send>(
                         let key = (module_rel.clone(), name.clone());
                         if let Some((tag, _)) = site_web_components.get(&key) {
                             page_web_components.insert(key, tag.clone());
-                        } else if let Some((tag, entry_out)) = resolve_ssg_web_component(
-                            vault.resources(),
-                            &vroot,
-                            module_rel,
-                            name,
-                            &mut assets,
-                            &mut published_component_files,
-                        )? {
-                            site_web_components.insert(key.clone(), (tag.clone(), entry_out));
-                            page_web_components.insert(key, tag);
+                        } else {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let pkg_match = effective_pkg_env
+                                .as_ref()
+                                .and_then(|env| env.resolve_component(module_rel, name));
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some((comps, comp)) = pkg_match {
+                                let pkg_assets = comps
+                                    .collect_assets_for(&[comp.name.as_str()])
+                                    .map_err(Error::Message)?;
+                                if let Some(files) = &comps.files {
+                                    for (pkg_rel, mount_rel) in pkg_assets {
+                                        let out_path = PathBuf::from(&mount_rel);
+                                        if published_component_files.insert(out_path.clone()) {
+                                            let bytes = files
+                                                .read(&pkg_rel)
+                                                .map_err(|e| Error::Message(e.to_string()))?;
+                                            assets.generated(out_path, bytes.to_vec())?;
+                                        }
+                                    }
+                                }
+                                let entry_out = PathBuf::from(&comp.mount_entry_rel);
+                                site_web_components
+                                    .insert(key.clone(), (comp.tag.clone(), entry_out));
+                                page_web_components.insert(key, comp.tag.clone());
+                                continue;
+                            }
+                            if let Some((tag, entry_out)) = resolve_ssg_web_component(
+                                vault.resources(),
+                                &vroot,
+                                module_rel,
+                                name,
+                                &mut assets,
+                                &mut published_component_files,
+                            )? {
+                                site_web_components.insert(key.clone(), (tag.clone(), entry_out));
+                                page_web_components.insert(key, tag);
+                            }
                         }
                     }
                     if !page_web_components.is_empty() {
@@ -1217,8 +1263,10 @@ fn compile_shared_notc_modules<R: Resources>(
     routes: &[crate::Route],
     documents: &BTreeMap<PathBuf, String>,
     replacements: &[crate::ReplacementRule],
+    replacement_specs: &[notist::ReplacementSpec],
+    #[cfg(not(target_arch = "wasm32"))] package_env: Option<&notist::packages::ResolvedPackageEnv>,
 ) -> Result<(PathBuf, Compiled, Vec<SourceDiagnostic>), Error> {
-    if routes.is_empty() && replacements.is_empty() {
+    if routes.is_empty() && replacements.is_empty() && replacement_specs.is_empty() {
         let empty = Engine::new()
             .compile_sources(&[])
             .expect("empty module set always checks");
@@ -1232,7 +1280,13 @@ fn compile_shared_notc_modules<R: Resources>(
         .map(|(route, text)| (route.source.as_path(), text.as_str()))
         .collect();
 
-    let engine = Engine::new().with_path_replacements(replacements.iter().cloned());
+    let mut engine = Engine::new()
+        .with_path_replacements(replacements.iter().cloned())
+        .with_replacements(replacement_specs.iter().cloned());
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(env) = package_env {
+        engine = engine.with_resolved_packages(env);
+    }
     match engine.compile_shared_modules(resources, &base_paths, &import_seeds) {
         Ok(compiled) => {
             let vroot = compiled.vroot().to_path_buf();

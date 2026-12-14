@@ -56,6 +56,9 @@ struct Cli {
     /// Inspect the representation tree after Code evaluation and extensions
     #[arg(long, global = true)]
     eval: bool,
+    /// Use cached packages and Notist.lock only, without invoking network git commands
+    #[arg(long, global = true)]
+    offline: bool,
     /// Define a site template parameter, exposed as site.params.KEY
     #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
     #[arg(short = 'D', long = "define", global = true, value_name = "KEY=VALUE")]
@@ -112,6 +115,13 @@ enum Command {
         file: PathBuf,
         #[arg(long, default_value = "target/notist-html")]
         out_dir: PathBuf,
+    },
+    /// Fetch git dependencies declared in Notist.toml and write/update Notist.lock
+    Fetch,
+    /// Update git dependencies in Notist.lock (optionally restricted to selected aliases)
+    Update {
+        /// Optional dependency aliases or package names to update (defaults to all)
+        packages: Vec<String>,
     },
     /// Run the language server over stdio
     #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
@@ -237,15 +247,23 @@ fn run(cli: Cli) -> ExitCode {
             dry_run,
         } => {
             if dry_run {
-                notist_ssg::host::check(config, workspace, &packages, cli.jobs, &params)
+                notist_ssg::host::check_with_options(
+                    config,
+                    workspace,
+                    &packages,
+                    cli.jobs,
+                    &params,
+                    cli.offline,
+                )
             } else {
-                notist_ssg::host::build(
+                notist_ssg::host::build_with_options(
                     config,
                     out_dir.as_deref(),
                     workspace,
                     &packages,
                     cli.jobs,
                     &params,
+                    cli.offline,
                 )
             }
         }
@@ -267,6 +285,7 @@ fn run(cli: Cli) -> ExitCode {
                 verbose: cli.verbose,
                 jobs: cli.jobs,
                 timings: !cli.timings.is_empty(),
+                offline: cli.offline,
             };
             notist_ssg::host::serve(
                 config,
@@ -278,13 +297,15 @@ fn run(cli: Cli) -> ExitCode {
         }
         Command::Check { file } => {
             let target = file.as_deref().unwrap_or_else(|| Path::new("."));
-            check(target, config)
+            check(target, config, cli.offline)
         }
         Command::Cst { file } => cmd_cst(&file),
-        Command::Core { file } => cmd_core(&file, config, evaluate),
-        Command::Json { file } => cmd_json(&file, config, evaluate),
-        Command::Query { file, selector } => cmd_query(&file, config, &selector),
-        Command::Html { file, out_dir } => render_html_notc(&file, config, &out_dir),
+        Command::Core { file } => cmd_core(&file, config, evaluate, cli.offline),
+        Command::Json { file } => cmd_json(&file, config, evaluate, cli.offline),
+        Command::Query { file, selector } => cmd_query(&file, config, &selector, cli.offline),
+        Command::Html { file, out_dir } => render_html_notc(&file, config, &out_dir, cli.offline),
+        Command::Fetch => cmd_fetch(config, cli.offline),
+        Command::Update { packages } => cmd_update(config, &packages, cli.offline),
         #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
         Command::Lsp => {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -306,12 +327,83 @@ fn read(file: &Path) -> Result<String, ExitCode> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn engine_for_file(file: &Path, config: Option<&Path>) -> Result<notist::Engine, ExitCode> {
-    let replacements = config::load_document_replacements(file, config).map_err(|err| {
+fn resolve_mode(offline: bool) -> notist::packages::ResolveMode {
+    if offline {
+        notist::packages::ResolveMode::Offline
+    } else {
+        notist::packages::ResolveMode::OnlineFetch
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn engine_for_file(
+    file: &Path,
+    config: Option<&Path>,
+    offline: bool,
+) -> Result<(notist::Engine, config::LoadedConfig), ExitCode> {
+    let loaded = config::load_config_for(file, config, resolve_mode(offline), None).map_err(|err| {
         eprintln!("{err}");
         ExitCode::FAILURE
     })?;
-    Ok(notist::Engine::fs().with_path_replacements(replacements))
+    let mut engine = notist::Engine::fs()
+        .with_path_replacements(loaded.rules.clone())
+        .with_replacements(loaded.specs.clone());
+    if let Some(env) = &loaded.packages {
+        engine = engine.with_resolved_packages(env);
+    }
+    Ok((engine, loaded))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cmd_fetch(config: Option<&Path>, offline: bool) -> ExitCode {
+    let Ok(cwd) = std::env::current_dir() else {
+        eprintln!("cannot determine current directory");
+        return ExitCode::FAILURE;
+    };
+    match notist::packages::sync_workspace_dependencies(
+        &cwd,
+        config,
+        resolve_mode(offline),
+        None,
+        None,
+    ) {
+        Ok(envs) => {
+            println!("fetched dependencies for {} package(s)", envs.len());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cmd_update(config: Option<&Path>, packages: &[String], offline: bool) -> ExitCode {
+    if offline {
+        eprintln!("cannot run `notist update` with `--offline`");
+        return ExitCode::FAILURE;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        eprintln!("cannot determine current directory");
+        return ExitCode::FAILURE;
+    };
+    match notist::packages::sync_workspace_dependencies(
+        &cwd,
+        config,
+        notist::packages::ResolveMode::OnlineUpdate,
+        None,
+        Some(packages),
+    ) {
+        Ok(envs) => {
+            println!("updated dependencies for {} package(s)", envs.len());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -335,8 +427,8 @@ fn cmd_cst(file: &Path) -> ExitCode {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
-    let Ok(engine) = engine_for_file(file, config) else {
+fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool, offline: bool) -> ExitCode {
+    let Ok((engine, _)) = engine_for_file(file, config, offline) else {
         return ExitCode::FAILURE;
     };
     let analysis = match engine.analyze_file(file) {
@@ -419,8 +511,8 @@ fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
-    let Ok(engine) = engine_for_file(file, config) else {
+fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool, offline: bool) -> ExitCode {
+    let Ok((engine, _)) = engine_for_file(file, config, offline) else {
         return ExitCode::FAILURE;
     };
     let analysis = match engine.analyze_file(file) {
@@ -513,8 +605,8 @@ fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool) -> ExitCode {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn cmd_query(file: &Path, config: Option<&Path>, selector: &str) -> ExitCode {
-    let Ok(engine) = engine_for_file(file, config) else {
+fn cmd_query(file: &Path, config: Option<&Path>, selector: &str, offline: bool) -> ExitCode {
+    let Ok((engine, _)) = engine_for_file(file, config, offline) else {
         return ExitCode::FAILURE;
     };
     let compiled = match engine.compile_file(file) {
@@ -690,7 +782,7 @@ fn emit_workspace_diagnostics(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn check(file: &Path, config: Option<&Path>) -> ExitCode {
+fn check(file: &Path, config: Option<&Path>, offline: bool) -> ExitCode {
     use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
     use std::sync::Arc;
 
@@ -700,14 +792,19 @@ fn check(file: &Path, config: Option<&Path>) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let (manifest_path, rules) = match config::load_document_replacements_with_manifest(&abs, config)
-    {
-        Ok(pair) => pair,
+    let mut loaded_cfg = match config::load_config_for(&abs, config, resolve_mode(offline), None) {
+        Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("{err}");
             return ExitCode::FAILURE;
         }
     };
+    let manifest_path = loaded_cfg.manifest_path.take();
+    let rules = std::mem::take(&mut loaded_cfg.rules);
+    let strict_packages = loaded_cfg
+        .packages
+        .as_ref()
+        .is_some_and(|env| env.import_context.strict_packages);
 
     let mut loaded: BTreeMap<PathBuf, Arc<str>> = BTreeMap::new();
     let mut check_fs_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -771,7 +868,11 @@ fn check(file: &Path, config: Option<&Path>) -> ExitCode {
         let parent = cur.parent().unwrap_or(Path::new("."));
 
         for decl in &parsed.program.root.declarations {
-            if let notist_core::Decl::Import(import) = decl {
+            if let notist_core::Decl::Import(import) = decl
+                && (!strict_packages
+                    || import.path.starts_with("./")
+                    || import.path.starts_with("../"))
+            {
                 let target_fs = canonical_or_norm(&parent.join(&import.path));
                 if !loaded.contains_key(&target_fs)
                     && target_fs.is_file()
@@ -829,8 +930,16 @@ fn check(file: &Path, config: Option<&Path>) -> ExitCode {
             rel_to_fs.insert(rel, fs_path.clone());
         }
     }
+    if let Some(pkg_env) = &mut loaded_cfg.packages {
+        pkg_env.bind_vroot(&vroot);
+        for dep_mod in &pkg_env.dep_modules {
+            session.set_file(&dep_mod.module_key, Arc::clone(&dep_mod.source));
+            rel_to_fs.insert(dep_mod.module_key.clone(), dep_mod.fs_path.clone());
+        }
+        session.set_package_context(pkg_env.import_context.clone());
+    }
 
-    let specs: Vec<notist::ReplacementSpec> = rules
+    let mut specs: Vec<notist::ReplacementSpec> = rules
         .into_iter()
         .map(|rule| notist::ReplacementSpec {
             from_module: match &rule.from_module {
@@ -845,6 +954,7 @@ fn check(file: &Path, config: Option<&Path>) -> ExitCode {
             to_name: rule.to_name,
         })
         .collect();
+    specs.extend(loaded_cfg.specs);
     session.set_replacements(specs);
 
     let extra_exists =
@@ -1040,8 +1150,8 @@ fn copy_dir_recursive(src_dir: &Path, dst_dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitCode {
-    let Ok(engine) = engine_for_file(file, config) else {
+fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline: bool) -> ExitCode {
+    let Ok((engine, mut loaded_cfg)) = engine_for_file(file, config, offline) else {
         return ExitCode::FAILURE;
     };
     let compiled = match engine.compile_file(file) {
@@ -1098,33 +1208,75 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
 
     // Discover Web Component JS modules by convention (`<dir>/<name>.js` or `<dir>/<name>/index.js`).
     let custom_nodes = notist_html::collect_custom_nodes(&block);
+    if let Some(pkg_env) = &mut loaded_cfg.packages {
+        pkg_env.bind_vroot(vroot);
+    }
     let mut web_components = std::collections::BTreeMap::new();
     let mut component_files_to_copy: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+    let mut pkg_component_bytes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut published_pkg_mounts: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut page_registrations = String::new();
     let page_script_path = PathBuf::from("_notist/page.js");
     for (module_rel, name) in &custom_nodes {
-        let module_fs = vroot.join(module_rel);
-        let Some(module_dir) = module_fs.parent() else {
-            continue;
-        };
-        let single_file = module_dir.join(format!("{name}.js"));
-        let dir_entry = module_dir.join(name).join("index.js");
-        let (entry_out, src_path, is_dir) = if single_file.is_file() {
-            let mod_rel_dir = Path::new(module_rel).parent().unwrap_or(Path::new(""));
-            let out_rel = PathBuf::from("_notist/components")
-                .join(mod_rel_dir)
-                .join(format!("{name}.js"));
-            (out_rel, single_file, false)
-        } else if dir_entry.is_file() {
-            let mod_rel_dir = Path::new(module_rel).parent().unwrap_or(Path::new(""));
-            let dir_out = PathBuf::from("_notist/components")
-                .join(mod_rel_dir)
-                .join(name);
-            (dir_out.join("index.js"), module_dir.join(name), true)
+        let (tag, entry_out) = if let Some((comps, comp)) = loaded_cfg
+            .packages
+            .as_ref()
+            .and_then(|env| env.resolve_component(module_rel, name))
+        {
+            match comps.collect_assets_for(&[comp.name.as_str()]) {
+                Ok(pkg_assets) => {
+                    if let Some(files) = &comps.files {
+                        for (pkg_rel, mount_rel) in pkg_assets {
+                            if published_pkg_mounts.insert(mount_rel.clone()) {
+                                match files.read(&pkg_rel) {
+                                    Ok(bytes) => pkg_component_bytes
+                                        .push((PathBuf::from(mount_rel), bytes.to_vec())),
+                                    Err(err) => {
+                                        eprintln!("{err}");
+                                        return ExitCode::FAILURE;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            (comp.tag.clone(), PathBuf::from(&comp.mount_entry_rel))
         } else {
-            continue;
+            let module_fs = vroot.join(module_rel);
+            let Some(module_dir) = module_fs.parent() else {
+                continue;
+            };
+            let single_file = module_dir.join(format!("{name}.js"));
+            let dir_entry = module_dir.join(name).join("index.js");
+            let (entry_out, src_path, is_dir) = if single_file.is_file() {
+                let mod_rel_dir = Path::new(module_rel).parent().unwrap_or(Path::new(""));
+                let out_rel = PathBuf::from("_notist/components")
+                    .join(mod_rel_dir)
+                    .join(format!("{name}.js"));
+                (out_rel, single_file, false)
+            } else if dir_entry.is_file() {
+                let mod_rel_dir = Path::new(module_rel).parent().unwrap_or(Path::new(""));
+                let dir_out = PathBuf::from("_notist/components")
+                    .join(mod_rel_dir)
+                    .join(name);
+                (dir_out.join("index.js"), module_dir.join(name), true)
+            } else {
+                continue;
+            };
+            let dst_rel = if is_dir {
+                entry_out.parent().unwrap_or(Path::new("")).to_path_buf()
+            } else {
+                entry_out.clone()
+            };
+            component_files_to_copy.push((src_path, dst_rel, is_dir));
+            (notist_html::web_component_tag(module_rel, name), entry_out)
         };
-        let tag = notist_html::web_component_tag(module_rel, name);
         let import_rel = notist::engine::to_virtual_path(Path::new("_notist"), &entry_out);
         let _ = std::fmt::Write::write_fmt(
             &mut page_registrations,
@@ -1133,12 +1285,6 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
                 idx = web_components.len(),
             ),
         );
-        let dst_rel = if is_dir {
-            entry_out.parent().unwrap_or(Path::new("")).to_path_buf()
-        } else {
-            entry_out
-        };
-        component_files_to_copy.push((src_path, dst_rel, is_dir));
         web_components.insert((module_rel.clone(), name.clone()), tag);
     }
 
@@ -1187,6 +1333,19 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path) -> ExitC
                 eprintln!("{}: {err}", src.display());
                 return ExitCode::FAILURE;
             }
+        }
+    }
+    for (rel, bytes) in pkg_component_bytes {
+        let dest = out_dir.join(&rel);
+        if let Some(parent) = dest.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+        if let Err(err) = std::fs::write(&dest, bytes) {
+            eprintln!("{}: {err}", dest.display());
+            return ExitCode::FAILURE;
         }
     }
     if !page_registrations.is_empty() {

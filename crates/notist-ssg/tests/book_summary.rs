@@ -1040,3 +1040,29 @@ fn handwritten_numbers_are_preserved_in_navigation_and_breadcrumbs() {
         );
     }
 }
+
+#[test]
+fn builtin_notist_book_collapsed_annotation_works_in_summary() {
+    let summary = "\
+#import \"notist/book\": Collapsed
+#import \"notist/book\" as b
+
+# Summary
+
+[Home](README.md)
+
+- @Collapsed[History](_logs/)
+- @b.Collapsed[Notes](_notes/)
+";
+    let site = render(&[
+        ("README.md", "# Home"),
+        ("_logs/entry1.md", "# One"),
+        ("_notes/note1.md", "# Note One"),
+        ("SUMMARY.md", summary),
+    ]);
+    let index = html(&site, "index.html");
+    assert!(!branch_open(&index, "History"));
+    assert!(!branch_open(&index, "Notes"));
+    assert!(branch_open(&html(&site, "_logs/entry1/index.html"), "History"));
+    assert!(branch_open(&html(&site, "_notes/note1/index.html"), "Notes"));
+}

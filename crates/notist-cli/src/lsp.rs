@@ -106,6 +106,7 @@ struct LspState {
     files: HashMap<String, Url>,
     uri_to_rel: HashMap<Url, String>,
     data_files: HashMap<String, TrackedDiskFile>,
+    package_env: Option<notist::packages::ResolvedPackageEnv>,
     manifest_uri: Option<Url>,
     manifest_error: Option<String>,
     published: HashMap<Url, Vec<Diagnostic>>,
@@ -119,6 +120,7 @@ impl LspState {
             files: HashMap::new(),
             uri_to_rel: HashMap::new(),
             data_files: HashMap::new(),
+            package_env: None,
             manifest_uri: None,
             manifest_error: None,
             published: HashMap::new(),
@@ -202,27 +204,59 @@ impl LspState {
         }
     }
 
-    /// Load `Notist.toml` replacement rules relative to `vroot` and ensure any
-    /// replacement target `.not` modules on disk are loaded into `session`.
+    /// Load `Notist.toml` packages (`CacheOnly`, never hitting network git), dependencies,
+    /// and replacement rules relative to `vroot`.
     fn sync_replacements(&mut self, search_root: &Path, config_path: Option<&Path>) -> bool {
-        let (manifest_path, rules) =
-            match config::load_document_replacements_with_manifest(search_root, config_path) {
-                Ok(pair) => {
-                    self.manifest_error = None;
-                    pair
+        let mut loaded = match config::load_config_for(
+            search_root,
+            config_path,
+            notist::packages::ResolveMode::CacheOnly,
+            Some(&self.vroot),
+        ) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                self.manifest_error = Some(err);
+                if let Ok(Some(path)) = config::locate_manifest(search_root, config_path) {
+                    self.manifest_uri = Url::from_file_path(&path).ok();
                 }
-                Err(err) => {
-                    self.manifest_error = Some(err);
-                    if let Ok(Some(path)) = config::locate_manifest(search_root, config_path) {
-                        self.manifest_uri = Url::from_file_path(&path).ok();
-                    }
-                    return self.session.set_replacements(Vec::new());
+                self.package_env = None;
+                let ctx_changed = self.session.set_package_context(Default::default());
+                let rep_changed = self.session.set_replacements(Vec::new());
+                return ctx_changed || rep_changed;
+            }
+        };
+        self.manifest_uri = loaded
+            .manifest_path
+            .as_ref()
+            .and_then(|p| Url::from_file_path(p).ok());
+
+        let ctx_changed = if let Some(pkg_env) = &mut loaded.packages {
+            pkg_env.bind_vroot(&self.vroot);
+            for dep_mod in &pkg_env.dep_modules {
+                self.session
+                    .set_file(&dep_mod.module_key, Arc::clone(&dep_mod.source));
+                if let Ok(uri) = Url::from_file_path(&dep_mod.fs_path) {
+                    self.uri_to_rel
+                        .insert(uri.clone(), dep_mod.module_key.clone());
+                    self.files.insert(dep_mod.module_key.clone(), uri);
                 }
-            };
-        self.manifest_uri = manifest_path.and_then(|p| Url::from_file_path(&p).ok());
-        let mut specs = Vec::with_capacity(rules.len());
+            }
+            if pkg_env.warnings.is_empty() {
+                self.manifest_error = None;
+            } else {
+                self.manifest_error = Some(pkg_env.warnings.join("\n"));
+            }
+            self.session
+                .set_package_context(pkg_env.import_context.clone())
+        } else {
+            self.manifest_error = None;
+            self.session.set_package_context(Default::default())
+        };
+        self.package_env = loaded.packages;
+
+        let mut specs = Vec::with_capacity(loaded.rules.len() + loaded.specs.len());
         let mut module_paths: Vec<PathBuf> = Vec::new();
-        for rule in rules {
+        for rule in loaded.rules {
             let from_module = match &rule.from_module {
                 Some(p) => {
                     module_paths.push(p.clone());
@@ -244,6 +278,7 @@ impl LspState {
                 to_name: rule.to_name,
             });
         }
+        specs.extend(loaded.specs);
         for fs_path in module_paths {
             let rel = path_to_rel_under_vroot(&self.vroot, &fs_path);
             if !self.session.has_file(&rel)
@@ -257,7 +292,8 @@ impl LspState {
                 self.load_reachable_disk_deps(&rel);
             }
         }
-        self.session.set_replacements(specs)
+        let rep_changed = self.session.set_replacements(specs);
+        ctx_changed || rep_changed
     }
 
     /// Compute LSP diagnostics for `rel` via the unified [`WorkspaceSession::check_file`]
@@ -975,6 +1011,16 @@ impl LanguageServer for Backend {
         let Some(target) = state.session.file_goto_definition(rel, offset) else {
             return Ok(None);
         };
+        if let Some(builtin_src) = notist::builtin_package_source(&target.module) {
+            let Ok(builtin_uri) = Url::parse(&format!("notist-builtin:///{}", target.module)) else {
+                return Ok(None);
+            };
+            let target_lines = LineIndex::new(builtin_src);
+            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                uri: builtin_uri,
+                range: to_lsp_range(&target_lines, builtin_src, target.span),
+            })));
+        }
         let Some(target_uri) = state.files.get(&target.module) else {
             return Ok(None);
         };
@@ -1355,12 +1401,13 @@ impl Backend {
             .get(&params.uri)
             .map(|doc| doc.version);
 
-        let (rel, vroot, doc_widgets) = {
+        let (rel, vroot, package_env, doc_widgets) = {
             let mut state = self.state.lock().await;
             let Some(rel) = state.uri_to_rel.get(&params.uri).cloned() else {
                 return Ok(None);
             };
             let vroot = state.vroot.clone();
+            let package_env = state.package_env.clone();
             let LspState {
                 session,
                 data_files,
@@ -1389,7 +1436,7 @@ impl Backend {
                 };
                 evaluated = next;
             }
-            (rel, vroot, evaluated)
+            (rel, vroot, package_env, evaluated)
         };
 
         let mut custom_nodes: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1406,7 +1453,8 @@ impl Backend {
             }
         }
 
-        let (tags, components) = collect_required_components(custom_nodes, &vroot);
+        let (tags, components) =
+            collect_required_components(custom_nodes, &vroot, package_env.as_ref());
 
         let mut hooks = LspRenderHooks {
             doc_path: rel,
@@ -1480,7 +1528,7 @@ impl Backend {
             .get(&params.uri)
             .map(|doc| doc.version);
 
-        let (rel, vroot, evaluated, source_text, line_index, utf16_map) = {
+        let (rel, vroot, package_env, evaluated, source_text, line_index, utf16_map) = {
             let mut state = self.state.lock().await;
             let fs_path = params.uri.to_file_path().ok();
             if let Some(p) = &fs_path
@@ -1519,6 +1567,7 @@ impl Backend {
             }
 
             let vroot = state.vroot.clone();
+            let package_env = state.package_env.clone();
             let LspState {
                 session,
                 data_files,
@@ -1555,7 +1604,15 @@ impl Backend {
             } else {
                 None
             };
-            (rel, vroot, evaluated, source_text, line_index, utf16_map)
+            (
+                rel,
+                vroot,
+                package_env,
+                evaluated,
+                source_text,
+                line_index,
+                utf16_map,
+            )
         };
 
         let missing_imports = evaluated.missing_imports;
@@ -1609,7 +1666,8 @@ impl Backend {
             .collect();
 
         let custom_nodes = collect_custom_nodes(&sectioned);
-        let (tags, components) = collect_required_components(custom_nodes, &vroot);
+        let (tags, components) =
+            collect_required_components(custom_nodes, &vroot, package_env.as_ref());
         let source_map = if params.source_map
             && let (Some(source), Some(line_index), Some(utf16_map)) =
                 (source_text, line_index, utf16_map)
@@ -1918,16 +1976,28 @@ fn refresh_tracked_data_files(
 fn collect_required_components(
     custom_nodes: BTreeSet<(String, String)>,
     vroot: &Path,
+    package_env: Option<&notist::packages::ResolvedPackageEnv>,
 ) -> (BTreeMap<(String, String), String>, Vec<RequiredComponent>) {
     let mut tags: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut components: Vec<RequiredComponent> = Vec::with_capacity(custom_nodes.len());
     for (module_path, name) in custom_nodes {
-        let tag = web_component_tag(&module_path, &name);
-        let script_candidates = web_component_script_candidates(&module_path, &name);
-        let entry_path = script_candidates
-            .iter()
-            .find(|cand| is_safe_rel_path(cand) && vroot.join(cand).is_file())
-            .cloned();
+        let (tag, entry_path, script_candidates) = if let Some((_, comp)) =
+            package_env.and_then(|env| env.resolve_component(&module_path, &name))
+        {
+            (
+                comp.tag.clone(),
+                Some(comp.mount_entry_rel.clone()),
+                vec![comp.mount_entry_rel.clone()],
+            )
+        } else {
+            let tag = web_component_tag(&module_path, &name);
+            let script_candidates = web_component_script_candidates(&module_path, &name);
+            let entry_path = script_candidates
+                .iter()
+                .find(|cand| is_safe_rel_path(cand) && vroot.join(cand).is_file())
+                .cloned();
+            (tag, entry_path, script_candidates)
+        };
         tags.insert((module_path.clone(), name.clone()), tag.clone());
         components.push(RequiredComponent {
             tag,

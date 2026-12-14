@@ -32,6 +32,9 @@ use std::sync::Arc;
 pub struct Builder {
     extensions: Vec<Box<dyn extensions::ExtensionFactory>>,
     replacements: Vec<ReplacementRule>,
+    replacement_specs: Vec<notist::ReplacementSpec>,
+    #[cfg(not(target_arch = "wasm32"))]
+    package_env: Option<Arc<notist::packages::ResolvedPackageEnv>>,
     executor: Option<Arc<Executor>>,
 }
 impl Builder {
@@ -53,6 +56,19 @@ impl Builder {
     /// Register `notist-core` declaration replacement rules (e.g. `notist.math` -> `katex.math`).
     pub fn with_replacements(mut self, rules: Vec<ReplacementRule>) -> Self {
         self.replacements.extend(rules);
+        self
+    }
+
+    /// Register canonical virtual-path `notist-core` replacement specs (for package dependencies).
+    pub fn with_replacement_specs(mut self, specs: Vec<notist::ReplacementSpec>) -> Self {
+        self.replacement_specs.extend(specs);
+        self
+    }
+
+    /// Attach resolved workspace/package environment (dependencies + `components/` + `[[component]]`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_packages(mut self, env: Arc<notist::packages::ResolvedPackageEnv>) -> Self {
+        self.package_env = Some(env);
         self
     }
 
@@ -85,6 +101,9 @@ impl Builder {
             config,
             &self.extensions,
             &self.replacements,
+            &self.replacement_specs,
+            #[cfg(not(target_arch = "wasm32"))]
+            self.package_env.as_deref(),
             false,
             &executor,
         )
@@ -102,6 +121,9 @@ impl Builder {
             config,
             &self.extensions,
             &self.replacements,
+            &self.replacement_specs,
+            #[cfg(not(target_arch = "wasm32"))]
+            self.package_env.as_deref(),
             true,
             &executor,
         )

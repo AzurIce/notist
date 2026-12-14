@@ -158,3 +158,46 @@ fn view(
     assert!(!default_only.contains("notist-source="), "{default_only}");
     assert!(!default_only.contains("item-assembly.json.gz"), "{default_only}");
 }
+
+#[test]
+fn image_and_link_path_resolve_via_hooks_and_never_leak_without_host() {
+    let doc = r#"
+#para(inlines((
+    image(p"./logo.png", "Logo"),
+    text(" "),
+    link(p"./doc.pdf")[Manual],
+    text(" "),
+    image(p"./evil.png", "Evil"),
+    link(p"./evil.pdf")[BadLink],
+)))
+"#;
+    let project = check_project(&[("docs/page.md", doc)]).expect("checks");
+    let block = project.eval_document("docs/page.md").expect("evals");
+
+    // DefaultRenderHooks omits unmapped ImagePath and renders LinkPath label without <a href>.
+    let default_html = render_document(&block);
+    assert!(!default_html.contains("<img"), "{default_html}");
+    assert!(!default_html.contains("<a "), "{default_html}");
+    assert!(!default_html.contains("logo.png"), "{default_html}");
+    assert!(!default_html.contains("doc.pdf"), "{default_html}");
+    assert!(default_html.contains("Manual"), "{default_html}");
+
+    let mut hooks = CustomPathHooks {
+        map: vec![
+            ("docs/logo.png", "/assets/logo.png"),
+            ("docs/doc.pdf", "/assets/doc.pdf"),
+            ("docs/evil.png", "javascript:alert(1)"),
+            ("docs/evil.pdf", "javascript:alert(2)"),
+        ],
+    };
+    let mut html = String::new();
+    render_block_to(&block, &mut hooks, &mut html);
+    assert!(
+        html.contains(r#"<img src="/assets/logo.png" alt="Logo""#),
+        "{html}"
+    );
+    assert!(html.contains(r#"<a href="/assets/doc.pdf">Manual</a>"#), "{html}");
+    assert!(!html.contains("javascript:"), "{html}");
+    assert!(!html.contains("Evil"), "{html}");
+    assert!(html.contains("BadLink"), "{html}");
+}

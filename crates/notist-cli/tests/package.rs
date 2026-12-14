@@ -1179,3 +1179,146 @@ content = "content"
     write(&bad_dep, "index.md", "# Hi\n");
     failure(run(&bad_dep, &["check", "index.md"]), "reserved");
 }
+
+#[test]
+fn cli_html_and_build_emit_only_referenced_package_assets_and_serde_roundtrips_resource_paths() {
+    // 1. Verify lossless serde JSON round-trip for Workspace & Package ResourcePaths.
+    let ws = notist::ResourcePath::from_canonical("docs/banner.png").unwrap();
+    let ws_json = serde_json::to_string(&ws).unwrap();
+    assert_eq!(ws_json, r#""docs/banner.png""#);
+    assert_eq!(serde_json::from_str::<notist::ResourcePath>(&ws_json).unwrap(), ws);
+
+    let pkg_id = notist::PackageId::git("https://example.com/org/foo", "foo");
+    let pkg_path = notist::ResourcePath::from_package_canonical(pkg_id.clone(), "assets/logo.png").unwrap();
+    let pkg_json = serde_json::to_string(&pkg_path).unwrap();
+    assert_eq!(
+        pkg_json,
+        r#"{"package":"git+https://example.com/org/foo#foo","path":"assets/logo.png"}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<notist::ResourcePath>(&pkg_json).unwrap(),
+        pkg_path
+    );
+    assert_ne!(ws, pkg_path);
+
+    // 2. Consumer workspace calling package `foo` via `notist check`, `notist html`, and `notist build`.
+    let temp = tempfile::tempdir().unwrap();
+    let ws_root = temp.path();
+
+    write(
+        ws_root,
+        "Notist.toml",
+        "\
+[package]
+name = \"consumer\"
+
+[dependencies]
+foo = { path = \"vendor/foo\" }
+
+[site]
+title = \"Consumer\"
+content = \"content\"
+",
+    );
+    write(ws_root, "vendor/foo/Notist.toml", "[package]\nname = \"foo\"\n");
+    write(
+        ws_root,
+        "vendor/foo/lib.not",
+        r#"
+fn widget(asset: Path) -> Block;
+
+fn render_all() -> Block {
+    let label = read_json(p"./data.json").get("label").as_string("");
+    let note = read_text(p"./text.txt");
+    blocks((
+        para(inlines((
+            text(label + ":" + note + " "),
+            image(p"./logo.png", "logo"),
+            text(" "),
+            link(p"/docs/guide.pdf")[Guide],
+        ))),
+        widget(p"./asset.bin"),
+    ))
+}
+"#,
+    );
+    write(
+        ws_root,
+        "vendor/foo/components/widget.js",
+        "export default class FooWidget extends HTMLElement {}\n",
+    );
+    write(ws_root, "vendor/foo/data.json", r#"{"label": "CLI-JSON"}"#);
+    write(ws_root, "vendor/foo/text.txt", "CLI-TEXT");
+    write(ws_root, "vendor/foo/logo.png", "png-data");
+    write(ws_root, "vendor/foo/docs/guide.pdf", "pdf-data");
+    write(ws_root, "vendor/foo/asset.bin", "bin-data");
+    write(ws_root, "vendor/foo/tests/private.txt", "do-not-leak");
+    write(ws_root, "vendor/foo/README.md", "# Do not leak");
+
+    write(
+        ws_root,
+        "content/index.md",
+        "#import \"foo\" as foo\n\n# Demo\n\n#foo.render_all()\n",
+    );
+
+    // `notist check` passes with 0 errors.
+    success(run(ws_root, &["check", "content/index.md"]));
+
+    // `notist html` emits ONLY referenced package assets + component JS and rewrites URLs cleanly.
+    let html_out = ws_root.join("html-out");
+    success(run(
+        ws_root,
+        &[
+            "html",
+            "content/index.md",
+            "--out-dir",
+            html_out.to_str().unwrap(),
+        ],
+    ));
+
+    let foo_id = notist::PackageId::path("vendor/foo");
+    let slug = notist::package_slug(&foo_id, "foo");
+    let index_html = std::fs::read_to_string(html_out.join("index.html")).unwrap();
+    assert!(index_html.contains("CLI-JSON:CLI-TEXT"), "{index_html}");
+    assert!(
+        index_html.contains(&format!(
+            r#"<img src="_notist/pkgs/{slug}/logo.png" alt="logo""#
+        )),
+        "{index_html}"
+    );
+    assert!(
+        index_html.contains(&format!(
+            r#"<a href="_notist/pkgs/{slug}/docs/guide.pdf">Guide</a>"#
+        )),
+        "{index_html}"
+    );
+    assert!(
+        index_html.contains(&format!(
+            r#"notist-asset="_notist/pkgs/{slug}/asset.bin""#
+        )),
+        "{index_html}"
+    );
+
+    for expected in [
+        format!("_notist/pkgs/{slug}/components/widget.js"),
+        format!("_notist/pkgs/{slug}/logo.png"),
+        format!("_notist/pkgs/{slug}/docs/guide.pdf"),
+        format!("_notist/pkgs/{slug}/asset.bin"),
+    ] {
+        assert!(
+            html_out.join(&expected).is_file(),
+            "expected emitted html asset `{expected}`"
+        );
+    }
+    for forbidden in [
+        format!("_notist/pkgs/{slug}/tests/private.txt"),
+        format!("_notist/pkgs/{slug}/README.md"),
+        format!("_notist/pkgs/{slug}/data.json"),
+        format!("_notist/pkgs/{slug}/text.txt"),
+    ] {
+        assert!(
+            !html_out.join(&forbidden).exists(),
+            "unreferenced package file leaked in `notist html`: `{forbidden}`"
+        );
+    }
+}

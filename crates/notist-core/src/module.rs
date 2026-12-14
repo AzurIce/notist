@@ -311,6 +311,15 @@ fn build_shared_roots(
                 decl: DeclId::NOTIST_DISPLAY_MATH,
                 type_args: Vec::new(),
             });
+        } else if from_id == DeclId::NOTIST_LINK || from_id == DeclId::NOTIST_IMAGE {
+            roots.push(InstanceKey {
+                decl: from_id,
+                type_args: vec![Type::String],
+            });
+            roots.push(InstanceKey {
+                decl: from_id,
+                type_args: vec![Type::Path],
+            });
         } else if from_id.module == ModuleId::NOTIST
             && notist_builtins().decls[from_id.index].type_params.is_empty()
         {
@@ -537,13 +546,15 @@ impl CheckedProject {
                 type_args: Vec::new(),
             },
         )];
-        specialize_roots(
+        let mut program = specialize_roots(
             &inner.decls,
             &inner.checked_structs,
             &roots,
             &self.replacements,
         )
-        .map_err(|_| ExecutionError::UnknownEntry(entry.into()))
+        .map_err(|_| ExecutionError::UnknownEntry(entry.into()))?;
+        program.package_context = Some(Arc::clone(&inner.import_context));
+        Ok(program)
     }
 
     /// Lower the reachable subgraph for `(module_path, entry)` and execute it.
@@ -673,6 +684,7 @@ impl CheckedProject {
             extra_signatures: Some(&interface.signatures),
             structs: &inner.structs,
             extra_structs: Some(&interface.structs),
+            import_context: Some(&inner.import_context),
         };
         let (doc_decls, doc_structs, body_diags) =
             check_module_bodies(&doc_path_norm, doc_module, &scope, &view);
@@ -765,6 +777,7 @@ impl CheckedProject {
             &doc.entry_body,
             &doc.doc_path,
             host,
+            Some(&self.inner.import_context),
             limits,
         )? {
             Value::Block(block) => Ok(block),
@@ -821,6 +834,7 @@ impl CheckedProject {
             extra_signatures: None,
             structs: &inner.structs,
             extra_structs: None,
+            import_context: Some(&inner.import_context),
         };
         let (checked_expr, ret_ty) =
             check_standalone_expr(&doc_path, &parsed_expr, scope, &view).map_err(|diag| {
@@ -892,6 +906,7 @@ impl CheckedProject {
             &lowered.entry_body,
             &doc_path,
             host,
+            Some(&self.inner.import_context),
             limits,
         )
         .map_err(DocumentError::Execution)
@@ -1055,6 +1070,7 @@ impl CheckedProject {
             extra_signatures: None,
             structs: &inner.structs,
             extra_structs: None,
+            import_context: Some(&inner.import_context),
         };
         let checked_expr =
             check_standalone_expr_expected(&doc_path_norm, expr, &expected, &scope, &view)
@@ -1127,6 +1143,7 @@ impl CheckedProject {
             &lowered.entry_body,
             &doc_path_norm,
             host,
+            Some(&self.inner.import_context),
             limits,
         )
         .map_err(DocumentError::Execution)?;
@@ -1575,6 +1592,7 @@ pub(crate) fn analyze_shared_modules_with_context<'a>(
         extra_signatures: None,
         structs: &graph.structs,
         extra_structs: None,
+        import_context: Some(import_context),
     };
     let mut decls = Vec::with_capacity(module_refs.len());
     let mut checked_structs = Vec::with_capacity(module_refs.len());

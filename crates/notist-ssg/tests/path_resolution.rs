@@ -190,7 +190,7 @@ fn ssg_package_component_mounting_works_with_path_props_structs_and_document_att
     let media_lib = r#"
 struct MediaSpec {
     src: Path,
-    fallback: Path = p"/content/docs/default.json",
+    fallback: Path = p"/assets/default.json",
 }
 
 fn viewer(source: Path, spec: MediaSpec, meta: Data) -> Block;
@@ -219,10 +219,10 @@ media = { path = "vendor/media" }
         ("vendor/media/Notist.toml", media_toml),
         ("vendor/media/lib.not", media_lib),
         ("vendor/media/components/viewer.js", media_js),
+        ("vendor/media/assets/default.json", "{}"),
         ("content/docs/page.md", doc),
         ("content/docs/model.glb", "glb-bytes"),
         ("content/docs/preview.png", "png-bytes"),
-        ("content/docs/default.json", "{}"),
         ("content/docs/data.json", "{}"),
         ("content/docs/cover.png", "cover-bytes"),
     ];
@@ -253,16 +253,22 @@ media = { path = "vendor/media" }
     assert!(page_html.contains(&format!("<{expected_tag} ")), "html: {page_html}");
     assert!(page_html.contains(r#"notist-source="../model.glb""#), "html: {page_html}");
     assert!(page_html.contains(r#"&quot;src&quot;:&quot;../preview.png&quot;"#), "html: {page_html}");
-    assert!(page_html.contains(r#"&quot;fallback&quot;:&quot;../default.json&quot;"#), "html: {page_html}");
+    assert!(
+        page_html.contains(&format!(
+            r#"&quot;fallback&quot;:&quot;../../_notist/pkgs/{slug}/assets/default.json&quot;"#
+        )),
+        "html: {page_html}"
+    );
     assert!(page_html.contains(r#"&quot;asset&quot;:&quot;../data.json&quot;"#), "html: {page_html}");
     // Document `@!` attrs stay isolated from HTML DOM output.
     assert!(!page_html.contains("cover.png"), "doc attr must not leak to HTML: {page_html}");
 
+    let pkg_default = format!("_notist/pkgs/{slug}/assets/default.json");
     for published in [
         "docs/model.glb",
         "docs/preview.png",
-        "docs/default.json",
         "docs/data.json",
+        pkg_default.as_str(),
     ] {
         assert!(
             site.files.contains_key(Path::new(published)),
@@ -279,4 +285,119 @@ media = { path = "vendor/media" }
         page.attrs.get("cover"),
         Some(&serde_json::Value::String("content/docs/cover.png".into()))
     );
+}
+
+#[test]
+fn ssg_emits_only_referenced_package_assets_rewrites_urls_and_never_leaks_unreferenced_files() {
+    let foo_toml = "[package]\nname = \"foo\"\n";
+    let foo_lib = r#"
+fn widget(asset: Path) -> Block;
+
+fn showcase() -> Block {
+    let label = read_json(p"./data.json").get("label").as_string("");
+    let note = read_text(p"./text.txt");
+    blocks((
+        para(inlines((
+            text(label + " / " + note + " "),
+            image(p"./logo.png", "logo"),
+            text(" "),
+            link(p"/docs/manual.pdf")[Manual],
+        ))),
+        widget(p"./asset.bin"),
+    ))
+}
+"#;
+    let foo_js = "export default class FooWidget extends HTMLElement {}\n";
+    let root_toml = r#"[package]
+name = "site"
+
+[dependencies]
+foo = { path = "vendor/foo" }
+"#;
+    let doc = r#"#import "foo" as foo
+
+# Package Showcase
+
+#foo.showcase()
+"#;
+    let files = [
+        ("Notist.toml", root_toml),
+        ("vendor/foo/Notist.toml", foo_toml),
+        ("vendor/foo/lib.not", foo_lib),
+        ("vendor/foo/components/widget.js", foo_js),
+        ("vendor/foo/data.json", r#"{"label": "FooData"}"#),
+        ("vendor/foo/text.txt", "FooSnippet"),
+        ("vendor/foo/logo.png", "png-logo-bytes"),
+        ("vendor/foo/docs/manual.pdf", "pdf-bytes"),
+        ("vendor/foo/asset.bin", "bin-asset-bytes"),
+        ("vendor/foo/tests/secret_test.txt", "must-not-leak"),
+        ("vendor/foo/README.md", "# Private Readme"),
+        ("content/guides/intro.md", doc),
+    ];
+
+    let pkg_id = notist::PackageId::path("vendor/foo");
+    let slug = notist::package_slug(&pkg_id, "foo");
+
+    let site = Builder::default()
+        .build(
+            &mut vault(&files),
+            &SiteConfig {
+                directory_urls: true,
+                ..SiteConfig::default()
+            },
+        )
+        .expect("package showcase build succeeds");
+
+    let page_html = html(&site, "guides/intro/index.html");
+    assert!(page_html.contains("FooData / FooSnippet"), "{page_html}");
+    assert!(
+        page_html.contains(&format!(
+            r#"<img src="../../_notist/pkgs/{slug}/logo.png" alt="logo""#
+        )),
+        "{page_html}"
+    );
+    assert!(
+        page_html.contains(&format!(
+            r#"<a href="../../_notist/pkgs/{slug}/docs/manual.pdf">Manual</a>"#
+        )),
+        "{page_html}"
+    );
+    assert!(
+        page_html.contains(&format!(
+            r#"notist-asset="../../_notist/pkgs/{slug}/asset.bin""#
+        )),
+        "{page_html}"
+    );
+
+    // Referenced package assets and component JS are emitted cleanly.
+    for expected in [
+        format!("_notist/pkgs/{slug}/components/widget.js"),
+        format!("_notist/pkgs/{slug}/logo.png"),
+        format!("_notist/pkgs/{slug}/docs/manual.pdf"),
+        format!("_notist/pkgs/{slug}/asset.bin"),
+    ] {
+        assert!(
+            site.files.contains_key(Path::new(&expected)),
+            "missing emitted package file `{expected}`"
+        );
+    }
+    assert_eq!(
+        site.files[Path::new(&format!("_notist/pkgs/{slug}/logo.png"))],
+        b"png-logo-bytes"
+    );
+
+    // Unreferenced files and read-only build-time files MUST NOT leak into output!
+    for forbidden in [
+        format!("_notist/pkgs/{slug}/tests/secret_test.txt"),
+        format!("_notist/pkgs/{slug}/README.md"),
+        format!("_notist/pkgs/{slug}/data.json"),
+        format!("_notist/pkgs/{slug}/text.txt"),
+        format!("_notist/pkgs/{slug}/lib.not"),
+        format!("_notist/pkgs/{slug}/Notist.toml"),
+    ] {
+        assert!(
+            !site.files.contains_key(Path::new(&forbidden)),
+            "unreferenced package file leaked: `{forbidden}`"
+        );
+    }
 }

@@ -102,8 +102,8 @@ fn collect_inline_links<'a>(inline: &'a Inline, out: &mut Vec<&'a Inline>, has_i
         | InlineKind::Underline(inner) => {
             collect_inline_links(inner, out, has_image);
         }
-        InlineKind::Link { .. } => out.push(inline),
-        InlineKind::Image { .. } => {
+        InlineKind::Link { .. } | InlineKind::LinkPath { .. } => out.push(inline),
+        InlineKind::Image { .. } | InlineKind::ImagePath { .. } => {
             if has_image.is_none() {
                 *has_image = Some(to_range(inline.node().span));
             }

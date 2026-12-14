@@ -437,7 +437,7 @@ pub fn is_canonical_package_module(path: &str) -> bool {
 /// Pure in-memory package-aware import resolution context stored inside
 /// [`crate::CheckedProject`], [`crate::ide::WorkspaceAnalysis`], and
 /// [`crate::ide::SharedIdeModules`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct PackageImportContext {
     /// Owning package for each module key in the graph.
     pub module_packages: BTreeMap<String, PackageId>,
@@ -449,6 +449,10 @@ pub struct PackageImportContext {
     /// Known normalized `.not` file paths inside each package (used for unified
     /// `<pkg>/<subpath>` resolution and IDE import completions).
     pub package_files: BTreeMap<PackageId, BTreeSet<String>>,
+    /// Read-only in-memory virtual file trees for loaded packages (used to read
+    /// package-anchored `ResourcePath` assets via `read_json`/`read_text` and validate
+    /// existence without filesystem IO).
+    pub package_trees: BTreeMap<PackageId, Arc<dyn FileTree>>,
     /// Virtual `.not` modules mounted under the single built-in `"notist"` package,
     /// keyed by normalized relative path (e.g. `"ssg/lib.not"`, `"ssg/book.not"`).
     pub notist_modules: BTreeMap<String, Arc<str>>,
@@ -461,11 +465,33 @@ pub struct PackageImportContext {
     pub explicit_errors: BTreeMap<(PackageId, String), String>,
 }
 
+impl PartialEq for PackageImportContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.module_packages == other.module_packages
+            && self.package_prefixes == other.package_prefixes
+            && self.package_deps == other.package_deps
+            && self.package_files == other.package_files
+            && self.notist_modules == other.notist_modules
+            && self.default_package == other.default_package
+            && self.strict_packages == other.strict_packages
+            && self.explicit_errors == other.explicit_errors
+            && self.package_trees.len() == other.package_trees.len()
+            && self
+                .package_trees
+                .iter()
+                .zip(&other.package_trees)
+                .all(|((k1, v1), (k2, v2))| k1 == k2 && Arc::ptr_eq(v1, v2))
+    }
+}
+
+impl Eq for PackageImportContext {}
+
 impl PackageImportContext {
     pub fn is_empty(&self) -> bool {
         self.module_packages.is_empty()
             && self.package_deps.is_empty()
             && self.package_files.is_empty()
+            && self.package_trees.is_empty()
             && self.notist_modules.is_empty()
             && self.default_package.is_none()
             && !self.strict_packages
@@ -510,16 +536,144 @@ impl PackageImportContext {
         self
     }
 
-    /// Mount all `.not` files from a [`FileTree`] under the built-in `"notist"` package.
+    /// Mount all `.not` files (and attach the full file tree for package-anchored
+    /// `ResourcePath` reads/assets) from a [`FileTree`] under the built-in `"notist"` package.
     pub fn mount_notist_tree(&mut self, tree: &dyn FileTree) -> &mut Self {
+        let mut copy = MemoryFileTree::new();
         for rel_path in tree.list_files() {
+            if let Ok(bytes) = tree.read(&rel_path) {
+                copy.insert(&rel_path, bytes);
+            }
             if rel_path.ends_with(".not")
                 && let Ok(src) = tree.read_str(&rel_path)
             {
                 self.mount_notist_module(&rel_path, src);
             }
         }
+        let notist_id = PackageId::notist();
+        self.package_prefixes
+            .entry(notist_id.clone())
+            .or_insert_with(|| Some("notist".to_owned()));
+        self.package_trees.insert(notist_id, Arc::new(copy));
         self
+    }
+
+    /// Attach a read-only [`FileTree`] for `pkg` (used for package-anchored
+    /// `ResourcePath` reads and existence checks).
+    pub fn insert_package_tree(&mut self, pkg: PackageId, tree: Arc<dyn FileTree>) -> &mut Self {
+        self.package_trees.insert(pkg, tree);
+        self
+    }
+
+    /// Return `(package_id, rel_within_package)` when `module_key` belongs to a
+    /// non-root package (i.e. has `Some(prefix)` in `package_prefixes`).
+    pub fn package_source_location<'a>(&self, module_key: &'a str) -> Option<(&PackageId, &'a str)> {
+        let trimmed = module_key.trim_start_matches('/');
+        if let Some(pkg) = self.module_packages.get(trimmed)
+            && let Some(Some(prefix)) = self.package_prefixes.get(pkg)
+            && let Some(rel) = trimmed
+                .strip_prefix(prefix.as_str())
+                .and_then(|s| s.strip_prefix('/'))
+        {
+            return Some((pkg, rel));
+        }
+        let mut best: Option<(&PackageId, &'a str, usize)> = None;
+        for (pkg, maybe_prefix) in &self.package_prefixes {
+            if let Some(prefix) = maybe_prefix
+                && let Some(rel) = trimmed
+                    .strip_prefix(prefix.as_str())
+                    .and_then(|s| s.strip_prefix('/'))
+            {
+                if pkg.is_builtin() && !trimmed.ends_with(".not") {
+                    continue;
+                }
+                let len = prefix.len();
+                if best.is_none_or(|(_, _, best_len)| len > best_len) {
+                    best = Some((pkg, rel, len));
+                }
+            }
+        }
+        best.map(|(pkg, rel, _)| (pkg, rel))
+    }
+
+    /// Returns `true` when `module_key` is explicitly known to belong to the
+    /// root consumer workspace (`package_prefixes[pkg] == None`).
+    pub fn is_root_module(&self, module_key: &str) -> bool {
+        let trimmed = module_key.trim_start_matches('/');
+        self.module_packages
+            .get(trimmed)
+            .is_some_and(|pkg| matches!(self.package_prefixes.get(pkg), Some(None)))
+    }
+
+    /// Read raw bytes of `rel` from `pkg`'s in-memory [`FileTree`].
+    pub fn read_package_bytes(&self, pkg: &PackageId, rel: &str) -> Result<Arc<[u8]>, String> {
+        if rel.is_empty() {
+            return Err(format!(
+                "cannot read package root directory of `{pkg}` as a file"
+            ));
+        }
+        if let Some(tree) = self.package_trees.get(pkg) {
+            return tree.read(rel).map_err(|err| err.to_string());
+        }
+        if pkg.is_builtin()
+            && let Some(src) = self.notist_modules.get(rel)
+        {
+            return Ok(Arc::from(src.as_bytes()));
+        }
+        Err(format!("package `{pkg}` has no file tree loaded for `{rel}`"))
+    }
+
+    /// Read UTF-8 text of `rel` from `pkg`'s in-memory [`FileTree`].
+    pub fn read_package_str(&self, pkg: &PackageId, rel: &str) -> Result<Arc<str>, String> {
+        if rel.is_empty() {
+            return Err(format!(
+                "cannot read package root directory of `{pkg}` as a file"
+            ));
+        }
+        if let Some(tree) = self.package_trees.get(pkg) {
+            return tree.read_str(rel).map_err(|err| err.to_string());
+        }
+        if pkg.is_builtin()
+            && let Some(src) = self.notist_modules.get(rel)
+        {
+            return Ok(Arc::clone(src));
+        }
+        Err(format!("package `{pkg}` has no file tree loaded for `{rel}`"))
+    }
+
+    /// Check whether a file or directory `rel` exists inside `pkg`'s [`FileTree`].
+    pub fn package_path_exists(&self, pkg: &PackageId, rel: &str) -> bool {
+        if rel.is_empty() {
+            return self.package_trees.contains_key(pkg)
+                || self.package_files.contains_key(pkg)
+                || (pkg.is_builtin() && !self.notist_modules.is_empty());
+        }
+        let dir_prefix = format!("{rel}/");
+        if let Some(tree) = self.package_trees.get(pkg) {
+            if tree.exists(rel)
+                || tree
+                    .list_files()
+                    .iter()
+                    .any(|k| k.starts_with(&dir_prefix))
+            {
+                return true;
+            }
+        }
+        if pkg.is_builtin()
+            && (self.notist_modules.contains_key(rel)
+                || self
+                    .notist_modules
+                    .keys()
+                    .any(|k| k.starts_with(&dir_prefix)))
+        {
+            return true;
+        }
+        if let Some(files) = self.package_files.get(pkg)
+            && (files.contains(rel) || files.iter().any(|k| k.starts_with(&dir_prefix)))
+        {
+            return true;
+        }
+        false
     }
 
     /// Builder-style variant of [`Self::mount_notist_module`].
@@ -886,6 +1040,9 @@ where
             .filter(|p| p.ends_with(".not"))
             .collect();
         context.package_files.insert(pkg_id.clone(), not_files);
+        context
+            .package_trees
+            .insert(pkg_id.clone(), Arc::clone(&pkg.files));
 
         let mut deps_map = BTreeMap::new();
         for (alias, dep_id) in &pkg.manifest.dependencies {

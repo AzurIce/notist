@@ -1053,7 +1053,8 @@ fn collect_local_images(block: &notist_core::Block, out: &mut std::collections::
             | notist_core::InlineKind::Emph(inner)
             | notist_core::InlineKind::Strike(inner)
             | notist_core::InlineKind::Underline(inner)
-            | notist_core::InlineKind::Link { label: inner, .. } => walk_inline(inner, out),
+            | notist_core::InlineKind::Link { label: inner, .. }
+            | notist_core::InlineKind::LinkPath { label: inner, .. } => walk_inline(inner, out),
             notist_core::InlineKind::Custom(custom) => {
                 fn walk_cv(
                     v: &notist_core::CustomValue,
@@ -1153,6 +1154,52 @@ fn copy_dir_recursive(src_dir: &Path, dst_dir: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_html_url_path(rel_path: &str) -> String {
+    let mut out = String::with_capacity(rel_path.len());
+    for (idx, seg) in rel_path.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        for b in seg.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(*b as char);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct HtmlCliHooks<'a> {
+    headings: Vec<String>,
+    heading_cursor: usize,
+    web_components: &'a std::collections::BTreeMap<(String, String), String>,
+    resolved_paths: &'a std::collections::BTreeMap<notist_core::ResourcePath, String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl notist_html::RenderHooks for HtmlCliHooks<'_> {
+    fn next_heading_id(&mut self) -> Option<&str> {
+        let id = self.headings.get(self.heading_cursor).map(String::as_str);
+        self.heading_cursor += 1;
+        id
+    }
+
+    fn web_component_tag(&self, custom: &notist_core::CustomNode) -> Option<&str> {
+        self.web_components
+            .get(&(custom.module.to_string(), custom.name.to_string()))
+            .map(String::as_str)
+    }
+
+    fn resolve_path(&mut self, path: &notist_core::ResourcePath) -> Option<String> {
+        self.resolved_paths.get(path).cloned()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1294,7 +1341,56 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline:
         web_components.insert((module_rel.clone(), name.clone()), tag);
     }
 
-    let body = notist_html::render_document_with_components(&block, &web_components);
+    let mut resolved_paths: std::collections::BTreeMap<notist_core::ResourcePath, String> =
+        std::collections::BTreeMap::new();
+    for res_path in notist_html::collect_resource_paths(&block) {
+        if res_path.is_root() {
+            continue;
+        }
+        match res_path.root() {
+            notist_core::ResourceRoot::Package(pkg_id) => {
+                if let Some(pkg_env) = loaded_cfg.packages.as_ref()
+                    && let Some(mount_rel) = pkg_env.package_mount_path(pkg_id, res_path.rel())
+                    && let Some(bytes) = pkg_env.read_package_resource(pkg_id, res_path.rel())
+                {
+                    if published_pkg_mounts.insert(mount_rel.clone()) {
+                        pkg_component_bytes.push((PathBuf::from(&mount_rel), bytes.to_vec()));
+                    }
+                    resolved_paths.insert(res_path, encode_html_url_path(&mount_rel));
+                }
+            }
+            notist_core::ResourceRoot::Workspace => {
+                let rel = res_path.rel();
+                if rel.starts_with("_notist/") || rel == "_notist" {
+                    continue;
+                }
+                let src = vroot.join(rel);
+                let Ok(meta) = std::fs::symlink_metadata(&src) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let url = encode_html_url_path(rel);
+                assets_to_copy.push((src, PathBuf::from(rel)));
+                resolved_paths.insert(res_path, url);
+            }
+        }
+    }
+
+    let sectioned = block.sectionize();
+    let headings: Vec<String> = notist_html::collect_document_headings(&sectioned)
+        .into_iter()
+        .map(|h| h.id)
+        .collect();
+    let mut hooks = HtmlCliHooks {
+        headings,
+        heading_cursor: 0,
+        web_components: &web_components,
+        resolved_paths: &resolved_paths,
+    };
+    let mut body = String::new();
+    notist_html::render_block_to(&sectioned, &mut hooks, &mut body);
     let script_tag = if page_registrations.is_empty() {
         ""
     } else {

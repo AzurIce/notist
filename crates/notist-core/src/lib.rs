@@ -65,5 +65,5 @@ pub use package::{
 pub use parser::{
     ParseResult, parse, parse_document, parse_expr, parse_file, parse_file_with_frontends,
 };
-pub use path::{PathError, ResourcePath, validate_path_literal};
+pub use path::{PathError, ResourcePath, ResourceRoot, validate_path_literal};
 pub use text::{LineIndex, Utf16OffsetMap, Utf16Position, Utf16Range, heading_slug};

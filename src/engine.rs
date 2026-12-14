@@ -1236,10 +1236,15 @@ impl ResourcesDataHost {
     }
 
     fn resolve_target(&self, path: &ResourcePath) -> Result<PathBuf, String> {
-        if path.is_root() {
+        let Some(rel) = path.workspace_path() else {
+            return Err(format!(
+                "package resource path `{path}` cannot be read via workspace ResourcesDataHost"
+            ));
+        };
+        if rel.is_empty() {
             return Err("cannot read workspace root directory as a file".into());
         }
-        Ok(self.resources.root().join(path.as_str()))
+        Ok(self.resources.root().join(rel))
     }
 }
 
@@ -1275,10 +1280,15 @@ impl FsDataHost {
     }
 
     fn read_regular_text(&self, path: &ResourcePath, kind: &str) -> Result<String, String> {
-        if path.is_root() {
+        let Some(rel) = path.workspace_path() else {
+            return Err(format!(
+                "package {kind} `{path}` cannot be read via workspace FsDataHost"
+            ));
+        };
+        if rel.is_empty() {
             return Err(format!("{kind} `{path}` must be a regular file"));
         }
-        let target_fs = normalize(&self.vroot.join(path.as_str()));
+        let target_fs = normalize(&self.vroot.join(rel));
         let meta = std::fs::symlink_metadata(&target_fs)
             .map_err(|err| format!("failed to read {kind} `{path}`: {err}"))?;
         if meta.file_type().is_symlink() || !meta.is_file() {

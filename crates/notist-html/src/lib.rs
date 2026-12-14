@@ -11,9 +11,9 @@ mod url;
 pub use escape::{escape_attribute, escape_text};
 pub use render::{
     DefaultRenderHooks, DocumentHeading, RenderHooks, collect_custom_nodes,
-    collect_document_headings, has_html_wrapper_attrs, render_block, render_block_to,
-    render_document, render_document_with_components, render_inline, render_inline_to,
-    write_common_attrs,
+    collect_document_headings, collect_resource_paths, has_html_wrapper_attrs, render_block,
+    render_block_to, render_document, render_document_with_components, render_inline,
+    render_inline_to, write_common_attrs,
 };
 pub use url::is_safe_url;
 

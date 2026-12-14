@@ -43,7 +43,7 @@ pub trait RenderHooks {
         is_safe_url(url)
     }
 
-    /// Render a `Link` inline node. Implementations may call [`render_inline_to`] to render `label`.
+    /// Render a `Link` inline node with a `String` target. Implementations may call [`render_inline_to`] to render `label`.
     fn render_link(&mut self, target: &str, label: &Inline, attrs: &Attrs, out: &mut String)
     where
         Self: Sized,
@@ -59,13 +59,55 @@ pub trait RenderHooks {
         }
     }
 
-    /// Render an `Image` inline node.
+    /// Render a `LinkPath` inline node whose target is a typed [`ResourcePath`].
+    /// Resolves `target` through [`Self::resolve_path`] + [`Self::is_safe_resolved_url`],
+    /// never leaking raw internal paths when unmapped.
+    fn render_link_path(
+        &mut self,
+        target: &ResourcePath,
+        label: &Inline,
+        attrs: &Attrs,
+        out: &mut String,
+    ) where
+        Self: Sized,
+    {
+        if let Some(url) = resolve_safe_path(target, self) {
+            let _ = write!(out, "<a href=\"{}\"", escape_attribute(&url));
+            write_common_attrs(attrs, false, out);
+            out.push('>');
+            render_inline_to(label, self, out);
+            out.push_str("</a>");
+        } else {
+            render_inline_to(label, self, out);
+        }
+    }
+
+    /// Render an `Image` inline node with a `String` target.
     fn render_image(&mut self, target: &str, alt: &str, attrs: &Attrs, out: &mut String) {
         if is_safe_url(target) {
             let _ = write!(
                 out,
                 "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"",
                 escape_attribute(target),
+                escape_attribute(alt)
+            );
+            write_common_attrs(attrs, false, out);
+            out.push('>');
+        }
+    }
+
+    /// Render an `ImagePath` inline node whose target is a typed [`ResourcePath`].
+    /// Resolves `target` through [`Self::resolve_path`] + [`Self::is_safe_resolved_url`],
+    /// never leaking raw internal paths when unmapped.
+    fn render_image_path(&mut self, target: &ResourcePath, alt: &str, attrs: &Attrs, out: &mut String)
+    where
+        Self: Sized,
+    {
+        if let Some(url) = resolve_safe_path(target, self) {
+            let _ = write!(
+                out,
+                "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"",
+                escape_attribute(&url),
                 escape_attribute(alt)
             );
             write_common_attrs(attrs, false, out);
@@ -157,7 +199,8 @@ pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
             | InlineKind::Emph(inner)
             | InlineKind::Strike(inner)
             | InlineKind::Underline(inner)
-            | InlineKind::Link { label: inner, .. } => walk_inline(inner, out),
+            | InlineKind::Link { label: inner, .. }
+            | InlineKind::LinkPath { label: inner, .. } => walk_inline(inner, out),
             InlineKind::Custom(custom) => {
                 out.insert((custom.module.to_string(), custom.name.to_string()));
                 for (_, val) in custom.props.iter() {
@@ -170,7 +213,8 @@ pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
             InlineKind::Text(_)
             | InlineKind::Raw(_)
             | InlineKind::Math(_)
-            | InlineKind::Image { .. } => {}
+            | InlineKind::Image { .. }
+            | InlineKind::ImagePath { .. } => {}
         }
     }
 
@@ -213,6 +257,139 @@ pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
                 }
             }
             BlockKind::Math(_) | BlockKind::CodeBlock { .. } | BlockKind::Divider => {}
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    walk_block(block, &mut out);
+    out
+}
+
+/// Collect all distinct [`ResourcePath`] values referenced anywhere in `block`
+/// (including `ImagePath`, `LinkPath`, `CustomValue::Path`, and `Data::Path`
+/// inside `CustomNode` props and slots).
+pub fn collect_resource_paths(block: &Block) -> BTreeSet<ResourcePath> {
+    fn walk_data(data: &Data, out: &mut BTreeSet<ResourcePath>) {
+        match data {
+            Data::Path(p) => {
+                out.insert(p.clone());
+            }
+            Data::List(items) => {
+                for item in items.iter() {
+                    walk_data(item, out);
+                }
+            }
+            Data::Dict(entries) => {
+                for (_, v) in entries.iter() {
+                    walk_data(v, out);
+                }
+            }
+            Data::Struct(_, fields) => match fields {
+                StructFields::Unit => {}
+                StructFields::Tuple(items) => {
+                    for item in items.iter() {
+                        walk_data(item, out);
+                    }
+                }
+                StructFields::Named(entries) => {
+                    for (_, v) in entries.iter() {
+                        walk_data(v, out);
+                    }
+                }
+            },
+            Data::Unit | Data::Bool(_) | Data::Int(_) | Data::Float(_) | Data::String(_) => {}
+        }
+    }
+
+    fn walk_custom_value(val: &CustomValue, out: &mut BTreeSet<ResourcePath>) {
+        match val {
+            CustomValue::Path(p) => {
+                out.insert(p.clone());
+            }
+            CustomValue::Data(d) => walk_data(d, out),
+            CustomValue::Inline(i) => walk_inline(i, out),
+            CustomValue::Block(b) => walk_block(b, out),
+            CustomValue::List(items) => {
+                for item in items.iter() {
+                    walk_custom_value(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_inline(inline: &Inline, out: &mut BTreeSet<ResourcePath>) {
+        match &inline.node().kind {
+            InlineKind::Fragment(children) => {
+                for child in children.iter() {
+                    walk_inline(child, out);
+                }
+            }
+            InlineKind::Strong(inner)
+            | InlineKind::Emph(inner)
+            | InlineKind::Strike(inner)
+            | InlineKind::Underline(inner)
+            | InlineKind::Link { label: inner, .. } => walk_inline(inner, out),
+            InlineKind::LinkPath { target, label } => {
+                out.insert(target.clone());
+                walk_inline(label, out);
+            }
+            InlineKind::ImagePath { target, .. } => {
+                out.insert(target.clone());
+            }
+            InlineKind::Custom(custom) => {
+                for (_, val) in custom.props.iter() {
+                    walk_custom_value(val, out);
+                }
+                if let Some(slot) = &custom.default_slot {
+                    walk_custom_value(slot, out);
+                }
+            }
+            InlineKind::Text(_)
+            | InlineKind::Raw(_)
+            | InlineKind::Math(_)
+            | InlineKind::Image { .. } => {}
+        }
+    }
+
+    fn walk_block(block: &Block, out: &mut BTreeSet<ResourcePath>) {
+        match &block.node().kind {
+            BlockKind::Fragment(children) | BlockKind::List { items: children, .. } => {
+                for child in children.iter() {
+                    walk_block(child, out);
+                }
+            }
+            BlockKind::Paragraph(inline) | BlockKind::Heading { title: inline, .. } => {
+                walk_inline(inline, out);
+            }
+            BlockKind::Section { heading, body } => {
+                walk_block(heading, out);
+                walk_block(body, out);
+            }
+            BlockKind::Document(body)
+            | BlockKind::Callout { body, .. }
+            | BlockKind::Quote(body)
+            | BlockKind::Div(body)
+            | BlockKind::SectionBox(body) => walk_block(body, out),
+            BlockKind::Table { headers, rows, .. } => {
+                for cell in headers.iter() {
+                    walk_inline(cell, out);
+                }
+                for row in rows.iter() {
+                    for cell in row.iter() {
+                        walk_inline(cell, out);
+                    }
+                }
+            }
+            BlockKind::Custom(custom) => {
+                for (_, val) in custom.props.iter() {
+                    walk_custom_value(val, out);
+                }
+                if let Some(slot) = &custom.default_slot {
+                    walk_custom_value(slot, out);
+                }
+            }
+            BlockKind::CodeBlock { .. } | BlockKind::Math(_) | BlockKind::Divider => {}
         }
     }
 
@@ -692,8 +869,14 @@ pub fn render_inline_to<H: RenderHooks>(inline: &Inline, hooks: &mut H, out: &mu
         InlineKind::Link { target, label } => {
             hooks.render_link(target, label, &node.attrs, out);
         }
+        InlineKind::LinkPath { target, label } => {
+            hooks.render_link_path(target, label, &node.attrs, out);
+        }
         InlineKind::Image { target, alt } => {
             hooks.render_image(target, alt, &node.attrs, out);
+        }
+        InlineKind::ImagePath { target, alt } => {
+            hooks.render_image_path(target, alt, &node.attrs, out);
         }
         InlineKind::Custom(custom) => {
             render_custom_node(custom, false, &node.attrs, node.span, hooks, out);

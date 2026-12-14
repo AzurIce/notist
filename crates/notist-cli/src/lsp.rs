@@ -6,9 +6,9 @@ use std::time::SystemTime;
 
 use notist::{
     Attrs, Block, BlockKind, CustomNode, Data, DiagnosticSeverity as CoreSeverity,
-    DiscoverOptions, EditorDocument, Inline, LineIndex, ReplacementSpec, ResourcePath, Span,
-    Utf16OffsetMap, Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue, WorkspaceSession,
-    discover_workspace_sources, is_inside_path_literal,
+    DiscoverOptions, EditorDocument, Inline, LineIndex, ReplacementSpec, ResourcePath,
+    ResourceRoot, Span, Utf16OffsetMap, Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue,
+    WorkspaceSession, discover_workspace_sources, is_inside_path_literal,
 };
 use notist_core::ide::{
     CompletionKind, DocumentSymbol as NotcSymbol, SymbolKind as NotcSymbolKind,
@@ -760,7 +760,9 @@ impl LanguageServer for Backend {
             let was_present = state.session.has_file(&rel);
             state.session.set_file(&rel, Arc::clone(&source));
             state.load_reachable_disk_deps(&rel);
-            if let Some(p) = fs_path.as_deref() {
+            if !notist::is_canonical_package_module(&rel)
+                && let Some(p) = fs_path.as_deref()
+            {
                 state.sync_replacements(p, self.config_path.as_deref());
             }
 
@@ -1042,6 +1044,19 @@ impl LanguageServer for Backend {
             return Ok(Some(GotoDefinitionResponse::Scalar(Location {
                 uri: target_uri.clone(),
                 range: to_lsp_range(&target_lines, &target_source, target.span),
+            })));
+        }
+        if let Some(pkg_env) = &state.package_env
+            && let Some((pkg_id, pkg_rel)) = pkg_env
+                .import_context
+                .package_source_location(&target.module)
+            && let Some(target_fs) = pkg_env.package_fs_path(pkg_id, pkg_rel)
+            && target_fs.is_file()
+            && let Ok(target_uri) = Url::from_file_path(&target_fs)
+        {
+            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                uri: target_uri,
+                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
             })));
         }
         if is_safe_rel_path(&target.module) {
@@ -1485,6 +1500,7 @@ impl Backend {
         let mut hooks = LspRenderHooks {
             doc_path: rel,
             tags,
+            package_env: package_env.as_ref(),
             asset_base_url: params.render.asset_base_url,
             math_mode: params.render.math_mode,
             heading_ids: Vec::new(),
@@ -1710,6 +1726,7 @@ impl Backend {
         let mut hooks = LspRenderHooks {
             doc_path: rel,
             tags,
+            package_env: package_env.as_ref(),
             asset_base_url: params.render.asset_base_url,
             math_mode: params.render.math_mode,
             heading_ids,
@@ -1854,6 +1871,19 @@ async fn sync_vault_from_disk(
             .session
             .sync_source_files(entries.iter().map(|(p, s)| (p.as_str(), Arc::clone(s))));
         state.sync_replacements(root, config_path);
+        // Remove any non-canonical workspace duplicate keys for files that belong to
+        // a loaded dependency package (so path deps inside the workspace are checked
+        // strictly under their canonical `<PackageId>/<rel>` keys).
+        if let Some(pkg_env) = state.package_env.clone() {
+            for dep_mod in &pkg_env.dep_modules {
+                let raw_rel = path_to_rel_under_vroot(&state.vroot, &dep_mod.fs_path);
+                if !raw_rel.is_empty() && raw_rel != dep_mod.module_key {
+                    live_rels.remove(&raw_rel);
+                    state.files.remove(&raw_rel);
+                    state.session.remove_file(&raw_rel);
+                }
+            }
+        }
         {
             let LspState {
                 session,
@@ -2059,9 +2089,10 @@ impl LspSourceMap {
     }
 }
 
-struct LspRenderHooks {
+struct LspRenderHooks<'a> {
     doc_path: String,
     tags: BTreeMap<(String, String), String>,
+    package_env: Option<&'a notist::packages::ResolvedPackageEnv>,
     asset_base_url: Option<String>,
     math_mode: MathRenderMode,
     heading_ids: Vec<String>,
@@ -2069,7 +2100,7 @@ struct LspRenderHooks {
     source_map: Option<LspSourceMap>,
 }
 
-impl RenderHooks for LspRenderHooks {
+impl RenderHooks for LspRenderHooks<'_> {
     fn next_heading_id(&mut self) -> Option<&str> {
         let id = self.heading_ids.get(self.heading_cursor).map(String::as_str);
         self.heading_cursor += 1;
@@ -2087,10 +2118,28 @@ impl RenderHooks for LspRenderHooks {
         if !is_safe_asset_base_url(base) {
             return None;
         }
-        if path.is_root() {
-            return Some(format!("{}/", base.trim_end_matches('/')));
+        match path.root() {
+            ResourceRoot::Workspace => {
+                if path.is_root() {
+                    return Some(format!("{}/", base.trim_end_matches('/')));
+                }
+                Some(join_asset_base_url(base, path.rel()))
+            }
+            ResourceRoot::Package(pkg_id) => {
+                if path.is_root() {
+                    return None;
+                }
+                let mount_rel = if let Some(env) = self.package_env {
+                    env.package_mount_path(pkg_id, path.rel())?
+                } else if pkg_id.is_builtin() {
+                    let slug = notist::package_slug(pkg_id, "notist");
+                    format!("_notist/pkgs/{slug}/{}", path.rel())
+                } else {
+                    return None;
+                };
+                Some(join_asset_base_url(base, &mount_rel))
+            }
         }
-        Some(join_asset_base_url(base, path.as_str()))
     }
 
     fn is_safe_resolved_url(&self, url: &str) -> bool {
@@ -2124,6 +2173,33 @@ impl RenderHooks for LspRenderHooks {
                 out,
                 "<a class=\"notist-link\" href=\"{0}\" data-notist-href=\"{0}\"",
                 escape_attribute(target)
+            );
+            write_common_attrs(attrs, false, out);
+            out.push('>');
+            render_inline_to(label, self, out);
+            out.push_str("</a>");
+        } else {
+            render_inline_to(label, self, out);
+        }
+    }
+
+    fn render_link_path(
+        &mut self,
+        target: &ResourcePath,
+        label: &Inline,
+        attrs: &Attrs,
+        out: &mut String,
+    ) where
+        Self: Sized,
+    {
+        if let Some(url) = self
+            .resolve_path(target)
+            .filter(|u| self.is_safe_resolved_url(u))
+        {
+            let _ = write!(
+                out,
+                "<a class=\"notist-link\" href=\"{0}\" data-notist-href=\"{0}\"",
+                escape_attribute(&url)
             );
             write_common_attrs(attrs, false, out);
             out.push('>');
@@ -2171,7 +2247,7 @@ impl RenderHooks for LspRenderHooks {
     }
 }
 
-impl LspRenderHooks {
+impl LspRenderHooks<'_> {
     fn render_math_inner(
         &mut self,
         expr: &str,

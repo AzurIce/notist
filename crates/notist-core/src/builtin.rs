@@ -16,7 +16,9 @@ pub enum BuiltinFn {
     Raw,
     Math,
     Link,
+    LinkPath,
     Image,
+    ImagePath,
     Inlines,
     // Block constructors
     Para,
@@ -135,8 +137,16 @@ pub(crate) fn notist_direct_builtin(index: usize, type_args: &[Type]) -> Option<
             Type::Block => BuiltinFn::DisplayMath,
             _ => return None,
         },
-        7 => BuiltinFn::Link,
-        8 => BuiltinFn::Image,
+        7 => match type_args.first()? {
+            Type::String => BuiltinFn::Link,
+            Type::Path => BuiltinFn::LinkPath,
+            _ => return None,
+        },
+        8 => match type_args.first()? {
+            Type::String => BuiltinFn::Image,
+            Type::Path => BuiltinFn::ImagePath,
+            _ => return None,
+        },
         9 => BuiltinFn::Inlines,
         10 => BuiltinFn::Para,
         11 => BuiltinFn::Heading,
@@ -206,6 +216,44 @@ fn build_notist_builtins() -> NotistBuiltins {
         ],
         wildcard: Box::new(ModuleExpr::CompileError {
             message: "notist.math requires Inline or Block".into(),
+            span: Span::DUMMY,
+        }),
+    };
+
+    let string_or_path_where = WhereExpr::new(
+        WhereExprKind::Or(
+            Box::new(WhereExpr::new(
+                WhereExprKind::TypeEq(Param("T".into()), String),
+                Span::DUMMY,
+            )),
+            Box::new(WhereExpr::new(
+                WhereExprKind::TypeEq(Param("T".into()), Path),
+                Span::DUMMY,
+            )),
+        ),
+        Span::DUMMY,
+    );
+
+    let link_body = ModuleExpr::TypeMatch {
+        param_index: 0,
+        arms: vec![
+            (String, mono_body(BuiltinFn::Link, 2)),
+            (Path, mono_body(BuiltinFn::LinkPath, 2)),
+        ],
+        wildcard: Box::new(ModuleExpr::CompileError {
+            message: "notist.link requires String or Path".into(),
+            span: Span::DUMMY,
+        }),
+    };
+
+    let image_body = ModuleExpr::TypeMatch {
+        param_index: 0,
+        arms: vec![
+            (String, mono_body(BuiltinFn::Image, 2)),
+            (Path, mono_body(BuiltinFn::ImagePath, 2)),
+        ],
+        wildcard: Box::new(ModuleExpr::CompileError {
+            message: "notist.image requires String or Path".into(),
             span: Span::DUMMY,
         }),
     };
@@ -311,26 +359,26 @@ fn build_notist_builtins() -> NotistBuiltins {
         Spec {
             id: DeclId::NOTIST_LINK,
             name: "link",
-            display_sig: "fn link(target: String)[label: Inline] -> Inline",
-            type_params: vec![],
-            type_param_defaults: vec![],
-            params: vec![String],
+            display_sig: "fn link<T: Type = String>(target: T)[label: Inline] -> Inline\nwhere T == String || T == Path",
+            type_params: vec!["T".into()],
+            type_param_defaults: vec![Some(String)],
+            params: vec![Param("T".into())],
             default_slot: Some(Inline),
             returns: Inline,
-            where_clause: None,
-            body: mono_body(BuiltinFn::Link, 2),
+            where_clause: Some(string_or_path_where.clone()),
+            body: link_body,
         },
         Spec {
             id: DeclId::NOTIST_IMAGE,
             name: "image",
-            display_sig: "fn image(target: String, alt: String) -> Inline",
-            type_params: vec![],
-            type_param_defaults: vec![],
-            params: vec![String, String],
+            display_sig: "fn image<T: Type = String>(target: T, alt: String) -> Inline\nwhere T == String || T == Path",
+            type_params: vec!["T".into()],
+            type_param_defaults: vec![Some(String)],
+            params: vec![Param("T".into()), String],
             default_slot: None,
             returns: Inline,
-            where_clause: None,
-            body: mono_body(BuiltinFn::Image, 2),
+            where_clause: Some(string_or_path_where),
+            body: image_body,
         },
         Spec {
             id: DeclId::NOTIST_INLINES,

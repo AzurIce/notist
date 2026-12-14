@@ -1,9 +1,22 @@
 //! Serialization and selector queries over evaluated `notist-core` content trees.
 
 use notist_core::{
-    Block, BlockKind, CustomNode, CustomValue, Data, Inline, InlineKind, Span, StructFields,
+    Block, BlockKind, CustomNode, CustomValue, Data, Inline, InlineKind, ResourcePath,
+    ResourceRoot, Span, StructFields,
 };
 use serde_json::{Map, Value, json};
+
+fn resource_path_json(p: &ResourcePath) -> Value {
+    match p.root() {
+        ResourceRoot::Workspace => Value::String(p.rel().to_owned()),
+        ResourceRoot::Package(pkg) => {
+            let mut map = Map::new();
+            map.insert("package".into(), Value::String(pkg.as_str().to_owned()));
+            map.insert("path".into(), Value::String(p.rel().to_owned()));
+            Value::Object(map)
+        }
+    }
+}
 
 fn data_json(v: &Data) -> Value {
     match v {
@@ -12,7 +25,7 @@ fn data_json(v: &Data) -> Value {
         Data::Int(n) => json!(n),
         Data::Float(f) => json!(f),
         Data::String(s) => Value::String(s.to_string()),
-        Data::Path(p) => Value::String(p.as_str().to_owned()),
+        Data::Path(p) => resource_path_json(p),
         Data::List(items) => Value::Array(items.iter().map(data_json).collect()),
         Data::Dict(entries) => {
             let mut map = Map::new();
@@ -93,7 +106,7 @@ fn custom_value_json(value: &CustomValue, source: &str) -> Value {
         CustomValue::Int(n) => json!(n),
         CustomValue::Float(f) => json!(f),
         CustomValue::String(s) => Value::String(s.to_string()),
-        CustomValue::Path(p) => Value::String(p.as_str().to_owned()),
+        CustomValue::Path(p) => resource_path_json(p),
         CustomValue::Data(d) => data_json(d),
         CustomValue::Inline(inline) => serialize_inline(inline, source),
         CustomValue::Block(block) => serialize_block(block, source),
@@ -124,8 +137,8 @@ pub fn inline_ctor_name(kind: &InlineKind) -> &str {
         InlineKind::Underline(_) => "underline",
         InlineKind::Raw(_) => "raw",
         InlineKind::Math(_) => "math",
-        InlineKind::Link { .. } => "link",
-        InlineKind::Image { .. } => "image",
+        InlineKind::Link { .. } | InlineKind::LinkPath { .. } => "link",
+        InlineKind::Image { .. } | InlineKind::ImagePath { .. } => "image",
         InlineKind::Custom(custom) => custom.name.as_ref(),
     }
 }
@@ -184,8 +197,16 @@ pub fn serialize_inline(inline: &Inline, source: &str) -> Value {
             obj.insert("target".into(), json!(target.as_ref()));
             obj.insert("children".into(), Value::Array(vec![serialize_inline(label, source)]));
         }
+        InlineKind::LinkPath { target, label } => {
+            obj.insert("target".into(), resource_path_json(target));
+            obj.insert("children".into(), Value::Array(vec![serialize_inline(label, source)]));
+        }
         InlineKind::Image { target, alt } => {
             obj.insert("target".into(), json!(target.as_ref()));
+            obj.insert("alt".into(), json!(alt.as_ref()));
+        }
+        InlineKind::ImagePath { target, alt } => {
+            obj.insert("target".into(), resource_path_json(target));
             obj.insert("alt".into(), json!(alt.as_ref()));
         }
         InlineKind::Custom(custom) => {
@@ -357,7 +378,7 @@ fn collect_inline_matches(
         | InlineKind::Underline(inner) => {
             collect_inline_matches(inner, kind, needle, source, out);
         }
-        InlineKind::Link { label, .. } => {
+        InlineKind::Link { label, .. } | InlineKind::LinkPath { label, .. } => {
             collect_inline_matches(label, kind, needle, source, out);
         }
         InlineKind::Custom(custom) => {
@@ -368,7 +389,11 @@ fn collect_inline_matches(
                 collect_custom_value_matches(slot, kind, needle, source, out);
             }
         }
-        InlineKind::Text(_) | InlineKind::Raw(_) | InlineKind::Math(_) | InlineKind::Image { .. } => {}
+        InlineKind::Text(_)
+        | InlineKind::Raw(_)
+        | InlineKind::Math(_)
+        | InlineKind::Image { .. }
+        | InlineKind::ImagePath { .. } => {}
     }
 }
 

@@ -107,7 +107,7 @@ impl PreparedPage {
             &mut path_refs,
             &mut custom_nodes,
         );
-        let (plan, heading_ids) = if custom_nodes.is_empty() {
+        let (plan, heading_ids) = if custom_nodes.is_empty() && path_refs.is_empty() {
             let mut buffer = String::new();
             let mut slots = Vec::with_capacity(references.len() * 2);
             let mut ctx = RenderCtx {
@@ -462,10 +462,27 @@ fn collect_inline_references(
             });
             collect_inline_references(label, origin, source_text, out, path_refs, customs);
         }
+        InlineKind::LinkPath { target, label } => {
+            path_refs.push(PathRef {
+                path: target.clone(),
+                origin: origin.clone(),
+                span: inline.node().span,
+                source_text: Arc::clone(source_text),
+            });
+            collect_inline_references(label, origin, source_text, out, path_refs, customs);
+        }
         InlineKind::Image { target, .. } => {
             out.push(Reference {
                 target: target.to_string(),
                 is_image: true,
+                origin: origin.clone(),
+                span: inline.node().span,
+                source_text: Arc::clone(source_text),
+            });
+        }
+        InlineKind::ImagePath { target, .. } => {
+            path_refs.push(PathRef {
+                path: target.clone(),
                 origin: origin.clone(),
                 span: inline.node().span,
                 source_text: Arc::clone(source_text),

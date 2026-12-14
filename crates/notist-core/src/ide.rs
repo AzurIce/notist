@@ -469,26 +469,40 @@ pub fn check_document_paths(
     paths: &[StaticPath],
     path_exists: impl Fn(&str) -> bool,
 ) -> Vec<LinkWarning> {
+    check_document_paths_with_context(
+        from_path,
+        paths,
+        &PackageImportContext::default(),
+        |resolved| path_exists(resolved.as_str()),
+    )
+}
+
+/// Package-aware version of [`check_document_paths`] resolving each static
+/// `p"..."` literal with [`ResourcePath::resolve_with_context`] and validating
+/// existence via `path_exists(&ResourcePath)`.
+pub fn check_document_paths_with_context(
+    from_path: &str,
+    paths: &[StaticPath],
+    import_context: &PackageImportContext,
+    path_exists: impl Fn(&ResourcePath) -> bool,
+) -> Vec<LinkWarning> {
     let mut issues = Vec::new();
     for item in paths {
         if item.raw.is_empty() {
             continue;
         }
-        let Ok(resolved) = ResourcePath::resolve(from_path, &item.raw) else {
+        let Ok(resolved) = ResourcePath::resolve_with_context(from_path, &item.raw, import_context)
+        else {
             continue;
         };
         if resolved.is_root() {
             continue;
         }
-        if !path_exists(resolved.as_str()) {
+        if !path_exists(&resolved) {
             issues.push(LinkWarning {
                 span: item.span,
                 target: item.raw.clone(),
-                message: format!(
-                    "missing path `{}`: `{}` not found",
-                    item.raw,
-                    resolved.as_str()
-                ),
+                message: format!("missing path `{}`: `{resolved}` not found", item.raw),
             });
         }
     }
@@ -693,6 +707,7 @@ impl WorkspaceAnalysis {
             extra_signatures: None,
             structs: &structs,
             extra_structs: None,
+            import_context: Some(import_context),
         };
         let mut checked_decls = Vec::with_capacity(count);
         let mut checked_structs = Vec::with_capacity(count);
@@ -1092,6 +1107,7 @@ impl SharedIdeModules {
             extra_signatures: None,
             structs: &analyzed.structs,
             extra_structs: None,
+            import_context: Some(&import_context),
         };
         let no_doc_link = |_: &str, _: Option<&str>| None;
         let mut modules = Vec::with_capacity(count);
@@ -1291,6 +1307,7 @@ impl SharedIdeModules {
             extra_signatures: Some(&bound.interface.signatures),
             structs: &self.structs,
             extra_structs: Some(&bound.interface.structs),
+            import_context: Some(&self.import_context),
         };
         let (doc_decls, doc_structs, body_diags, sink) = check_module_bodies_with_sink(
             &doc_path_norm,
@@ -2731,7 +2748,7 @@ fn build_module_semantic_index(
         if !resolved.is_root() {
             definitions.push(DefinitionLink {
                 origin_span: span,
-                target_module: resolved.as_str().to_owned(),
+                target_module: resolved.to_string(),
                 target_span: Span::new(0, 0),
             });
         }

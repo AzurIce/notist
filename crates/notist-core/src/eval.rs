@@ -3,7 +3,8 @@ use crate::builtin::BuiltinFn;
 use crate::check::{CheckedExpr, CheckedFunction, CheckedProgram, FunctionId, format_type};
 use crate::content::{Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind};
 use crate::data::{Data, DataHost, NoDataHost, StructFields, StructValue};
-use crate::path::ResourcePath;
+use crate::package::{PackageId, PackageImportContext};
+use crate::path::{ResourcePath, ResourceRoot};
 use std::cell::Cell;
 use std::fmt;
 use std::sync::Arc;
@@ -466,8 +467,22 @@ struct EvalCtx<'a> {
     shared_functions: &'a [CheckedFunction],
     extra_functions: &'a [CheckedFunction],
     host: &'a dyn DataHost,
+    package_context: Option<&'a PackageImportContext>,
     limits: EvalLimits,
     steps: Cell<usize>,
+}
+
+fn read_package_text(
+    package_context: Option<&PackageImportContext>,
+    pkg_id: &PackageId,
+    rel: &str,
+) -> Result<Arc<str>, String> {
+    let Some(ctx) = package_context else {
+        return Err(format!(
+            "cannot read `{pkg_id}/{rel}`: no package file tree available"
+        ));
+    };
+    ctx.read_package_str(pkg_id, rel)
 }
 
 impl<'a> EvalCtx<'a> {
@@ -499,12 +514,14 @@ pub(crate) fn eval_expr_with_shared_limits(
     body: &CheckedExpr,
     _doc_path: &str,
     host: &dyn DataHost,
+    package_context: Option<&PackageImportContext>,
     limits: EvalLimits,
 ) -> Result<Value, ExecutionError> {
     let ctx = EvalCtx {
         shared_functions,
         extra_functions,
         host,
+        package_context,
         limits,
         steps: Cell::new(0),
     };
@@ -613,6 +630,7 @@ impl CheckedProgram {
             shared_functions: &self.functions,
             extra_functions: &[],
             host,
+            package_context: self.package_context.as_deref(),
             limits,
             steps: Cell::new(0),
         };
@@ -1349,11 +1367,29 @@ fn eval_builtin(
                 span,
             ))
         }
+        BuiltinFn::LinkPath => {
+            let target = take_path(&mut args);
+            let label = take_inline(&mut args);
+            Value::Inline(Inline::new(
+                InlineKind::LinkPath { target, label },
+                Attrs::empty(),
+                span,
+            ))
+        }
         BuiltinFn::Image => {
             let target = take_string(&mut args);
             let alt = take_string(&mut args);
             Value::Inline(Inline::new(
                 InlineKind::Image { target, alt },
+                Attrs::empty(),
+                span,
+            ))
+        }
+        BuiltinFn::ImagePath => {
+            let target = take_path(&mut args);
+            let alt = take_string(&mut args);
+            Value::Inline(Inline::new(
+                InlineKind::ImagePath { target, alt },
                 Attrs::empty(),
                 span,
             ))
@@ -1490,18 +1526,34 @@ fn eval_builtin(
         }
         BuiltinFn::ReadJson => {
             let path = take_path(&mut args);
-            let data = ctx
-                .host
-                .read_json(&path)
-                .map_err(ExecutionError::HostError)?;
+            let data = match path.root() {
+                ResourceRoot::Workspace => ctx
+                    .host
+                    .read_json(&path)
+                    .map_err(ExecutionError::HostError)?,
+                ResourceRoot::Package(pkg_id) => {
+                    let text = read_package_text(ctx.package_context, pkg_id, path.rel())
+                        .map_err(ExecutionError::HostError)?;
+                    Data::parse(&text).map_err(|err| {
+                        ExecutionError::HostError(format!("invalid JSON in `{path}`: {err}"))
+                    })?
+                }
+            };
             Value::Data(data)
         }
         BuiltinFn::ReadText => {
             let path = take_path(&mut args);
-            let text = ctx
-                .host
-                .read_text(&path)
-                .map_err(ExecutionError::HostError)?;
+            let text = match path.root() {
+                ResourceRoot::Workspace => ctx
+                    .host
+                    .read_text(&path)
+                    .map_err(ExecutionError::HostError)?,
+                ResourceRoot::Package(pkg_id) => {
+                    read_package_text(ctx.package_context, pkg_id, path.rel())
+                        .map_err(ExecutionError::HostError)?
+                        .to_string()
+                }
+            };
             Value::String(Arc::from(text))
         }
         BuiltinFn::Panic => {

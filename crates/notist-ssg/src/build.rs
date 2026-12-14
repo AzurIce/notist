@@ -11,7 +11,7 @@ use crate::{
 };
 use notist::{
     CompileError, Compiled, CompiledDoc, DataHost, Engine, InputRead, JsonValue, ResourcePath,
-    Resources,
+    ResourceRoot, Resources,
     engine::to_virtual_path,
     resources::{ResourceKind, ResourceReader, normalize},
 };
@@ -438,43 +438,60 @@ fn resolve_resource_path(
     content: &Path,
     documents: &DocumentIndex,
     outputs: &BTreeSet<PathBuf>,
+    pkg_published_paths: &BTreeMap<ResourcePath, PathBuf>,
     mounts: &crate::mounts::Mounts,
     directory_urls: bool,
 ) -> Result<String, SourceDiagnostic> {
-    if path.is_root() {
-        return Err(node.issue("cannot expose workspace root directory as a public URL".into()));
-    }
-    let target_fs = normalize(&vroot.join(path.as_str()));
-    let source = mounts.resolve(&target_fs);
-    let logical = mounts.path(&source).map(|p| content.join(p));
-    let destination_doc = documents
-        .find(&source, content)
-        .or_else(|| logical.as_ref().and_then(|p| documents.find(p, content)));
-    if let Some(destination) = destination_doc {
-        let dest = destination.route.output.as_path();
-        let url = if directory_urls && dest.file_name().is_some_and(|s| s == "index.html") {
-            relative_url(&route.output, dest.parent().unwrap(), true)
-        } else {
-            relative_url(&route.output, dest, false)
-        };
-        return Ok(url);
-    }
-    let Some(published) = mounts.path(&source) else {
-        let mut err = node.issue(format!(
-            "path `{path}` is outside the content directory and cannot be published as a public URL"
-        ));
-        err.diagnostic.code = Some(DiagnosticCode::OutsideVault);
-        return Err(err);
-    };
-    if published.starts_with("_notist") {
-        return Err(node.issue("_notist is reserved for generated resources".into()));
-    }
-    if outputs.contains(&published) {
-        Ok(relative_url(&route.output, &published, false))
-    } else {
-        Err(node.issue(format!(
-            "missing or unpublished resource path `{path}`"
-        )))
+    match path.root() {
+        ResourceRoot::Package(pkg_id) => {
+            if path.is_root() {
+                return Err(node.issue("cannot expose package root directory as a public URL".into()));
+            }
+            if let Some(published) = pkg_published_paths.get(path) {
+                Ok(relative_url(&route.output, published, false))
+            } else {
+                Err(node.issue(format!(
+                    "missing or unpublished package resource path `{path}` in package `{pkg_id}`"
+                )))
+            }
+        }
+        ResourceRoot::Workspace => {
+            if path.is_root() {
+                return Err(node.issue("cannot expose workspace root directory as a public URL".into()));
+            }
+            let target_fs = normalize(&vroot.join(path.rel()));
+            let source = mounts.resolve(&target_fs);
+            let logical = mounts.path(&source).map(|p| content.join(p));
+            let destination_doc = documents
+                .find(&source, content)
+                .or_else(|| logical.as_ref().and_then(|p| documents.find(p, content)));
+            if let Some(destination) = destination_doc {
+                let dest = destination.route.output.as_path();
+                let url = if directory_urls && dest.file_name().is_some_and(|s| s == "index.html") {
+                    relative_url(&route.output, dest.parent().unwrap(), true)
+                } else {
+                    relative_url(&route.output, dest, false)
+                };
+                return Ok(url);
+            }
+            let Some(published) = mounts.path(&source) else {
+                let mut err = node.issue(format!(
+                    "path `{path}` is outside the content directory and cannot be published as a public URL"
+                ));
+                err.diagnostic.code = Some(DiagnosticCode::OutsideVault);
+                return Err(err);
+            };
+            if published.starts_with("_notist") {
+                return Err(node.issue("_notist is reserved for generated resources".into()));
+            }
+            if outputs.contains(&published) {
+                Ok(relative_url(&route.output, &published, false))
+            } else {
+                Err(node.issue(format!(
+                    "missing or unpublished resource path `{path}`"
+                )))
+            }
+        }
     }
 }
 
@@ -945,6 +962,7 @@ pub(crate) fn build<R: Resources + Send>(
             let mut pages = vec![];
             let mut components: BTreeMap<PathBuf, String> = BTreeMap::new();
             let mut published_component_files: BTreeSet<PathBuf> = BTreeSet::new();
+            let mut pkg_published_paths: BTreeMap<ResourcePath, PathBuf> = BTreeMap::new();
             let mut site_web_components: BTreeMap<(String, String), (String, PathBuf)> =
                 BTreeMap::new();
             let rendering = notist::progress::Span::stage("site.render", || {
@@ -997,25 +1015,50 @@ pub(crate) fn build<R: Resources + Send>(
                     if path_ref.path.is_root() {
                         continue;
                     }
-                    let referenced = normalize(&vroot.join(path_ref.path.as_str()));
-                    let source = mounts.resolve(&referenced);
-                    if let Some(destination) = mounts.path(&source) {
-                        if destination.starts_with("_notist") {
-                            errors.push(
-                                path_ref.issue("_notist is reserved for generated resources".into()),
-                            );
-                            continue;
+                    match path_ref.path.root() {
+                        ResourceRoot::Workspace => {
+                            let referenced = normalize(&vroot.join(path_ref.path.rel()));
+                            let source = mounts.resolve(&referenced);
+                            if let Some(destination) = mounts.path(&source) {
+                                if destination.starts_with("_notist") {
+                                    errors.push(path_ref.issue(
+                                        "_notist is reserved for generated resources".into(),
+                                    ));
+                                    continue;
+                                }
+                                if !outputs.contains(&destination)
+                                    && !vault.supports(&source)
+                                    && !source.extension().is_some_and(|s| s == "not")
+                                    && !destination
+                                        .components()
+                                        .any(|p| p.as_os_str().to_string_lossy().starts_with('.'))
+                                    && vault.resources().kind(&source)?
+                                        == Some(ResourceKind::File)
+                                {
+                                    assets.copy(vault.resources(), &source, &destination)?;
+                                    outputs.insert(destination);
+                                }
+                            }
                         }
-                        if !outputs.contains(&destination)
-                            && !vault.supports(&source)
-                            && !source.extension().is_some_and(|s| s == "not")
-                            && !destination
-                                .components()
-                                .any(|p| p.as_os_str().to_string_lossy().starts_with('.'))
-                            && vault.resources().kind(&source)? == Some(ResourceKind::File)
-                        {
-                            assets.copy(vault.resources(), &source, &destination)?;
-                            outputs.insert(destination);
+                        ResourceRoot::Package(pkg_id) => {
+                            if pkg_published_paths.contains_key(&path_ref.path) {
+                                continue;
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(env) = effective_pkg_env.as_ref()
+                                && let Some(mount_rel) =
+                                    env.package_mount_path(pkg_id, path_ref.path.rel())
+                                && let Some(bytes) =
+                                    env.read_package_resource(pkg_id, path_ref.path.rel())
+                            {
+                                let out_path = PathBuf::from(&mount_rel);
+                                if published_component_files.insert(out_path.clone()) {
+                                    assets.generated(out_path.clone(), bytes.to_vec())?;
+                                }
+                                pkg_published_paths.insert(path_ref.path.clone(), out_path);
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            let _ = pkg_id;
                         }
                     }
                 }
@@ -1146,6 +1189,7 @@ pub(crate) fn build<R: Resources + Send>(
                             &content,
                             &by_source,
                             &outputs,
+                            &pkg_published_paths,
                             &mounts,
                             config.directory_urls,
                         ) {
@@ -1303,10 +1347,15 @@ impl SsgDataHost {
     }
 
     fn resolve_target(&self, path: &ResourcePath) -> Result<PathBuf, String> {
-        if path.is_root() {
+        let Some(rel) = path.workspace_path() else {
+            return Err(format!(
+                "package resource path `{path}` cannot be read via workspace SsgDataHost"
+            ));
+        };
+        if rel.is_empty() {
             return Err("cannot read workspace root directory as a file".into());
         }
-        Ok(normalize(&self.vroot.join(path.as_str())))
+        Ok(normalize(&self.vroot.join(rel)))
     }
 
     fn read_utf8(

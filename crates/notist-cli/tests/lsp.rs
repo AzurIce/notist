@@ -2197,3 +2197,128 @@ fn helper() -> Path {
         "p\".\" directory must not emit false missing diagnostic: {diags:?}"
     );
 }
+
+#[test]
+fn lsp_validates_package_paths_and_resolves_package_preview_urls_in_render_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::create_dir_all(root.join("vendor/foo/components")).unwrap();
+    std::fs::create_dir_all(root.join("vendor/foo/assets")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+
+    std::fs::write(
+        root.join("Notist.toml"),
+        "[package]\nname = \"app\"\n\n[dependencies]\nfoo = { path = \"vendor/foo\" }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("vendor/foo/Notist.toml"), "[package]\nname = \"foo\"\n").unwrap();
+    let foo_lib_src = r#"fn widget(asset: Path) -> Block;
+
+fn render_card() -> Block {
+    let title = read_json(p"./data.json").get("title").as_string("");
+    let note = read_text(p"./text.txt");
+    blocks((
+        para(inlines((
+            text(title + "|" + note + " "),
+            image(p"./logo.png", "logo"),
+            text(" "),
+            link(p"/assets/doc.pdf")[Manual],
+        ))),
+        widget(p"./asset.bin"),
+    ))
+}
+"#;
+    let foo_lib_path = root.join("vendor/foo/lib.not");
+    std::fs::write(&foo_lib_path, foo_lib_src).unwrap();
+    std::fs::write(
+        root.join("vendor/foo/components/widget.js"),
+        "export default class FooWidget extends HTMLElement {}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("vendor/foo/data.json"), r#"{"title": "LSP Foo"}"#).unwrap();
+    std::fs::write(root.join("vendor/foo/text.txt"), "InMemory").unwrap();
+    std::fs::write(root.join("vendor/foo/logo.png"), "png").unwrap();
+    std::fs::write(root.join("vendor/foo/assets/doc.pdf"), "pdf").unwrap();
+    std::fs::write(root.join("vendor/foo/asset.bin"), "bin").unwrap();
+
+    let doc_path = root.join("docs/page.md");
+    let doc_src = "#import \"foo\" as foo\n\n# Demo\n\n#foo.render_card()\n";
+    std::fs::write(&doc_path, doc_src).unwrap();
+
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let foo_lib_uri = url::Url::from_file_path(&foo_lib_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized(root);
+
+    // 1. Opening package module `vendor/foo/lib.not` with valid package paths has ZERO diagnostics.
+    let lib_diags = server.open(&foo_lib_uri, 1, foo_lib_src);
+    assert_eq!(
+        lib_diags["params"]["diagnostics"],
+        json!([]),
+        "valid package paths must have zero diagnostics: {lib_diags}"
+    );
+
+    // 2. Adding a missing package path `p"./missing.png"` inside `vendor/foo/lib.not` produces a broken-path diagnostic!
+    let broken_lib = format!("{foo_lib_src}\nfn broken() -> Inline {{ image(p\"./missing.png\", \"x\") }}\n");
+    let broken_diags = server.change(&foo_lib_uri, 2, &broken_lib);
+    let broken_arr = broken_diags["params"]["diagnostics"].as_array().unwrap();
+    assert!(
+        broken_arr.iter().any(|d| d["source"] == "notist:path"
+            && d["message"].as_str().unwrap_or("").contains("missing.png")),
+        "expected broken-path diagnostic for missing package file, got {broken_arr:?}"
+    );
+    // Restore clean `vendor/foo/lib.not`.
+    let restored = server.change(&foo_lib_uri, 3, foo_lib_src);
+    assert_eq!(restored["params"]["diagnostics"], json!([]));
+
+    // 3. Consumer document `docs/page.md`: `notist/renderDocument` resolves `ResourcePath::Package`
+    //    to `<assetBaseUrl>/_notist/pkgs/<slug>/<rel>` cleanly!
+    let doc_diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(doc_diags["params"]["diagnostics"], json!([]));
+
+    let foo_id = notist::PackageId::path("vendor/foo");
+    let slug = notist::package_slug(&foo_id, "foo");
+
+    let rendered = server.request(
+        30,
+        "notist/renderDocument",
+        json!({
+            "uri": doc_uri,
+            "render": {
+                "assetBaseUrl": "celestite-file://workspace/"
+            }
+        }),
+    );
+    let html = rendered["result"]["html"].as_str().unwrap();
+    assert!(html.contains("LSP Foo|InMemory"), "html: {html}");
+    assert!(
+        html.contains(&format!(
+            r#"<img src="celestite-file://workspace/_notist/pkgs/{slug}/logo.png" alt="logo""#
+        )),
+        "html: {html}"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"href="celestite-file://workspace/_notist/pkgs/{slug}/assets/doc.pdf""#
+        )),
+        "html: {html}"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"notist-asset="celestite-file://workspace/_notist/pkgs/{slug}/asset.bin""#
+        )),
+        "html: {html}"
+    );
+
+    // Without `assetBaseUrl`, raw package paths are never leaked into HTML.
+    let rendered_no_base = server.request(
+        31,
+        "notist/renderDocument",
+        json!({ "uri": doc_uri }),
+    );
+    let no_base_html = rendered_no_base["result"]["html"].as_str().unwrap();
+    assert!(!no_base_html.contains("logo.png"), "no_base_html: {no_base_html}");
+    assert!(!no_base_html.contains("asset.bin"), "no_base_html: {no_base_html}");
+    assert!(!no_base_html.contains("doc.pdf"), "no_base_html: {no_base_html}");
+}

@@ -577,29 +577,227 @@ fn show(src: Path, cover: Cover) -> Block;
         fields[1],
         (
             Arc::from("fallback"),
-            Data::Path(ResourcePath::from_canonical("assets/fallback.png").unwrap())
+            Data::Path(
+                ResourcePath::from_package_canonical(media_id.clone(), "assets/fallback.png")
+                    .unwrap()
+            )
         )
     );
 
-    // 3. Relative path literal inside a canonical package module is rejected cleanly.
-    let mut bad_ctx = PackageImportContext::default();
-    bad_ctx.mount_notist_module("bad/lib.not", "fn broken() -> Path { p\"./local.json\" }\n");
+    // 3. Package-anchored `p"./..."` and `p"/..."` work inside git/path/builtin packages:
+    //    `read_json` / `read_text` read directly from the package's in-memory `FileTree`
+    //    (even with `NoDataHost`), `image(Path, ...)` / `link(Path)[...]` / `CustomNode`
+    //    preserve `ResourcePath::Package`, `Workspace != Package` equality holds, and
+    //    escaping the package root fails statically.
+    let foo_id = PackageId::git("https://example.com/org/foo", "foo");
+    let mut foo_files = MemoryFileTree::new();
+    foo_files.insert("data.json", r#"{"title": "From Foo JSON"}"#);
+    foo_files.insert("text.txt", "From Foo Text");
+    foo_files.insert("logo.png", b"png-bytes");
+    foo_files.insert("doc.pdf", b"pdf-bytes");
+    foo_files.insert("asset.bin", b"bin-bytes");
+    foo_files.insert("sub/icon.svg", b"<svg/>");
+    foo_files.insert(
+        "sub/mod.not",
+        r#"
+fn sub_icon() -> Path {
+    p"./icon.svg"
+}
+
+fn root_logo() -> Path {
+    p"/logo.png"
+}
+
+fn joined_asset() -> Path {
+    p".".join("../asset.bin")
+}
+"#,
+    );
+    foo_files.insert(
+        "lib.not",
+        r#"
+import "./sub/mod.not" as sub;
+
+fn widget(asset: Path, meta: Data) -> Block;
+
+fn render_card(caller_logo: Path) -> Block {
+    let title = read_json(p"./data.json").get("title").as_string("");
+    let snippet = read_text(p"./text.txt");
+    let same_as_caller = p"./logo.png" == caller_logo;
+    let same_as_root = p"./logo.png" == sub.root_logo();
+    blocks((
+        para(inlines((
+            text(title + "|" + snippet + "|" + same_as_caller.to_string() + "|" + same_as_root.to_string() + " "),
+            image(p"./logo.png", "logo"),
+            text(" "),
+            link(p"./doc.pdf")[Manual],
+        ))),
+        widget(
+            sub.joined_asset(),
+            Data {
+                icon: sub.sub_icon(),
+                caller: caller_logo,
+            },
+        ),
+    ))
+}
+"#,
+    );
+    let foo_pkg = Arc::new(Package {
+        id: foo_id.clone(),
+        manifest: PackageManifest {
+            name: "foo".into(),
+            entry: "lib.not".into(),
+            ..PackageManifest::default()
+        },
+        files: Arc::new(foo_files),
+    });
+
+    let mut consumer_files = MemoryFileTree::new();
+    consumer_files.insert(
+        "page.md",
+        r#"#import "foo" as foo
+
+#foo.render_card(p"./logo.png")
+"#,
+    );
+    let mut consumer_deps = BTreeMap::new();
+    consumer_deps.insert("foo".into(), foo_id.clone());
+    let consumer_pkg = Arc::new(Package {
+        id: root_id.clone(),
+        manifest: PackageManifest {
+            name: "consumer".into(),
+            entry: "lib.not".into(),
+            dependencies: consumer_deps,
+            ..PackageManifest::default()
+        },
+        files: Arc::new(consumer_files),
+    });
+
+    let mut foo_packages = BTreeMap::new();
+    foo_packages.insert(root_id.clone(), consumer_pkg);
+    foo_packages.insert(foo_id.clone(), foo_pkg);
+    let foo_resolver = MapResolver {
+        packages: foo_packages,
+    };
+
+    let foo_graph = load_package_graph_with_notist_modules(
+        &foo_resolver,
+        &root_id,
+        &["page.md"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .expect("foo package graph loads");
+    let foo_refs: Vec<(&str, &str)> = foo_graph
+        .modules
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_ref()))
+        .collect();
+    let foo_project = check_project_with_context(&foo_refs, Arc::new(foo_graph.context))
+        .expect("foo package project checks");
+
+    // Evaluates with NoDataHost (zero filesystem IO!): package read_json/read_text read from FileTree.
+    let rendered = foo_project.eval_document("page.md").expect("evals without host");
+    let plain = rendered.plain_text();
+    // Workspace("logo.png") != Package(foo, "logo.png"), while Package(foo, "logo.png") == Package(foo, "logo.png")!
+    assert!(
+        plain.contains("From Foo JSON|From Foo Text|false|true"),
+        "plain text: {plain}"
+    );
+
+    let notist_core::BlockKind::Fragment(blocks) = &rendered.doc_body().node().kind else {
+        panic!("expected Fragment, got {:?}", rendered.doc_body().node().kind);
+    };
+    let notist_core::BlockKind::Paragraph(para_inline) = &blocks[0].node().kind else {
+        panic!("expected Paragraph");
+    };
+    let notist_core::InlineKind::Fragment(inlines) = &para_inline.node().kind else {
+        panic!("expected Inline Fragment");
+    };
+    assert!(matches!(
+        &inlines[1].node().kind,
+        notist_core::InlineKind::ImagePath { target, alt }
+            if target == &ResourcePath::from_package_canonical(foo_id.clone(), "logo.png").unwrap()
+                && alt.as_ref() == "logo"
+    ));
+    assert!(matches!(
+        &inlines[3].node().kind,
+        notist_core::InlineKind::LinkPath { target, .. }
+            if target == &ResourcePath::from_package_canonical(foo_id.clone(), "doc.pdf").unwrap()
+    ));
+    let notist_core::BlockKind::Custom(widget) = &blocks[1].node().kind else {
+        panic!("expected Custom widget");
+    };
+    assert_eq!(
+        widget.props[0].1,
+        CustomValue::Path(ResourcePath::from_package_canonical(foo_id.clone(), "asset.bin").unwrap())
+    );
+    let CustomValue::Data(meta_data) = &widget.props[1].1 else {
+        panic!("expected Data prop");
+    };
+    assert_eq!(
+        meta_data.get("icon"),
+        Data::Path(ResourcePath::from_package_canonical(foo_id.clone(), "sub/icon.svg").unwrap())
+    );
+    assert_eq!(
+        meta_data.get("caller"),
+        Data::Path(ResourcePath::from_canonical("logo.png").unwrap())
+    );
+    // Data::Path JSON serialization: Workspace stays plain string, Package is unambiguous object.
+    let meta_json = meta_data.to_json_string();
+    let parsed_meta = Data::parse(&meta_json).expect("valid json");
+    assert_eq!(parsed_meta.get("caller").as_string("").as_ref(), "logo.png");
+    assert_eq!(
+        parsed_meta.get("icon").get("package").as_string("").as_ref(),
+        foo_id.as_str()
+    );
+    assert_eq!(
+        parsed_meta.get("icon").get("path").as_string("").as_ref(),
+        "sub/icon.svg"
+    );
+
+    // 4. Builtin `"notist"` package mounted via `mount_notist_tree` also supports package reads.
+    let mut notist_tree = MemoryFileTree::new();
+    notist_tree.insert(
+        "demo/lib.not",
+        r#"
+fn greeting() -> String {
+    read_json(p"./meta.json").get("msg").as_string("") + ":" + read_text(p"/shared.txt")
+}
+"#,
+    );
+    notist_tree.insert("demo/meta.json", r#"{"msg": "builtin"}"#);
+    notist_tree.insert("shared.txt", "ok");
+    let mut builtin_ctx = PackageImportContext::default();
+    builtin_ctx.mount_notist_tree(&notist_tree);
+    let builtin_project = check_project_with_context(
+        &[(
+            "doc.md",
+            "#import \"notist/demo\" as demo\n\n#para(text(demo.greeting()))\n",
+        )],
+        Arc::new(builtin_ctx),
+    )
+    .expect("builtin package project checks");
+    let builtin_block = builtin_project.eval_document("doc.md").expect("evals");
+    assert!(builtin_block.plain_text().contains("builtin:ok"));
+
+    // 5. Escaping package root inside a package module fails statically with InvalidPath.
     let bad_errs = check_project_with_context(
         &[(
-            "git+https://example.com/org/bad#bad/lib.not",
-            "fn broken() -> Path { p\"./local.json\" }\n",
+            "git+https://example.com/org/bad#bad/sub/mod.not",
+            "fn broken() -> Path { p\"../../outside.json\" }\n",
         )],
-        Arc::new(bad_ctx),
+        Arc::new(PackageImportContext::default()),
     )
-    .expect_err("relative path literal in package module must fail statically");
+    .expect_err("escaping package root must fail statically");
     assert!(
         bad_errs.iter().any(|d| matches!(
             &d.kind,
             ProjectDiagnosticKind::Type {
                 error: TypeError::InvalidPath { message, .. },
                 ..
-            } if message.contains("package")
+            } if message.contains("escapes")
         )),
-        "expected package path error, got {bad_errs:?}"
+        "expected package root escape error, got {bad_errs:?}"
     );
 }

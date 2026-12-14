@@ -806,6 +806,46 @@ impl ResolvedPackageEnv {
         Some((comps, comp))
     }
 
+    /// Deterministic output mount path (`_notist/pkgs/<pkg-slug>/<rel>`) for a
+    /// package-anchored resource file. Returns `None` for the package root (`rel == ""`)
+    /// or an unknown package.
+    pub fn package_mount_path(&self, pkg_id: &PackageId, rel: &str) -> Option<String> {
+        if rel.is_empty() {
+            return None;
+        }
+        if let Some(comps) = self.package_components.get(pkg_id) {
+            return Some(format!("{}/{rel}", comps.mount_prefix));
+        }
+        if pkg_id.is_builtin() {
+            let slug = package_slug(pkg_id, "notist");
+            return Some(format!("_notist/pkgs/{slug}/{rel}"));
+        }
+        None
+    }
+
+    /// Read raw bytes of a single package-anchored file from its in-memory [`FileTree`].
+    pub fn read_package_resource(&self, pkg_id: &PackageId, rel: &str) -> Option<Arc<[u8]>> {
+        if rel.is_empty() {
+            return None;
+        }
+        if let Some(comps) = self.package_components.get(pkg_id)
+            && let Some(files) = &comps.files
+        {
+            return files.read(rel).ok();
+        }
+        self.import_context.read_package_bytes(pkg_id, rel).ok()
+    }
+
+    /// Real filesystem path of a package-anchored file when the package is disk-backed.
+    pub fn package_fs_path(&self, pkg_id: &PackageId, rel: &str) -> Option<PathBuf> {
+        if rel.is_empty() {
+            return None;
+        }
+        let comps = self.package_components.get(pkg_id)?;
+        let fs_root = comps.fs_root.as_ref()?;
+        Some(fs_root.join(rel))
+    }
+
     /// Resolve `[[extensions]]` replacement rules from a manifest into `ReplacementSpec`s
     /// (supporting both relative `.not` paths and `[dependencies]` package specifiers),
     /// returning `(specs, extra_fs_seeds)`.
@@ -1310,6 +1350,9 @@ pub fn resolve_manifest_packages(
         env.import_context
             .package_files
             .insert(id.clone(), not_files.clone());
+        env.import_context
+            .package_trees
+            .insert(id.clone(), Arc::clone(&node.files) as Arc<dyn FileTree>);
         if node.is_root {
             if let Some(pkg_meta) = &node.manifest.package {
                 let entry_norm = notist_core::normalize_path(&pkg_meta.entry)
@@ -1850,6 +1893,9 @@ pub fn resolve_resources_root_package(
         env.import_context
             .package_files
             .insert(id.clone(), not_files.clone());
+        env.import_context
+            .package_trees
+            .insert(id.clone(), Arc::clone(&node.tree) as Arc<dyn FileTree>);
 
         if node.is_root {
             if let Some(pkg_meta) = pkg_meta {

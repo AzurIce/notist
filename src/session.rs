@@ -20,16 +20,16 @@ use comemo::{Track, Tracked, memoize, track};
 use notist_core::{
     Block, CheckedProject, CoreDiagnostic, DataHost, Decl, DiagnosticPhase, DocumentError,
     EditorDocument, EvalLimits, Import, JsonValue, LineIndex, PackageImportContext, ParseResult,
-    ProjectDiagnosticKind, ReplacementErrorKind, ReplacementSpec, ResourcePath, Span, TypeError,
-    Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue, check_project_with_context,
+    ProjectDiagnosticKind, ReplacementErrorKind, ReplacementSpec, ResourcePath, ResourceRoot, Span,
+    TypeError, Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue, check_project_with_context,
     format_replacement_error,
     ide::{
         CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
         HoverInfo, LinkWarning, SemanticToken, SharedIdeModules, SignatureHelpInfo,
         SingleDocAnalysis, SymbolKind, WorkspaceAnalysis, check_document_images,
-        check_document_links, check_document_paths, extract_document_summary_with_context,
-        is_valid_anchor_id,
-        is_valid_ident, relative_posix_path, resolve_local_link_target,
+        check_document_links, check_document_paths_with_context,
+        extract_document_summary_with_context, is_valid_anchor_id, is_valid_ident,
+        relative_posix_path, resolve_local_link_target,
     },
     is_canonical_package_module, normalize_module_key, normalize_path, parse_document, parse_file,
     parse_markdown_editor_decor,
@@ -690,6 +690,24 @@ impl WorkspaceSession {
         extra_exists(target_rel)
     }
 
+    fn resource_path_exists(
+        &self,
+        path: &ResourcePath,
+        extra_exists: &impl Fn(&str) -> bool,
+    ) -> bool {
+        if path.is_root() {
+            return true;
+        }
+        match path.root() {
+            ResourceRoot::Workspace => self.workspace_path_exists(path.rel(), extra_exists),
+            ResourceRoot::Package(pkg_id) => self
+                .world
+                .package_context
+                .ctx
+                .package_path_exists(pkg_id, path.rel()),
+        }
+    }
+
     /// Per-file incremental static `p"..."` path literal warnings for `path`.
     pub fn file_path_warnings(
         &self,
@@ -704,9 +722,12 @@ impl WorkspaceSession {
         if summary.paths.is_empty() {
             return Vec::new();
         }
-        check_document_paths(&norm, &summary.paths, |target_rel| {
-            self.workspace_path_exists(target_rel, &extra_exists)
-        })
+        check_document_paths_with_context(
+            &norm,
+            &summary.paths,
+            &self.world.package_context.ctx,
+            |resolved| self.resource_path_exists(resolved, &extra_exists),
+        )
     }
 
     /// Memoized static diagnostics for active `Notist.toml` replacement rules.
@@ -817,15 +838,24 @@ impl WorkspaceSession {
                 .iter()
                 .find(|p| p.span.contains_inclusive(byte_offset))
             && !item.raw.is_empty()
-            && let Ok(resolved) = ResourcePath::resolve(&norm, &item.raw)
+            && let Ok(resolved) = ResourcePath::resolve_with_context(
+                &norm,
+                &item.raw,
+                &self.world.package_context.ctx,
+            )
         {
-            let exists = resolved.is_root() || self.workspace_path_exists(resolved.as_str(), &extra_exists);
+            let exists = self.resource_path_exists(&resolved, &extra_exists);
             let status = if exists { "exists" } else { "not found" };
+            let detail = match resolved.root() {
+                ResourceRoot::Workspace => format!("Workspace path: `{resolved}` ({status})"),
+                ResourceRoot::Package(pkg_id) => {
+                    let rel_display = if resolved.is_root() { "." } else { resolved.rel() };
+                    format!("Package `{pkg_id}` path: `{rel_display}` ({status})")
+                }
+            };
             return Some(HoverInfo {
                 span: item.span,
-                contents: format!(
-                    "```not\nPath: {resolved}\n```\n\nWorkspace path: `{resolved}` ({status})"
-                ),
+                contents: format!("```not\nPath: {resolved}\n```\n\n{detail}"),
             });
         }
         if norm.ends_with(".not") {
@@ -2413,17 +2443,27 @@ impl DataHost for TrackedDataHost<'_> {
     }
 
     fn read_text(&self, path: &ResourcePath) -> Result<String, String> {
-        if path.is_root() {
-            return Err("cannot read workspace root directory as a file".into());
-        }
-        let target = path.as_str();
-        match self.world.file(target) {
-            Some(file) => Ok(file.text.to_string()),
-            None => {
-                if let Ok(mut guard) = self.missing.lock() {
-                    guard.insert(target.to_owned());
+        match path.root() {
+            ResourceRoot::Package(pkg_id) => self
+                .world
+                .package_context()
+                .ctx
+                .read_package_str(pkg_id, path.rel())
+                .map(|s| s.to_string()),
+            ResourceRoot::Workspace => {
+                if path.is_root() {
+                    return Err("cannot read workspace root directory as a file".into());
                 }
-                Err(format!("data resource `{target}` is not loaded"))
+                let target = path.rel();
+                match self.world.file(target) {
+                    Some(file) => Ok(file.text.to_string()),
+                    None => {
+                        if let Ok(mut guard) = self.missing.lock() {
+                            guard.insert(target.to_owned());
+                        }
+                        Err(format!("data resource `{target}` is not loaded"))
+                    }
+                }
             }
         }
     }
@@ -2900,6 +2940,101 @@ See [arch](./target.md#system-architecture), [bad anchor](./target.md#nope), [mi
                 .iter()
                 .any(|l| l.contains("git+") || l.contains("path+")),
             "canonical package keys must never leak into p\"...\" completions: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_session_validates_and_evaluates_package_anchored_paths_against_file_tree() {
+        use notist_core::{MemoryFileTree, PackageId};
+
+        let foo_id = PackageId::path("vendor/foo");
+        let foo_mod_key = foo_id.module_path("lib.not");
+
+        let mut foo_tree = MemoryFileTree::new();
+        foo_tree.insert("logo.png", b"png-bytes");
+        foo_tree.insert("assets/icon.svg", b"<svg/>");
+        foo_tree.insert("data.json", r#"{"title": "Session Foo"}"#);
+        foo_tree.insert("note.txt", "Hello from FileTree");
+
+        let valid_lib = r#"
+fn card() -> Block {
+    let title = read_json(p"./data.json").get("title").as_string("");
+    let note = read_text(p"./note.txt");
+    para(inlines((
+        text(title + "|" + note + " "),
+        image(p"./logo.png", "logo"),
+        image(p"/assets/icon.svg", "icon"),
+    )))
+}
+"#;
+        foo_tree.insert("lib.not", valid_lib);
+
+        let mut pkg_ctx = PackageImportContext {
+            default_package: Some(PackageId::path(".")),
+            strict_packages: true,
+            ..PackageImportContext::default()
+        };
+        pkg_ctx.package_prefixes.insert(PackageId::path("."), None);
+        pkg_ctx
+            .package_prefixes
+            .insert(foo_id.clone(), Some(foo_id.as_str().to_owned()));
+        pkg_ctx
+            .module_packages
+            .insert(foo_mod_key.clone(), foo_id.clone());
+        pkg_ctx
+            .package_files
+            .insert(foo_id.clone(), ["lib.not".to_owned()].into_iter().collect());
+        pkg_ctx.package_deps.insert(
+            PackageId::path("."),
+            [("foo".to_owned(), (foo_id.clone(), "lib.not".to_owned()))]
+                .into_iter()
+                .collect(),
+        );
+        pkg_ctx.insert_package_tree(foo_id.clone(), Arc::new(foo_tree));
+
+        let mut session = WorkspaceSession::new();
+        session.set_file(&foo_mod_key, valid_lib);
+        session.set_file("docs/page.md", "#import \"foo\" as foo\n\n#foo.card()\n");
+        session.set_package_context(pkg_ctx);
+
+        // Existing package files produce ZERO broken-path diagnostics!
+        let ok_diags = session.check_file(&foo_mod_key, |_| false);
+        assert!(
+            ok_diags.is_empty(),
+            "valid package paths must have zero diagnostics, got: {ok_diags:?}"
+        );
+
+        // Hover on `p"./logo.png"` reports the PackageId, relative path, and `exists`.
+        let logo_offset = valid_lib.find("p\"./logo.png\"").unwrap() as u32 + 3;
+        let hover = session
+            .file_hover(&foo_mod_key, logo_offset)
+            .expect("hover on package path");
+        assert!(hover.contents.contains(foo_id.as_str()), "{}", hover.contents);
+        assert!(hover.contents.contains("logo.png"), "{}", hover.contents);
+        assert!(hover.contents.contains("exists"), "{}", hover.contents);
+
+        // Evaluating consumer doc reads package data directly from FileTree with zero missing_data!
+        let eval = session
+            .eval_document("docs/page.md")
+            .expect("eval_document result");
+        assert!(eval.missing_data.is_empty(), "missing_data: {:?}", eval.missing_data);
+        let block = eval.value.expect("eval succeeded");
+        assert!(
+            block.plain_text().contains("Session Foo|Hello from FileTree"),
+            "plain_text: {}",
+            block.plain_text()
+        );
+
+        // Missing package file (`p"./missing.png"`) DOES produce a broken-path diagnostic!
+        let broken_lib = "fn bad() -> Inline { image(p\"./missing.png\", \"bad\") }\n";
+        session.set_file(&foo_mod_key, broken_lib);
+        let broken_diags = session.check_file(&foo_mod_key, |_| false);
+        assert!(
+            broken_diags.iter().any(|d| {
+                d.kind == WorkspaceDiagnosticKind::Path
+                    && d.message.contains("missing.png")
+            }),
+            "expected broken-path diagnostic for missing package file, got: {broken_diags:?}"
         );
     }
 }

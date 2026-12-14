@@ -2,7 +2,7 @@
 //! `StructValue`, RFC 8259 JSON parsing/serialization, and read-only `DataHost`
 //! trait for `notist-core`.
 
-use crate::path::ResourcePath;
+use crate::path::{ResourcePath, ResourceRoot};
 use std::fmt;
 use std::sync::Arc;
 
@@ -298,8 +298,10 @@ impl Data {
 
     /// Serialize this `Data` value to RFC 8259 JSON.
     ///
-    /// - `Data::Path` serializes directly as its canonical workspace-relative path string
-    ///   (without a `$path` wrapper); `Data::parse` / `read_json` never produces `Data::Path`.
+    /// - `Data::Path`: workspace-anchored paths serialize directly as their canonical
+    ///   workspace-relative path string (without a `$path` wrapper); package-anchored paths
+    ///   serialize unambiguously as `{"package":"<pkg-id>","path":"<rel>"}`.
+    ///   `Data::parse` / `read_json` never produces `Data::Path`.
     /// - `Data::Dict` serializes as a plain JSON object.
     /// - `Data::Struct` preserves nominal type identity as:
     ///   `{"$type":"<module>::<name>","kind":"unit|tuple|named","fields":...}`.
@@ -325,7 +327,16 @@ impl Data {
                 }
             }
             Self::String(s) => write_json_string(s, out),
-            Self::Path(p) => write_json_string(p.as_str(), out),
+            Self::Path(p) => match p.root() {
+                ResourceRoot::Workspace => write_json_string(p.rel(), out),
+                ResourceRoot::Package(pkg) => {
+                    out.push_str("{\"package\":");
+                    write_json_string(pkg.as_str(), out);
+                    out.push_str(",\"path\":");
+                    write_json_string(p.rel(), out);
+                    out.push('}');
+                }
+            },
             Self::List(items) => {
                 out.push('[');
                 for (idx, item) in items.iter().enumerate() {
@@ -414,7 +425,10 @@ impl fmt::Display for Data {
             Self::Int(n) => write!(f, "{n}"),
             Self::Float(v) => write!(f, "{v}"),
             Self::String(s) => write!(f, "{s:?}"),
-            Self::Path(p) => write!(f, "p{:?}", p.as_str()),
+            Self::Path(p) => match p.root() {
+                ResourceRoot::Workspace => write!(f, "p{:?}", p.rel()),
+                ResourceRoot::Package(_) => write!(f, "p{:?}", p.to_string()),
+            },
             Self::List(items) => {
                 write!(f, "(")?;
                 for (idx, item) in items.iter().enumerate() {
@@ -470,7 +484,7 @@ mod serde_impl {
                     }
                 }
                 Data::String(s) => serializer.serialize_str(s),
-                Data::Path(p) => serializer.serialize_str(p.as_str()),
+                Data::Path(p) => p.serialize(serializer),
                 Data::List(items) => {
                     let mut seq = serializer.serialize_seq(Some(items.len()))?;
                     for item in items.iter() {

@@ -8,6 +8,7 @@ use crate::builtin::{
 };
 use crate::content::Attrs;
 use crate::data::TypeId;
+use crate::package::PackageImportContext;
 use crate::path::ResourcePath;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -46,6 +47,7 @@ pub struct CheckedProgram {
     /// Top-level entry lookup, not a table of lexical bindings.
     pub(crate) function_names: HashMap<String, FunctionId>,
     pub(crate) functions: Vec<CheckedFunction>,
+    pub(crate) package_context: Option<Arc<PackageImportContext>>,
 }
 
 impl CheckedProgram {
@@ -330,6 +332,7 @@ pub(crate) struct InterfaceView<'a> {
     pub(crate) extra_signatures: Option<&'a [FunctionSig]>,
     pub(crate) structs: &'a [Vec<StructSig>],
     pub(crate) extra_structs: Option<&'a [StructSig]>,
+    pub(crate) import_context: Option<&'a PackageImportContext>,
 }
 
 impl InterfaceView<'_> {
@@ -547,6 +550,7 @@ pub fn check(program: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
         extra_signatures: None,
         structs: &structs,
         extra_structs: None,
+        import_context: None,
     };
 
     let (checked_decls, checked_structs, body_diags) =
@@ -831,6 +835,7 @@ pub(crate) fn specialize_roots(
     Ok(CheckedProgram {
         function_names,
         functions: lowered.functions,
+        package_context: None,
     })
 }
 
@@ -4474,7 +4479,11 @@ impl<'a> Checker<'a> {
                         Type::Path,
                     )
                 } else {
-                    match ResourcePath::resolve(self.module_path, raw) {
+                    let resolved = match self.view.import_context {
+                        Some(ctx) => ResourcePath::resolve_with_context(self.module_path, raw, ctx),
+                        None => ResourcePath::resolve(self.module_path, raw),
+                    };
+                    match resolved {
                         Ok(resolved) => {
                             if let Some(sink) = self.sink.as_deref_mut() {
                                 sink.path_literals.push((expr.span, resolved.clone()));
@@ -5627,7 +5636,7 @@ impl<'a> Checker<'a> {
                 let checked_label = self.check_inline_pieces(label, *span)?;
                 Ok(Self::call_notist_slot(
                     DeclId::NOTIST_LINK,
-                    Vec::new(),
+                    vec![Type::String],
                     vec![M::String(Arc::from(target.as_str()))],
                     checked_label,
                     *span,
@@ -5635,7 +5644,7 @@ impl<'a> Checker<'a> {
             }
             InlinePiece::Image { target, alt, span } => Ok(Self::call_notist(
                 DeclId::NOTIST_IMAGE,
-                Vec::new(),
+                vec![Type::String],
                 vec![
                     M::String(Arc::from(target.as_str())),
                     M::String(Arc::from(alt.as_str())),

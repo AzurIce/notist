@@ -381,7 +381,9 @@ pub enum InlineKind {
     Raw(Arc<str>),
     Math(Arc<str>),
     Link { target: Arc<str>, label: Inline },
+    LinkPath { target: ResourcePath, label: Inline },
     Image { target: Arc<str>, alt: Arc<str> },
+    ImagePath { target: ResourcePath, alt: Arc<str> },
     Custom(CustomNode),
 }
 
@@ -466,8 +468,10 @@ impl Inline {
             | InlineKind::Emph(inner)
             | InlineKind::Strike(inner)
             | InlineKind::Underline(inner) => inner.push_plain_text(out),
-            InlineKind::Link { label, .. } => label.push_plain_text(out),
-            InlineKind::Image { alt, .. } => out.push_str(alt),
+            InlineKind::Link { label, .. } | InlineKind::LinkPath { label, .. } => {
+                label.push_plain_text(out)
+            }
+            InlineKind::Image { alt, .. } | InlineKind::ImagePath { alt, .. } => out.push_str(alt),
             InlineKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
                     val.push_plain_text_inline(out);
@@ -494,6 +498,9 @@ impl Inline {
                 out.push((Arc::clone(target), self.0.span));
                 label.collect_links(out);
             }
+            InlineKind::LinkPath { label, .. } => {
+                label.collect_links(out);
+            }
             InlineKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
                     val.collect_links(out);
@@ -505,7 +512,8 @@ impl Inline {
             InlineKind::Text(_)
             | InlineKind::Raw(_)
             | InlineKind::Math(_)
-            | InlineKind::Image { .. } => {}
+            | InlineKind::Image { .. }
+            | InlineKind::ImagePath { .. } => {}
         }
     }
 
@@ -520,7 +528,9 @@ impl Inline {
             | InlineKind::Emph(inner)
             | InlineKind::Strike(inner)
             | InlineKind::Underline(inner) => inner.collect_images(out),
-            InlineKind::Link { label, .. } => label.collect_images(out),
+            InlineKind::Link { label, .. } | InlineKind::LinkPath { label, .. } => {
+                label.collect_images(out)
+            }
             InlineKind::Image { target, alt } => {
                 out.push((Arc::clone(target), Arc::clone(alt), self.0.span));
             }
@@ -532,7 +542,10 @@ impl Inline {
                     slot.collect_images(out);
                 }
             }
-            InlineKind::Text(_) | InlineKind::Raw(_) | InlineKind::Math(_) => {}
+            InlineKind::Text(_)
+            | InlineKind::Raw(_)
+            | InlineKind::Math(_)
+            | InlineKind::ImagePath { .. } => {}
         }
     }
 
@@ -550,7 +563,9 @@ impl Inline {
             | InlineKind::Emph(inner)
             | InlineKind::Strike(inner)
             | InlineKind::Underline(inner) => inner.collect_ids(out),
-            InlineKind::Link { label, .. } => label.collect_ids(out),
+            InlineKind::Link { label, .. } | InlineKind::LinkPath { label, .. } => {
+                label.collect_ids(out)
+            }
             InlineKind::Custom(custom) => {
                 for (_, val) in custom.props.iter() {
                     val.collect_ids(out);
@@ -562,7 +577,8 @@ impl Inline {
             InlineKind::Text(_)
             | InlineKind::Raw(_)
             | InlineKind::Math(_)
-            | InlineKind::Image { .. } => {}
+            | InlineKind::Image { .. }
+            | InlineKind::ImagePath { .. } => {}
         }
     }
 
@@ -652,6 +668,21 @@ impl Inline {
                     )
                 }
             }
+            InlineKind::LinkPath { target, label } => {
+                let rewritten = label.rewrite_bottom_up(f)?;
+                if rewritten.ptr_eq(label) {
+                    self.clone()
+                } else {
+                    Inline::new(
+                        InlineKind::LinkPath {
+                            target: target.clone(),
+                            label: rewritten,
+                        },
+                        self.0.attrs.clone(),
+                        self.0.span,
+                    )
+                }
+            }
             InlineKind::Custom(custom) => {
                 let mut changed = false;
                 let mut next_props = Vec::with_capacity(custom.props.len());
@@ -686,7 +717,8 @@ impl Inline {
             InlineKind::Text(_)
             | InlineKind::Raw(_)
             | InlineKind::Math(_)
-            | InlineKind::Image { .. } => self.clone(),
+            | InlineKind::Image { .. }
+            | InlineKind::ImagePath { .. } => self.clone(),
         };
         f(rebuilt)
     }
@@ -1598,7 +1630,9 @@ impl fmt::Display for Inline {
             InlineKind::Raw(s) => write!(f, "Raw({s:?})"),
             InlineKind::Math(s) => write!(f, "Math({s:?})"),
             InlineKind::Link { target, label } => write!(f, "Link({target:?}, {label})"),
+            InlineKind::LinkPath { target, label } => write!(f, "LinkPath({target}, {label})"),
             InlineKind::Image { target, alt } => write!(f, "Image({target:?}, {alt:?})"),
+            InlineKind::ImagePath { target, alt } => write!(f, "ImagePath({target}, {alt:?})"),
             InlineKind::Custom(c) => write!(f, "Custom({}::{})", c.module, c.name),
         }
     }

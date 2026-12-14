@@ -40,7 +40,8 @@ pub use notist_core::ide::{
     HoverInfo, LinkWarning, ParameterHelp, SEMANTIC_MOD_DECLARATION, SEMANTIC_MOD_DEFAULT_LIBRARY,
     SemanticToken, SemanticTokenKind, SharedIdeModules, SignatureHelpInfo, SingleDocAnalysis,
     StaticLink, StaticPath, SymbolKind, WorkspaceAnalysis, check_document_images,
-    check_document_links, check_document_paths, extract_document_summary, is_valid_anchor_id,
+    check_document_links, check_document_paths, check_document_paths_with_context,
+    extract_document_summary, is_valid_anchor_id,
     is_valid_ident, relative_posix_path, resolve_local_link_target, summarize_source,
 };
 pub use session::{
@@ -54,7 +55,8 @@ pub use notist_core::{
     EditorDocument, EditorFrontend, EvalLimits, FileTree, FromValue, Inline, InlineKind,
     InlineNode, IntoArgs, JsonValue, LineIndex, LoadedPackageGraph, MemoryFileTree, NoDataHost,
     Package, PackageId, PackageImportContext, PackageManifest, PackageResolver, PathError,
-    ReplacementError, ReplacementSpec, ResolveError, ResolvedImport, ResourcePath, Span,
+    ReplacementError, ReplacementSpec, ResolveError, ResolvedImport, ResourcePath, ResourceRoot,
+    Span,
     StructFields, StructValue, TaskCheckbox, TypeId, Utf16OffsetMap, Utf16Position, Utf16Range,
     Value, WidgetSlot, WidgetSlotKind, WidgetValue, heading_slug, is_canonical_package_module,
     load_package_graph, load_package_graph_with_notist_modules, normalize_git_url,

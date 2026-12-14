@@ -6,9 +6,9 @@ use std::time::SystemTime;
 
 use notist::{
     Attrs, Block, BlockKind, CustomNode, Data, DiagnosticSeverity as CoreSeverity,
-    DiscoverOptions, EditorDocument, Inline, LineIndex, ReplacementSpec, Span, Utf16OffsetMap,
-    Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue, WorkspaceSession,
-    discover_workspace_sources,
+    DiscoverOptions, EditorDocument, Inline, LineIndex, ReplacementSpec, ResourcePath, Span,
+    Utf16OffsetMap, Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue, WorkspaceSession,
+    discover_workspace_sources, is_inside_path_literal,
 };
 use notist_core::ide::{
     CompletionKind, DocumentSymbol as NotcSymbol, SymbolKind as NotcSymbolKind,
@@ -635,6 +635,7 @@ impl LanguageServer for Backend {
                         "@".into(),
                         ".".into(),
                         "/".into(),
+                        "\"".into(),
                     ]),
                     ..Default::default()
                 }),
@@ -942,7 +943,10 @@ impl LanguageServer for Backend {
             .line_index(rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
         let offset = lines.offset(&source, from_lsp_position(position)) as u32;
-        let Some(hover) = state.session.file_hover(rel, offset) else {
+        let vroot = &state.vroot;
+        let Some(hover) = state.session.file_hover_with_exists(rel, offset, |target_rel| {
+            is_safe_rel_path(target_rel) && vroot.join(target_rel).exists()
+        }) else {
             return Ok(None);
         };
         Ok(Some(Hover {
@@ -975,20 +979,30 @@ impl LanguageServer for Backend {
         let Some(target) = state.session.file_goto_definition(rel, offset) else {
             return Ok(None);
         };
-        let Some(target_uri) = state.files.get(&target.module) else {
-            return Ok(None);
-        };
-        let Some(target_source) = state.session.get_file(&target.module) else {
-            return Ok(None);
-        };
-        let target_lines = state
-            .session
-            .line_index(&target.module)
-            .unwrap_or_else(|| Arc::new(LineIndex::new(&target_source)));
-        Ok(Some(GotoDefinitionResponse::Scalar(Location {
-            uri: target_uri.clone(),
-            range: to_lsp_range(&target_lines, &target_source, target.span),
-        })))
+        if let Some(target_uri) = state.files.get(&target.module)
+            && let Some(target_source) = state.session.get_file(&target.module)
+        {
+            let target_lines = state
+                .session
+                .line_index(&target.module)
+                .unwrap_or_else(|| Arc::new(LineIndex::new(&target_source)));
+            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                uri: target_uri.clone(),
+                range: to_lsp_range(&target_lines, &target_source, target.span),
+            })));
+        }
+        if is_safe_rel_path(&target.module) {
+            let target_fs = state.vroot.join(&target.module);
+            if target_fs.is_file()
+                && let Ok(target_uri) = Url::from_file_path(&target_fs)
+            {
+                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                    uri: target_uri,
+                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                })));
+            }
+        }
+        Ok(None)
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
@@ -1010,9 +1024,14 @@ impl LanguageServer for Backend {
             .line_index(rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
         let offset = lines.offset(&source, from_lsp_position(position.position)) as u32;
+        let extra_paths = if is_inside_path_literal(&source, offset as usize) {
+            collect_workspace_asset_paths(&state.vroot)
+        } else {
+            Vec::new()
+        };
         let items = state
             .session
-            .file_completions(rel, offset)
+            .file_completions_with_extra_paths(rel, offset, &extra_paths)
             .into_iter()
             .map(|c| {
                 let range = to_lsp_range(&lines, &source, c.replace_span);
@@ -1986,6 +2005,33 @@ impl RenderHooks for LspRenderHooks {
             .map(String::as_str)
     }
 
+    fn resolve_path(&mut self, path: &ResourcePath) -> Option<String> {
+        let base = self.asset_base_url.as_deref()?;
+        if !is_safe_asset_base_url(base) {
+            return None;
+        }
+        if path.is_root() {
+            return Some(format!("{}/", base.trim_end_matches('/')));
+        }
+        Some(join_asset_base_url(base, path.as_str()))
+    }
+
+    fn is_safe_resolved_url(&self, url: &str) -> bool {
+        if is_safe_url(url) {
+            return true;
+        }
+        if let Some(base) = self.asset_base_url.as_deref()
+            && is_safe_asset_base_url(base)
+        {
+            let trimmed = base.trim_end_matches('/');
+            return url == trimmed
+                || url
+                    .strip_prefix(trimmed)
+                    .is_some_and(|rest| rest.starts_with('/'));
+        }
+        false
+    }
+
     fn write_block_span_attrs(&self, span: Span, out: &mut String) {
         if let Some(map) = &self.source_map {
             map.write_attrs(span, out);
@@ -2132,6 +2178,72 @@ fn join_asset_base_url(base: &str, rel_path: &str) -> String {
     format!("{trimmed}/{}", encoded.join("/"))
 }
 
+fn is_safe_asset_base_url(base: &str) -> bool {
+    if base.is_empty() || base.chars().any(char::is_control) {
+        return false;
+    }
+    if is_safe_url(base) {
+        return true;
+    }
+    let Some((scheme, _)) = base.split_once("://") else {
+        return false;
+    };
+    let bytes = scheme.as_bytes();
+    if bytes.is_empty()
+        || !bytes[0].is_ascii_alphabetic()
+        || !bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "javascript" | "vbscript" | "data"
+    )
+}
+
+fn collect_workspace_asset_paths(vroot: &Path) -> Vec<String> {
+    if !vroot.is_dir() {
+        return Vec::new();
+    }
+    const MAX_FILES: usize = 4096;
+    let mut out = Vec::new();
+    let mut stack = vec![vroot.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || matches!(name, "target" | "node_modules" | "public") {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let rel = path_to_rel_under_vroot(vroot, &path);
+                if !rel.is_empty() {
+                    out.push(rel);
+                    if out.len() >= MAX_FILES {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn percent_encode_segment(seg: &str) -> String {
     let mut out = String::with_capacity(seg.len());
     for b in seg.bytes() {
@@ -2241,6 +2353,7 @@ fn semantic_tokens_legend() -> SemanticTokensLegend {
             SemanticTokenType::NUMBER,
             SemanticTokenType::COMMENT,
             SemanticTokenType::OPERATOR,
+            SemanticTokenType::new("path"),
         ],
         token_modifiers: vec![
             SemanticTokenModifier::DECLARATION,

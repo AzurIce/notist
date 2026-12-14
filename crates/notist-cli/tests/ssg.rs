@@ -238,7 +238,7 @@ fn preview_watches_concrete_hidden_data_inputs() {
     write(
         root,
         "lib.not",
-        "fn view() -> Inline { text(read_text(\"./.data/value.txt\")) }",
+        "fn view() -> Inline { text(read_text(p\"./content/.data/value.txt\")) }",
     );
     write(root, "content/.data/value.txt", "original hidden value");
     let port = std::net::TcpListener::bind("127.0.0.1:0")

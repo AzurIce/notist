@@ -16,9 +16,9 @@ Content IR 严格划分为 **`Block`（块级）** 与 **`Inline`（行内）** 
 flowchart TB
     block["Block = Arc&lt;BlockNode&gt;\n{ kind: BlockKind, attrs: Attrs, span: Span }"]
     inline["Inline = Arc&lt;InlineNode&gt;\n{ kind: InlineKind, attrs: Attrs, span: Span }"]
-    attrs["Attrs = Arc&lt;[(Arc&lt;str&gt;, AttrValue)]&gt;\nBool | Int | Float | String | List"]
+    attrs["Attrs = Arc&lt;[Data]&gt;\nDict | Struct (POD Data含 Path)"]
     custom["CustomNode\n{ module, name, props, default_slot }"]
-    cval["CustomValue\nUnit | Bool | Int | Float | String | Inline | Block | List"]
+    cval["CustomValue\nUnit | Bool | Int | Float | String | Path | Data | Inline | Block | List"]
 
     block --> attrs
     inline --> attrs
@@ -40,24 +40,29 @@ flowchart TB
 
 ## 2. 公共底座类型
 
-### `Attrs` 与 `AttrValue`
+### `Attrs`、`Data` 与 `ResourcePath`
 
-每个 `BlockNode` 和 `InlineNode` 都携带一个有序、按 key 去重的 `Attrs`（来自 `@(k: v)` / `@!(k: v)` 或 `.with_attr(...)`）：
+每个 `BlockNode` 和 `InlineNode` 都携带一个有序的 `Attrs`（来自 `@{ ... }` / `@!{ ... }` / `@Struct` 或 `.with_attr(...)`），底层直接复用统一的 POD `Data` 模型（定义在 `crates/notist-core/src/data.rs` 与 `path.rs`）：
 
 ```rust
-pub struct Attrs(Arc<[(Arc<str>, AttrValue)]>);
+pub struct Attrs(Arc<[Data]>);
 
-pub enum AttrValue {
+pub enum Data {
+    Unit,
     Bool(bool),
     Int(i64),
     Float(f64),
     String(Arc<str>),
-    List(Arc<[AttrValue]>),
+    Path(ResourcePath), // 规范化 workspace 相对逻辑路径（POSIX `/` 分隔）
+    List(Arc<[Data]>),
+    Dict(Arc<[(Arc<str>, Data)]>),
+    Struct(TypeId, StructFields),
 }
 ```
 
-- 重复设置同一个 key 时按后者覆盖并保留原顺序。
-- 文档顶层 `@!(...)` 属性直接挂载在根 `Block` 节点的 `attrs` 上。
+- 匿名 `Data::Dict` 中重复设置同一个 key 时按后者覆盖并保留原顺序；具名 `Data::Struct` 保留名义 `TypeId`，不会拍平到匿名字典。
+- `Data::Path(ResourcePath)` 在 `Data::to_json_string()` 与 `notist query` 中直接序列化为规范化路径字符串（如 `"docs/item-assembly.json.gz"`）；`read_json(...)` 仅产出标准 JSON 变体，绝不凭空产出 `Data::Path`。
+- 文档顶层 `@!{ ... }` / `@!Struct` 标注保存在非解包的 `BlockKind::Document(body)` 根节点 `attrs` 上。
 
 ### `CustomNode` 与 `CustomValue`
 
@@ -77,6 +82,8 @@ pub enum CustomValue {
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Path(ResourcePath),
+    Data(Data),
     Inline(Inline),
     Block(Block),
     List(Arc<[CustomValue]>),

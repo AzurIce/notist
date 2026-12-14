@@ -26,6 +26,7 @@
 | `Int` | `0`、`42`、`1_000` | 64 位有符号整数（`i64`） |
 | `Float` | `3.14`、`1.0e-3` | 64 位浮点数（`f64`） |
 | `String` | `"hello\n"`、`r#"raw "text""#` | 支持常规转义字符串与原始字符串（任意数量 `#`，支持多行） |
+| `Path` | `p"./data.json"`、`p"/assets/logo.png"`、`p"."` | 单行逻辑资源路径字面量（`p` 非保留字）；与 `String` 严格隔离无隐式互转；相对路径按所在源文件目录锚定，`/` 相对 workspace 逻辑根；纯词法归一化并禁止 `..` 逃逸；`?`/`#`/`%` 视为普通文件名字符，静态拒绝空串、`\`、控制字符、URL 协议与 Windows 盘符 |
 
 ### 列表字面量
 
@@ -84,9 +85,9 @@ Notist 是严格静态类型语言，**不做隐式类型转换**（例如 `Int`
 | 类型写法 | 含义 |
 | :--- | :--- |
 | `Unit` | 空值类型 |
-| `Bool`、`Int`、`Float`、`String` | 基础标量类型 |
+| `Bool`、`Int`、`Float`、`String`、`Path` | 基础标量类型（`Path` 为归一化后的 workspace 逻辑路径，支持 `==`/`!=` 与 `.join(...)`） |
 | `Inline`、`Block` | 内置不可变行内/块级内容树类型 |
-| `Json` | 只读 JSON 数据节点（由 `read_json` 返回） |
+| `Data`（别名 `Json`） | 统一 POD 动态数据值（可容纳 `Unit`/`Bool`/`Int`/`Float`/`String`/`Path`/`List`/`Dict`/`Struct`；`read_json` 仅产出标准 JSON 变体） |
 | `List<T>` | 同质不可变列表 |
 | `Never` | 发散类型（`panic` 返回），可兼容任意期望类型 |
 | `fn(T1, T2) -> R` | 一等函数值类型 |
@@ -94,8 +95,8 @@ Notist 是严格静态类型语言，**不做隐式类型转换**（例如 `Int`
 
 #grammar.diagram(r#"""
 syntax Type ->
-  `Unit` | `Bool` | `Int` | `Float` | `String`
-  | `Inline` | `Block` | `Json` | `Never`
+  `Unit` | `Bool` | `Int` | `Float` | `String` | `Path`
+  | `Inline` | `Block` | `Data` | `Json` | `Never`
   | `List` `<` Type `>`
   | `fn` `(` (Type (`,` Type)* `,`?)? `)` `->` Type
   | `(` Type `)`
@@ -343,8 +344,8 @@ panel("标题", true, existing_block)  // 全量普通参数后可追加 1 个�
 | | `fn table(headers: List<Inline>, rows: List<List<Inline>>) -> Block` |
 | | `fn div[body: Block] -> Block`、`fn section[body: Block] -> Block` |
 | | `fn blocks(items: List<Block>) -> Block` |
-| **宿主与控制** | `fn read_json(path: String) -> Json`、`fn read_text(path: String) -> String` |
-| | `fn panic(message: String) -> Never` |
+| **宿主与控制** | `fn read_json(path: Path) -> Data`、`fn read_text(path: Path) -> String` |
+| | `fn data<T: Type>(value: T) -> Data`、`fn panic(message: String) -> Never` |
 
 ### 内置方法
 
@@ -352,7 +353,8 @@ panel("标题", true, existing_block)  // 全量普通参数后可追加 1 个�
 | :--- | :--- |
 | `Int` / `Float` / `Bool` | `.to_string() -> String` |
 | `String` | `.starts_with(s) -> Bool`、`.ends_with(s) -> Bool`、`.contains(s) -> Bool`、`.replace(from, to) -> String`、`.trim() -> String` |
+| `Path` | `.join(relative: String) -> Path`（以接收者为目录追加非空相对路径并词法归一化；拒绝 `/` 开头、空串、`\`、控制字符、URL、盘符及 `..` 逃逸） |
 | `List<T>` | `.len() -> Int` |
-| `Json` | `.get(key) -> Json`、`.at(idx) -> Json`、`.as_string(def)`、`.as_int(def)`、`.as_bool(def)`、`.as_list() -> List<Json>`、`.len() -> Int`、`.is_null() -> Bool` |
+| `Data` / `Json` | `.get(key) -> Data`、`.at(idx) -> Data`、`.as_string(def)`、`.as_int(def)`、`.as_bool(def)`、`.as_list() -> List<Data>`、`.len() -> Int`、`.is_null() -> Bool` |
 | `Inline` | `.plain_text() -> String`、`.with_attr(k, v) -> Inline`、`.attr_or(k, def) -> String`、`.has_attr(k) -> Bool`、`.rewrite(fn(Inline) -> Inline) -> Inline` |
 | `Block` | `.plain_text() -> String`、`.sectionize() -> Block`、`.heading_count() -> Int`、`.headings_summary() -> String`、`.with_attr(k, v) -> Block`、`.attr_or(k, def) -> String`、`.has_attr(k) -> Bool`、`.rewrite_inlines(fn(Inline) -> Inline) -> Block`、`.rewrite_blocks(fn(Block) -> Block) -> Block` |

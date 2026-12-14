@@ -32,6 +32,8 @@ flowchart LR
 | :--- | :--- | :--- |
 | `next_heading_id()` | 返回 `None` | 按前序喂入去重后的标题/章节 `id` |
 | `web_component_tag(custom)` | 返回 `None`（走语义回退标签） | 映射 `(module, name)` 到自定义元素标签名（如 `notist-pele-diagram`） |
+| `resolve_path(path)` | 返回 `None`（不泄露内部逻辑路径） | 将 `ResourcePath` 解析为宿主公开 URL：SSG 按 `directory_urls` 解析 `.md` 路由或 `content/` 静态资源相对 URL（拒绝 `content/` 外私有文件）；LSP/Celestite 按 `assetBaseUrl` 拼出 percent-encoded URL |
+| `is_safe_resolved_url(url)` | 默认调用 `is_safe_url(url)` | 校验 `resolve_path` 返回值安全性；桌面预览宿主可显式放行自身可信协议（如 `celestite-file://`）并仍拒绝 `javascript:`/`vbscript:`/`data:` |
 | `render_link(target, label, attrs, out)` | 经 `is_safe_url` 校验后输出 `<a href="...">` | SSG 内部 `.md` 路由改写、相对路径计算 |
 | `render_image(target, alt, attrs, out)` | 经 `is_safe_url` 校验后输出 `<img ... loading="lazy" decoding="async">` | SSG/Vite 静态资源路径改写 |
 | `render_math(expr, is_block, attrs, out)` | 输出 `<div/span class="notist-math">` | 编辑器或 KaTeX/MathML 自定义渲染 |
@@ -124,7 +126,8 @@ flowchart LR
 | `Unit` | **省略属性** | *(不输出)* |
 | `Int(n)` / `Float(f)` | 数字字符串 | `notist-max-width="640"` |
 | `String(s)` | 转义后的原样字符串（无多余 JSON 引号） | `notist-title="Details"` |
-| `List`（纯标量/嵌套标量列表） | 转义后的 JSON 数组字符串 | `notist-tags="[&quot;a&quot;,&quot;b&quot;]"` |
+| `Path(p)` / `Data::Path(p)` | 经 `hooks.resolve_path(p)` 与安全校验后输出原样 URL；返回 `None` 或不安全时**省略属性**（绝不裸吐内部 `ResourcePath`） | `notist-source="../item-assembly.json.gz"` |
+| `Data` / `List`（纯数据与嵌套 `Path`） | 序列化为转义后的 JSON；递归解析其中所有 `Path`（未解析或不安全项置为 `null`） | `notist-tags="[&quot;a&quot;,&quot;b&quot;]"` |
 | `Inline` / `Block` / 内容 `List` | **不输出属性**，转为 Light DOM 具名槽 | 见下方 5.3 |
 
 ### 5.3 内容槽（Light DOM Slot）映射

@@ -81,7 +81,9 @@ impl Lsp {
                 "protocolVersion": 1,
                 "editorDecor": true,
                 "evalWidgets": true,
-                "renderDocument": true
+                "renderDocument": true,
+                "readPackageAsset": true,
+                "readVirtualDocument": true
             })
         );
         server.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
@@ -607,10 +609,12 @@ $$E = mc^2$$
         "diag html: {diag_html}"
     );
 
-    // 5. Web Component without JS entry on disk still renders canonical tag
+    // 5. Web Component without JS entry on disk emits unified semantic fallback (aligned with HTML/SSG)
     let missing_js_html = widgets[4]["html"].as_str().unwrap();
     assert!(
-        missing_js_html.contains("<notist-modules-pele-missing-js"),
+        missing_js_html.contains("class=\"notist-component notist-missing_js\"")
+            && missing_js_html.contains("data-component=\"modules/pele/lib.not::missing_js\"")
+            && !missing_js_html.contains("<notist-modules-pele-missing-js"),
         "missing_js html: {missing_js_html}"
     );
 

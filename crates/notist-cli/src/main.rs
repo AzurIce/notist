@@ -356,14 +356,10 @@ fn engine_for_file(
         eprintln!("{err}");
         ExitCode::FAILURE
     })?;
-    let mut engine = notist::Engine::fs()
-        .with_resolved_replacements(loaded.replacements.clone());
+    let mut engine = loaded.context.configure_engine(notist::Engine::fs());
     #[cfg(feature = "ssg")]
     {
         engine = engine.with_notist_modules(notist_ssg::virtual_modules());
-    }
-    if let Some(env) = &loaded.packages {
-        engine = engine.with_resolved_packages(env);
     }
     Ok((engine, loaded))
 }
@@ -781,78 +777,60 @@ fn emit_workspace_diagnostics(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn check(file: &Path, config: Option<&Path>, offline: bool) -> ExitCode {
+type CheckDiagKey = (
+    String,
+    u32,
+    u32,
+    notist::DiagnosticSeverity,
+    notist::WorkspaceDiagnosticKind,
+    String,
+);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_project_group(
+    ctx: &notist::ProjectContext,
+    group_files: &[PathBuf],
+    global_seen: &mut std::collections::BTreeSet<CheckDiagKey>,
+) -> Result<(usize, usize), ExitCode> {
     use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
     use std::sync::Arc;
 
-    let abs = canonical_or_norm(file);
-    if !abs.exists() {
-        eprintln!("{}: No such file or directory", file.display());
-        return ExitCode::FAILURE;
-    }
-
-    let mut loaded_cfg = match config::load_config_for(&abs, config, resolve_mode(offline)) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let manifest_path = loaded_cfg.manifest_path.take();
-    let replacements = std::mem::take(&mut loaded_cfg.replacements);
-    let strict_packages = loaded_cfg
+    let vroot = ctx.logical_root.clone();
+    let strict_packages = ctx
         .packages
         .as_ref()
         .is_some_and(|env| env.import_context.strict_packages);
-
-    // Unique Workspace Logical Root (`R1`):
-    // - Packaged: ALWAYS the package's `Notist.toml` directory (`env.root_dir`).
-    // - Standalone: ALWAYS the entry file's directory (or the entry dir itself),
-    //   never shifted by relative `../` imports or linked files.
-    let vroot = if let Some(pkg_env) = &loaded_cfg.packages {
-        pkg_env.root_dir.clone()
-    } else if abs.is_dir() {
-        abs.clone()
-    } else {
-        abs.parent().unwrap_or(abs.as_path()).to_path_buf()
-    };
+    let dep_fs_map = ctx.dep_fs_to_module_key();
 
     let mut loaded: BTreeMap<PathBuf, Arc<str>> = BTreeMap::new();
     let mut check_fs_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut queue: VecDeque<(PathBuf, bool)> = VecDeque::new();
 
-    if abs.is_dir() {
-        let discovered =
-            notist::discover_workspace_sources(&abs, &notist::DiscoverOptions::default());
-        for fs_path in discovered {
-            let norm = canonical_or_norm(&fs_path);
-            if let Ok(src) = std::fs::read_to_string(&norm) {
-                loaded.insert(norm.clone(), Arc::from(src));
-                check_fs_paths.insert(norm.clone());
-                queue.push_back((norm, true));
-            }
+    for fs_path in group_files {
+        let norm = canonical_or_norm(fs_path);
+        // Never register an embedded dependency package file as a plain workspace
+        // file when it is already owned by a resolved dependency package (`L1`).
+        if dep_fs_map.contains_key(&norm) {
+            continue;
         }
-    } else {
-        let Ok(src) = read(&abs) else {
-            return ExitCode::FAILURE;
+        let Ok(src) = read(&norm) else {
+            return Err(ExitCode::FAILURE);
         };
-        loaded.insert(abs.clone(), Arc::from(src));
-        check_fs_paths.insert(abs.clone());
-        queue.push_back((abs.clone(), true));
+        loaded.insert(norm.clone(), Arc::from(src));
+        check_fs_paths.insert(norm.clone());
+        queue.push_back((norm, true));
     }
 
     // Seed EVERY local `.not` file referenced by ANY replacement direction (`R5`).
-    for rule in &replacements {
-        for mod_path in rule.local_files() {
-            let norm = canonical_or_norm(mod_path);
-            if !loaded.contains_key(&norm)
-                && norm.is_file()
-                && let Ok(src) = std::fs::read_to_string(&norm)
-            {
-                loaded.insert(norm.clone(), Arc::from(src));
-                check_fs_paths.insert(norm.clone());
-                queue.push_back((norm, true));
-            }
+    for norm in ctx.local_replacement_seeds() {
+        if !dep_fs_map.contains_key(&norm)
+            && !loaded.contains_key(&norm)
+            && norm.is_file()
+            && let Ok(src) = std::fs::read_to_string(&norm)
+        {
+            loaded.insert(norm.clone(), Arc::from(src));
+            check_fs_paths.insert(norm.clone());
+            queue.push_back((norm, true));
         }
     }
 
@@ -876,7 +854,8 @@ fn check(file: &Path, config: Option<&Path>, offline: bool) -> ExitCode {
                     || import.path.starts_with("../"))
             {
                 let target_fs = canonical_or_norm(&parent.join(&import.path));
-                if !loaded.contains_key(&target_fs)
+                if !dep_fs_map.contains_key(&target_fs)
+                    && !loaded.contains_key(&target_fs)
                     && target_fs.is_file()
                     && let Ok(target_src) = std::fs::read_to_string(&target_fs)
                 {
@@ -901,6 +880,7 @@ fn check(file: &Path, config: Option<&Path>, offline: bool) -> ExitCode {
                 let target_fs = canonical_or_norm(&parent.join(rel_part));
                 if target_fs.is_file()
                     && target_fs.starts_with(&vroot)
+                    && !dep_fs_map.contains_key(&target_fs)
                     && notist::is_workspace_source_path(&target_fs)
                     && !target_fs.extension().is_some_and(|e| e == "not")
                     && !loaded.contains_key(&target_fs)
@@ -917,9 +897,10 @@ fn check(file: &Path, config: Option<&Path>, offline: bool) -> ExitCode {
     #[cfg(feature = "ssg")]
     session.mount_notist_modules(notist_ssg::virtual_modules());
 
-    let mut pkg_ctx = if let Some(pkg_env) = &mut loaded_cfg.packages {
-        pkg_env.bind_vroot(&vroot);
-        pkg_env.import_context.clone()
+    let mut pkg_ctx = if let Some(pkg_env) = &ctx.packages {
+        let mut cloned_env = (**pkg_env).clone();
+        cloned_env.bind_vroot(&vroot);
+        cloned_env.import_context
     } else {
         notist::PackageImportContext::default()
     };
@@ -963,95 +944,69 @@ fn check(file: &Path, config: Option<&Path>, offline: bool) -> ExitCode {
         rel_to_fs.insert(vkey, fs_path.clone());
     }
     for (from_fs, raw_spec, target_fs) in ext_import_edges {
-        if let (Some(from_key), Some(target_key)) =
-            (fs_to_vkey.get(&from_fs), fs_to_vkey.get(&target_fs))
-        {
+        if let (Some(from_key), Some(target_key)) = (
+            fs_to_vkey.get(&from_fs),
+            fs_to_vkey
+                .get(&target_fs)
+                .or_else(|| dep_fs_map.get(&target_fs)),
+        ) {
             pkg_ctx
                 .relative_import_overrides
                 .insert((from_key.clone(), raw_spec), target_key.clone());
         }
     }
-    if let Some(pkg_env) = &loaded_cfg.packages {
+    if let Some(pkg_env) = &ctx.packages {
         for dep_mod in &pkg_env.dep_modules {
             session.set_file(&dep_mod.module_key, Arc::clone(&dep_mod.source));
             rel_to_fs.insert(dep_mod.module_key.clone(), dep_mod.fs_path.clone());
         }
     }
     session.set_package_context(pkg_ctx);
-
-    let specs: Vec<notist::ReplacementSpec> = replacements
-        .iter()
-        .map(|rule| {
-            let map_ep = |ep: &notist::ReplacementEndpoint| -> String {
-                match ep {
-                    notist::ReplacementEndpoint::BuiltinNotist => "notist".into(),
-                    notist::ReplacementEndpoint::LocalFile(p) => {
-                        let norm = canonical_or_norm(p);
-                        fs_to_vkey
-                            .get(&norm)
-                            .cloned()
-                            .unwrap_or_else(|| notist::engine::to_virtual_path(&vroot, &norm))
-                    }
-                    notist::ReplacementEndpoint::PackageModule(k) => k.clone(),
-                }
-            };
-            notist::ReplacementSpec {
-                from_module: map_ep(&rule.from),
-                from_name: rule.from_name.clone(),
-                to_module: map_ep(&rule.to),
-                to_name: rule.to_name.clone(),
-            }
-        })
-        .collect();
-    session.set_replacements(specs);
+    session.set_replacements(ctx.replacement_specs(&fs_to_vkey));
 
     let extra_exists = |target_rel: &str| {
-        notist::RootedDir::open(&vroot)
-            .is_ok_and(|dir| dir.exists_regular_file(target_rel))
+        notist::RootedDir::open(&vroot).is_ok_and(|dir| dir.exists_regular_file(target_rel))
     };
 
     let mut diagnostics: Vec<notist::WorkspaceDiagnostic> = Vec::new();
-    let mut seen: BTreeSet<(
-        String,
-        u32,
-        u32,
-        notist::DiagnosticSeverity,
-        notist::WorkspaceDiagnosticKind,
-        String,
-    )> = BTreeSet::new();
+    let dedup_key = |d: &notist::WorkspaceDiagnostic, rel_to_fs: &HashMap<String, PathBuf>| {
+        let loc_key = rel_to_fs
+            .get(&d.module)
+            .map(|p| canonical_or_norm(p).display().to_string())
+            .unwrap_or_else(|| d.module.clone());
+        (
+            loc_key,
+            d.span.start,
+            d.span.end,
+            d.severity,
+            d.kind,
+            d.message.clone(),
+        )
+    };
 
     for fs_path in &check_fs_paths {
         let Some(rel) = fs_to_vkey.get(fs_path) else {
             continue;
         };
         for d in session.check_file(rel, &extra_exists) {
-            if seen.insert((
-                d.module.clone(),
-                d.span.start,
-                d.span.end,
-                d.severity,
-                d.kind,
-                d.message.clone(),
-            )) {
+            if global_seen.insert(dedup_key(&d, &rel_to_fs)) {
                 diagnostics.push(d);
             }
         }
     }
     for d in session.replacement_diagnostics() {
-        if seen.insert((
-            d.module.clone(),
-            d.span.start,
-            d.span.end,
-            d.severity,
-            d.kind,
-            d.message.clone(),
-        )) {
+        if global_seen.insert(dedup_key(&d, &rel_to_fs)) {
             diagnostics.push(d);
         }
     }
 
     if !diagnostics.is_empty() {
-        emit_workspace_diagnostics(&diagnostics, &session, &rel_to_fs, manifest_path.as_deref());
+        emit_workspace_diagnostics(
+            &diagnostics,
+            &session,
+            &rel_to_fs,
+            ctx.manifest_path.as_deref(),
+        );
     }
 
     let error_count = diagnostics
@@ -1059,19 +1014,118 @@ fn check(file: &Path, config: Option<&Path>, offline: bool) -> ExitCode {
         .filter(|d| d.severity == notist::DiagnosticSeverity::Error)
         .count();
     let warning_count = diagnostics.len() - error_count;
+    Ok((error_count, warning_count))
+}
 
-    if error_count > 0 {
-        if warning_count > 0 {
+#[cfg(not(target_arch = "wasm32"))]
+fn check(file: &Path, config: Option<&Path>, offline: bool) -> ExitCode {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let abs = canonical_or_norm(file);
+    if !abs.exists() {
+        eprintln!("{}: No such file or directory", file.display());
+        return ExitCode::FAILURE;
+    }
+
+    let mode = resolve_mode(offline);
+    let mut manifest_cache = notist::manifest::ManifestCache::new();
+    let mut groups: BTreeMap<notist::ProjectKey, Vec<PathBuf>> = BTreeMap::new();
+
+    if abs.is_dir() {
+        let discovered =
+            notist::discover_workspace_sources(&abs, &notist::DiscoverOptions::default());
+        if let Some(cfg) = config {
+            let key = match notist::ProjectContext::resolve_key_for_path(
+                &abs,
+                Some(cfg),
+                &mut manifest_cache,
+            ) {
+                Ok(key) => key,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let files: Vec<PathBuf> = discovered.into_iter().map(|p| canonical_or_norm(&p)).collect();
+            groups.insert(key, files);
+        } else {
+            for fs_path in discovered {
+                let norm = canonical_or_norm(&fs_path);
+                let key = match notist::ProjectContext::resolve_key_for_path(
+                    &norm,
+                    None,
+                    &mut manifest_cache,
+                ) {
+                    Ok(notist::ProjectKey::Manifest(m)) => notist::ProjectKey::Manifest(m),
+                    Ok(notist::ProjectKey::Standalone(_)) => {
+                        // Standalone files inside an unpackaged `check <dir>` share
+                        // the checked directory as their logical root.
+                        notist::ProjectKey::Standalone(abs.clone())
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                groups.entry(key).or_default().push(norm);
+            }
+            // If directory has no discovered source files but owns a manifest,
+            // still validate its manifest & replacement rules.
+            if groups.is_empty()
+                && let Ok(key) =
+                    notist::ProjectContext::resolve_key_for_path(&abs, None, &mut manifest_cache)
+            {
+                groups.insert(key, Vec::new());
+            }
+        }
+    } else {
+        let key = match notist::ProjectContext::resolve_key_for_path(
+            &abs,
+            config,
+            &mut manifest_cache,
+        ) {
+            Ok(key) => key,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        groups.insert(key, vec![abs.clone()]);
+    }
+
+    let mut global_seen: BTreeSet<CheckDiagKey> = BTreeSet::new();
+    let mut total_errors = 0usize;
+    let mut total_warnings = 0usize;
+
+    for (key, group_files) in groups {
+        let ctx = match notist::ProjectContext::resolve_key(&key, mode, None, &mut manifest_cache) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match check_project_group(&ctx, &group_files, &mut global_seen) {
+            Ok((errs, warns)) => {
+                total_errors += errs;
+                total_warnings += warns;
+            }
+            Err(code) => return code,
+        }
+    }
+
+    if total_errors > 0 {
+        if total_warnings > 0 {
             eprintln!(
-                "check: {error_count} error{}, {warning_count} warning{} in {}",
-                if error_count == 1 { "" } else { "s" },
-                if warning_count == 1 { "" } else { "s" },
+                "check: {total_errors} error{}, {total_warnings} warning{} in {}",
+                if total_errors == 1 { "" } else { "s" },
+                if total_warnings == 1 { "" } else { "s" },
                 file.display()
             );
         } else {
             eprintln!(
-                "check: {error_count} error{} in {}",
-                if error_count == 1 { "" } else { "s" },
+                "check: {total_errors} error{} in {}",
+                if total_errors == 1 { "" } else { "s" },
                 file.display()
             );
         }

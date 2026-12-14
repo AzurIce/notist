@@ -2,14 +2,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use notist::{
-    Attrs, Block, BlockKind, CustomNode, Data, DiagnosticSeverity as CoreSeverity,
-    DiscoverOptions, EditorDocument, Inline, LineIndex, ReplacementSpec, ResourcePath,
-    ResourceRoot, Span, Utf16OffsetMap, Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue,
-    WorkspaceSession, discover_workspace_sources, is_inside_path_literal,
+    Attrs, Block, BlockKind, CustomNode, CustomValue, Data, DiagnosticSeverity as CoreSeverity,
+    DiscoverOptions, EditorDocument, FileTree, Inline, InlineKind, LineIndex, MAX_READ_BYTES,
+    PackageId, ProjectContext, ProjectKey, PublishOwner, PublishPlan, ResourcePath,
+    ResourceRoot, RootedDir, Span, Utf16OffsetMap, Utf16Position, Utf16Range, WidgetSlotKind,
+    WidgetValue, WorkspaceSession, discover_workspace_sources, encode_url_path,
+    is_inside_path_literal, package_slug, percent_decode_path,
 };
+use notist::manifest::ManifestCache;
+use notist::packages::{ResolveMode, ResolvedPackageEnv, default_git_cache_root};
 use notist_core::ide::{
     CompletionKind, DocumentSymbol as NotcSymbol, SymbolKind as NotcSymbolKind,
     resolve_local_link_target,
@@ -26,15 +29,15 @@ use tower_lsp::lsp_types::{
     CodeActionProviderCapability, CodeActionResponse, CompletionItem, CompletionItemKind,
     CompletionOptions, CompletionParams, CompletionResponse, CompletionTextEdit, Diagnostic,
     DiagnosticRelatedInformation, DiagnosticSeverity, DidChangeTextDocumentParams,
-    DidChangeWatchedFilesParams,
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DocumentSymbol, DocumentSymbolParams,
-    DocumentSymbolResponse, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents,
-    HoverParams, HoverProviderCapability, InitializeParams, InitializeResult, InitializedParams,
-    Location, MarkupContent, MarkupKind, NumberOrString, OneOf, ParameterInformation,
-    ParameterLabel, Position, PrepareRenameResponse, ProgressParams, ProgressParamsValue, Range,
-    ReferenceParams, RenameOptions, RenameParams, SemanticToken as LspSemanticToken,
-    SemanticTokenModifier, SemanticTokenType, SemanticTokens, SemanticTokensFullOptions,
-    SemanticTokensLegend, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
+    DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
+    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
+    HoverProviderCapability, InitializeParams, InitializeResult, InitializedParams, Location,
+    MarkupContent, MarkupKind, NumberOrString, OneOf, ParameterInformation, ParameterLabel,
+    Position, PrepareRenameResponse, ProgressParams, ProgressParamsValue, Range, ReferenceParams,
+    RenameOptions, RenameParams, SemanticToken as LspSemanticToken, SemanticTokenModifier,
+    SemanticTokenType, SemanticTokens, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
     SemanticTokensServerCapabilities, ServerCapabilities, SignatureHelp, SignatureHelpOptions,
     SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind,
     TextDocumentContentChangeEvent, TextDocumentPositionParams, TextDocumentSyncCapability,
@@ -46,17 +49,18 @@ use tower_lsp::lsp_types::{
 };
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
-use crate::config;
-
-/// Run the language server over stdio backed by `notist::WorkspaceSession`.
+/// Run the language server over stdio backed by per-project [`WorkspaceSession`]s.
 pub async fn serve(config_path: Option<PathBuf>) {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
-    let (service, socket) = LspService::build(move |client| Backend::new(client, config_path.clone()))
-        .custom_method("notist/editorDecor", Backend::editor_decor)
-        .custom_method("notist/evalWidgets", Backend::eval_widgets)
-        .custom_method("notist/renderDocument", Backend::render_document)
-        .finish();
+    let (service, socket) =
+        LspService::build(move |client| Backend::new(client, config_path.clone()))
+            .custom_method("notist/editorDecor", Backend::editor_decor)
+            .custom_method("notist/evalWidgets", Backend::eval_widgets)
+            .custom_method("notist/renderDocument", Backend::render_document)
+            .custom_method("notist/readPackageAsset", Backend::read_package_asset)
+            .custom_method("notist/readVirtualDocument", Backend::read_virtual_document)
+            .finish();
     Server::new(stdin, stdout, socket).serve(service).await;
 }
 
@@ -65,11 +69,11 @@ struct Backend {
     config_path: Option<PathBuf>,
     workspace_root: tokio::sync::Mutex<Option<PathBuf>>,
     supports_progress: tokio::sync::Mutex<bool>,
-    /// Lane 0: open document text + version + per-version EditorDecor cache.
+    /// Lane 0: open editor overlays (Layer 2) + version + per-version EditorDecor cache.
     /// Never waits on `state` so `notist/editorDecor` stays sub-millisecond.
     documents: Arc<tokio::sync::Mutex<HashMap<Url, OpenDocument>>>,
-    /// Lane 1 & Lane 2: incremental workspace session, vault file map,
-    /// `DataHost` tracking, and diffed diagnostic publication state.
+    /// Lane 1 & Lane 2: per-project isolated sessions, disk snapshots (Layer 1),
+    /// tracked data files, authorized preview asset allowlists, and diffed diagnostics.
     state: Arc<tokio::sync::Mutex<LspState>>,
 }
 
@@ -77,11 +81,11 @@ impl Backend {
     fn new(client: Client, config_path: Option<PathBuf>) -> Self {
         Self {
             client,
-            config_path,
+            config_path: config_path.clone(),
             workspace_root: tokio::sync::Mutex::new(None),
             supports_progress: tokio::sync::Mutex::new(false),
             documents: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            state: Arc::new(tokio::sync::Mutex::new(LspState::new())),
+            state: Arc::new(tokio::sync::Mutex::new(LspState::new(config_path))),
         }
     }
 }
@@ -94,48 +98,125 @@ struct OpenDocument {
 }
 
 #[derive(Clone)]
-struct TrackedDiskFile {
-    fs_path: PathBuf,
-    modified: Option<SystemTime>,
-    len: u64,
+struct TrackedDataEntry {
+    content_hash: u64,
+    len: usize,
 }
 
-struct LspState {
+#[derive(Clone)]
+struct AuthorizedPackageAsset {
+    rel: String,
+    files: Arc<dyn FileTree>,
+}
+
+#[derive(Clone)]
+enum VirtualDocTarget {
+    Builtin,
+    Git {
+        rel: String,
+        files: Arc<dyn FileTree>,
+    },
+}
+
+/// Isolated LSP state for a single logical project (`ProjectKey`), enforcing
+/// strict 3-layer source precedence (`disk/package` < `open overlays` < `transient`)
+/// and per-project dependency/replacement/session isolation (`L1`–`L5`).
+struct ProjectLspState {
+    key: ProjectKey,
     vroot: PathBuf,
+    context: Option<ProjectContext>,
     session: WorkspaceSession,
+    /// Layer 1: disk & package snapshots (`module_key -> source`).
+    disk_sources: HashMap<String, Arc<str>>,
+    /// Canonical `module_key -> LSP URI` (editable `file://` for workspace & `path+`
+    /// deps; read-only `notist-git://` for git deps; `notist-builtin:///` for builtins).
     files: HashMap<String, Url>,
     uri_to_rel: HashMap<Url, String>,
-    data_files: HashMap<String, TrackedDiskFile>,
-    package_env: Option<notist::packages::ResolvedPackageEnv>,
+    /// Writable filesystem paths mapped into this project (`canon_fs_path -> module keys`).
+    fs_to_rels: HashMap<PathBuf, BTreeSet<String>>,
+    /// Read-only virtual documents registered by this project (`notist-git://`, `notist-builtin://`).
+    virtual_docs: HashMap<Url, VirtualDocTarget>,
+    /// Tracked workspace data files (`rel -> fingerprint`).
+    data_files: HashMap<String, TrackedDataEntry>,
+    /// Tracked `path+` package data files (`(PackageId, rel) -> fingerprint`).
+    package_data_files: HashMap<(PackageId, String), TrackedDataEntry>,
+    /// Manifest / package / extension diagnostics for this project.
     manifest_uri: Option<Url>,
     manifest_error: Option<String>,
-    published: HashMap<Url, Vec<Diagnostic>>,
+    extension_errors: Vec<String>,
+    /// Authorized `PublishPlan` package asset allowlists per rendered document URI (`L4`).
+    doc_authorized_assets: HashMap<Url, HashMap<String, AuthorizedPackageAsset>>,
+    /// Tracks whether `sync_context` has been executed at least once.
+    context_initialized: bool,
 }
 
-impl LspState {
-    fn new() -> Self {
+impl ProjectLspState {
+    fn new(key: ProjectKey) -> Self {
         #[allow(unused_mut)]
         let mut session = WorkspaceSession::new();
         #[cfg(feature = "ssg")]
         session.mount_notist_modules(notist_ssg::virtual_modules());
-        Self {
-            vroot: PathBuf::from("."),
+
+        let vroot = key.logical_root().to_path_buf();
+        let manifest_uri = key
+            .manifest_path()
+            .and_then(|p| Url::from_file_path(p).ok());
+
+        let mut project = Self {
+            key,
+            vroot,
+            context: None,
             session,
+            disk_sources: HashMap::new(),
             files: HashMap::new(),
             uri_to_rel: HashMap::new(),
+            fs_to_rels: HashMap::new(),
+            virtual_docs: HashMap::new(),
             data_files: HashMap::new(),
-            package_env: None,
-            manifest_uri: None,
+            package_data_files: HashMap::new(),
+            manifest_uri,
             manifest_error: None,
-            published: HashMap::new(),
+            extension_errors: Vec::new(),
+            doc_authorized_assets: HashMap::new(),
+            context_initialized: false,
+        };
+        project.register_builtin_virtual_docs();
+        project
+    }
+
+    fn package_env(&self) -> Option<&Arc<ResolvedPackageEnv>> {
+        self.context.as_ref().and_then(|c| c.packages.as_ref())
+    }
+
+    fn register_builtin_virtual_docs(&mut self) {
+        let keys: Vec<String> = self
+            .session
+            .package_context()
+            .notist_modules
+            .keys()
+            .map(|rel| format!("notist/{rel}"))
+            .collect();
+        for module_key in keys {
+            if let Some(uri) = builtin_virtual_uri(&module_key) {
+                self.virtual_docs.insert(uri, VirtualDocTarget::Builtin);
+            }
         }
     }
 
-    fn register_uri(&mut self, uri: &Url, fs_path: Option<PathBuf>) -> Option<String> {
+    fn register_uri(&mut self, uri: &Url, fs_path: Option<&Path>) -> Option<String> {
         if let Some(existing) = self.uri_to_rel.get(uri) {
             return Some(existing.clone());
         }
-        let rel = match &fs_path {
+        if let Some(path) = fs_path {
+            let canon = canonical_or_norm(path);
+            if let Some(rels) = self.fs_to_rels.get(&canon)
+                && let Some(first) = rels.iter().next()
+            {
+                self.uri_to_rel.insert(uri.clone(), first.clone());
+                return Some(first.clone());
+            }
+        }
+        let rel = match fs_path {
             Some(path) => path_to_rel_under_vroot(&self.vroot, path),
             None => {
                 let raw = uri.path().trim_start_matches('/');
@@ -150,12 +231,41 @@ impl LspState {
         }
         self.uri_to_rel.insert(uri.clone(), rel.clone());
         self.files.insert(rel.clone(), uri.clone());
+        if let Some(path) = fs_path {
+            self.fs_to_rels
+                .entry(canonical_or_norm(path))
+                .or_default()
+                .insert(rel.clone());
+        }
         Some(rel)
     }
 
+    /// Resolve effective Layer 2 > Layer 1 source for `rel`, ensuring an active
+    /// open editor overlay ALWAYS takes precedence over disk/package snapshots (`L2`).
+    fn apply_effective_source(
+        &mut self,
+        rel: &str,
+        open_docs: &HashMap<Url, OpenDocument>,
+    ) -> bool {
+        if let Some(uri) = self.files.get(rel)
+            && let Some(open) = open_docs.get(uri)
+        {
+            return self.session.set_file(rel, Arc::clone(&open.source));
+        }
+        if let Some(disk) = self.disk_sources.get(rel) {
+            return self.session.set_file(rel, Arc::clone(disk));
+        }
+        false
+    }
+
     /// Ensure any missing `.not` imports or statically linked `.md` documents
-    /// reachable from `rel` are loaded from disk if present.
-    fn load_reachable_disk_deps(&mut self, rel: &str) {
+    /// reachable from `rel` are loaded from disk (Layer 1) without overwriting
+    /// any active open overlays (Layer 2).
+    fn load_reachable_disk_deps(
+        &mut self,
+        rel: &str,
+        open_docs: &HashMap<Url, OpenDocument>,
+    ) {
         let mut queue: VecDeque<String> = VecDeque::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         seen.insert(rel.to_owned());
@@ -191,19 +301,33 @@ impl LspState {
                 if !is_safe_rel_path(&target_rel) {
                     continue;
                 }
-                let fs_path = self.vroot.join(&target_rel);
-                if !fs_path.is_file() {
-                    continue;
-                }
-                let Ok(text) = std::fs::read_to_string(&fs_path) else {
+                let Ok(rooted) = RootedDir::open(&self.vroot) else {
                     continue;
                 };
+                let Ok(bytes) = rooted.read_bounded(&target_rel, MAX_READ_BYTES) else {
+                    continue;
+                };
+                let Ok(text) = String::from_utf8(bytes) else {
+                    continue;
+                };
+                let fs_path = canonical_or_norm(&self.vroot.join(&target_rel));
                 let Ok(uri) = Url::from_file_path(&fs_path) else {
                     continue;
                 };
-                self.session.set_file(&target_rel, text);
+                let disk_arc: Arc<str> = Arc::from(text);
+                self.disk_sources
+                    .insert(target_rel.clone(), Arc::clone(&disk_arc));
                 self.uri_to_rel.insert(uri.clone(), target_rel.clone());
-                self.files.insert(target_rel.clone(), uri);
+                self.files.insert(target_rel.clone(), uri.clone());
+                self.fs_to_rels
+                    .entry(fs_path)
+                    .or_default()
+                    .insert(target_rel.clone());
+                let effective = open_docs
+                    .get(&uri)
+                    .map(|d| Arc::clone(&d.source))
+                    .unwrap_or(disk_arc);
+                self.session.set_file(&target_rel, effective);
                 if target_rel.ends_with(".not") {
                     queue.push_back(target_rel);
                 }
@@ -211,92 +335,366 @@ impl LspState {
         }
     }
 
-    /// Load `Notist.toml` packages (`CacheOnly`, never hitting network git), dependencies,
-    /// and replacement rules relative to `vroot`.
-    fn sync_replacements(&mut self, search_root: &Path, config_path: Option<&Path>) -> bool {
-        let mut loaded = match config::load_config_for(
-            search_root,
-            config_path,
-            notist::packages::ResolveMode::CacheOnly,
+    /// Resolve/refresh this project's [`ProjectContext`] in `CacheOnly` mode
+    /// (never invoking network `git`), updating package modules, virtual read-only
+    /// URIs, and replacement rules while strictly preserving active Layer 2 editor
+    /// overlays (`L1`, `L2`, `D7.4`).
+    ///
+    /// Returns `(changed, stale_uris_to_clear)`.
+    fn sync_context(
+        &mut self,
+        open_docs: &HashMap<Url, OpenDocument>,
+        manifest_cache: &mut ManifestCache,
+    ) -> (bool, Vec<Url>) {
+        self.context_initialized = true;
+        let old_dep_keys: BTreeSet<String> = self
+            .context
+            .as_ref()
+            .and_then(|c| c.packages.as_ref())
+            .map(|env| env.dep_modules.iter().map(|m| m.module_key.clone()).collect())
+            .unwrap_or_default();
+
+        let ctx = match ProjectContext::resolve_key(
+            &self.key,
+            ResolveMode::CacheOnly,
+            None,
+            manifest_cache,
         ) {
-            Ok(loaded) => loaded,
+            Ok(ctx) => ctx,
             Err(err) => {
                 self.manifest_error = Some(err);
-                if let Ok(Some(path)) = config::locate_manifest(search_root, config_path) {
-                    self.manifest_uri = Url::from_file_path(&path).ok();
+                self.extension_errors.clear();
+                self.context = None;
+                let mut cleared_uris = Vec::new();
+                for old_key in old_dep_keys {
+                    if let Some(uri) = self.files.get(&old_key).cloned()
+                        && !open_docs.contains_key(&uri)
+                    {
+                        self.remove_module_entry(&old_key, &uri);
+                        cleared_uris.push(uri);
+                    }
                 }
-                self.package_env = None;
                 let ctx_changed = self.session.set_package_context(Default::default());
                 let rep_changed = self.session.set_replacements(Vec::new());
-                return ctx_changed || rep_changed;
+                return (ctx_changed || rep_changed || !cleared_uris.is_empty(), cleared_uris);
             }
         };
-        self.manifest_uri = loaded
+
+        self.vroot = ctx.logical_root.clone();
+        self.manifest_uri = ctx
             .manifest_path
             .as_ref()
             .and_then(|p| Url::from_file_path(p).ok());
+        self.extension_errors = ctx.extension_errors.clone();
 
-        let ctx_changed = if let Some(pkg_env) = &mut loaded.packages {
-            pkg_env.bind_vroot(&self.vroot);
-            for dep_mod in &pkg_env.dep_modules {
-                self.session
-                    .set_file(&dep_mod.module_key, Arc::clone(&dep_mod.source));
-                if let Ok(uri) = Url::from_file_path(&dep_mod.fs_path) {
-                    self.uri_to_rel
-                        .insert(uri.clone(), dep_mod.module_key.clone());
-                    self.files.insert(dep_mod.module_key.clone(), uri);
+        let mut new_dep_keys: BTreeSet<String> = BTreeSet::new();
+        let mut dep_source_changed = false;
+        self.virtual_docs.clear();
+        self.register_builtin_virtual_docs();
+
+        let ctx_changed = if let Some(pkg_env) = &ctx.packages {
+            let mut env_for_ctx = (**pkg_env).clone();
+            env_for_ctx.bind_vroot(&self.vroot);
+
+            for dep_mod in &env_for_ctx.dep_modules {
+                new_dep_keys.insert(dep_mod.module_key.clone());
+                self.disk_sources
+                    .insert(dep_mod.module_key.clone(), Arc::clone(&dep_mod.source));
+
+                let uri = if dep_mod.pkg_id.as_str().starts_with("git+") {
+                    // Git snapshots ALWAYS get read-only virtual URIs (`L2`) so editors
+                    // never open shared `~/.cache/notist/git/...` as writable files.
+                    let pkg_slug_str = env_for_ctx
+                        .package_components
+                        .get(&dep_mod.pkg_id)
+                        .map(|c| c.pkg_slug.clone())
+                        .unwrap_or_else(|| package_slug(&dep_mod.pkg_id, dep_mod.pkg_id.as_str()));
+                    let commit_opt = env_for_ctx
+                        .package_commits
+                        .get(&dep_mod.pkg_id)
+                        .map(String::as_str);
+                    let pkg_rel = env_for_ctx
+                        .import_context
+                        .package_source_location(&dep_mod.module_key)
+                        .map(|(_, rel)| rel.to_owned())
+                        .unwrap_or_else(|| dep_mod.module_key.clone());
+                    let vuri = git_virtual_uri(&pkg_slug_str, commit_opt, &pkg_rel);
+                    if let Some(tree) = env_for_ctx
+                        .import_context
+                        .package_trees
+                        .get(&dep_mod.pkg_id)
+                        .cloned()
+                    {
+                        self.virtual_docs.insert(
+                            vuri.clone(),
+                            VirtualDocTarget::Git {
+                                rel: pkg_rel,
+                                files: tree,
+                            },
+                        );
+                    }
+                    vuri
+                } else {
+                    // Local `path+` dependency stays an editable `file://` URI (`L2`).
+                    let canon_fs = canonical_or_norm(&dep_mod.fs_path);
+                    self.fs_to_rels
+                        .entry(canon_fs.clone())
+                        .or_default()
+                        .insert(dep_mod.module_key.clone());
+                    Url::from_file_path(&canon_fs)
+                        .unwrap_or_else(|_| git_virtual_uri("path", None, &dep_mod.module_key))
+                };
+
+                self.files.insert(dep_mod.module_key.clone(), uri.clone());
+                self.uri_to_rel
+                    .insert(uri.clone(), dep_mod.module_key.clone());
+
+                // Strict Layer 2 > Layer 1 precedence: NEVER overwrite an active
+                // unsaved editor overlay with the disk/package snapshot (`L2`)!
+                let effective = open_docs
+                    .get(&uri)
+                    .map(|d| Arc::clone(&d.source))
+                    .unwrap_or_else(|| Arc::clone(&dep_mod.source));
+                if self.session.set_file(&dep_mod.module_key, effective) {
+                    dep_source_changed = true;
                 }
             }
-            if pkg_env.warnings.is_empty() {
+
+            if env_for_ctx.warnings.is_empty() {
                 self.manifest_error = None;
             } else {
-                self.manifest_error = Some(pkg_env.warnings.join("\n"));
+                self.manifest_error = Some(env_for_ctx.warnings.join("\n"));
             }
             self.session
-                .set_package_context(pkg_env.import_context.clone())
+                .set_package_context(env_for_ctx.import_context)
         } else {
             self.manifest_error = None;
             self.session.set_package_context(Default::default())
         };
-        self.package_env = loaded.packages;
 
-        let mut specs = Vec::with_capacity(loaded.replacements.len());
-        let mut module_paths: Vec<PathBuf> = Vec::new();
-        for rule in loaded.replacements {
-            for p in rule.local_files() {
-                module_paths.push(p.clone());
-            }
-            let map_ep = |ep: &notist::ReplacementEndpoint| -> String {
-                match ep {
-                    notist::ReplacementEndpoint::BuiltinNotist => "notist".into(),
-                    notist::ReplacementEndpoint::LocalFile(p) => {
-                        path_to_rel_under_vroot(&self.vroot, p)
-                    }
-                    notist::ReplacementEndpoint::PackageModule(k) => k.clone(),
-                }
-            };
-            specs.push(ReplacementSpec {
-                from_module: map_ep(&rule.from),
-                from_name: rule.from_name,
-                to_module: map_ep(&rule.to),
-                to_name: rule.to_name,
-            });
-        }
-        for fs_path in module_paths {
-            let rel = path_to_rel_under_vroot(&self.vroot, &fs_path);
-            if !self.session.has_file(&rel)
-                && fs_path.is_file()
-                && let Ok(text) = std::fs::read_to_string(&fs_path)
-                && let Ok(uri) = Url::from_file_path(&fs_path)
+        // Remove stale dependency modules no longer in the resolved graph (`L1`).
+        let mut stale_uris = Vec::new();
+        for old_key in old_dep_keys.difference(&new_dep_keys) {
+            if let Some(uri) = self.files.get(old_key).cloned()
+                && !open_docs.contains_key(&uri)
             {
-                self.session.set_file(&rel, text);
-                self.uri_to_rel.insert(uri.clone(), rel.clone());
-                self.files.insert(rel.clone(), uri);
-                self.load_reachable_disk_deps(&rel);
+                self.remove_module_entry(old_key, &uri);
+                stale_uris.push(uri);
             }
         }
+
+        // Seed all local replacement endpoint files (`R5`), preserving open overlays.
+        let mut fs_to_vkey: HashMap<PathBuf, String> = HashMap::new();
+        for (fs_path, rels) in &self.fs_to_rels {
+            if let Some(rel) = rels.iter().next() {
+                fs_to_vkey.insert(fs_path.clone(), rel.clone());
+            }
+        }
+        for fs_path in ctx.local_replacement_seeds() {
+            let rel = path_to_rel_under_vroot(&self.vroot, &fs_path);
+            if !rel.is_empty() {
+                fs_to_vkey.insert(fs_path.clone(), rel.clone());
+                if !self.session.has_file(&rel)
+                    && fs_path.is_file()
+                    && let Ok(text) = std::fs::read_to_string(&fs_path)
+                    && let Ok(uri) = Url::from_file_path(&fs_path)
+                {
+                    let disk_arc: Arc<str> = Arc::from(text);
+                    self.disk_sources.insert(rel.clone(), Arc::clone(&disk_arc));
+                    self.uri_to_rel.insert(uri.clone(), rel.clone());
+                    self.files.insert(rel.clone(), uri.clone());
+                    self.fs_to_rels
+                        .entry(fs_path.clone())
+                        .or_default()
+                        .insert(rel.clone());
+                    let effective = open_docs
+                        .get(&uri)
+                        .map(|d| Arc::clone(&d.source))
+                        .unwrap_or(disk_arc);
+                    self.session.set_file(&rel, effective);
+                    self.load_reachable_disk_deps(&rel, open_docs);
+                }
+            }
+        }
+
+        let specs = ctx.replacement_specs(&fs_to_vkey);
         let rep_changed = self.session.set_replacements(specs);
-        ctx_changed || rep_changed
+        self.context = Some(ctx);
+
+        (
+            ctx_changed || rep_changed || dep_source_changed || !stale_uris.is_empty(),
+            stale_uris,
+        )
+    }
+
+    fn remove_module_entry(&mut self, rel: &str, uri: &Url) {
+        self.session.remove_file(rel);
+        self.disk_sources.remove(rel);
+        self.files.remove(rel);
+        if self.uri_to_rel.get(uri).is_some_and(|r| r == rel) {
+            self.uri_to_rel.remove(uri);
+        }
+        if let Ok(fs_path) = uri.to_file_path() {
+            let canon = canonical_or_norm(&fs_path);
+            if let Some(rels) = self.fs_to_rels.get_mut(&canon) {
+                rels.remove(rel);
+                if rels.is_empty() {
+                    self.fs_to_rels.remove(&canon);
+                }
+            }
+        }
+        self.doc_authorized_assets.remove(uri);
+    }
+
+    /// Revalidate all tracked workspace data files AND tracked `path+` package
+    /// data files via `RootedDir` / `FileTree` (`D6`).
+    fn refresh_tracked_data(&mut self) {
+        // 1. Workspace data files
+        let mut removed_ws = Vec::new();
+        let rooted = RootedDir::open(&self.vroot).ok();
+        for (rel, tracked) in self.data_files.iter_mut() {
+            let read_res = rooted
+                .as_ref()
+                .and_then(|dir| dir.read_bounded(rel, MAX_READ_BYTES).ok())
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            match read_res {
+                Some(text) => {
+                    let hash = notist_core::fnv1a_64(text.as_bytes());
+                    let len = text.len();
+                    if hash != tracked.content_hash || len != tracked.len {
+                        self.session.set_file(rel, text);
+                        tracked.content_hash = hash;
+                        tracked.len = len;
+                    }
+                }
+                None => {
+                    self.session.remove_file(rel);
+                    removed_ws.push(rel.clone());
+                }
+            }
+        }
+        for rel in removed_ws {
+            self.data_files.remove(&rel);
+        }
+
+        // 2. Tracked `path+` package data files (`D6`)
+        let pkg_trees: BTreeMap<PackageId, Arc<dyn FileTree>> = self
+            .session
+            .package_context()
+            .package_trees
+            .clone();
+        let mut removed_pkg = Vec::new();
+        for ((pkg_id, rel), tracked) in self.package_data_files.iter_mut() {
+            if !pkg_id.as_str().starts_with("path+") {
+                continue;
+            }
+            let read_res = pkg_trees
+                .get(pkg_id)
+                .and_then(|tree| tree.read_str(rel).ok());
+            match read_res {
+                Some(text) => {
+                    let hash = notist_core::fnv1a_64(text.as_bytes());
+                    let len = text.len();
+                    if hash != tracked.content_hash || len != tracked.len {
+                        self.session.set_package_data(pkg_id, rel, text);
+                        tracked.content_hash = hash;
+                        tracked.len = len;
+                    }
+                }
+                None => {
+                    self.session.remove_package_data(pkg_id, rel);
+                    removed_pkg.push((pkg_id.clone(), rel.clone()));
+                }
+            }
+        }
+        for key in removed_pkg {
+            self.package_data_files.remove(&key);
+        }
+    }
+
+    /// Record newly observed workspace & `path+` package data reads for future
+    /// incremental revalidation (`D6`).
+    fn track_observed_reads(
+        &mut self,
+        ws_reads: &[String],
+        pkg_reads: &[(PackageId, String)],
+    ) {
+        for rel in ws_reads {
+            if !self.data_files.contains_key(rel)
+                && let Some(text) = self.session.get_file(rel)
+            {
+                self.data_files.insert(
+                    rel.clone(),
+                    TrackedDataEntry {
+                        content_hash: notist_core::fnv1a_64(text.as_bytes()),
+                        len: text.len(),
+                    },
+                );
+            }
+        }
+        let pkg_trees = self.session.package_context().package_trees.clone();
+        for (pkg_id, rel) in pkg_reads {
+            if !pkg_id.as_str().starts_with("path+") {
+                continue;
+            }
+            let key = (pkg_id.clone(), rel.clone());
+            if !self.package_data_files.contains_key(&key)
+                && let Some(tree) = pkg_trees.get(pkg_id)
+                && let Ok(text) = tree.read_str(rel)
+            {
+                self.package_data_files.insert(
+                    key,
+                    TrackedDataEntry {
+                        content_hash: notist_core::fnv1a_64(text.as_bytes()),
+                        len: text.len(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Build a bounded, no-follow on-demand data loader (`D7.2`) reading
+    /// workspace files via `RootedDir` and package files via `FileTree`.
+    fn make_on_demand_loader(
+        &self,
+    ) -> impl Fn(&ResourcePath) -> std::result::Result<Option<String>, String> + Sync + use<> {
+        let vroot = self.vroot.clone();
+        let pkg_trees = self.session.package_context().package_trees.clone();
+        move |path: &ResourcePath| match path.root() {
+            ResourceRoot::Workspace => {
+                if path.is_root() {
+                    return Err("cannot read workspace root directory as a file".into());
+                }
+                let rel = path.rel();
+                if !is_safe_rel_path(rel) {
+                    return Ok(None);
+                }
+                let Ok(rooted) = RootedDir::open(&vroot) else {
+                    return Ok(None);
+                };
+                match rooted.read_bounded(rel, MAX_READ_BYTES) {
+                    Ok(bytes) => String::from_utf8(bytes)
+                        .map(Some)
+                        .map_err(|_| format!("data resource `{rel}` is not valid UTF-8")),
+                    Err(notist::RootedIoError::NotFound(_)) => Ok(None),
+                    Err(err) => Err(format!("failed to read `{rel}`: {err}")),
+                }
+            }
+            ResourceRoot::Package(pkg_id) => {
+                if path.is_root() {
+                    return Err(format!(
+                        "cannot read package root directory of `{pkg_id}` as a file"
+                    ));
+                }
+                let Some(tree) = pkg_trees.get(pkg_id) else {
+                    return Ok(None);
+                };
+                match tree.read_str(path.rel()) {
+                    Ok(text) => Ok(Some(text.to_string())),
+                    Err(_) => Ok(None),
+                }
+            }
+        }
     }
 
     /// Compute LSP diagnostics for `rel` via the unified [`WorkspaceSession::check_file`]
@@ -313,7 +711,9 @@ impl LspState {
 
         let mut out = Vec::new();
         for diag in self.session.check_file(rel, |target_rel| {
-            is_safe_rel_path(target_rel) && vroot.join(target_rel).exists()
+            RootedDir::open(vroot).is_ok_and(|dir| {
+                dir.exists_regular_file(target_rel) || dir.exists_dir(target_rel)
+            })
         }) {
             let severity = match diag.severity {
                 CoreSeverity::Error => DiagnosticSeverity::ERROR,
@@ -329,23 +729,20 @@ impl LspState {
                     ..Default::default()
                 });
             } else {
-                let related = self
-                    .files
-                    .get(&diag.module)
-                    .and_then(|target_uri| {
-                        let target_src = self.session.get_file(&diag.module)?;
-                        let target_lines = self
-                            .session
-                            .line_index(&diag.module)
-                            .unwrap_or_else(|| Arc::new(LineIndex::new(&target_src)));
-                        Some(vec![DiagnosticRelatedInformation {
-                            location: Location {
-                                uri: target_uri.clone(),
-                                range: to_lsp_range(&target_lines, &target_src, diag.span),
-                            },
-                            message: diag.message.clone(),
-                        }])
-                    });
+                let related = self.files.get(&diag.module).and_then(|target_uri| {
+                    let target_src = self.session.get_file(&diag.module)?;
+                    let target_lines = self
+                        .session
+                        .line_index(&diag.module)
+                        .unwrap_or_else(|| Arc::new(LineIndex::new(&target_src)));
+                    Some(vec![DiagnosticRelatedInformation {
+                        location: Location {
+                            uri: target_uri.clone(),
+                            range: to_lsp_range(&target_lines, &target_src, diag.span),
+                        },
+                        message: diag.message.clone(),
+                    }])
+                });
                 out.push(Diagnostic {
                     range: Range::default(),
                     severity: Some(severity),
@@ -359,7 +756,6 @@ impl LspState {
         out
     }
 
-    /// Collect all files in `self.files` that transitively import `changed_not`.
     fn dependents_of_not(&self, changed_not: &str) -> Vec<String> {
         let mut reverse: HashMap<String, Vec<String>> = HashMap::new();
         for rel in self.files.keys() {
@@ -390,7 +786,6 @@ impl LspState {
         affected
     }
 
-    /// Collect all `.md` files whose static links reference `target_rel`.
     fn linkers_to_file(&self, target_rel: &str) -> Vec<String> {
         let mut out = Vec::new();
         for rel in self.files.keys() {
@@ -411,10 +806,9 @@ impl LspState {
         out
     }
 
-    /// Recompute diagnostics for `targets`, returning only `(uri, diags, version)`
-    /// tuples that actually need to be pushed (always pushing for `force_uri`).
     fn collect_diagnostic_updates(
-        &mut self,
+        &self,
+        published: &mut HashMap<Url, Vec<Diagnostic>>,
         targets: impl IntoIterator<Item = String>,
         force_uri: Option<(&Url, Option<i32>)>,
         open_versions: &HashMap<Url, i32>,
@@ -428,18 +822,22 @@ impl LspState {
             let Some(uri) = self.files.get(&rel).cloned() else {
                 continue;
             };
+            // Never publish diagnostics against read-only virtual URIs.
+            if uri.scheme() != "file" && force_uri.is_none_or(|(u, _)| u != &uri) {
+                continue;
+            }
             let diags = self.compute_file_diagnostics(&rel);
             let is_forced = force_uri.is_some_and(|(u, _)| u == &uri);
-            let prev = self.published.get(&uri);
+            let prev = published.get(&uri);
             let changed = match prev {
                 Some(old) => old != &diags,
                 None => !diags.is_empty(),
             };
             if is_forced || changed {
                 if diags.is_empty() {
-                    self.published.remove(&uri);
+                    published.remove(&uri);
                 } else {
-                    self.published.insert(uri.clone(), diags.clone());
+                    published.insert(uri.clone(), diags.clone());
                 }
                 let version = if let Some((u, v)) = force_uri
                     && u == &uri
@@ -462,7 +860,17 @@ impl LspState {
                     message: err.clone(),
                     ..Default::default()
                 });
-            } else {
+            }
+            for err in &self.extension_errors {
+                manifest_diags.push(Diagnostic {
+                    range: Range::default(),
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    source: Some("notist:replacement".into()),
+                    message: err.clone(),
+                    ..Default::default()
+                });
+            }
+            if self.manifest_error.is_none() {
                 for diag in self.session.replacement_diagnostics() {
                     if diag.module == "Notist.toml" || !self.files.contains_key(&diag.module) {
                         manifest_diags.push(Diagnostic {
@@ -475,17 +883,16 @@ impl LspState {
                     }
                 }
             }
-            let prev = self.published.get(&manifest_uri);
+            let prev = published.get(&manifest_uri);
             let changed = match prev {
                 Some(old) => old != &manifest_diags,
                 None => !manifest_diags.is_empty(),
             };
             if changed {
                 if manifest_diags.is_empty() {
-                    self.published.remove(&manifest_uri);
+                    published.remove(&manifest_uri);
                 } else {
-                    self.published
-                        .insert(manifest_uri.clone(), manifest_diags.clone());
+                    published.insert(manifest_uri.clone(), manifest_diags.clone());
                 }
                 let version = open_versions.get(&manifest_uri).copied();
                 updates.push((manifest_uri, manifest_diags, version));
@@ -494,6 +901,277 @@ impl LspState {
 
         updates
     }
+
+    /// Central outgoing `WorkspaceEdit` permission validator (`L5`):
+    /// verifies EVERY edit targets a writable `file://` URI outside any Git
+    /// cache or read-only virtual origin.
+    fn build_validated_workspace_edit(
+        &self,
+        replacements: Vec<notist::TextReplacement>,
+    ) -> std::result::Result<WorkspaceEdit, String> {
+        let git_cache_root = canonical_or_norm(&default_git_cache_root());
+        let git_pkg_roots: Vec<PathBuf> = self
+            .package_env()
+            .map(|env| {
+                env.package_components
+                    .iter()
+                    .filter(|(id, _)| id.as_str().starts_with("git+"))
+                    .filter_map(|(_, comps)| comps.fs_root.as_ref().map(|r| canonical_or_norm(r)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+        for rep in replacements {
+            if !self.session.is_module_writable(&rep.module) {
+                return Err(format!(
+                    "refusing edit targeting read-only module `{}`",
+                    rep.module
+                ));
+            }
+            let Some(uri) = self.files.get(&rep.module) else {
+                return Err(format!(
+                    "refusing edit for module `{}` with no writable target URI",
+                    rep.module
+                ));
+            };
+            if uri.scheme() != "file" {
+                return Err(format!(
+                    "refusing edit targeting read-only virtual URI `{uri}`"
+                ));
+            }
+            let Ok(fs_path) = uri.to_file_path() else {
+                return Err(format!("refusing edit targeting non-filesystem URI `{uri}`"));
+            };
+            let canon = canonical_or_norm(&fs_path);
+            if canon.starts_with(&git_cache_root)
+                || git_pkg_roots.iter().any(|root| canon.starts_with(root))
+            {
+                return Err(format!(
+                    "refusing edit targeting shared Git cache path `{}`",
+                    canon.display()
+                ));
+            }
+            let Some(source) = self.session.get_file(&rep.module) else {
+                continue;
+            };
+            let lines = self
+                .session
+                .line_index(&rep.module)
+                .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+            changes.entry(uri.clone()).or_default().push(TextEdit {
+                range: to_lsp_range(&lines, &source, rep.span),
+                new_text: rep.new_text,
+            });
+        }
+        Ok(WorkspaceEdit {
+            changes: Some(changes),
+            ..Default::default()
+        })
+    }
+
+    fn target_location_for(&self, module_key: &str, span: Span) -> Option<Location> {
+        if let Some(builtin_src) = self.session.notist_module_source(module_key) {
+            let builtin_uri = builtin_virtual_uri(module_key)?;
+            let target_lines = LineIndex::new(&builtin_src);
+            return Some(Location {
+                uri: builtin_uri,
+                range: to_lsp_range(&target_lines, &builtin_src, span),
+            });
+        }
+        if let Some(target_uri) = self.files.get(module_key)
+            && let Some(target_source) = self.session.get_file(module_key)
+        {
+            let target_lines = self
+                .session
+                .line_index(module_key)
+                .unwrap_or_else(|| Arc::new(LineIndex::new(&target_source)));
+            return Some(Location {
+                uri: target_uri.clone(),
+                range: to_lsp_range(&target_lines, &target_source, span),
+            });
+        }
+        if let Some(pkg_env) = self.package_env()
+            && let Some((pkg_id, pkg_rel)) = pkg_env
+                .import_context
+                .package_source_location(module_key)
+        {
+            if pkg_id.as_str().starts_with("git+") {
+                let pkg_slug_str = pkg_env
+                    .package_components
+                    .get(pkg_id)
+                    .map(|c| c.pkg_slug.clone())
+                    .unwrap_or_else(|| package_slug(pkg_id, pkg_id.as_str()));
+                let commit_opt = pkg_env.package_commits.get(pkg_id).map(String::as_str);
+                let uri = git_virtual_uri(&pkg_slug_str, commit_opt, pkg_rel);
+                return Some(Location {
+                    uri,
+                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                });
+            }
+            if let Some(target_fs) = pkg_env.package_fs_path(pkg_id, pkg_rel)
+                && target_fs.is_file()
+                && let Ok(target_uri) = Url::from_file_path(&target_fs)
+            {
+                return Some(Location {
+                    uri: target_uri,
+                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                });
+            }
+        }
+        if is_safe_rel_path(module_key) {
+            let target_fs = self.vroot.join(module_key);
+            if target_fs.is_file()
+                && let Ok(target_uri) = Url::from_file_path(&target_fs)
+            {
+                return Some(Location {
+                    uri: target_uri,
+                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                });
+            }
+        }
+        None
+    }
+}
+
+/// Multi-project LSP server state keyed by canonical [`ProjectKey`] (`L1`).
+struct LspState {
+    workspace_root: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    projects: BTreeMap<ProjectKey, ProjectLspState>,
+    uri_primary_project: HashMap<Url, ProjectKey>,
+    published: HashMap<Url, Vec<Diagnostic>>,
+}
+
+impl LspState {
+    fn new(config_path: Option<PathBuf>) -> Self {
+        Self {
+            workspace_root: None,
+            config_path,
+            projects: BTreeMap::new(),
+            uri_primary_project: HashMap::new(),
+            published: HashMap::new(),
+        }
+    }
+
+    fn resolve_project_key_for_uri(
+        &self,
+        uri: &Url,
+        manifest_cache: &mut ManifestCache,
+    ) -> ProjectKey {
+        if let Some(existing) = self.uri_primary_project.get(uri) {
+            return existing.clone();
+        }
+        if let Ok(fs_path) = uri.to_file_path() {
+            let canon = canonical_or_norm(&fs_path);
+            if let Ok(key) = ProjectContext::resolve_key_for_path(
+                &canon,
+                self.config_path.as_deref(),
+                manifest_cache,
+            ) {
+                match key {
+                    ProjectKey::Manifest(m) => return ProjectKey::Manifest(m),
+                    ProjectKey::Standalone(dir) => {
+                        if let Some(ws_root) = &self.workspace_root {
+                            let canon_ws = canonical_or_norm(ws_root);
+                            if canon.starts_with(&canon_ws) {
+                                return ProjectKey::Standalone(canon_ws);
+                            }
+                        }
+                        return ProjectKey::Standalone(dir);
+                    }
+                }
+            }
+        }
+        if let Some(ws_root) = &self.workspace_root {
+            let canon_ws = canonical_or_norm(ws_root);
+            if let Ok(key) = ProjectContext::resolve_key_for_path(
+                &canon_ws,
+                self.config_path.as_deref(),
+                manifest_cache,
+            ) {
+                return key;
+            }
+            return ProjectKey::Standalone(canon_ws);
+        }
+        ProjectKey::Standalone(PathBuf::from("."))
+    }
+
+    fn ensure_project_for_uri(
+        &mut self,
+        uri: &Url,
+        open_docs: &HashMap<Url, OpenDocument>,
+    ) -> (ProjectKey, Vec<Url>) {
+        let mut manifest_cache = ManifestCache::new();
+        let key = self.resolve_project_key_for_uri(uri, &mut manifest_cache);
+        self.uri_primary_project.insert(uri.clone(), key.clone());
+        let project = self
+            .projects
+            .entry(key.clone())
+            .or_insert_with(|| ProjectLspState::new(key.clone()));
+        let mut stale = Vec::new();
+        if !project.context_initialized {
+            let (_, cleared) = project.sync_context(open_docs, &mut manifest_cache);
+            stale.extend(cleared);
+        }
+        (key, stale)
+    }
+
+    fn project_for_uri(&self, uri: &Url) -> Option<(&ProjectLspState, String)> {
+        if let Some(key) = self.uri_primary_project.get(uri)
+            && let Some(project) = self.projects.get(key)
+            && let Some(rel) = project.uri_to_rel.get(uri)
+        {
+            return Some((project, rel.clone()));
+        }
+        for project in self.projects.values() {
+            if let Some(rel) = project.uri_to_rel.get(uri) {
+                return Some((project, rel.clone()));
+            }
+        }
+        None
+    }
+
+    fn clear_stale_diagnostics(
+        &mut self,
+        stale_uris: Vec<Url>,
+    ) -> Vec<(Url, Vec<Diagnostic>, Option<i32>)> {
+        let mut out = Vec::new();
+        for uri in stale_uris {
+            if self.published.remove(&uri).is_some() {
+                out.push((uri, Vec::new(), None));
+            }
+        }
+        out
+    }
+}
+
+fn canonical_or_norm(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            notist::resources::normalize(path)
+        } else {
+            std::env::current_dir()
+                .map(|cwd| notist::resources::normalize(&cwd.join(path)))
+                .unwrap_or_else(|_| notist::resources::normalize(path))
+        }
+    })
+}
+
+fn builtin_virtual_uri(module_key: &str) -> Option<Url> {
+    let encoded = encode_url_path(module_key.trim_start_matches('/'));
+    Url::parse(&format!("notist-builtin:///{encoded}")).ok()
+}
+
+fn git_virtual_uri(pkg_slug: &str, commit: Option<&str>, rel_path: &str) -> Url {
+    let encoded_rel = encode_url_path(rel_path.trim_start_matches('/'));
+    let raw = if let Some(sha) = commit {
+        let short = &sha[..sha.len().min(12)];
+        format!("notist-git:///{pkg_slug}/{short}/{encoded_rel}")
+    } else {
+        format!("notist-git:///{pkg_slug}/{encoded_rel}")
+    };
+    Url::parse(&raw).expect("valid notist-git virtual URI")
 }
 
 fn is_source_path(path: &str) -> bool {
@@ -502,6 +1180,12 @@ fn is_source_path(path: &str) -> bool {
         || path.ends_with(".markdown")
         || path.ends_with(".nmd")
         || path.ends_with(".notmd")
+}
+
+fn is_manifest_or_lock_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "Notist.toml" || n == "Notist.lock")
 }
 
 #[derive(Debug, Deserialize)]
@@ -608,6 +1292,41 @@ struct RenderDocumentResponse {
     error: Option<String>,
     missing_imports: Vec<String>,
     missing_data: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    missing_assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    package_assets: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadPackageAssetParams {
+    #[serde(default)]
+    uri: Option<Url>,
+    asset_path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadPackageAssetResponse {
+    asset_path: String,
+    mime_type: String,
+    encoding: &'static str,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadVirtualDocumentParams {
+    uri: Url,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadVirtualDocumentResponse {
+    uri: Url,
+    text: String,
+    read_only: bool,
 }
 
 #[tower_lsp::async_trait]
@@ -630,8 +1349,23 @@ impl LanguageServer for Backend {
         *self.supports_progress.lock().await = supports_progress;
         if let Some(root_path) = root {
             let mut state = self.state.lock().await;
-            state.vroot = root_path.clone();
-            state.sync_replacements(&root_path, self.config_path.as_deref());
+            state.workspace_root = Some(root_path.clone());
+            // Pre-initialize the root project if `root_path` itself owns a `[package]`
+            // manifest or explicit `--config`; virtual workspace roots lazily initialize
+            // each member project on first touch or during background vault sync.
+            let mut cache = ManifestCache::new();
+            if let Ok(key @ ProjectKey::Manifest(_)) = ProjectContext::resolve_key_for_path(
+                &root_path,
+                state.config_path.as_deref(),
+                &mut cache,
+            ) {
+                let empty_open = HashMap::new();
+                let proj = state
+                    .projects
+                    .entry(key.clone())
+                    .or_insert_with(|| ProjectLspState::new(key));
+                proj.sync_context(&empty_open, &mut cache);
+            }
         }
 
         Ok(InitializeResult {
@@ -684,6 +1418,8 @@ impl LanguageServer for Backend {
                         "editorDecor": true,
                         "evalWidgets": true,
                         "renderDocument": true,
+                        "readPackageAsset": true,
+                        "readVirtualDocument": true,
                     }
                 })),
                 ..Default::default()
@@ -723,59 +1459,112 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri;
         let version = params.text_document.version;
         let source: Arc<str> = Arc::from(params.text_document.text);
+        // Ignore edits/opens on read-only virtual URIs (never mutate session from them).
+        if uri.scheme() == "notist-git" || uri.scheme() == "notist-builtin" {
+            return;
+        }
         let open_doc = OpenDocument {
             source: Arc::clone(&source),
             version,
             cached_decor: None,
         };
-        {
-            self.documents.lock().await.insert(uri.clone(), open_doc);
-        }
+        let open_docs = {
+            let mut docs = self.documents.lock().await;
+            docs.insert(uri.clone(), open_doc);
+            docs.clone()
+        };
+        let open_versions: HashMap<Url, i32> = open_docs
+            .iter()
+            .map(|(u, d)| (u.clone(), d.version))
+            .collect();
 
-        let open_versions = self.open_versions().await;
         let updates = {
             let mut state = self.state.lock().await;
             let fs_path = uri.to_file_path().ok();
-            if let Some(p) = &fs_path
-                && state.vroot == Path::new(".")
-                && let Some(parent) = p.parent()
-            {
-                state.vroot = parent.to_path_buf();
-            }
-            let Some(rel) = state.register_uri(&uri, fs_path.clone()) else {
-                return;
-            };
-            let old_anchors = if !rel.ends_with(".not") {
-                state
-                    .session
-                    .document_summary(&rel)
-                    .map(|s| s.anchors.clone())
-            } else {
-                None
-            };
-            let was_present = state.session.has_file(&rel);
-            state.session.set_file(&rel, Arc::clone(&source));
-            state.load_reachable_disk_deps(&rel);
-            if !notist::is_canonical_package_module(&rel)
-                && let Some(p) = fs_path.as_deref()
-            {
-                state.sync_replacements(p, self.config_path.as_deref());
-            }
+            let canon_fs = fs_path.as_deref().map(canonical_or_norm);
+            let (primary_key, stale_uris) = state.ensure_project_for_uri(&uri, &open_docs);
+            let mut all_updates = state.clear_stale_diagnostics(stale_uris);
 
-            let mut targets = vec![rel.clone()];
-            if rel.ends_with(".not") {
-                targets.extend(state.dependents_of_not(&rel));
-            } else {
-                let new_anchors = state
-                    .session
-                    .document_summary(&rel)
-                    .map(|s| s.anchors.clone());
-                if !was_present || old_anchors != new_anchors {
-                    targets.extend(state.linkers_to_file(&rel));
+            // Update the primary owning project.
+            let mut primary_targets = Vec::new();
+            {
+                let LspState {
+                    projects,
+                    published,
+                    ..
+                } = &mut *state;
+                if let Some(project) = projects.get_mut(&primary_key)
+                    && let Some(rel) = project.register_uri(&uri, fs_path.as_deref())
+                {
+                    let old_anchors = if !rel.ends_with(".not") {
+                        project
+                            .session
+                            .document_summary(&rel)
+                            .map(|s| s.anchors.clone())
+                    } else {
+                        None
+                    };
+                    let was_present = project.session.has_file(&rel);
+                    project.session.set_file(&rel, Arc::clone(&source));
+                    project.load_reachable_disk_deps(&rel, &open_docs);
+
+                    primary_targets.push(rel.clone());
+                    if rel.ends_with(".not") {
+                        primary_targets.extend(project.dependents_of_not(&rel));
+                    } else {
+                        let new_anchors = project
+                            .session
+                            .document_summary(&rel)
+                            .map(|s| s.anchors.clone());
+                        if !was_present || old_anchors != new_anchors {
+                            primary_targets.extend(project.linkers_to_file(&rel));
+                        }
+                    }
+                    all_updates.extend(project.collect_diagnostic_updates(
+                        published,
+                        primary_targets,
+                        Some((&uri, Some(version))),
+                        &open_versions,
+                    ));
                 }
             }
 
-            state.collect_diagnostic_updates(targets, Some((&uri, Some(version))), &open_versions)
+            // Propagate Layer 2 overlay to any OTHER loaded project that imports
+            // this physical file (e.g. a `path` dependency `pkg/lib.not`, `L2`)!
+            if let Some(canon) = canon_fs {
+                let other_keys: Vec<ProjectKey> = state
+                    .projects
+                    .iter()
+                    .filter(|(k, p)| **k != primary_key && p.fs_to_rels.contains_key(&canon))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for other_key in other_keys {
+                    let LspState {
+                        projects,
+                        published,
+                        ..
+                    } = &mut *state;
+                    if let Some(project) = projects.get_mut(&other_key)
+                        && let Some(rels) = project.fs_to_rels.get(&canon).cloned()
+                    {
+                        let mut targets = Vec::new();
+                        for rel in rels {
+                            project.session.set_file(&rel, Arc::clone(&source));
+                            if rel.ends_with(".not") {
+                                targets.extend(project.dependents_of_not(&rel));
+                            }
+                        }
+                        all_updates.extend(project.collect_diagnostic_updates(
+                            published,
+                            targets,
+                            None,
+                            &open_versions,
+                        ));
+                    }
+                }
+            }
+
+            all_updates
         };
 
         self.publish_updates(updates).await;
@@ -785,12 +1574,12 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri;
         let version = params.text_document.version;
         let changes = params.content_changes;
-        if changes.is_empty() {
+        if changes.is_empty() || uri.scheme() == "notist-git" || uri.scheme() == "notist-builtin" {
             return;
         }
-        let updated_doc = {
+        let (updated_doc, open_docs) = {
             let mut docs = self.documents.lock().await;
-            match docs.get_mut(&uri) {
+            let updated = match docs.get_mut(&uri) {
                 Some(doc) if doc.version >= version => None,
                 Some(doc) => {
                     let mut text = doc.source.to_string();
@@ -811,119 +1600,278 @@ impl LanguageServer for Backend {
                     docs.insert(uri.clone(), doc.clone());
                     Some(doc)
                 }
-            }
+            };
+            (updated, docs.clone())
         };
         let Some(doc) = updated_doc else {
             return;
         };
+        let open_versions: HashMap<Url, i32> = open_docs
+            .iter()
+            .map(|(u, d)| (u.clone(), d.version))
+            .collect();
 
-        let open_versions = self.open_versions().await;
         let updates = {
             let mut state = self.state.lock().await;
             let fs_path = uri.to_file_path().ok();
-            let Some(rel) = state.register_uri(&uri, fs_path) else {
-                return;
-            };
-            let old_anchors = if !rel.ends_with(".not") {
-                state
-                    .session
-                    .document_summary(&rel)
-                    .map(|s| s.anchors.clone())
-            } else {
-                None
-            };
-            state.session.set_file(&rel, Arc::clone(&doc.source));
-            state.load_reachable_disk_deps(&rel);
+            let canon_fs = fs_path.as_deref().map(canonical_or_norm);
+            let (primary_key, stale_uris) = state.ensure_project_for_uri(&uri, &open_docs);
+            let mut all_updates = state.clear_stale_diagnostics(stale_uris);
 
-            let mut targets = vec![rel.clone()];
-            if rel.ends_with(".not") {
-                targets.extend(state.dependents_of_not(&rel));
-            } else {
-                let new_anchors = state
-                    .session
-                    .document_summary(&rel)
-                    .map(|s| s.anchors.clone());
-                if old_anchors != new_anchors {
-                    targets.extend(state.linkers_to_file(&rel));
+            {
+                let LspState {
+                    projects,
+                    published,
+                    ..
+                } = &mut *state;
+                if let Some(project) = projects.get_mut(&primary_key)
+                    && let Some(rel) = project.register_uri(&uri, fs_path.as_deref())
+                {
+                    let old_anchors = if !rel.ends_with(".not") {
+                        project
+                            .session
+                            .document_summary(&rel)
+                            .map(|s| s.anchors.clone())
+                    } else {
+                        None
+                    };
+                    project.session.set_file(&rel, Arc::clone(&doc.source));
+                    project.load_reachable_disk_deps(&rel, &open_docs);
+
+                    let mut targets = vec![rel.clone()];
+                    if rel.ends_with(".not") {
+                        targets.extend(project.dependents_of_not(&rel));
+                    } else {
+                        let new_anchors = project
+                            .session
+                            .document_summary(&rel)
+                            .map(|s| s.anchors.clone());
+                        if old_anchors != new_anchors {
+                            targets.extend(project.linkers_to_file(&rel));
+                        }
+                    }
+                    all_updates.extend(project.collect_diagnostic_updates(
+                        published,
+                        targets,
+                        Some((&uri, Some(doc.version))),
+                        &open_versions,
+                    ));
                 }
             }
 
-            state.collect_diagnostic_updates(
-                targets,
-                Some((&uri, Some(doc.version))),
-                &open_versions,
-            )
+            // Propagate Layer 2 overlay edit to every consumer project mapping this file (`L2`).
+            if let Some(canon) = canon_fs {
+                let other_keys: Vec<ProjectKey> = state
+                    .projects
+                    .iter()
+                    .filter(|(k, p)| **k != primary_key && p.fs_to_rels.contains_key(&canon))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for other_key in other_keys {
+                    let LspState {
+                        projects,
+                        published,
+                        ..
+                    } = &mut *state;
+                    if let Some(project) = projects.get_mut(&other_key)
+                        && let Some(rels) = project.fs_to_rels.get(&canon).cloned()
+                    {
+                        let mut targets = Vec::new();
+                        for rel in rels {
+                            project.session.set_file(&rel, Arc::clone(&doc.source));
+                            if rel.ends_with(".not") {
+                                targets.extend(project.dependents_of_not(&rel));
+                            }
+                        }
+                        all_updates.extend(project.collect_diagnostic_updates(
+                            published,
+                            targets,
+                            None,
+                            &open_versions,
+                        ));
+                    }
+                }
+            }
+
+            all_updates
         };
 
         self.publish_updates(updates).await;
     }
 
-    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+    async fn did_save(&self, params: DidSaveTextDocumentParams) {
         let uri = params.text_document.uri;
-        {
-            self.documents.lock().await.remove(&uri);
+        let Ok(fs_path) = uri.to_file_path() else {
+            return;
+        };
+        if !is_manifest_or_lock_path(&fs_path) {
+            return;
         }
-
-        let open_versions = self.open_versions().await;
-        let workspace_root = self.workspace_root.lock().await.clone();
+        let open_docs = self.documents.lock().await.clone();
+        let open_versions: HashMap<Url, i32> = open_docs
+            .iter()
+            .map(|(u, d)| (u.clone(), d.version))
+            .collect();
         let updates = {
             let mut state = self.state.lock().await;
-            let Some(rel) = state.uri_to_rel.get(&uri).cloned() else {
-                return;
-            };
-
-            let disk_path = uri.to_file_path().ok();
-            let keep_on_disk = disk_path.as_ref().is_some_and(|p| {
-                p.is_file()
-                    && workspace_root
-                        .as_ref()
-                        .is_none_or(|root| path_within_root(root, p))
-            });
-
-            if keep_on_disk
-                && let Some(path) = disk_path
-                && let Ok(disk_text) = std::fs::read_to_string(&path)
-            {
-                // Revert closed overlay back to its on-disk content and preserve
-                // real disk diagnostics instead of clearing them.
-                let old_anchors = if !rel.ends_with(".not") {
-                    state
-                        .session
-                        .document_summary(&rel)
-                        .map(|s| s.anchors.clone())
-                } else {
-                    None
+            let mut cache = ManifestCache::new();
+            let keys: Vec<ProjectKey> = state.projects.keys().cloned().collect();
+            let mut all_updates = Vec::new();
+            for key in keys {
+                let (changed, stale_uris) = {
+                    let Some(project) = state.projects.get_mut(&key) else {
+                        continue;
+                    };
+                    project.sync_context(&open_docs, &mut cache)
                 };
-                state.session.set_file(&rel, disk_text);
-                let mut targets = vec![rel.clone()];
-                if rel.ends_with(".not") {
-                    targets.extend(state.dependents_of_not(&rel));
-                } else {
-                    let new_anchors = state
-                        .session
-                        .document_summary(&rel)
-                        .map(|s| s.anchors.clone());
-                    if old_anchors != new_anchors {
-                        targets.extend(state.linkers_to_file(&rel));
+                all_updates.extend(state.clear_stale_diagnostics(stale_uris));
+                if changed {
+                    let LspState {
+                        projects,
+                        published,
+                        ..
+                    } = &mut *state;
+                    if let Some(project) = projects.get(&key) {
+                        let all_rels: Vec<String> = project.files.keys().cloned().collect();
+                        all_updates.extend(project.collect_diagnostic_updates(
+                            published,
+                            all_rels,
+                            None,
+                            &open_versions,
+                        ));
                     }
                 }
-                state.collect_diagnostic_updates(targets, Some((&uri, None)), &open_versions)
-            } else {
-                // File was deleted or is a virtual unsaved buffer -> remove and clear diagnostics.
-                let affected = if rel.ends_with(".not") {
-                    state.dependents_of_not(&rel)
-                } else {
-                    state.linkers_to_file(&rel)
-                };
-                state.session.remove_file(&rel);
-                state.files.remove(&rel);
-                state.uri_to_rel.remove(&uri);
-                state.published.remove(&uri);
-
-                let mut out = vec![(uri, Vec::new(), None)];
-                out.extend(state.collect_diagnostic_updates(affected, None, &open_versions));
-                out
             }
+            all_updates
+        };
+        self.publish_updates(updates).await;
+    }
+
+    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        let uri = params.text_document.uri;
+        if uri.scheme() == "notist-git" || uri.scheme() == "notist-builtin" {
+            return;
+        }
+        let open_docs = {
+            let mut docs = self.documents.lock().await;
+            docs.remove(&uri);
+            docs.clone()
+        };
+        let open_versions: HashMap<Url, i32> = open_docs
+            .iter()
+            .map(|(u, d)| (u.clone(), d.version))
+            .collect();
+        let workspace_root = self.workspace_root.lock().await.clone();
+
+        let updates = {
+            let mut state = self.state.lock().await;
+            let disk_path = uri.to_file_path().ok();
+            let canon_fs = disk_path.as_deref().map(canonical_or_norm);
+            let disk_text: Option<Arc<str>> = disk_path
+                .as_ref()
+                .filter(|p| {
+                    p.is_file()
+                        && workspace_root
+                            .as_ref()
+                            .is_none_or(|root| path_within_root(root, p))
+                })
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(Arc::from);
+
+            let affected_keys: Vec<ProjectKey> = state
+                .projects
+                .iter()
+                .filter(|(_, p)| {
+                    p.uri_to_rel.contains_key(&uri)
+                        || canon_fs
+                            .as_ref()
+                            .is_some_and(|c| p.fs_to_rels.contains_key(c))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+
+            let mut all_updates = Vec::new();
+            for key in affected_keys {
+                let LspState {
+                    projects,
+                    published,
+                    ..
+                } = &mut *state;
+                let Some(project) = projects.get_mut(&key) else {
+                    continue;
+                };
+                let mut rels: BTreeSet<String> = BTreeSet::new();
+                if let Some(rel) = project.uri_to_rel.get(&uri) {
+                    rels.insert(rel.clone());
+                }
+                if let Some(canon) = &canon_fs
+                    && let Some(mapped) = project.fs_to_rels.get(canon)
+                {
+                    rels.extend(mapped.iter().cloned());
+                }
+
+                if let Some(ref text) = disk_text {
+                    // Explicitly restore Layer 1 disk snapshot on `didClose` (`L2`)!
+                    let mut targets = Vec::new();
+                    for rel in rels {
+                        let old_anchors = if !rel.ends_with(".not") {
+                            project
+                                .session
+                                .document_summary(&rel)
+                                .map(|s| s.anchors.clone())
+                        } else {
+                            None
+                        };
+                        project.disk_sources.insert(rel.clone(), Arc::clone(text));
+                        project.session.set_file(&rel, Arc::clone(text));
+                        targets.push(rel.clone());
+                        if rel.ends_with(".not") {
+                            targets.extend(project.dependents_of_not(&rel));
+                        } else {
+                            let new_anchors = project
+                                .session
+                                .document_summary(&rel)
+                                .map(|s| s.anchors.clone());
+                            if old_anchors != new_anchors {
+                                targets.extend(project.linkers_to_file(&rel));
+                            }
+                        }
+                    }
+                    all_updates.extend(project.collect_diagnostic_updates(
+                        published,
+                        targets,
+                        Some((&uri, None)),
+                        &open_versions,
+                    ));
+                } else {
+                    // Deleted or virtual unsaved buffer -> remove and clear diagnostics.
+                    let mut affected = Vec::new();
+                    for rel in &rels {
+                        if rel.ends_with(".not") {
+                            affected.extend(project.dependents_of_not(rel));
+                        } else {
+                            affected.extend(project.linkers_to_file(rel));
+                        }
+                    }
+                    for rel in rels {
+                        project.remove_module_entry(&rel, &uri);
+                    }
+                    if published.remove(&uri).is_some() {
+                        all_updates.push((uri.clone(), Vec::new(), None));
+                    }
+                    all_updates.extend(project.collect_diagnostic_updates(
+                        published,
+                        affected,
+                        None,
+                        &open_versions,
+                    ));
+                }
+            }
+
+            if disk_text.is_none() {
+                state.uri_primary_project.remove(&uri);
+            }
+            all_updates
         };
 
         self.publish_updates(updates).await;
@@ -950,19 +1898,19 @@ impl LanguageServer for Backend {
     ) -> Result<Option<DocumentSymbolResponse>> {
         let uri = params.text_document.uri;
         let state = self.state.lock().await;
-        let Some(rel) = state.uri_to_rel.get(&uri) else {
+        let Some((project, rel)) = state.project_for_uri(&uri) else {
             return Ok(None);
         };
-        let Some(source) = state.session.get_file(rel) else {
+        let Some(source) = project.session.get_file(&rel) else {
             return Ok(None);
         };
-        let lines = state
+        let lines = project
             .session
-            .line_index(rel)
+            .line_index(&rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
-        let symbols = state
+        let symbols = project
             .session
-            .file_symbols(rel)
+            .file_symbols(&rel)
             .iter()
             .map(|sym| to_lsp_symbol(sym, &source, &lines))
             .collect();
@@ -973,21 +1921,26 @@ impl LanguageServer for Backend {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let state = self.state.lock().await;
-        let Some(rel) = state.uri_to_rel.get(uri) else {
+        let Some((project, rel)) = state.project_for_uri(uri) else {
             return Ok(None);
         };
-        let Some(source) = state.session.get_file(rel) else {
+        let Some(source) = project.session.get_file(&rel) else {
             return Ok(None);
         };
-        let lines = state
+        let lines = project
             .session
-            .line_index(rel)
+            .line_index(&rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
         let offset = lines.offset(&source, from_lsp_position(position)) as u32;
-        let vroot = &state.vroot;
-        let Some(hover) = state.session.file_hover_with_exists(rel, offset, |target_rel| {
-            is_safe_rel_path(target_rel) && vroot.join(target_rel).exists()
-        }) else {
+        let vroot = &project.vroot;
+        let Some(hover) = project
+            .session
+            .file_hover_with_exists(&rel, offset, |target_rel| {
+                RootedDir::open(vroot).is_ok_and(|dir| {
+                    dir.exists_regular_file(target_rel) || dir.exists_dir(target_rel)
+                })
+            })
+        else {
             return Ok(None);
         };
         Ok(Some(Hover {
@@ -1006,67 +1959,23 @@ impl LanguageServer for Backend {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let state = self.state.lock().await;
-        let Some(rel) = state.uri_to_rel.get(uri) else {
+        let Some((project, rel)) = state.project_for_uri(uri) else {
             return Ok(None);
         };
-        let Some(source) = state.session.get_file(rel) else {
+        let Some(source) = project.session.get_file(&rel) else {
             return Ok(None);
         };
-        let lines = state
+        let lines = project
             .session
-            .line_index(rel)
+            .line_index(&rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
         let offset = lines.offset(&source, from_lsp_position(position)) as u32;
-        let Some(target) = state.session.file_goto_definition(rel, offset) else {
+        let Some(target) = project.session.file_goto_definition(&rel, offset) else {
             return Ok(None);
         };
-        if let Some(builtin_src) = state.session.notist_module_source(&target.module) {
-            let Ok(builtin_uri) = Url::parse(&format!("notist-builtin:///{}", target.module)) else {
-                return Ok(None);
-            };
-            let target_lines = LineIndex::new(&builtin_src);
-            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                uri: builtin_uri,
-                range: to_lsp_range(&target_lines, &builtin_src, target.span),
-            })));
-        }
-        if let Some(target_uri) = state.files.get(&target.module)
-            && let Some(target_source) = state.session.get_file(&target.module)
-        {
-            let target_lines = state
-                .session
-                .line_index(&target.module)
-                .unwrap_or_else(|| Arc::new(LineIndex::new(&target_source)));
-            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                uri: target_uri.clone(),
-                range: to_lsp_range(&target_lines, &target_source, target.span),
-            })));
-        }
-        if let Some(pkg_env) = &state.package_env
-            && let Some((pkg_id, pkg_rel)) = pkg_env
-                .import_context
-                .package_source_location(&target.module)
-            && let Some(target_fs) = pkg_env.package_fs_path(pkg_id, pkg_rel)
-            && target_fs.is_file()
-            && let Ok(target_uri) = Url::from_file_path(&target_fs)
-        {
-            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                uri: target_uri,
-                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
-            })));
-        }
-        if is_safe_rel_path(&target.module) {
-            let target_fs = state.vroot.join(&target.module);
-            if target_fs.is_file()
-                && let Ok(target_uri) = Url::from_file_path(&target_fs)
-            {
-                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                    uri: target_uri,
-                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
-                })));
-            }
-        }
-        Ok(None)
+        Ok(project
+            .target_location_for(&target.module, target.span)
+            .map(GotoDefinitionResponse::Scalar))
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
@@ -1077,25 +1986,33 @@ impl LanguageServer for Backend {
             return Ok(None);
         }
         let state = self.state.lock().await;
-        let Some(rel) = state.uri_to_rel.get(uri) else {
+        let Some((project, rel)) = state.project_for_uri(uri) else {
             return Ok(None);
         };
-        let Some(source) = state.session.get_file(rel) else {
+        let Some(source) = project.session.get_file(&rel) else {
             return Ok(None);
         };
-        let lines = state
+        let lines = project
             .session
-            .line_index(rel)
+            .line_index(&rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
         let offset = lines.offset(&source, from_lsp_position(position.position)) as u32;
-        let extra_paths = if is_inside_path_literal(&source, offset as usize) {
-            collect_workspace_asset_paths(&state.vroot)
+        // Inside a package module (`path`, Git, or builtin), `WorkspaceSession`
+        // lists candidates strictly from THAT package's `FileTree` (`D7.1`) —
+        // never walk or mix in consumer workspace files!
+        let in_external_pkg = project
+            .session
+            .package_context()
+            .package_source_location(&rel)
+            .is_some();
+        let extra_paths = if !in_external_pkg && is_inside_path_literal(&source, offset as usize) {
+            collect_workspace_asset_paths(&project.vroot)
         } else {
             Vec::new()
         };
-        let items = state
+        let items = project
             .session
-            .file_completions_with_extra_paths(rel, offset, &extra_paths)
+            .file_completions_with_extra_paths(&rel, offset, &extra_paths)
             .into_iter()
             .map(|c| {
                 let range = to_lsp_range(&lines, &source, c.replace_span);
@@ -1128,36 +2045,25 @@ impl LanguageServer for Backend {
         let position = params.text_document_position.position;
         let include_declaration = params.context.include_declaration;
         let state = self.state.lock().await;
-        let Some(rel) = state.uri_to_rel.get(uri) else {
+        let Some((project, rel)) = state.project_for_uri(uri) else {
             return Ok(None);
         };
-        let Some(source) = state.session.get_file(rel) else {
+        let Some(source) = project.session.get_file(&rel) else {
             return Ok(None);
         };
-        let lines = state
+        let lines = project
             .session
-            .line_index(rel)
+            .line_index(&rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
         let offset = lines.offset(&source, from_lsp_position(position)) as u32;
-        let refs = state
+        let refs = project
             .session
-            .file_references(rel, offset, include_declaration);
+            .file_references(&rel, offset, include_declaration);
         let mut locations = Vec::with_capacity(refs.len());
         for r in refs {
-            let Some(target_uri) = state.files.get(&r.module) else {
-                continue;
-            };
-            let Some(target_source) = state.session.get_file(&r.module) else {
-                continue;
-            };
-            let target_lines = state
-                .session
-                .line_index(&r.module)
-                .unwrap_or_else(|| Arc::new(LineIndex::new(&target_source)));
-            locations.push(Location {
-                uri: target_uri.clone(),
-                range: to_lsp_range(&target_lines, &target_source, r.span),
-            });
+            if let Some(loc) = project.target_location_for(&r.module, r.span) {
+                locations.push(loc);
+            }
         }
         Ok(Some(locations))
     }
@@ -1167,36 +2073,50 @@ impl LanguageServer for Backend {
         params: WorkspaceSymbolParams,
     ) -> Result<Option<Vec<SymbolInformation>>> {
         let state = self.state.lock().await;
-        let items = state.session.workspace_symbols(&params.query, 200);
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let Some(uri) = state.files.get(&item.module) else {
-                continue;
-            };
-            let Some(source) = state.session.get_file(&item.module) else {
-                continue;
-            };
-            let lines = state
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for project in state.projects.values() {
+            if out.len() >= 200 {
+                break;
+            }
+            let items = project
                 .session
-                .line_index(&item.module)
-                .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
-            #[allow(deprecated)]
-            out.push(SymbolInformation {
-                name: item.name,
-                kind: match item.kind {
-                    NotcSymbolKind::Function => SymbolKind::FUNCTION,
-                    NotcSymbolKind::Method => SymbolKind::METHOD,
-                    NotcSymbolKind::Struct => SymbolKind::STRUCT,
-                    NotcSymbolKind::Heading => SymbolKind::STRING,
-                },
-                tags: None,
-                deprecated: None,
-                location: Location {
-                    uri: uri.clone(),
-                    range: to_lsp_range(&lines, &source, item.span),
-                },
-                container_name: item.container_name,
-            });
+                .workspace_symbols(&params.query, 200 - out.len());
+            for item in items {
+                let Some(uri) = project.files.get(&item.module) else {
+                    continue;
+                };
+                if uri.scheme() != "file" {
+                    continue;
+                }
+                let Some(source) = project.session.get_file(&item.module) else {
+                    continue;
+                };
+                let lines = project
+                    .session
+                    .line_index(&item.module)
+                    .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
+                if !seen.insert((uri.clone(), item.name.clone(), item.span.start, item.span.end)) {
+                    continue;
+                }
+                #[allow(deprecated)]
+                out.push(SymbolInformation {
+                    name: item.name,
+                    kind: match item.kind {
+                        NotcSymbolKind::Function => SymbolKind::FUNCTION,
+                        NotcSymbolKind::Method => SymbolKind::METHOD,
+                        NotcSymbolKind::Struct => SymbolKind::STRUCT,
+                        NotcSymbolKind::Heading => SymbolKind::STRING,
+                    },
+                    tags: None,
+                    deprecated: None,
+                    location: Location {
+                        uri: uri.clone(),
+                        range: to_lsp_range(&lines, &source, item.span),
+                    },
+                    container_name: item.container_name,
+                });
+            }
         }
         Ok(Some(out))
     }
@@ -1205,18 +2125,18 @@ impl LanguageServer for Backend {
         let uri = &params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let state = self.state.lock().await;
-        let Some(rel) = state.uri_to_rel.get(uri) else {
+        let Some((project, rel)) = state.project_for_uri(uri) else {
             return Ok(None);
         };
-        let Some(source) = state.session.get_file(rel) else {
+        let Some(source) = project.session.get_file(&rel) else {
             return Ok(None);
         };
-        let lines = state
+        let lines = project
             .session
-            .line_index(rel)
+            .line_index(&rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
         let offset = lines.offset(&source, from_lsp_position(position)) as u32;
-        let Some(info) = state.session.file_signature_help(rel, offset) else {
+        let Some(info) = project.session.file_signature_help(&rel, offset) else {
             return Ok(None);
         };
         let parameters = info
@@ -1245,17 +2165,17 @@ impl LanguageServer for Backend {
     ) -> Result<Option<SemanticTokensResult>> {
         let uri = &params.text_document.uri;
         let state = self.state.lock().await;
-        let Some(rel) = state.uri_to_rel.get(uri) else {
+        let Some((project, rel)) = state.project_for_uri(uri) else {
             return Ok(None);
         };
-        let Some(source) = state.session.get_file(rel) else {
+        let Some(source) = project.session.get_file(&rel) else {
             return Ok(None);
         };
-        let lines = state
+        let lines = project
             .session
-            .line_index(rel)
+            .line_index(&rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
-        let raw_tokens = state.session.file_semantic_tokens(rel);
+        let raw_tokens = project.session.file_semantic_tokens(&rel);
         let data = encode_semantic_tokens(&source, &lines, &raw_tokens);
         Ok(Some(SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
@@ -1268,19 +2188,25 @@ impl LanguageServer for Backend {
         params: TextDocumentPositionParams,
     ) -> Result<Option<PrepareRenameResponse>> {
         let uri = &params.text_document.uri;
+        if uri.scheme() != "file" {
+            return Ok(None);
+        }
         let state = self.state.lock().await;
-        let Some(rel) = state.uri_to_rel.get(uri) else {
+        let Some((project, rel)) = state.project_for_uri(uri) else {
             return Ok(None);
         };
-        let Some(source) = state.session.get_file(rel) else {
+        if !project.session.is_module_writable(&rel) {
+            return Ok(None);
+        }
+        let Some(source) = project.session.get_file(&rel) else {
             return Ok(None);
         };
-        let lines = state
+        let lines = project
             .session
-            .line_index(rel)
+            .line_index(&rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
         let offset = lines.offset(&source, from_lsp_position(params.position)) as u32;
-        let Some(info) = state.session.prepare_rename(rel, offset) else {
+        let Some(info) = project.session.prepare_rename(&rel, offset) else {
             return Ok(None);
         };
         Ok(Some(PrepareRenameResponse::RangeWithPlaceholder {
@@ -1291,71 +2217,80 @@ impl LanguageServer for Backend {
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
         let uri = &params.text_document_position.text_document.uri;
+        if uri.scheme() != "file" {
+            return Err(RpcError::invalid_params(
+                "cannot rename inside read-only virtual document",
+            ));
+        }
         let position = params.text_document_position.position;
         let state = self.state.lock().await;
-        let Some(rel) = state.uri_to_rel.get(uri) else {
+        let Some((project, rel)) = state.project_for_uri(uri) else {
             return Ok(None);
         };
-        let Some(source) = state.session.get_file(rel) else {
+        if !project.session.is_module_writable(&rel) {
+            return Err(RpcError::invalid_params(format!(
+                "cannot rename inside read-only module `{rel}`"
+            )));
+        }
+        let Some(source) = project.session.get_file(&rel) else {
             return Ok(None);
         };
-        let lines = state
+        let lines = project
             .session
-            .line_index(rel)
+            .line_index(&rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
         let offset = lines.offset(&source, from_lsp_position(position)) as u32;
-        let replacements = state
+        let replacements = project
             .session
-            .rename(rel, offset, &params.new_name)
+            .rename(&rel, offset, &params.new_name)
             .map_err(RpcError::invalid_params)?;
-        Ok(Some(replacements_to_workspace_edit(&state, replacements)))
+        let edit = project
+            .build_validated_workspace_edit(replacements)
+            .map_err(RpcError::invalid_params)?;
+        Ok(Some(edit))
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
         let uri = &params.text_document.uri;
+        if uri.scheme() != "file" {
+            return Ok(Some(Vec::new()));
+        }
         let state = self.state.lock().await;
-        let Some(rel) = state.uri_to_rel.get(uri) else {
+        let Some((project, rel)) = state.project_for_uri(uri) else {
             return Ok(None);
         };
-        let Some(source) = state.session.get_file(rel) else {
+        if !project.session.is_module_writable(&rel) {
+            return Ok(Some(Vec::new()));
+        }
+        let Some(source) = project.session.get_file(&rel) else {
             return Ok(None);
         };
-        let lines = state
+        let lines = project
             .session
-            .line_index(rel)
+            .line_index(&rel)
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
         let start = lines.offset(&source, from_lsp_position(params.range.start)) as u32;
         let end = (lines.offset(&source, from_lsp_position(params.range.end)) as u32).max(start);
-        let suggestions = state
+        let suggestions = project
             .session
-            .file_code_actions(rel, Span::new(start, end));
-        let actions: Vec<CodeActionOrCommand> = suggestions
-            .into_iter()
-            .map(|act| {
-                let edit = replacements_to_workspace_edit(&state, act.edits);
-                CodeActionOrCommand::CodeAction(CodeAction {
+            .file_code_actions(&rel, Span::new(start, end));
+        let mut actions: Vec<CodeActionOrCommand> = Vec::with_capacity(suggestions.len());
+        for act in suggestions {
+            if let Ok(edit) = project.build_validated_workspace_edit(act.edits) {
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
                     title: act.title,
                     kind: Some(CodeActionKind::QUICKFIX),
                     is_preferred: Some(act.is_preferred),
                     edit: Some(edit),
                     ..Default::default()
-                })
-            })
-            .collect();
+                }));
+            }
+        }
         Ok(Some(actions))
     }
 }
 
 impl Backend {
-    async fn open_versions(&self) -> HashMap<Url, i32> {
-        self.documents
-            .lock()
-            .await
-            .iter()
-            .map(|(u, d)| (u.clone(), d.version))
-            .collect()
-    }
-
     async fn publish_updates(&self, updates: Vec<(Url, Vec<Diagnostic>, Option<i32>)>) {
         for (uri, diagnostics, version) in updates {
             self.client
@@ -1365,9 +2300,6 @@ impl Backend {
     }
 
     /// Custom LSP request `notist/editorDecor` (Lane 0 hot path).
-    ///
-    /// Reads directly from the in-memory open document table (or optional inline
-    /// `text` payload) without ever blocking on `state` / vault scanning.
     async fn editor_decor(
         &self,
         params: EditorDecorParams,
@@ -1431,73 +2363,75 @@ impl Backend {
         &self,
         params: EvalWidgetsParams,
     ) -> Result<Option<EvalWidgetsResponse>> {
-        let version = self
-            .documents
-            .lock()
-            .await
-            .get(&params.uri)
-            .map(|doc| doc.version);
+        // Validate `assetBaseUrl` once at request entry (`D4.5`).
+        let asset_base_url = validate_asset_base_url_opt(params.render.asset_base_url)
+            .map_err(RpcError::invalid_params)?;
 
-        let (rel, vroot, package_env, doc_widgets) = {
+        let open_docs = self.documents.lock().await.clone();
+        let version = open_docs.get(&params.uri).map(|doc| doc.version);
+
+        let (project_key, rel, vroot, package_env, doc_widgets) = {
             let mut state = self.state.lock().await;
-            let Some(rel) = state.uri_to_rel.get(&params.uri).cloned() else {
+            let (key, _) = state.ensure_project_for_uri(&params.uri, &open_docs);
+            let Some(project) = state.projects.get_mut(&key) else {
                 return Ok(None);
             };
-            let vroot = state.vroot.clone();
-            let package_env = state.package_env.clone();
-            let LspState {
-                session,
-                data_files,
-                ..
-            } = &mut *state;
-            refresh_tracked_data_files(session, data_files);
-
-            let Some(mut evaluated) = session.eval_widgets(&rel) else {
+            let Some(rel) = project.uri_to_rel.get(&params.uri).cloned() else {
                 return Ok(None);
             };
-            for _ in 0..8 {
-                if evaluated.missing_data.is_empty() {
-                    break;
-                }
-                let mut loaded_any = false;
-                for data_rel in &evaluated.missing_data {
-                    if load_data_file_from_disk(session, data_files, &vroot, data_rel) {
-                        loaded_any = true;
-                    }
-                }
-                if !loaded_any {
-                    break;
-                }
-                let Some(next) = session.eval_widgets(&rel) else {
-                    return Ok(None);
-                };
-                evaluated = next;
-            }
-            (rel, vroot, package_env, evaluated)
+            project.refresh_tracked_data();
+            let loader = project.make_on_demand_loader();
+            let Some(evaluated) = project.session.eval_widgets_with_loader(&rel, &loader) else {
+                return Ok(None);
+            };
+            project.track_observed_reads(
+                &evaluated.observed_workspace_reads,
+                &evaluated.observed_package_reads,
+            );
+            let vroot = project.vroot.clone();
+            let package_env = project.package_env().cloned();
+            (key, rel, vroot, package_env, evaluated)
         };
 
         let mut custom_nodes: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut resource_paths: Vec<ResourcePath> = Vec::new();
         for w in &doc_widgets.widgets {
             if let Ok(val) = &w.value {
                 match val {
-                    WidgetValue::Block(b) => custom_nodes.extend(collect_custom_nodes(b)),
+                    WidgetValue::Block(b) => {
+                        custom_nodes.extend(collect_custom_nodes(b));
+                        collect_block_resource_paths(b, &mut resource_paths);
+                    }
                     WidgetValue::Inline(i) => {
                         let tmp =
                             Block::new(BlockKind::Paragraph(i.clone()), Attrs::empty(), Span::DUMMY);
                         custom_nodes.extend(collect_custom_nodes(&tmp));
+                        collect_block_resource_paths(&tmp, &mut resource_paths);
                     }
                 }
             }
         }
 
-        let (tags, components) =
-            collect_required_components(custom_nodes, &vroot, package_env.as_ref());
+        let planned = plan_preview_assets(
+            custom_nodes,
+            &resource_paths,
+            &vroot,
+            package_env.as_deref(),
+        );
+        {
+            let mut state = self.state.lock().await;
+            if let Some(project) = state.projects.get_mut(&project_key) {
+                project
+                    .doc_authorized_assets
+                    .insert(params.uri.clone(), planned.authorized_assets);
+            }
+        }
 
         let mut hooks = LspRenderHooks {
             doc_path: rel,
-            tags,
-            package_env: package_env.as_ref(),
-            asset_base_url: params.render.asset_base_url,
+            tags: planned.tags,
+            verified_pkg_mounts: planned.verified_pkg_mounts,
+            asset_base_url,
             math_mode: params.render.math_mode,
             heading_ids: Vec::new(),
             heading_cursor: 0,
@@ -1550,7 +2484,7 @@ impl Backend {
         Ok(Some(EvalWidgetsResponse {
             version,
             widgets,
-            components,
+            components: planned.components,
         }))
     }
 
@@ -1559,98 +2493,122 @@ impl Backend {
         &self,
         params: RenderDocumentParams,
     ) -> Result<Option<RenderDocumentResponse>> {
-        let open_version = self
-            .documents
-            .lock()
-            .await
-            .get(&params.uri)
-            .map(|doc| doc.version);
+        // Validate `assetBaseUrl` once at request entry (`D4.5`).
+        let asset_base_url = validate_asset_base_url_opt(params.render.asset_base_url)
+            .map_err(RpcError::invalid_params)?;
 
-        let (rel, vroot, package_env, evaluated, source_text, line_index, utf16_map) = {
+        let open_docs = self.documents.lock().await.clone();
+        let open_doc = open_docs.get(&params.uri).cloned();
+
+        // Layer 3 (`L3`): transient `text` MUST NEVER mutate the shared project
+        // session and MUST NOT falsely claim `open_version` when differing from
+        // the open buffer!
+        let (response_version, is_transient) = match (&params.text, &open_doc) {
+            (None, Some(doc)) => (Some(doc.version), false),
+            (None, None) => (None, false),
+            (Some(inline), Some(doc)) if doc.source.as_ref() == inline.as_str() => {
+                (Some(doc.version), false)
+            }
+            (Some(_), _) => (None, true),
+        };
+
+        let (project_key, rel, vroot, package_env, evaluated, source_text, line_index, utf16_map) = {
             let mut state = self.state.lock().await;
             let fs_path = params.uri.to_file_path().ok();
-            if let Some(p) = &fs_path
-                && state.vroot == Path::new(".")
-                && let Some(parent) = p.parent()
-            {
-                state.vroot = parent.to_path_buf();
-            }
-            let Some(rel) = state.register_uri(&params.uri, fs_path.clone()) else {
+            let (key, _) = state.ensure_project_for_uri(&params.uri, &open_docs);
+            let Some(project) = state.projects.get_mut(&key) else {
                 return Ok(None);
             };
-            if rel.ends_with(".not") {
-                return Ok(None);
-            }
-
-            if let Some(inline_text) = params.text {
-                state.session.set_file(&rel, inline_text);
-                state.load_reachable_disk_deps(&rel);
-                if state.manifest_uri.is_none()
-                    && let Some(p) = fs_path.as_deref()
-                {
-                    state.sync_replacements(p, self.config_path.as_deref());
-                }
-            } else if !state.session.has_file(&rel) {
-                let Some(path) = fs_path.as_deref() else {
-                    return Ok(None);
-                };
-                let Ok(disk_text) = std::fs::read_to_string(path) else {
-                    return Ok(None);
-                };
-                state.session.set_file(&rel, disk_text);
-                state.load_reachable_disk_deps(&rel);
-                if state.manifest_uri.is_none() {
-                    state.sync_replacements(path, self.config_path.as_deref());
-                }
-            }
-
-            let vroot = state.vroot.clone();
-            let package_env = state.package_env.clone();
-            let LspState {
-                session,
-                data_files,
-                ..
-            } = &mut *state;
-            refresh_tracked_data_files(session, data_files);
-
-            let Some(mut evaluated) = session.eval_document(&rel) else {
-                return Ok(None);
-            };
-            for _ in 0..8 {
-                if evaluated.missing_data.is_empty() {
-                    break;
-                }
-                let mut loaded_any = false;
-                for data_rel in &evaluated.missing_data {
-                    if load_data_file_from_disk(session, data_files, &vroot, data_rel) {
-                        loaded_any = true;
+            let rel = if is_transient {
+                // Compute logical relative key WITHOUT registering/mutating `project.session`!
+                if let Some(existing) = project.uri_to_rel.get(&params.uri) {
+                    existing.clone()
+                } else {
+                    match fs_path.as_deref() {
+                        Some(p) => path_to_rel_under_vroot(&project.vroot, p),
+                        None => normalize_rel(params.uri.path().trim_start_matches('/')),
                     }
                 }
-                if !loaded_any {
-                    break;
-                }
-                let Some(next) = session.eval_document(&rel) else {
+            } else {
+                let Some(r) = project.register_uri(&params.uri, fs_path.as_deref()) else {
                     return Ok(None);
                 };
-                evaluated = next;
+                r
+            };
+            if rel.is_empty() || rel.ends_with(".not") {
+                return Ok(None);
             }
 
-            let source_text = session.get_file(&rel);
-            let line_index = session.line_index(&rel);
-            let utf16_map = if params.source_map {
-                session.utf16_map(&rel)
+            project.refresh_tracked_data();
+
+            if let Some(inline_text) = params.text {
+                // Isolated transient evaluation (`L3`): never mutates `project.session`!
+                let inline_arc: Arc<str> = Arc::from(inline_text);
+                // Load any missing disk `.not` imports referenced by `inline_text`
+                // into Layer 1 without mutating `rel` itself.
+                load_transient_disk_not_deps(project, &rel, &inline_arc, &open_docs);
+                let loader = project.make_on_demand_loader();
+                let evaluated = project
+                    .session
+                    .eval_transient_document_with_loader(&rel, &inline_arc, &loader);
+                let line_index = Some(Arc::new(LineIndex::new(&inline_arc)));
+                let utf16_map = if params.source_map {
+                    Some(Arc::new(Utf16OffsetMap::new(&inline_arc)))
+                } else {
+                    None
+                };
+                (
+                    key,
+                    rel,
+                    project.vroot.clone(),
+                    project.package_env().cloned(),
+                    evaluated,
+                    Some(inline_arc),
+                    line_index,
+                    utf16_map,
+                )
             } else {
-                None
-            };
-            (
-                rel,
-                vroot,
-                package_env,
-                evaluated,
-                source_text,
-                line_index,
-                utf16_map,
-            )
+                if !project.session.has_file(&rel) {
+                    let Some(path) = fs_path.as_deref() else {
+                        return Ok(None);
+                    };
+                    let Ok(disk_text) = std::fs::read_to_string(path) else {
+                        return Ok(None);
+                    };
+                    let disk_arc: Arc<str> = Arc::from(disk_text);
+                    project
+                        .disk_sources
+                        .insert(rel.clone(), Arc::clone(&disk_arc));
+                    project.session.set_file(&rel, disk_arc);
+                    project.load_reachable_disk_deps(&rel, &open_docs);
+                }
+                let loader = project.make_on_demand_loader();
+                let Some(evaluated) = project.session.eval_document_with_loader(&rel, &loader)
+                else {
+                    return Ok(None);
+                };
+                project.track_observed_reads(
+                    &evaluated.observed_workspace_reads,
+                    &evaluated.observed_package_reads,
+                );
+                let source_text = project.session.get_file(&rel);
+                let line_index = project.session.line_index(&rel);
+                let utf16_map = if params.source_map {
+                    project.session.utf16_map(&rel)
+                } else {
+                    None
+                };
+                (
+                    key,
+                    rel,
+                    project.vroot.clone(),
+                    project.package_env().cloned(),
+                    evaluated,
+                    source_text,
+                    line_index,
+                    utf16_map,
+                )
+            }
         };
 
         let missing_imports = evaluated.missing_imports;
@@ -1659,7 +2617,7 @@ impl Backend {
             Ok(block) => block,
             Err(error) => {
                 return Ok(Some(RenderDocumentResponse {
-                    version: open_version,
+                    version: response_version,
                     html: None,
                     title: None,
                     headings: Vec::new(),
@@ -1667,22 +2625,24 @@ impl Backend {
                     error: Some(error),
                     missing_imports,
                     missing_data,
+                    missing_assets: Vec::new(),
+                    package_assets: Vec::new(),
                 }));
             }
         };
 
-        let explicit_title = match block.node().attrs.get("title") {
-            Some(Data::String(t)) => Some(t.to_string()),
-            _ => None,
-        };
         let sectioned = block.sectionize();
         let doc_headings = collect_document_headings(&sectioned);
-        let title = explicit_title.or_else(|| {
-            doc_headings
-                .iter()
-                .find(|h| h.level == 1)
-                .map(|h| h.text.clone())
-        });
+
+        // Preview title (`D5`): match SSG's pure typed `@!Page.title` -> first heading
+        // precedence (ignoring legacy anonymous `@!{ title }`).
+        #[cfg(feature = "ssg")]
+        let explicit_title = notist_ssg::extract_page_metadata(&sectioned).title;
+        #[cfg(not(feature = "ssg"))]
+        let explicit_title: Option<String> = None;
+
+        let title = explicit_title.or_else(|| doc_headings.first().map(|h| h.text.clone()));
+
         let heading_ids: Vec<String> = doc_headings.iter().map(|h| h.id.clone()).collect();
         let headings: Vec<RenderedHeading> = doc_headings
             .into_iter()
@@ -1704,8 +2664,28 @@ impl Backend {
             .collect();
 
         let custom_nodes = collect_custom_nodes(&sectioned);
-        let (tags, components) =
-            collect_required_components(custom_nodes, &vroot, package_env.as_ref());
+        let mut resource_paths = Vec::new();
+        collect_block_resource_paths(&sectioned, &mut resource_paths);
+
+        let planned = plan_preview_assets(
+            custom_nodes,
+            &resource_paths,
+            &vroot,
+            package_env.as_deref(),
+        );
+        let mut package_assets: Vec<String> = planned.authorized_assets.keys().cloned().collect();
+        package_assets.sort();
+
+        // Update this document's `PublishPlan`-authorized allowlist for `notist/readPackageAsset` (`L4`).
+        {
+            let mut state = self.state.lock().await;
+            if let Some(project) = state.projects.get_mut(&project_key) {
+                project
+                    .doc_authorized_assets
+                    .insert(params.uri.clone(), planned.authorized_assets);
+            }
+        }
+
         let source_map = if params.source_map
             && let (Some(source), Some(line_index), Some(utf16_map)) =
                 (source_text, line_index, utf16_map)
@@ -1721,9 +2701,9 @@ impl Backend {
 
         let mut hooks = LspRenderHooks {
             doc_path: rel,
-            tags,
-            package_env: package_env.as_ref(),
-            asset_base_url: params.render.asset_base_url,
+            tags: planned.tags,
+            verified_pkg_mounts: planned.verified_pkg_mounts,
+            asset_base_url,
             math_mode: params.render.math_mode,
             heading_ids,
             heading_cursor: 0,
@@ -1733,20 +2713,236 @@ impl Backend {
         render_block_to(&sectioned, &mut hooks, &mut html);
 
         Ok(Some(RenderDocumentResponse {
-            version: open_version,
+            version: response_version,
             html: Some(html),
             title,
             headings,
-            components,
+            components: planned.components,
             error: None,
             missing_imports,
             missing_data,
+            missing_assets: planned.missing_assets,
+            package_assets,
         }))
+    }
+
+    /// Restricted read-only LSP request `notist/readPackageAsset` (`L4`).
+    ///
+    /// Serves raw bytes (base64 + MIME type) STRICTLY for package assets in the
+    /// `PublishPlan`-authorized allowlist of a rendered document, reading via
+    /// `FileTree::read` (`RootedDir` 64 MiB cap, no-follow symlinks).
+    async fn read_package_asset(
+        &self,
+        params: ReadPackageAssetParams,
+    ) -> Result<ReadPackageAssetResponse> {
+        let raw = params.asset_path.trim();
+        if raw.is_empty() || raw.contains('?') || raw.contains('#') {
+            return Err(RpcError::invalid_params(format!(
+                "invalid package asset path `{}`",
+                params.asset_path
+            )));
+        }
+        let stripped = raw.trim_start_matches('/');
+        let decoded = percent_decode_path(stripped).map_err(RpcError::invalid_params)?;
+        let norm_path =
+            PublishPlan::normalize_rel(Path::new(&decoded)).map_err(RpcError::invalid_params)?;
+        let norm_key = norm_path.to_string_lossy().replace('\\', "/");
+        if !norm_key.starts_with("_notist/pkgs/") {
+            return Err(RpcError::invalid_params(format!(
+                "asset path `{}` must be under `_notist/pkgs/`",
+                params.asset_path
+            )));
+        }
+
+        let asset = {
+            let state = self.state.lock().await;
+            let found = if let Some(doc_uri) = &params.uri {
+                state
+                    .project_for_uri(doc_uri)
+                    .and_then(|(proj, _)| proj.doc_authorized_assets.get(doc_uri))
+                    .and_then(|allow| allow.get(&norm_key))
+                    .cloned()
+                    .or_else(|| {
+                        // Also check by `uri_primary_project` in case the doc was rendered transiently.
+                        state
+                            .uri_primary_project
+                            .get(doc_uri)
+                            .and_then(|k| state.projects.get(k))
+                            .and_then(|proj| proj.doc_authorized_assets.get(doc_uri))
+                            .and_then(|allow| allow.get(&norm_key))
+                            .cloned()
+                    })
+            } else {
+                state.projects.values().find_map(|proj| {
+                    proj.doc_authorized_assets
+                        .values()
+                        .find_map(|allow| allow.get(&norm_key))
+                        .cloned()
+                })
+            };
+            found.ok_or_else(|| {
+                RpcError::invalid_params(format!(
+                    "package asset `{norm_key}` is not authorized by any rendered document's PublishPlan"
+                ))
+            })?
+        };
+
+        let bytes = asset
+            .files
+            .read(&asset.rel)
+            .map_err(|err| RpcError::invalid_params(format!("failed to read package asset: {err}")))?;
+        let mime_type = mime_type_for_path(&asset.rel).to_owned();
+        let content = base64_encode(&bytes);
+        Ok(ReadPackageAssetResponse {
+            asset_path: norm_key,
+            mime_type,
+            encoding: "base64",
+            content,
+        })
+    }
+
+    /// Read-only LSP request `notist/readVirtualDocument` (`L2`).
+    ///
+    /// Serves exact source text for `notist-builtin:///` and `notist-git:///`
+    /// virtual URIs returned by goto-definition / references.
+    async fn read_virtual_document(
+        &self,
+        params: ReadVirtualDocumentParams,
+    ) -> Result<ReadVirtualDocumentResponse> {
+        let uri = params.uri;
+        match uri.scheme() {
+            "notist-builtin" => {
+                let raw_key = percent_decode_path(uri.path().trim_start_matches('/'))
+                    .map_err(RpcError::invalid_params)?;
+                let state = self.state.lock().await;
+                let found = state
+                    .projects
+                    .values()
+                    .find_map(|p| p.session.notist_module_source(&raw_key));
+                #[cfg(feature = "ssg")]
+                let found = found.or_else(|| {
+                    let rel = raw_key.strip_prefix("notist/")?;
+                    notist_ssg::virtual_modules()
+                        .into_iter()
+                        .find(|(r, _)| *r == rel)
+                        .map(|(_, src)| Arc::from(src))
+                });
+                let text = found
+                    .ok_or_else(|| {
+                        RpcError::invalid_params(format!(
+                            "unknown built-in virtual document `{uri}`"
+                        ))
+                    })?
+                    .to_string();
+                Ok(ReadVirtualDocumentResponse {
+                    uri,
+                    text,
+                    read_only: true,
+                })
+            }
+            "notist-git" => {
+                let target = {
+                    let state = self.state.lock().await;
+                    state
+                        .projects
+                        .values()
+                        .find_map(|p| p.virtual_docs.get(&uri).cloned())
+                        .ok_or_else(|| {
+                            RpcError::invalid_params(format!(
+                                "unknown git virtual document `{uri}`"
+                            ))
+                        })?
+                };
+                match target {
+                    VirtualDocTarget::Git { rel, files } => {
+                        let text = files
+                            .read_str(&rel)
+                            .map_err(|err| {
+                                RpcError::invalid_params(format!(
+                                    "failed to read git virtual document `{uri}`: {err}"
+                                ))
+                            })?
+                            .to_string();
+                        Ok(ReadVirtualDocumentResponse {
+                            uri,
+                            text,
+                            read_only: true,
+                        })
+                    }
+                    VirtualDocTarget::Builtin => Err(RpcError::invalid_params(format!(
+                        "invalid virtual document target `{uri}`"
+                    ))),
+                }
+            }
+            other => Err(RpcError::invalid_params(format!(
+                "unsupported virtual document URI scheme `{other}` (expected `notist-builtin` or `notist-git`)"
+            ))),
+        }
     }
 }
 
-/// Lane 2: background / watched-file full-vault synchronization & incremental
-/// diagnostic diff publication.
+/// Load any missing on-disk `.not` files imported by a transient `renderDocument`
+/// payload into Layer 1 without mutating the target document itself (`L3`).
+fn load_transient_disk_not_deps(
+    project: &mut ProjectLspState,
+    doc_rel: &str,
+    transient_text: &str,
+    open_docs: &HashMap<Url, OpenDocument>,
+) {
+    let parsed = notist_core::parse_document(transient_text);
+    let pkg_ctx = project.session.package_context().clone();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for decl in &parsed.program.root.declarations {
+        if let notist_core::Decl::Import(imp) = decl
+            && let Ok(target) = pkg_ctx.resolve_import(doc_rel, &imp.path)
+            && seen.insert(target.clone())
+        {
+            queue.push_back(target);
+        }
+    }
+    while let Some(target_rel) = queue.pop_front() {
+        if project.session.has_file(&target_rel)
+            || project.session.notist_module_source(&target_rel).is_some()
+            || !is_safe_rel_path(&target_rel)
+        {
+            continue;
+        }
+        let Ok(rooted) = RootedDir::open(&project.vroot) else {
+            continue;
+        };
+        let Ok(bytes) = rooted.read_bounded(&target_rel, MAX_READ_BYTES) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let fs_path = canonical_or_norm(&project.vroot.join(&target_rel));
+        let Ok(uri) = Url::from_file_path(&fs_path) else {
+            continue;
+        };
+        let disk_arc: Arc<str> = Arc::from(text);
+        project
+            .disk_sources
+            .insert(target_rel.clone(), Arc::clone(&disk_arc));
+        project.uri_to_rel.insert(uri.clone(), target_rel.clone());
+        project.files.insert(target_rel.clone(), uri.clone());
+        project
+            .fs_to_rels
+            .entry(fs_path)
+            .or_default()
+            .insert(target_rel.clone());
+        let effective = open_docs
+            .get(&uri)
+            .map(|d| Arc::clone(&d.source))
+            .unwrap_or(disk_arc);
+        project.session.set_file(&target_rel, effective);
+        project.load_reachable_disk_deps(&target_rel, open_docs);
+    }
+}
+
+/// Lane 2: background / watched-file multi-project workspace synchronization
+/// & incremental diagnostic diff publication (`L1`, `L2`).
 async fn sync_vault_from_disk(
     client: &Client,
     state_lock: &Arc<tokio::sync::Mutex<LspState>>,
@@ -1782,13 +2978,14 @@ async fn sync_vault_from_disk(
         let paths = discover_workspace_sources(&root_owned, &DiscoverOptions::default());
         let mut loaded = Vec::with_capacity(paths.len());
         for fs_path in paths {
-            let Ok(text) = std::fs::read_to_string(&fs_path) else {
+            let canon = canonical_or_norm(&fs_path);
+            let Ok(text) = std::fs::read_to_string(&canon) else {
                 continue;
             };
-            let Ok(uri) = Url::from_file_path(&fs_path) else {
+            let Ok(uri) = Url::from_file_path(&canon) else {
                 continue;
             };
-            loaded.push((fs_path, uri, text));
+            loaded.push((canon, uri, text));
         }
         loaded
     })
@@ -1819,79 +3016,157 @@ async fn sync_vault_from_disk(
 
     let updates = {
         let mut state = state_lock.lock().await;
-        state.vroot = root.to_path_buf();
+        state.workspace_root = Some(root.to_path_buf());
+        let canon_ws = canonical_or_norm(root);
+        let mut manifest_cache = ManifestCache::new();
 
-        let mut live_rels: BTreeSet<String> = BTreeSet::new();
-        let mut entries: Vec<(String, Arc<str>)> = Vec::with_capacity(total + open_docs.len());
-
-        // 1. Apply open overlays first (always take precedence over disk).
-        for (uri, doc) in &open_docs {
-            let fs_path = uri.to_file_path().ok();
-            if let Some(rel) = state.register_uri(uri, fs_path) {
-                live_rels.insert(rel.clone());
-                entries.push((rel, Arc::clone(&doc.source)));
-            }
-        }
-
-        // 2. Apply discovered disk files (skipping URIs currently open as overlays).
+        // Group discovered disk files AND open documents by their owning `ProjectKey` (`L1`).
+        let mut grouped_disk: BTreeMap<ProjectKey, Vec<(PathBuf, Url, Arc<str>)>> = BTreeMap::new();
         for (fs_path, uri, text) in discovered {
-            if open_docs.contains_key(&uri) {
-                continue;
-            }
-            let rel = path_to_rel_under_vroot(&state.vroot, &fs_path);
-            if rel.is_empty() || !live_rels.insert(rel.clone()) {
-                continue;
-            }
-            state.uri_to_rel.insert(uri.clone(), rel.clone());
-            state.files.insert(rel.clone(), uri);
-            entries.push((rel, Arc::from(text)));
+            let key = match ProjectContext::resolve_key_for_path(
+                &fs_path,
+                config_path,
+                &mut manifest_cache,
+            ) {
+                Ok(ProjectKey::Manifest(m)) => ProjectKey::Manifest(m),
+                Ok(ProjectKey::Standalone(_)) => ProjectKey::Standalone(canon_ws.clone()),
+                Err(_) => ProjectKey::Standalone(canon_ws.clone()),
+            };
+            state.uri_primary_project.insert(uri.clone(), key.clone());
+            grouped_disk
+                .entry(key)
+                .or_default()
+                .push((fs_path, uri, Arc::from(text)));
         }
 
-        // 3. Remove deleted files from maps and sync source files (preserving data files).
-        let stale_rels: Vec<(String, Url)> = state
-            .files
-            .iter()
-            .filter(|(rel, _)| !live_rels.contains(*rel))
-            .map(|(rel, uri)| (rel.clone(), uri.clone()))
-            .collect();
+        let mut all_keys: BTreeSet<ProjectKey> = grouped_disk.keys().cloned().collect();
+        all_keys.extend(state.projects.keys().cloned());
+        for uri in open_docs.keys() {
+            let key = state.resolve_project_key_for_uri(uri, &mut manifest_cache);
+            state.uri_primary_project.insert(uri.clone(), key.clone());
+            all_keys.insert(key);
+        }
+
         let mut out = Vec::new();
-        for (rel, uri) in stale_rels {
-            state.files.remove(&rel);
-            state.uri_to_rel.remove(&uri);
-            if state.published.remove(&uri).is_some() {
-                out.push((uri, Vec::new(), None));
-            }
-        }
+        for key in all_keys {
+            let disk_list = grouped_disk.remove(&key).unwrap_or_default();
+            let (stale_from_ctx, all_rels_for_proj) = {
+                let LspState {
+                    projects,
+                    uri_primary_project,
+                    ..
+                } = &mut *state;
+                let project = projects
+                    .entry(key.clone())
+                    .or_insert_with(|| ProjectLspState::new(key.clone()));
 
-        state
-            .session
-            .sync_source_files(entries.iter().map(|(p, s)| (p.as_str(), Arc::clone(s))));
-        state.sync_replacements(root, config_path);
-        // Remove any non-canonical workspace duplicate keys for files that belong to
-        // a loaded dependency package (so path deps inside the workspace are checked
-        // strictly under their canonical `<PackageId>/<rel>` keys).
-        if let Some(pkg_env) = state.package_env.clone() {
-            for dep_mod in &pkg_env.dep_modules {
-                let raw_rel = path_to_rel_under_vroot(&state.vroot, &dep_mod.fs_path);
-                if !raw_rel.is_empty() && raw_rel != dep_mod.module_key {
-                    live_rels.remove(&raw_rel);
-                    state.files.remove(&raw_rel);
-                    state.session.remove_file(&raw_rel);
+                // 1. Sync `ProjectContext` FIRST (loads `dep_modules` under canonical
+                //    package keys while preserving active Layer 2 open overlays!).
+                let (_, stale_ctx_uris) = project.sync_context(&open_docs, &mut manifest_cache);
+
+                let dep_fs_set: BTreeSet<PathBuf> = project
+                    .context
+                    .as_ref()
+                    .map(|c| c.dep_fs_to_module_key().into_keys().collect())
+                    .unwrap_or_default();
+
+                let mut live_rels: BTreeSet<String> = BTreeSet::new();
+                let mut entries: Vec<(String, Arc<str>)> = Vec::new();
+
+                // Preserve canonical dependency module keys (always Layer 2 > Layer 1).
+                if let Some(env) = project.package_env().cloned() {
+                    for dep_mod in &env.dep_modules {
+                        live_rels.insert(dep_mod.module_key.clone());
+                        let effective = project
+                            .files
+                            .get(&dep_mod.module_key)
+                            .and_then(|u| open_docs.get(u))
+                            .map(|d| Arc::clone(&d.source))
+                            .unwrap_or_else(|| Arc::clone(&dep_mod.source));
+                        entries.push((dep_mod.module_key.clone(), effective));
+                    }
                 }
-            }
-        }
-        {
+
+                // 2. Apply open editor overlays belonging to this project (Layer 2).
+                for (uri, doc) in &open_docs {
+                    if uri_primary_project.get(uri) != Some(&key) {
+                        continue;
+                    }
+                    let fs_path = uri.to_file_path().ok();
+                    if let Some(rel) = project.register_uri(uri, fs_path.as_deref())
+                        && live_rels.insert(rel.clone())
+                    {
+                        entries.push((rel, Arc::clone(&doc.source)));
+                    }
+                }
+
+                // 3. Apply discovered disk files owned by this project (Layer 1, skipping open overlays
+                //    and never duplicating embedded dependency package files as plain workspace keys!).
+                for (fs_path, uri, text) in disk_list {
+                    if dep_fs_set.contains(&fs_path) {
+                        continue;
+                    }
+                    let rel = path_to_rel_under_vroot(&project.vroot, &fs_path);
+                    if rel.is_empty() {
+                        continue;
+                    }
+                    project.disk_sources.insert(rel.clone(), Arc::clone(&text));
+                    project.uri_to_rel.insert(uri.clone(), rel.clone());
+                    project.files.insert(rel.clone(), uri.clone());
+                    project
+                        .fs_to_rels
+                        .entry(fs_path)
+                        .or_default()
+                        .insert(rel.clone());
+                    if open_docs.contains_key(&uri) {
+                        continue;
+                    }
+                    if live_rels.insert(rel.clone()) {
+                        entries.push((rel, text));
+                    }
+                }
+
+                // 4. Remove stale files deleted from disk and collect URIs to clear diagnostics.
+                let mut stale_uris = stale_ctx_uris;
+                let stale_rels: Vec<(String, Url)> = project
+                    .files
+                    .iter()
+                    .filter(|(rel, _)| !live_rels.contains(*rel))
+                    .map(|(rel, uri)| (rel.clone(), uri.clone()))
+                    .collect();
+                for (rel, uri) in stale_rels {
+                    project.remove_module_entry(&rel, &uri);
+                    stale_uris.push(uri);
+                }
+
+                project
+                    .session
+                    .sync_source_files(entries.iter().map(|(p, s)| (p.as_str(), Arc::clone(s))));
+                // Re-assert Layer 2 overlays across all mapped files in this project.
+                let mapped_rels: Vec<String> = project.files.keys().cloned().collect();
+                for rel in mapped_rels {
+                    project.apply_effective_source(&rel, &open_docs);
+                }
+                project.refresh_tracked_data();
+                project.session.evict(64);
+                (stale_uris, live_rels.into_iter().collect::<Vec<_>>())
+            };
+
+            out.extend(state.clear_stale_diagnostics(stale_from_ctx));
             let LspState {
-                session,
-                data_files,
+                projects,
+                published,
                 ..
             } = &mut *state;
-            refresh_tracked_data_files(session, data_files);
+            if let Some(project) = projects.get(&key) {
+                out.extend(project.collect_diagnostic_updates(
+                    published,
+                    all_rels_for_proj,
+                    None,
+                    &open_versions,
+                ));
+            }
         }
-
-        let all_rels: Vec<String> = live_rels.into_iter().collect();
-        out.extend(state.collect_diagnostic_updates(all_rels, None, &open_versions));
-        state.session.evict(64);
         out
     };
 
@@ -1910,6 +3185,295 @@ async fn sync_vault_from_disk(
                 })),
             })
             .await;
+    }
+}
+
+struct PlannedPreviewAssets {
+    tags: BTreeMap<(String, String), String>,
+    components: Vec<RequiredComponent>,
+    verified_pkg_mounts: BTreeMap<ResourcePath, String>,
+    authorized_assets: HashMap<String, AuthorizedPackageAsset>,
+    missing_assets: Vec<String>,
+}
+
+/// Reuse Wave 1's [`PublishPlan`] to compute the exact authorized set of package
+/// assets (used component closures + verified referenced `ResourceRoot::Package`
+/// assets) and align missing-JS component fallback with HTML/SSG (`L4`).
+fn plan_preview_assets(
+    custom_nodes: BTreeSet<(String, String)>,
+    resource_paths: &[ResourcePath],
+    vroot: &Path,
+    package_env: Option<&ResolvedPackageEnv>,
+) -> PlannedPreviewAssets {
+    let mut publish_plan = PublishPlan::new();
+    let mut tags: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut components: Vec<RequiredComponent> = Vec::with_capacity(custom_nodes.len());
+    let mut authorized_assets: HashMap<String, AuthorizedPackageAsset> = HashMap::new();
+    let mut missing_assets: Vec<String> = Vec::new();
+    let rooted_vroot = RootedDir::open(vroot).ok();
+
+    for (module_path, name) in custom_nodes {
+        if let Some((comps, comp)) =
+            package_env.and_then(|env| env.resolve_component(&module_path, &name))
+        {
+            let mut component_ready = false;
+            match comps.collect_assets_for(&[comp.name.as_str()]) {
+                Ok(asset_pairs) => {
+                    if let Some(files) = &comps.files {
+                        let mut claim_ok = true;
+                        for (pkg_rel, mount_rel) in asset_pairs {
+                            if let Err(err) = publish_plan.claim(
+                                &mount_rel,
+                                PublishOwner::ComponentAsset {
+                                    component: comp.name.clone(),
+                                    source: pkg_rel.clone(),
+                                },
+                                format!("pkg:{}/{}", comp.pkg_id.as_str(), pkg_rel),
+                            ) {
+                                missing_assets.push(err);
+                                claim_ok = false;
+                                break;
+                            }
+                            authorized_assets.insert(
+                                mount_rel,
+                                AuthorizedPackageAsset {
+                                    rel: pkg_rel,
+                                    files: Arc::clone(files),
+                                },
+                            );
+                        }
+                        if claim_ok
+                            && publish_plan
+                                .register_component(
+                                    module_path.clone(),
+                                    name.clone(),
+                                    comp.tag.clone(),
+                                    &comp.mount_entry_rel,
+                                )
+                                .is_ok()
+                        {
+                            component_ready = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    missing_assets.push(err);
+                }
+            }
+            if component_ready {
+                tags.insert((module_path.clone(), name.clone()), comp.tag.clone());
+            }
+            components.push(RequiredComponent {
+                tag: comp.tag.clone(),
+                module_path,
+                name,
+                entry_path: component_ready.then(|| comp.mount_entry_rel.clone()),
+                script_candidates: vec![comp.mount_entry_rel.clone()],
+            });
+        } else {
+            let tag = web_component_tag(&module_path, &name);
+            let script_candidates = web_component_script_candidates(&module_path, &name);
+            let entry_path = script_candidates
+                .iter()
+                .find(|cand| {
+                    is_safe_rel_path(cand)
+                        && rooted_vroot
+                            .as_ref()
+                            .is_some_and(|dir| dir.exists_regular_file(cand))
+                })
+                .cloned();
+            // Align fallback with HTML/SSG (`L4`): ONLY register a custom element tag
+            // when a real JS module entry exists! Otherwise `notist-html` emits the
+            // unified semantic fallback (`<div class="notist-component-fallback">`).
+            if entry_path.is_some() {
+                tags.insert((module_path.clone(), name.clone()), tag.clone());
+            }
+            components.push(RequiredComponent {
+                tag,
+                module_path,
+                name,
+                entry_path,
+                script_candidates,
+            });
+        }
+    }
+
+    // Verify existence of every referenced `ResourceRoot::Package` asset and add
+    // ONLY existing referenced files to the `PublishPlan` allowlist (`L4`).
+    let mut verified_pkg_mounts: BTreeMap<ResourcePath, String> = BTreeMap::new();
+    let mut seen_missing: BTreeSet<String> = BTreeSet::new();
+    for path in resource_paths {
+        let ResourceRoot::Package(pkg_id) = path.root() else {
+            continue;
+        };
+        if path.is_root() || verified_pkg_mounts.contains_key(path) {
+            continue;
+        }
+        let rel = path.rel();
+        let resolved_tree: Option<Arc<dyn FileTree>> = package_env.and_then(|env| {
+            env.package_components
+                .get(pkg_id)
+                .and_then(|c| c.files.clone())
+                .or_else(|| env.import_context.package_trees.get(pkg_id).cloned())
+        });
+        let mount_rel = package_env.and_then(|env| env.package_mount_path(pkg_id, rel));
+
+        if let (Some(files), Some(mount_rel)) = (resolved_tree, mount_rel)
+            && files.exists(rel)
+        {
+            match publish_plan.claim(
+                &mount_rel,
+                PublishOwner::PackageAsset {
+                    package_id: pkg_id.as_str().to_owned(),
+                    rel: rel.to_owned(),
+                },
+                format!("pkg:{}/{rel}", pkg_id.as_str()),
+            ) {
+                Ok(_) => {
+                    authorized_assets.insert(
+                        mount_rel.clone(),
+                        AuthorizedPackageAsset {
+                            rel: rel.to_owned(),
+                            files,
+                        },
+                    );
+                    verified_pkg_mounts.insert(path.clone(), mount_rel);
+                }
+                Err(err) => {
+                    if seen_missing.insert(err.clone()) {
+                        missing_assets.push(err);
+                    }
+                }
+            }
+        } else {
+            let msg = format!("missing package asset `{path}`");
+            if seen_missing.insert(msg.clone()) {
+                missing_assets.push(msg);
+            }
+        }
+    }
+
+    PlannedPreviewAssets {
+        tags,
+        components,
+        verified_pkg_mounts,
+        authorized_assets,
+        missing_assets,
+    }
+}
+
+fn collect_block_resource_paths(block: &Block, out: &mut Vec<ResourcePath>) {
+    fn walk_data(data: &Data, out: &mut Vec<ResourcePath>) {
+        match data {
+            Data::Path(p) => out.push(p.clone()),
+            Data::List(items) => {
+                for item in items.iter() {
+                    walk_data(item, out);
+                }
+            }
+            Data::Dict(entries) => {
+                for (_, v) in entries.iter() {
+                    walk_data(v, out);
+                }
+            }
+            Data::Struct(_, fields) => match fields {
+                notist::StructFields::Unit => {}
+                notist::StructFields::Tuple(items) => {
+                    for item in items.iter() {
+                        walk_data(item, out);
+                    }
+                }
+                notist::StructFields::Named(entries) => {
+                    for (_, v) in entries.iter() {
+                        walk_data(v, out);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    fn walk_cv(v: &CustomValue, out: &mut Vec<ResourcePath>) {
+        match v {
+            CustomValue::Path(p) => out.push(p.clone()),
+            CustomValue::Data(d) => walk_data(d, out),
+            CustomValue::Inline(inl) => walk_inline(inl, out),
+            CustomValue::Block(blk) => collect_block_resource_paths(blk, out),
+            CustomValue::DataList(items) | CustomValue::ContentList(items) => {
+                for item in items.iter() {
+                    walk_cv(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_inline(inline: &Inline, out: &mut Vec<ResourcePath>) {
+        match &inline.node().kind {
+            InlineKind::LinkPath { target, label } => {
+                out.push(target.clone());
+                walk_inline(label, out);
+            }
+            InlineKind::ImagePath { target, .. } => {
+                out.push(target.clone());
+            }
+            InlineKind::Fragment(items) => {
+                for item in items.iter() {
+                    walk_inline(item, out);
+                }
+            }
+            InlineKind::Strong(inner)
+            | InlineKind::Emph(inner)
+            | InlineKind::Strike(inner)
+            | InlineKind::Underline(inner)
+            | InlineKind::Link { label: inner, .. } => walk_inline(inner, out),
+            InlineKind::Custom(custom) => {
+                for (_, v) in custom.props.iter() {
+                    walk_cv(v, out);
+                }
+                if let Some(slot) = &custom.default_slot {
+                    walk_cv(slot, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match &block.node().kind {
+        BlockKind::Fragment(items) | BlockKind::List { items, .. } => {
+            for item in items.iter() {
+                collect_block_resource_paths(item, out);
+            }
+        }
+        BlockKind::Paragraph(inl) | BlockKind::Heading { title: inl, .. } => {
+            walk_inline(inl, out);
+        }
+        BlockKind::Document(body)
+        | BlockKind::Callout { body, .. }
+        | BlockKind::Quote(body)
+        | BlockKind::Div(body)
+        | BlockKind::SectionBox(body) => collect_block_resource_paths(body, out),
+        BlockKind::Section { heading, body } => {
+            collect_block_resource_paths(heading, out);
+            collect_block_resource_paths(body, out);
+        }
+        BlockKind::Table { headers, rows, .. } => {
+            for cell in headers.iter() {
+                walk_inline(cell, out);
+            }
+            for row in rows.iter() {
+                for cell in row.iter() {
+                    walk_inline(cell, out);
+                }
+            }
+        }
+        BlockKind::Custom(custom) => {
+            for (_, v) in custom.props.iter() {
+                walk_cv(v, out);
+            }
+            if let Some(slot) = &custom.default_slot {
+                walk_cv(slot, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1959,109 +3523,6 @@ fn is_safe_rel_path(rel: &str) -> bool {
         })
 }
 
-fn load_data_file_from_disk(
-    session: &mut WorkspaceSession,
-    data_files: &mut HashMap<String, TrackedDiskFile>,
-    vroot: &Path,
-    data_rel: &str,
-) -> bool {
-    if !is_safe_rel_path(data_rel) {
-        return false;
-    }
-    let fs_path = vroot.join(data_rel);
-    let Ok(meta) = std::fs::metadata(&fs_path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    let Ok(text) = std::fs::read_to_string(&fs_path) else {
-        return false;
-    };
-    session.set_file(data_rel, text);
-    data_files.insert(
-        data_rel.to_owned(),
-        TrackedDiskFile {
-            fs_path,
-            modified: meta.modified().ok(),
-            len: meta.len(),
-        },
-    );
-    true
-}
-
-fn refresh_tracked_data_files(
-    session: &mut WorkspaceSession,
-    data_files: &mut HashMap<String, TrackedDiskFile>,
-) {
-    let mut removed: Vec<String> = Vec::new();
-    for (rel, tracked) in data_files.iter_mut() {
-        match std::fs::metadata(&tracked.fs_path) {
-            Ok(meta) if meta.is_file() => {
-                let modified = meta.modified().ok();
-                let len = meta.len();
-                if modified != tracked.modified || len != tracked.len {
-                    match std::fs::read_to_string(&tracked.fs_path) {
-                        Ok(text) => {
-                            session.set_file(rel, text);
-                            tracked.modified = modified;
-                            tracked.len = len;
-                        }
-                        Err(_) => {
-                            session.remove_file(rel);
-                            removed.push(rel.clone());
-                        }
-                    }
-                }
-            }
-            _ => {
-                session.remove_file(rel);
-                removed.push(rel.clone());
-            }
-        }
-    }
-    for rel in removed {
-        data_files.remove(&rel);
-    }
-}
-
-fn collect_required_components(
-    custom_nodes: BTreeSet<(String, String)>,
-    vroot: &Path,
-    package_env: Option<&notist::packages::ResolvedPackageEnv>,
-) -> (BTreeMap<(String, String), String>, Vec<RequiredComponent>) {
-    let mut tags: BTreeMap<(String, String), String> = BTreeMap::new();
-    let mut components: Vec<RequiredComponent> = Vec::with_capacity(custom_nodes.len());
-    for (module_path, name) in custom_nodes {
-        let (tag, entry_path, script_candidates) = if let Some((_, comp)) =
-            package_env.and_then(|env| env.resolve_component(&module_path, &name))
-        {
-            (
-                comp.tag.clone(),
-                Some(comp.mount_entry_rel.clone()),
-                vec![comp.mount_entry_rel.clone()],
-            )
-        } else {
-            let tag = web_component_tag(&module_path, &name);
-            let script_candidates = web_component_script_candidates(&module_path, &name);
-            let entry_path = script_candidates
-                .iter()
-                .find(|cand| is_safe_rel_path(cand) && vroot.join(cand).is_file())
-                .cloned();
-            (tag, entry_path, script_candidates)
-        };
-        tags.insert((module_path.clone(), name.clone()), tag.clone());
-        components.push(RequiredComponent {
-            tag,
-            module_path,
-            name,
-            entry_path,
-            script_candidates,
-        });
-    }
-    (tags, components)
-}
-
 struct LspSourceMap {
     source: Arc<str>,
     line_index: Arc<LineIndex>,
@@ -2073,7 +3534,10 @@ impl LspSourceMap {
         if span.is_empty() {
             return;
         }
-        let start_line = self.line_index.position(&self.source, span.start as usize).line;
+        let start_line = self
+            .line_index
+            .position(&self.source, span.start as usize)
+            .line;
         let end_byte = span.end.saturating_sub(1).max(span.start) as usize;
         let end_line = self.line_index.position(&self.source, end_byte).line;
         let utf16_start = self.utf16_map.byte_to_utf16(span.start);
@@ -2085,10 +3549,10 @@ impl LspSourceMap {
     }
 }
 
-struct LspRenderHooks<'a> {
+struct LspRenderHooks {
     doc_path: String,
     tags: BTreeMap<(String, String), String>,
-    package_env: Option<&'a notist::packages::ResolvedPackageEnv>,
+    verified_pkg_mounts: BTreeMap<ResourcePath, String>,
     asset_base_url: Option<String>,
     math_mode: MathRenderMode,
     heading_ids: Vec<String>,
@@ -2096,7 +3560,7 @@ struct LspRenderHooks<'a> {
     source_map: Option<LspSourceMap>,
 }
 
-impl RenderHooks for LspRenderHooks<'_> {
+impl RenderHooks for LspRenderHooks {
     fn next_heading_id(&mut self) -> Option<&str> {
         let id = self.heading_ids.get(self.heading_cursor).map(String::as_str);
         self.heading_cursor += 1;
@@ -2111,9 +3575,6 @@ impl RenderHooks for LspRenderHooks<'_> {
 
     fn resolve_path(&mut self, path: &ResourcePath) -> Option<String> {
         let base = self.asset_base_url.as_deref()?;
-        if !is_safe_asset_base_url(base) {
-            return None;
-        }
         match path.root() {
             ResourceRoot::Workspace => {
                 if path.is_root() {
@@ -2121,19 +3582,13 @@ impl RenderHooks for LspRenderHooks<'_> {
                 }
                 Some(join_asset_base_url(base, path.rel()))
             }
-            ResourceRoot::Package(pkg_id) => {
+            ResourceRoot::Package(_) => {
                 if path.is_root() {
                     return None;
                 }
-                let mount_rel = if let Some(env) = self.package_env {
-                    env.package_mount_path(pkg_id, path.rel())?
-                } else if pkg_id.is_builtin() {
-                    let slug = notist::package_slug(pkg_id, "notist");
-                    format!("_notist/pkgs/{slug}/{}", path.rel())
-                } else {
-                    return None;
-                };
-                Some(join_asset_base_url(base, &mount_rel))
+                // Only emit URLs for verified, `PublishPlan`-authorized package assets (`L4`).
+                let mount_rel = self.verified_pkg_mounts.get(path)?;
+                Some(join_asset_base_url(base, mount_rel))
             }
         }
     }
@@ -2142,9 +3597,7 @@ impl RenderHooks for LspRenderHooks<'_> {
         if is_safe_url(url) {
             return true;
         }
-        if let Some(base) = self.asset_base_url.as_deref()
-            && is_safe_asset_base_url(base)
-        {
+        if let Some(base) = self.asset_base_url.as_deref() {
             let trimmed = base.trim_end_matches('/');
             return url == trimmed
                 || url
@@ -2243,7 +3696,7 @@ impl RenderHooks for LspRenderHooks<'_> {
     }
 }
 
-impl LspRenderHooks<'_> {
+impl LspRenderHooks {
     fn render_math_inner(
         &mut self,
         expr: &str,
@@ -2321,35 +3774,120 @@ fn resolve_relative_asset(doc_path: &str, rel_target: &str) -> String {
     }
 }
 
+/// Unified URL joining and segment percent-encoding across BOTH `Path` and
+/// legacy image/link branches (`D4.5`).
 fn join_asset_base_url(base: &str, rel_path: &str) -> String {
-    let encoded: Vec<String> = rel_path.split('/').map(percent_encode_segment).collect();
+    let encoded = encode_url_path(rel_path);
     let trimmed = base.trim_end_matches('/');
-    format!("{trimmed}/{}", encoded.join("/"))
+    format!("{trimmed}/{encoded}")
+}
+
+/// Validate `assetBaseUrl` once at request entry against an explicit safe
+/// scheme allowlist (`D4.5`), rejecting `javascript:`, `data:`, `vbscript:`,
+/// `file:`, arbitrary unknown schemes, control chars, and whitespace.
+fn validate_asset_base_url_opt(
+    base: Option<String>,
+) -> std::result::Result<Option<String>, String> {
+    match base {
+        None => Ok(None),
+        Some(raw) => {
+            if is_safe_asset_base_url(&raw) {
+                Ok(Some(raw))
+            } else {
+                Err(format!(
+                    "unsafe or unsupported assetBaseUrl `{raw}` (allowed schemes: http, https, celestite-file, celestite, vscode-webview-resource, vscode-resource, tauri, asset, notist-asset, or root-relative `/...`)"
+                ))
+            }
+        }
+    }
 }
 
 fn is_safe_asset_base_url(base: &str) -> bool {
-    if base.is_empty() || base.chars().any(char::is_control) {
-        return false;
-    }
-    if is_safe_url(base) {
-        return true;
-    }
-    let Some((scheme, _)) = base.split_once("://") else {
-        return false;
-    };
-    let bytes = scheme.as_bytes();
-    if bytes.is_empty()
-        || !bytes[0].is_ascii_alphabetic()
-        || !bytes[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    if base.is_empty()
+        || base.chars().any(|c| c.is_control() || c.is_whitespace())
+        || base.contains(['?', '#'])
     {
         return false;
     }
-    !matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "javascript" | "vbscript" | "data"
-    )
+    // Root-relative path (`/assets` or `/`), rejecting protocol-relative `//...`
+    // and parent traversals `..`.
+    if let Some(rest) = base.strip_prefix('/') {
+        if rest.starts_with('/') {
+            return false;
+        }
+        return !rest.split('/').any(|seg| seg == ".." || seg.contains(':'));
+    }
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    const ALLOWED_SCHEMES: &[&str] = &[
+        "http",
+        "https",
+        "celestite-file",
+        "celestite",
+        "vscode-webview-resource",
+        "vscode-resource",
+        "tauri",
+        "asset",
+        "notist-asset",
+    ];
+    let lower = scheme.to_ascii_lowercase();
+    ALLOWED_SCHEMES.contains(&lower.as_str())
+}
+
+fn mime_type_for_path(rel: &str) -> &'static str {
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "not") => "text/plain; charset=utf-8",
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Zero-dependency RFC 4648 standard Base64 encoder for `notist/readPackageAsset`.
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn collect_workspace_asset_paths(vroot: &Path) -> Vec<String> {
@@ -2368,7 +3906,9 @@ fn collect_workspace_asset_paths(vroot: &Path) -> Vec<String> {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.starts_with('.') || matches!(name, "target" | "node_modules" | "public") {
+            if name.starts_with('.')
+                || matches!(name, "target" | "node_modules" | "public" | "notist-output")
+            {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
@@ -2378,6 +3918,10 @@ fn collect_workspace_asset_paths(vroot: &Path) -> Vec<String> {
                 continue;
             }
             if ft.is_dir() {
+                // Skip nested Notist packages (they have their own logical root).
+                if path.join("Notist.toml").is_file() {
+                    continue;
+                }
                 stack.push(path);
             } else if ft.is_file() {
                 let rel = path_to_rel_under_vroot(vroot, &path);
@@ -2388,18 +3932,6 @@ fn collect_workspace_asset_paths(vroot: &Path) -> Vec<String> {
                     }
                 }
             }
-        }
-    }
-    out
-}
-
-fn percent_encode_segment(seg: &str) -> String {
-    let mut out = String::with_capacity(seg.len());
-    for b in seg.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            let _ = write!(out, "%{b:02X}");
         }
     }
     out
@@ -2459,33 +3991,6 @@ fn to_lsp_position(position: Utf16Position) -> Position {
 fn to_lsp_range(lines: &LineIndex, source: &str, span: Span) -> Range {
     let (start, end) = lines.range(source, span);
     Range::new(to_lsp_position(start), to_lsp_position(end))
-}
-
-fn replacements_to_workspace_edit(
-    state: &LspState,
-    replacements: Vec<notist::TextReplacement>,
-) -> WorkspaceEdit {
-    let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
-    for rep in replacements {
-        let Some(uri) = state.files.get(&rep.module) else {
-            continue;
-        };
-        let Some(source) = state.session.get_file(&rep.module) else {
-            continue;
-        };
-        let lines = state
-            .session
-            .line_index(&rep.module)
-            .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
-        changes.entry(uri.clone()).or_default().push(TextEdit {
-            range: to_lsp_range(&lines, &source, rep.span),
-            new_text: rep.new_text,
-        });
-    }
-    WorkspaceEdit {
-        changes: Some(changes),
-        ..Default::default()
-    }
 }
 
 fn semantic_tokens_legend() -> SemanticTokensLegend {
@@ -2641,5 +4146,31 @@ mod tests {
             }],
         );
         assert_eq!(doc, "fresh");
+    }
+
+    #[test]
+    fn base64_encoder_matches_rfc4648() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0x00, 0x61, 0x73, 0x6d]), "AGFzbQ==");
+    }
+
+    #[test]
+    fn asset_base_url_allowlist_rejects_unsafe_and_unknown_schemes() {
+        assert!(is_safe_asset_base_url("https://webview.local/root"));
+        assert!(is_safe_asset_base_url("http://127.0.0.1:8080/preview"));
+        assert!(is_safe_asset_base_url("celestite-file://workspace/"));
+        assert!(is_safe_asset_base_url("vscode-webview-resource://authority/root"));
+        assert!(is_safe_asset_base_url("/preview"));
+        assert!(!is_safe_asset_base_url("javascript:alert(1)"));
+        assert!(!is_safe_asset_base_url("javascript://evil/"));
+        assert!(!is_safe_asset_base_url("data:text/html,hi"));
+        assert!(!is_safe_asset_base_url("vbscript://foo"));
+        assert!(!is_safe_asset_base_url("file:///etc/passwd"));
+        assert!(!is_safe_asset_base_url("custom-unknown://foo/bar"));
+        assert!(!is_safe_asset_base_url("//evil.example/root"));
     }
 }

@@ -1,16 +1,16 @@
-//! Unified `Notist.toml` loader for packages, dependencies, and `[[extensions]]`.
+//! Unified `Notist.toml` loader backed by [`notist::ProjectContext`].
 use std::path::{Path, PathBuf};
 
-use notist::ResolvedReplacement;
-use notist::packages::{ResolveMode, ResolvedPackageEnv, resolve_manifest_packages};
+use notist::packages::ResolveMode;
+use notist::ProjectContext;
 
 pub(crate) struct LoadedConfig {
-    pub manifest_path: Option<PathBuf>,
-    pub replacements: Vec<ResolvedReplacement>,
-    pub packages: Option<ResolvedPackageEnv>,
+    pub context: ProjectContext,
+    pub packages: Option<notist::packages::ResolvedPackageEnv>,
 }
 
 /// Locate the nearest `Notist.toml` for `file` (or use explicit `config`).
+#[allow(dead_code)]
 pub(crate) fn locate_manifest(
     file: &Path,
     config: Option<&Path>,
@@ -18,27 +18,15 @@ pub(crate) fn locate_manifest(
     notist::manifest::locate_manifest(file, config)
 }
 
-/// Load packages, dependencies, components, and `[[extensions]]` replacement rules
-/// from an explicit `--config` manifest or the nearest ancestor `Notist.toml`
-/// containing `file`.
+/// Load a unified [`ProjectContext`] snapshot (packages, dependencies, components,
+/// and `[[extensions]]` replacement rules) from an explicit `--config` manifest or
+/// the nearest ancestor `[package]` `Notist.toml` owning `file`.
 pub(crate) fn load_config_for(
     file: &Path,
     config: Option<&Path>,
     mode: ResolveMode,
 ) -> Result<LoadedConfig, String> {
-    let Some(manifest_path) = locate_manifest(file, config)? else {
-        return Ok(LoadedConfig {
-            manifest_path: None,
-            replacements: Vec::new(),
-            packages: None,
-        });
-    };
-    let manifest = notist::manifest::read_manifest(&manifest_path)?;
-    let env = resolve_manifest_packages(&manifest_path, mode, None, None)?;
-    let replacements = env.resolve_structured_extensions(&manifest_path, &manifest)?;
-    Ok(LoadedConfig {
-        manifest_path: Some(manifest_path),
-        replacements,
-        packages: Some(env),
-    })
+    let context = ProjectContext::resolve_for_path(file, config, mode)?;
+    let packages = context.packages.as_deref().cloned();
+    Ok(LoadedConfig { context, packages })
 }

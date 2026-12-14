@@ -24,6 +24,7 @@ use crate::module::{
     normalize_path, resolve_import_path, resolve_module_graph,
 };
 use crate::parser::parse_file_with_frontends;
+use crate::path::ResourcePath;
 use crate::text::heading_slug;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -89,6 +90,13 @@ pub struct StaticLink {
     pub span: Span,
 }
 
+/// A static `p"..."` path literal extracted from a `.md` document or `.not` module AST.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticPath {
+    pub raw: String,
+    pub span: Span,
+}
+
 /// Lightweight per-file structural summary extracted directly from a parsed AST
 /// without evaluating the document. Used for full-vault indexing, broken-link
 /// checking, cross-document anchor resolution, and document outlines.
@@ -108,6 +116,8 @@ pub struct DocumentSummary {
     pub links: Vec<StaticLink>,
     /// Static embedded images appearing in the document body (dynamic expressions skipped).
     pub images: Vec<StaticLink>,
+    /// Static `p"..."` path literals appearing anywhere in the module/document.
+    pub paths: Vec<StaticPath>,
 }
 
 /// Warning emitted for a broken local link or missing `#anchor`.
@@ -147,6 +157,7 @@ pub enum SemanticTokenKind {
     Number = 8,
     Comment = 9,
     Operator = 10,
+    Path = 11,
 }
 
 pub const SEMANTIC_MOD_DECLARATION: u32 = 1 << 0;
@@ -176,6 +187,7 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
     let mut explicit_anchor_spans = BTreeMap::new();
     let mut links = Vec::new();
     let mut images = Vec::new();
+    let mut paths = Vec::new();
 
     for decl in &module.declarations {
         match decl {
@@ -185,6 +197,19 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
                 }
             }
             Decl::Function(func) => {
+                for param in &func.parameters {
+                    if let Some(def) = &param.default {
+                        collect_expr_paths(def, &mut paths);
+                    }
+                }
+                if let Some(slot) = &func.default_slot
+                    && let Some(def) = &slot.default
+                {
+                    collect_expr_paths(def, &mut paths);
+                }
+                if let Some(body) = &func.body {
+                    collect_expr_paths(body, &mut paths);
+                }
                 if is_doc && func.name == DOC_ENTRY {
                     if let Some(body) = &func.body {
                         extract_document_outline_and_links(
@@ -208,6 +233,12 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
                 }
             }
             Decl::Method(method) => {
+                for param in &method.parameters {
+                    if let Some(def) = &param.default {
+                        collect_expr_paths(def, &mut paths);
+                    }
+                }
+                collect_expr_paths(&method.body, &mut paths);
                 outline.push(DocumentSymbol {
                     name: format!("{}.{}", format_type(&method.receiver_type), method.name),
                     detail: Some(format_method_signature(method)),
@@ -218,6 +249,23 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
                 });
             }
             Decl::Struct(st) => {
+                match &st.kind {
+                    StructKind::Unit => {}
+                    StructKind::Tuple(fields) => {
+                        for f in fields {
+                            if let Some(def) = &f.default {
+                                collect_expr_paths(def, &mut paths);
+                            }
+                        }
+                    }
+                    StructKind::Named(fields) => {
+                        for f in fields {
+                            if let Some(def) = &f.default {
+                                collect_expr_paths(def, &mut paths);
+                            }
+                        }
+                    }
+                }
                 outline.push(DocumentSymbol {
                     name: st.name.clone(),
                     detail: Some(format_struct_signature(st)),
@@ -237,6 +285,7 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
         explicit_anchor_spans,
         links,
         images,
+        paths,
     }
 }
 
@@ -391,6 +440,42 @@ pub fn check_document_images(
                 span: image.span,
                 target: image.target.clone(),
                 message: format!("missing image `{}`: `{target_rel}` not found", image.target),
+            });
+        }
+    }
+    issues
+}
+
+/// Validate all static `p"..."` path literals in `from_path` against workspace
+/// file/directory existence, emitting issues for missing targets.
+///
+/// Lexical errors and root-escape errors are already diagnosed during parsing
+/// and type-checking, so this function skips them to avoid duplicate diagnostics.
+pub fn check_document_paths(
+    from_path: &str,
+    paths: &[StaticPath],
+    path_exists: impl Fn(&str) -> bool,
+) -> Vec<LinkWarning> {
+    let mut issues = Vec::new();
+    for item in paths {
+        if item.raw.is_empty() {
+            continue;
+        }
+        let Ok(resolved) = ResourcePath::resolve(from_path, &item.raw) else {
+            continue;
+        };
+        if resolved.is_root() {
+            continue;
+        }
+        if !path_exists(resolved.as_str()) {
+            issues.push(LinkWarning {
+                span: item.span,
+                target: item.raw.clone(),
+                message: format!(
+                    "missing path `{}`: `{}` not found",
+                    item.raw,
+                    resolved.as_str()
+                ),
             });
         }
     }
@@ -2078,7 +2163,7 @@ fn compute_completions(
     // 4. Built-in types & keywords in `.not` code mode
     if !module.is_document && !ctx.after_hash {
         for ty_name in [
-            "Unit", "Bool", "Int", "Float", "String", "Inline", "Block", "Data",
+            "Unit", "Bool", "Int", "Float", "String", "Path", "Inline", "Block", "Data",
         ] {
             if ty_name.starts_with(&ctx.partial) && seen.insert(ty_name.to_owned()) {
                 items.push(CompletionCandidate {
@@ -2574,6 +2659,25 @@ fn build_module_semantic_index(
         push_doc_link(module_path, &target, span, resolve_doc_link, &mut definitions);
     }
 
+    for (span, resolved) in sink.path_literals {
+        semantic_tokens.push(SemanticToken {
+            span,
+            kind: SemanticTokenKind::Path,
+            modifiers: 0,
+        });
+        hovers.push(HoverInfo {
+            span,
+            contents: format!("```not\nPath: {}\n```", resolved),
+        });
+        if !resolved.is_root() {
+            definitions.push(DefinitionLink {
+                origin_span: span,
+                target_module: resolved.as_str().to_owned(),
+                target_span: Span::new(0, 0),
+            });
+        }
+    }
+
     // 4. Lexical tokens for `.not` code modules (keywords, types, strings, numbers, comments)
     if !is_document {
         let covered: HashSet<Span> = semantic_tokens.iter().map(|t| t.span).collect();
@@ -2619,6 +2723,11 @@ fn build_module_semantic_index(
                     kind: SemanticTokenKind::String,
                     modifiers: 0,
                 }),
+                TokenKind::Path => semantic_tokens.push(SemanticToken {
+                    span: tok.span,
+                    kind: SemanticTokenKind::Path,
+                    modifiers: 0,
+                }),
                 TokenKind::Arrow
                 | TokenKind::FatArrow
                 | TokenKind::EqEq
@@ -2640,6 +2749,7 @@ fn build_module_semantic_index(
                             | "Int"
                             | "Float"
                             | "String"
+                            | "Path"
                             | "Inline"
                             | "Block"
                             | "Data"
@@ -3011,6 +3121,7 @@ fn format_expr(expr: &Expr) -> String {
         ExprKind::Int(value) => value.to_string(),
         ExprKind::Float(value) => value.to_string(),
         ExprKind::String(value) => format!("{value:?}"),
+        ExprKind::Path(value) => format!("p{value:?}"),
         ExprKind::InlineLiteral(_) => "[...]".into(),
         ExprKind::BlockLiteral(_) => "[ ... ]".into(),
         ExprKind::ListLiteral(items) => {
@@ -3316,6 +3427,176 @@ fn inline_pieces_has_expr(pieces: &[InlinePiece]) -> bool {
         }
         _ => false,
     })
+}
+
+fn collect_expr_paths(expr: &Expr, out: &mut Vec<StaticPath>) {
+    match &expr.kind {
+        ExprKind::Path(raw) => {
+            out.push(StaticPath {
+                raw: raw.clone(),
+                span: expr.span,
+            });
+        }
+        ExprKind::InlineLiteral(pieces) => collect_inline_paths(pieces, out),
+        ExprKind::BlockLiteral(pieces) => collect_block_paths(pieces, out),
+        ExprKind::Document { attrs, body } => {
+            for attr in attrs {
+                collect_expr_paths(&attr.expr, out);
+            }
+            collect_expr_paths(body, out);
+        }
+        ExprKind::ListLiteral(items) => {
+            for item in items {
+                collect_expr_paths(item, out);
+            }
+        }
+        ExprKind::StructLiteral { target, fields } => {
+            collect_expr_paths(target, out);
+            for field in fields {
+                collect_expr_paths(&field.value, out);
+            }
+        }
+        ExprKind::For { iterable, body, .. } => {
+            collect_expr_paths(iterable, out);
+            collect_expr_paths(body, out);
+        }
+        ExprKind::AttachAttrs(attrs, inner) => {
+            for attr in attrs {
+                collect_expr_paths(&attr.expr, out);
+            }
+            collect_expr_paths(inner, out);
+        }
+        ExprKind::Member(base, _)
+        | ExprKind::TupleIndex(base, _, _)
+        | ExprKind::Instantiate(base, _)
+        | ExprKind::Unary(_, base) => collect_expr_paths(base, out),
+        ExprKind::Let(_, value, body) | ExprKind::Seq(value, body) => {
+            collect_expr_paths(value, out);
+            collect_expr_paths(body, out);
+        }
+        ExprKind::Binary(_, left, right) => {
+            collect_expr_paths(left, out);
+            collect_expr_paths(right, out);
+        }
+        ExprKind::If(cond, then_b, else_b) => {
+            collect_expr_paths(cond, out);
+            collect_expr_paths(then_b, out);
+            collect_expr_paths(else_b, out);
+        }
+        ExprKind::TypeMatch { arms, .. } => {
+            for arm in arms {
+                collect_expr_paths(&arm.body, out);
+            }
+        }
+        ExprKind::Call(callee, args, slot) | ExprKind::MethodCall(callee, _, args, slot) => {
+            collect_expr_paths(callee, out);
+            for arg in args {
+                collect_expr_paths(arg, out);
+            }
+            if let Some(s) = slot {
+                collect_expr_paths(s, out);
+            }
+        }
+        ExprKind::Unit
+        | ExprKind::EmptyParen
+        | ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::String(_)
+        | ExprKind::Name(_)
+        | ExprKind::CompileError(_) => {}
+    }
+}
+
+fn collect_inline_paths(pieces: &[InlinePiece], out: &mut Vec<StaticPath>) {
+    for piece in pieces {
+        match piece {
+            InlinePiece::Attr { attrs, .. } => {
+                for attr in attrs {
+                    collect_expr_paths(&attr.expr, out);
+                }
+            }
+            InlinePiece::Strong(xs, _)
+            | InlinePiece::Emph(xs, _)
+            | InlinePiece::Strike(xs, _)
+            | InlinePiece::Link { label: xs, .. } => collect_inline_paths(xs, out),
+            InlinePiece::Expr(expr, _) => collect_expr_paths(expr, out),
+            InlinePiece::Attributed { attrs, target, .. } => {
+                for attr in attrs {
+                    collect_expr_paths(&attr.expr, out);
+                }
+                collect_inline_paths(std::slice::from_ref(target), out);
+            }
+            InlinePiece::Text(_, _)
+            | InlinePiece::Raw(_, _)
+            | InlinePiece::Image { .. }
+            | InlinePiece::Math(_, _) => {}
+        }
+    }
+}
+
+fn collect_block_paths(pieces: &[BlockPiece], out: &mut Vec<StaticPath>) {
+    for piece in pieces {
+        match piece {
+            BlockPiece::Attr { attrs, .. }
+            | BlockPiece::CodeBlock { attrs, .. }
+            | BlockPiece::Divider { attrs, .. }
+            | BlockPiece::Math { attrs, .. } => {
+                for attr in attrs {
+                    collect_expr_paths(&attr.expr, out);
+                }
+            }
+            BlockPiece::Paragraph { inlines, attrs, .. }
+            | BlockPiece::Heading {
+                title: inlines,
+                attrs,
+                ..
+            } => {
+                for attr in attrs {
+                    collect_expr_paths(&attr.expr, out);
+                }
+                collect_inline_paths(inlines, out);
+            }
+            BlockPiece::List { items, attrs, .. } => {
+                for attr in attrs {
+                    collect_expr_paths(&attr.expr, out);
+                }
+                for item in items {
+                    collect_block_paths(item, out);
+                }
+            }
+            BlockPiece::Quote { body, attrs, .. } => {
+                for attr in attrs {
+                    collect_expr_paths(&attr.expr, out);
+                }
+                collect_block_paths(body, out);
+            }
+            BlockPiece::Table {
+                headers,
+                rows,
+                attrs,
+                ..
+            } => {
+                for attr in attrs {
+                    collect_expr_paths(&attr.expr, out);
+                }
+                for cell in headers {
+                    collect_inline_paths(cell, out);
+                }
+                for row in rows {
+                    for cell in row {
+                        collect_inline_paths(cell, out);
+                    }
+                }
+            }
+            BlockPiece::Expr { expr, attrs, .. } => {
+                for attr in attrs {
+                    collect_expr_paths(&attr.expr, out);
+                }
+                collect_expr_paths(expr, out);
+            }
+        }
+    }
 }
 
 fn attrs_have_explicit_id(attrs: &[AttrExpr]) -> bool {

@@ -150,6 +150,7 @@ fn format_value(value: Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Float(f) => f.to_string(),
         Value::String(s) => format!("{s:?}"),
+        Value::Path(p) => format!("p{:?}", p.as_str()),
         Value::Inline(inline) => inline.to_string(),
         Value::Block(block) => block.to_string(),
         Value::Data(data) => data.to_string(),

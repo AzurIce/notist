@@ -46,6 +46,8 @@ pub enum BuiltinFn {
     StringContains,
     StringReplace,
     StringTrim,
+    // Path methods
+    PathJoin,
     // List methods
     ListLen,
     // Data (and Json alias) methods
@@ -492,10 +494,10 @@ fn build_notist_builtins() -> NotistBuiltins {
         Spec {
             id: DeclId::NOTIST_READ_JSON,
             name: "read_json",
-            display_sig: "fn read_json(path: String) -> Data",
+            display_sig: "fn read_json(path: Path) -> Data",
             type_params: vec![],
             type_param_defaults: vec![],
-            params: vec![String],
+            params: vec![Path],
             default_slot: None,
             returns: Data,
             where_clause: None,
@@ -504,10 +506,10 @@ fn build_notist_builtins() -> NotistBuiltins {
         Spec {
             id: DeclId::NOTIST_READ_TEXT,
             name: "read_text",
-            display_sig: "fn read_text(path: String) -> String",
+            display_sig: "fn read_text(path: Path) -> String",
             type_params: vec![],
             type_param_defaults: vec![],
-            params: vec![String],
+            params: vec![Path],
             default_slot: None,
             returns: String,
             where_clause: None,
@@ -605,6 +607,7 @@ pub(crate) fn lookup_builtin_method(
         (String, "contains") => Some((BuiltinFn::StringContains, vec![String], Bool)),
         (String, "replace") => Some((BuiltinFn::StringReplace, vec![String, String], String)),
         (String, "trim") => Some((BuiltinFn::StringTrim, vec![], String)),
+        (Path, "join") => Some((BuiltinFn::PathJoin, vec![String], Path)),
         (List(_), "len") => Some((BuiltinFn::ListLen, vec![], Int)),
         (Data, "get") => Some((BuiltinFn::DataGet, vec![String], Data)),
         (Data, "at") => Some((BuiltinFn::DataAt, vec![Int], Data)),
@@ -656,6 +659,7 @@ pub(crate) fn builtin_methods_for_type(
             "replace",
             "trim",
         ],
+        Type::Path => &["join"],
         Type::List(_) => &["len"],
         Type::Data => &[
             "get",

@@ -257,7 +257,7 @@ fn f() -> Bool { A { x: 1 } == B { x: 1 } }
 fn unified_data_dict_explicit_conversion_json_alias_and_serialization() {
     struct MockHost;
     impl DataHost for MockHost {
-        fn read_json(&self, _from_doc: &str, _rel_path: &str) -> Result<Data, String> {
+        fn read_json(&self, _path: &notist_core::ResourcePath) -> Result<Data, String> {
             Data::parse(r#"{"k": "from_json", "nums": [10, 20]}"#)
         }
     }
@@ -299,7 +299,7 @@ fn json_alias_roundtrip(j: Json) -> String {
 }
 
 fn run_alias() -> String {
-    let raw = read_json("./data.json");
+    let raw = read_json(p"./data.json");
     json_alias_roundtrip(raw)
 }
 

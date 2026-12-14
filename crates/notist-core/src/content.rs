@@ -4,6 +4,7 @@
 
 use crate::ast::{Span, TableAlign};
 use crate::data::{Data, StructValue, TypeId};
+use crate::path::ResourcePath;
 use std::fmt;
 use std::sync::Arc;
 
@@ -190,6 +191,7 @@ pub enum CustomValue {
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Path(ResourcePath),
     Data(Data),
     Inline(Inline),
     Block(Block),

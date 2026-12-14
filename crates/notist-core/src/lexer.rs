@@ -25,6 +25,7 @@ pub(crate) enum TokenKind {
     Int,
     Float,
     String,
+    Path,
     Content,
     LParen,
     RParen,
@@ -74,6 +75,7 @@ impl TokenKind {
             Self::Int => "integer literal",
             Self::Float => "float literal",
             Self::String => "string literal",
+            Self::Path => "path literal",
             Self::Content => "content literal",
             Self::LParen => "`(`",
             Self::RParen => "`)`",
@@ -177,6 +179,9 @@ fn lex_inner(source: &str, mut comments: Option<&mut Vec<Span>>) -> (Vec<Token>,
             }
             b'r' if i + 1 < len && bytes[i + 1] == b'#' => {
                 i = scan_raw_string(bytes, i, &mut tokens, &mut diagnostics);
+            }
+            b'p' if i + 1 < len && bytes[i + 1] == b'"' => {
+                i = scan_path_literal(bytes, i, &mut tokens, &mut diagnostics);
             }
             b'(' => push_single(&mut tokens, TokenKind::LParen, &mut i),
             b')' => push_single(&mut tokens, TokenKind::RParen, &mut i),
@@ -388,6 +393,43 @@ fn scan_escaped_string(
         diagnostics.push(ParseDiagnostic {
             span: span(start, i),
             message: "unterminated string literal".into(),
+        });
+    }
+    i
+}
+
+fn scan_path_literal(
+    bytes: &[u8],
+    start: usize,
+    tokens: &mut Vec<Token>,
+    diagnostics: &mut Vec<ParseDiagnostic>,
+) -> usize {
+    let len = bytes.len();
+    let mut i = start + 2; // skip `p"`
+    let mut closed = false;
+    while i < len {
+        match bytes[i] {
+            b'\\' if i + 1 < len && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' => {
+                i += 2;
+            }
+            b'"' => {
+                i += 1;
+                closed = true;
+                break;
+            }
+            b'\n' | b'\r' => break,
+            _ => i += 1,
+        }
+    }
+    if closed {
+        tokens.push(Token {
+            kind: TokenKind::Path,
+            span: span(start, i),
+        });
+    } else {
+        diagnostics.push(ParseDiagnostic {
+            span: span(start, i),
+            message: "unterminated path literal".into(),
         });
     }
     i

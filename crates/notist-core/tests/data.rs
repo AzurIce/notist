@@ -1,5 +1,5 @@
 use notist_core::{
-    BlockKind, Data, DataHost, JsonValue, ProjectDiagnosticKind, TypeError, Value,
+    BlockKind, Data, DataHost, JsonValue, ProjectDiagnosticKind, ResourcePath, TypeError, Value,
     check_project,
 };
 use std::collections::HashMap;
@@ -33,22 +33,18 @@ impl MemoryDataHost {
 }
 
 impl DataHost for MemoryDataHost {
-    fn read_text(&self, from_doc: &str, rel_path: &str) -> Result<String, String> {
-        let resolved = notist_core::resolve_import_path(from_doc, rel_path)
-            .map_err(|_| format!("invalid path `{rel_path}` from `{from_doc}`"))?;
+    fn read_text(&self, path: &ResourcePath) -> Result<String, String> {
         self.text_files
-            .get(&resolved)
+            .get(path.as_str())
             .cloned()
-            .ok_or_else(|| format!("missing text `{resolved}`"))
+            .ok_or_else(|| format!("missing text `{path}`"))
     }
 
-    fn read_json(&self, from_doc: &str, rel_path: &str) -> Result<JsonValue, String> {
-        let resolved = notist_core::resolve_import_path(from_doc, rel_path)
-            .map_err(|_| format!("invalid path `{rel_path}` from `{from_doc}`"))?;
+    fn read_json(&self, path: &ResourcePath) -> Result<JsonValue, String> {
         self.json_files
-            .get(&resolved)
+            .get(path.as_str())
             .cloned()
-            .ok_or_else(|| format!("missing json `{resolved}`"))
+            .ok_or_else(|| format!("missing json `{path}`"))
     }
 }
 
@@ -91,7 +87,7 @@ fn parses_json_including_escapes_surrogates_and_nested_containers() {
 #[test]
 fn list_literals_for_expressions_to_string_and_dynamic_containers() {
     let views = r#"
-fn catalog(source: String) -> Block {
+fn catalog(source: Path) -> Block {
     let page = read_json(source);
     let count = page.get("count").as_int(0);
     let version = page.get("version").as_string("unknown");
@@ -129,7 +125,7 @@ fn catalog(source: String) -> Block {
 "#;
     let doc = r#"
 #import "../modules/views.not" as views
-#views.catalog("./data/page-1.json")
+#views.catalog(p"./data/page-1.json")
 "#;
 
     let host = MemoryDataHost::new(&[(
@@ -226,7 +222,7 @@ fn statically_rejects_bad_list_and_for_types() {
 #[test]
 fn standalone_document_check_reuses_shared_lowered_functions_and_splits_eval() {
     let shared_src = r#"
-fn load_item(source: String) -> Block {
+fn load_item(source: Path) -> Block {
     let data = read_json(source);
     para(text(data.get("name").as_string("missing")))
 }
@@ -244,7 +240,7 @@ where C == Inline || C == Block
     let project = check_project(&[("lib/shared.not", shared_src)]).expect("shared project checks");
 
     let doc1 = notist_core::parse_document(
-        "#import \"../lib/shared.not\" as shared\n#shared.load_item(\"./item.json\")\n",
+        "#import \"../lib/shared.not\" as shared\n#shared.load_item(p\"./item.json\")\n",
     );
     assert!(doc1.diagnostics.is_empty());
     // Pure static check: no DataHost needed, and zero extra functions duplicated!
@@ -284,22 +280,22 @@ where C == Inline || C == Block
 #[test]
 fn read_text_and_panic_builtins_work_with_never_coercion() {
     let lib = r#"
-fn checked_text(path: String, must_exist: Bool) -> Block {
+fn checked_text(path: Path, label: String, must_exist: Bool) -> Block {
     let raw = if must_exist {
         read_text(path)
     } else {
-        panic("refused to load: " + path)
+        panic("refused to load: " + label)
     };
     para(text(raw))
 }
 "#;
     let doc_ok = r#"
 #import "./lib.not" as lib
-#lib.checked_text("./.data/greeting.txt", true)
+#lib.checked_text(p"./.data/greeting.txt", "./.data/greeting.txt", true)
 "#;
     let doc_panic = r#"
 #import "./lib.not" as lib
-#lib.checked_text("./.data/greeting.txt", false)
+#lib.checked_text(p"./.data/greeting.txt", "./.data/greeting.txt", false)
 "#;
     let project = check_project(&[
         ("lib.not", lib),

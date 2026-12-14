@@ -129,6 +129,7 @@ pub enum Type {
     Int,
     Float,
     String,
+    Path,
     Inline,
     Block,
     Data,
@@ -390,6 +391,7 @@ pub enum ExprKind {
     Int(i64),
     Float(f64),
     String(String),
+    Path(String),
     InlineLiteral(Vec<InlinePiece>),
     BlockLiteral(Vec<BlockPiece>),
     /// Non-unwrapping document root wrapping top-level document annotations and body.

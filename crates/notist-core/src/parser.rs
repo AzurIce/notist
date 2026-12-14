@@ -293,7 +293,8 @@ fn validate_declarative_value_expr(expr: &Expr, diagnostics: &mut Vec<ParseDiagn
         | ExprKind::Bool(_)
         | ExprKind::Int(_)
         | ExprKind::Float(_)
-        | ExprKind::String(_) => {}
+        | ExprKind::String(_)
+        | ExprKind::Path(_) => {}
         ExprKind::Unary(UnaryOp::Neg, operand)
             if matches!(operand.kind, ExprKind::Int(_) | ExprKind::Float(_)) => {}
         ExprKind::ListLiteral(items) => {
@@ -1153,6 +1154,7 @@ impl<'a> Parser<'a> {
                     "Int" => Ok(Type::Int),
                     "Float" => Ok(Type::Float),
                     "String" => Ok(Type::String),
+                    "Path" => Ok(Type::Path),
                     "Inline" => Ok(Type::Inline),
                     "Block" => Ok(Type::Block),
                     "Data" | "Json" => Ok(Type::Data),
@@ -1836,6 +1838,22 @@ impl<'a> Parser<'a> {
                 })?;
                 Ok(Expr::new(ExprKind::String(value), tok.span))
             }
+            TokenKind::Path => {
+                self.advance();
+                let raw = self.text(tok.span);
+                let value = match decode_path_literal(raw) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.error(tok.span, msg);
+                        return Ok(Expr::new(ExprKind::Path(String::new()), tok.span));
+                    }
+                };
+                if let Err(err) = crate::path::validate_path_literal(&value) {
+                    self.error(tok.span, err.to_string());
+                    return Ok(Expr::new(ExprKind::Path(String::new()), tok.span));
+                }
+                Ok(Expr::new(ExprKind::Path(value), tok.span))
+            }
             TokenKind::Content => self.parse_content_token(),
             TokenKind::True => {
                 self.advance();
@@ -1994,6 +2012,14 @@ fn decode_string(raw: &str) -> Result<String, &'static str> {
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .ok_or("invalid string literal")?;
+    unescape(inner)
+}
+
+fn decode_path_literal(raw: &str) -> Result<String, &'static str> {
+    let inner = raw
+        .strip_prefix("p\"")
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or("invalid path literal")?;
     unescape(inner)
 }
 

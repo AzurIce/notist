@@ -8,6 +8,7 @@ use crate::builtin::{
 };
 use crate::content::Attrs;
 use crate::data::TypeId;
+use crate::path::ResourcePath;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -79,6 +80,7 @@ pub(crate) enum CheckedExpr {
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Path(ResourcePath),
     Local(usize),
     Function(FunctionId),
     Builtin(BuiltinFn, Span),
@@ -144,6 +146,7 @@ pub(crate) enum ModuleExpr {
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Path(ResourcePath),
     Local(usize),
     Function(InstanceKey, Span),
     Builtin(BuiltinFn, Span),
@@ -457,6 +460,10 @@ pub enum TypeError {
     MethodDefaultSlot { method: String },
     FunctionValueDefaultSlot,
     InvalidImportPath(String),
+    InvalidPath {
+        raw: String,
+        message: String,
+    },
     InvalidImportAlias(String),
     MissingModule(String),
     ImportCycle(Vec<String>),
@@ -897,6 +904,7 @@ fn lower_specialized_expr(
         M::Int(n) => C::Int(*n),
         M::Float(f) => C::Float(*f),
         M::String(s) => C::String(Arc::clone(s)),
+        M::Path(p) => C::Path(p.clone()),
         M::Local(slot) => C::Local(*slot),
         M::Function(key, span) => {
             let concrete_args: Vec<Type> = key
@@ -1395,7 +1403,18 @@ fn lower_specialized_expr(
 fn is_reserved_type_name(name: &str) -> bool {
     matches!(
         name,
-        "Unit" | "Bool" | "Int" | "Float" | "String" | "Inline" | "Block" | "Data" | "Json" | "List" | "Never"
+        "Unit"
+            | "Bool"
+            | "Int"
+            | "Float"
+            | "String"
+            | "Path"
+            | "Inline"
+            | "Block"
+            | "Data"
+            | "Json"
+            | "List"
+            | "Never"
     )
 }
 
@@ -1406,6 +1425,7 @@ pub(crate) fn is_pod_type(ty: &Type) -> bool {
         | Type::Int
         | Type::Float
         | Type::String
+        | Type::Path
         | Type::Data
         | Type::Struct(_) => true,
         Type::List(elem) => is_pod_type(elem),
@@ -1518,6 +1538,7 @@ fn resolve_ast_type_in_scope(
         | Type::Int
         | Type::Float
         | Type::String
+        | Type::Path
         | Type::Inline
         | Type::Block
         | Type::Data
@@ -2295,6 +2316,7 @@ pub(crate) fn substitute_type(ty: &Type, params: &[String], args: &[Type]) -> Ty
         | Type::Int
         | Type::Float
         | Type::String
+        | Type::Path
         | Type::Inline
         | Type::Block
         | Type::Data
@@ -2323,6 +2345,7 @@ fn substitute_map(ty: &Type, subst: &HashMap<String, Type>) -> Type {
         | Type::Int
         | Type::Float
         | Type::String
+        | Type::Path
         | Type::Inline
         | Type::Block
         | Type::Data
@@ -2404,6 +2427,7 @@ pub(crate) struct SemanticSink {
     pub(crate) method_refs: Vec<(Span, DeclId)>,
     pub(crate) builtin_method_refs: Vec<(Span, Type, String, Vec<Type>, Type)>,
     pub(crate) doc_links: Vec<(Span, String)>,
+    pub(crate) path_literals: Vec<(Span, ResourcePath)>,
 }
 
 /// Check a standalone expression against a module scope and interface view,
@@ -2593,6 +2617,7 @@ pub fn format_type(ty: &Type) -> String {
         Type::Int => "Int".into(),
         Type::Float => "Float".into(),
         Type::String => "String".into(),
+        Type::Path => "Path".into(),
         Type::Inline => "Inline".into(),
         Type::Block => "Block".into(),
         Type::Data => "Data".into(),
@@ -2709,6 +2734,7 @@ pub fn format_type_error(error: &TypeError) -> String {
             "cannot pass a trailing default content slot `[...]` to a function value".into()
         }
         TypeError::InvalidImportPath(path) => format!("invalid relative import path `{path}`"),
+        TypeError::InvalidPath { raw, message } => format!("invalid path `{raw}`: {message}"),
         TypeError::InvalidImportAlias(alias) => {
             format!("cannot derive valid module alias from `{alias}`")
         }
@@ -2791,6 +2817,7 @@ impl<'a> Checker<'a> {
             | Type::Int
             | Type::Float
             | Type::String
+            | Type::Path
             | Type::Inline
             | Type::Block
             | Type::Data
@@ -4437,6 +4464,33 @@ impl<'a> Checker<'a> {
             ExprKind::Int(n) => (M::Int(*n), Type::Int),
             ExprKind::Float(f) => (M::Float(*f), Type::Float),
             ExprKind::String(s) => (M::String(Arc::from(s.as_str())), Type::String),
+            ExprKind::Path(raw) => {
+                if raw.is_empty() {
+                    // Already diagnosed by the parser during path literal validation.
+                    (
+                        M::Path(ResourcePath::from_canonical("").expect("empty root is canonical")),
+                        Type::Path,
+                    )
+                } else {
+                    match ResourcePath::resolve(self.module_path, raw) {
+                        Ok(resolved) => {
+                            if let Some(sink) = self.sink.as_deref_mut() {
+                                sink.path_literals.push((expr.span, resolved.clone()));
+                            }
+                            (M::Path(resolved), Type::Path)
+                        }
+                        Err(err) => {
+                            return Err((
+                                expr.span,
+                                TypeError::InvalidPath {
+                                    raw: raw.clone(),
+                                    message: err.to_string(),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
             ExprKind::InlineLiteral(pieces) => {
                 (self.check_inline_pieces(pieces, expr.span)?, Type::Inline)
             }
@@ -5900,6 +5954,7 @@ fn supports_equality(ty: &Type) -> bool {
         | Type::Int
         | Type::Float
         | Type::String
+        | Type::Path
         | Type::Inline
         | Type::Block
         | Type::Data
@@ -6016,6 +6071,7 @@ fn where_implies(from_w: &WhereExpr, to_w: &WhereExpr, params: &[String]) -> boo
         Type::Float,
         Type::Bool,
         Type::String,
+        Type::Path,
         Type::Unit,
         Type::Data,
         Type::List(Box::new(Type::Never)),

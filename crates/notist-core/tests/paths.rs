@@ -1,0 +1,374 @@
+use notist_core::{
+    CustomValue, Data, DataHost, ExecutionError, ProjectDiagnosticKind, ResourcePath, Type,
+    TypeError, Value, check_project, eval_expr, parse,
+};
+use std::collections::HashMap;
+
+struct MapHost {
+    texts: HashMap<String, String>,
+    jsons: HashMap<String, Data>,
+}
+
+impl MapHost {
+    fn new(texts: &[(&str, &str)], jsons: &[(&str, &str)]) -> Self {
+        Self {
+            texts: texts
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            jsons: jsons
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), Data::parse(v).expect("valid json")))
+                .collect(),
+        }
+    }
+}
+
+impl DataHost for MapHost {
+    fn read_json(&self, path: &ResourcePath) -> Result<Data, String> {
+        self.jsons
+            .get(path.as_str())
+            .cloned()
+            .ok_or_else(|| format!("missing json `{path}`"))
+    }
+
+    fn read_text(&self, path: &ResourcePath) -> Result<String, String> {
+        self.texts
+            .get(path.as_str())
+            .cloned()
+            .ok_or_else(|| format!("missing text `{path}`"))
+    }
+}
+
+#[test]
+fn lexes_and_validates_path_literals_while_keeping_p_non_reserved() {
+    // `p` is NOT a reserved keyword: variables, parameters, and functions named `p` work.
+    let ok = r#"
+fn p(p: Path) -> Path {
+    let other_p = p"./a.json";
+    let special = p"./dir/数据 #1?v=2 100% \"quoted\".json";
+    if p == other_p { special } else { p }
+}
+"#;
+    let parsed = parse(ok);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+
+    // Static rejection of invalid path literals at parse time.
+    for (bad_lit, needle) in [
+        (r#"p"""#, "empty"),
+        (r#"p"a\\b.json""#, "backslash"),
+        (r#"p"a\nb.json""#, "control"),
+        (r#"p"a\tb.json""#, "control"),
+        (r#"p"https://example.com/a.json""#, "URL scheme"),
+        (r#"p"http://example.com/a.json""#, "URL scheme"),
+        (r#"p"mailto:user@example.com""#, "URL scheme"),
+        (r#"p"file:///etc/passwd""#, "URL scheme"),
+        (r#"p"C:/Users/a.json""#, "Windows drive"),
+        (r#"p"d:relative.json""#, "Windows drive"),
+    ] {
+        let src = format!("fn bad() -> Path {{ {bad_lit} }}");
+        let res = parse(&src);
+        assert!(
+            !res.diagnostics.is_empty(),
+            "expected parse error for {bad_lit}"
+        );
+        assert!(
+            res.diagnostics
+                .iter()
+                .any(|d| d.message.to_lowercase().contains(&needle.to_lowercase())),
+            "for {bad_lit}, got {:?}",
+            res.diagnostics
+        );
+    }
+
+    // Multiline / unclosed path literal rejected.
+    let unclosed = parse("fn bad() -> Path { p\"line1\nline2\" }");
+    assert!(!unclosed.diagnostics.is_empty());
+}
+
+#[test]
+fn path_anchoring_forwarding_defaults_and_escape_rejection() {
+    let lib = r#"
+struct Config {
+    source: Path = p"./default-from-struct.json",
+}
+
+fn identity(src: Path) -> Path {
+    src
+}
+
+fn from_module_body() -> Path {
+    p"./body.json"
+}
+
+fn with_default(src: Path = p"./default.json") -> Path {
+    identity(src)
+}
+
+fn struct_default() -> Path {
+    let c = Config {};
+    c.source
+}
+
+fn root_relative() -> Path {
+    p"/assets//sub/../logo.png"
+}
+
+fn view(source: Path) -> Block;
+"#;
+    let caller = r#"
+#import "../components/lib.not" as lib
+
+#lib.view(lib.identity(p"./item-assembly.json.gz"))
+#lib.view(lib.from_module_body())
+#lib.view(lib.with_default())
+#lib.view(lib.with_default(p"../shared/custom.json"))
+#lib.view(lib.struct_default())
+#lib.view(lib.root_relative())
+"#;
+
+    let project = check_project(&[
+        ("components/lib.not", lib),
+        ("docs/render-inventory.md", caller),
+    ])
+    .expect("checks");
+
+    let block = project
+        .eval_document("docs/render-inventory.md")
+        .expect("evals");
+
+    let mut seen = Vec::new();
+    if let notist_core::BlockKind::Fragment(children) = &block.doc_body().node().kind {
+        for child in children.iter() {
+            if let notist_core::BlockKind::Custom(custom) = &child.node().kind
+                && let Some((_, CustomValue::Path(p))) = custom.props.first()
+            {
+                seen.push(p.as_str().to_owned());
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![
+            "docs/item-assembly.json.gz",
+            "components/body.json",
+            "components/default.json",
+            "shared/custom.json",
+            "components/default-from-struct.json",
+            "assets/logo.png",
+        ]
+    );
+
+    // Escaping workspace logical root via `..` fails statically at check time.
+    let esc_doc = check_project(&[
+        ("components/lib.not", lib),
+        (
+            "docs/bad.md",
+            "#import \"../components/lib.not\" as lib\n#lib.view(p\"../../escape.json\")\n",
+        ),
+    ])
+    .expect_err("relative escape must fail statically");
+    assert!(
+        esc_doc.iter().any(|d| matches!(
+            &d.kind,
+            ProjectDiagnosticKind::Type {
+                error: TypeError::InvalidPath { .. },
+                ..
+            }
+        )),
+        "got {esc_doc:?}"
+    );
+
+    let esc_root = check_project(&[(
+        "mod.not",
+        "fn bad() -> Path { p\"/../escape.json\" }",
+    )])
+    .expect_err("root-relative escape must fail statically");
+    assert!(
+        esc_root.iter().any(|d| matches!(
+            &d.kind,
+            ProjectDiagnosticKind::Type {
+                error: TypeError::InvalidPath { .. },
+                ..
+            }
+        )),
+        "got {esc_root:?}"
+    );
+}
+
+#[test]
+fn path_equality_join_and_strict_isolation_from_string() {
+    let src = r#"
+fn check_eq() -> Bool {
+    let a = p"./sub/../item.json";
+    let b = p"/docs/item.json";
+    let c = p"./other.json";
+    a == b && a != c
+}
+
+fn check_join(name: String) -> Path {
+    p".".join(name + ".json")
+}
+
+fn check_join_nested() -> Path {
+    p"/assets/icons".join("../logo.png")
+}
+
+fn bad_join_abs() -> Path {
+    p".".join("/abs.json")
+}
+
+fn bad_join_escape() -> Path {
+    p".".join("../../escape.json")
+}
+
+fn bad_join_url() -> Path {
+    p".".join("https://example.com/a.json")
+}
+"#;
+    let project = check_project(&[("docs/mod.not", src)]).expect("checks");
+
+    assert!(matches!(
+        project.run("docs/mod.not", "check_eq").unwrap(),
+        Value::Bool(true)
+    ));
+    let joined: ResourcePath = project
+        .call("docs/mod.not", "check_join", &[Value::from("assembly")])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(joined.as_str(), "docs/assembly.json");
+
+    let nested: ResourcePath = project
+        .run("docs/mod.not", "check_join_nested")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(nested.as_str(), "assets/logo.png");
+
+    for entry in ["bad_join_abs", "bad_join_escape", "bad_join_url"] {
+        let err = project
+            .run("docs/mod.not", entry)
+            .expect_err("invalid join must error");
+        assert!(
+            matches!(err, ExecutionError::InvalidPath { .. }),
+            "for {entry}: {err:?}"
+        );
+    }
+
+    // Strict zero implicit conversion between Path and String.
+    for bad in [
+        "fn f() -> String { p\"./a.json\" }",
+        "fn f() -> Path { \"./a.json\" }",
+        "fn f() -> String { p\"./a.json\" + \".bak\" }",
+        "fn f() -> Bool { p\"./a.json\" < p\"./b.json\" }",
+        "fn f() -> Bool { p\"./a.json\" == \"./a.json\" }",
+        "fn f() -> String { read_text(\"./a.txt\") }",
+        "fn f() -> Data { read_json(\"./a.json\") }",
+    ] {
+        let errs = check_project(&[("bad.not", bad)])
+            .expect_err(&format!("expected type error for: {bad}"));
+        assert!(
+            errs.iter().any(|d| matches!(d.kind, ProjectDiagnosticKind::Type { .. })),
+            "expected Type error for {bad}, got {errs:?}"
+        );
+    }
+
+    // Verify exact mismatch error on read_text(String) / read_json(String).
+    let errs = check_project(&[("bad.not", "fn f() -> String { read_text(\"./a.txt\") }")])
+        .unwrap_err();
+    assert!(matches!(
+        &errs[0].kind,
+        ProjectDiagnosticKind::Type {
+            error: TypeError::Mismatch {
+                expected: Type::Path,
+                actual: Type::String,
+            },
+            ..
+        }
+    ));
+
+    // Root `p"."` join works at workspace root.
+    let root_joined: ResourcePath = eval_expr("p\".\".join(\"root-file.json\")")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(root_joined.as_str(), "root-file.json");
+}
+
+#[test]
+fn data_path_serialization_annotations_structs_and_read_host_anchoring() {
+    let lib = r#"
+struct Asset {
+    source: Path,
+    extras: List<Path>,
+}
+
+fn load_from_module() -> String {
+    read_text(p"./module-local.txt")
+}
+
+fn load_from_arg(src: Path) -> String {
+    read_json(src).get("label").as_string("")
+}
+
+fn check_data_path() -> Data {
+    let p = p"./data.json";
+    let a = Asset { source: p, extras: (p"/root.bin",) };
+    Data {
+        direct: data(p),
+        asset: data(a),
+        as_str_fallback: data(p).as_string("no-implicit-string"),
+    }
+}
+"#;
+    let doc = r#"@!{ cover: p"./cover.png" }
+#import "../lib/assets.not" as assets
+
+@{ source: p"./item-assembly.json.gz" }
+# Hello
+
+#para(text(assets.load_from_module() + "|" + assets.load_from_arg(p"./doc-local.json")))
+"#;
+
+    let project = check_project(&[("lib/assets.not", lib), ("docs/page.md", doc)]).expect("checks");
+
+    // 1. Data::Path JSON serialization (direct canonical path string, no `$path` wrapper)
+    let Value::Data(d) = project.run("lib/assets.not", "check_data_path").unwrap() else {
+        panic!("expected Data");
+    };
+    assert_eq!(d.get("as_str_fallback").as_string("").as_ref(), "no-implicit-string");
+    let json_text = d.to_json_string();
+    let parsed = Data::parse(&json_text).expect("valid json");
+    assert_eq!(parsed.get("direct").as_string("").as_ref(), "lib/data.json");
+    assert_eq!(
+        parsed.get("asset").get("fields").get("source").as_string("").as_ref(),
+        "lib/data.json"
+    );
+    assert_eq!(
+        parsed.get("asset").get("fields").get("extras").at(0).as_string("").as_ref(),
+        "root.bin"
+    );
+    assert!(!json_text.contains("$path"));
+
+    // 2. read_text in module body anchors to `lib/`, while read_json(arg) anchors to `docs/`!
+    let host = MapHost::new(
+        &[("lib/module-local.txt", "from-lib")],
+        &[("docs/doc-local.json", r#"{"label": "from-doc"}"#)],
+    );
+    let block = project
+        .eval_document_with_host("docs/page.md", &host)
+        .expect("evals");
+    assert!(block.plain_text().contains("from-lib|from-doc"));
+
+    // 3. Document `@!{ cover: p"./cover.png" }` preserves Data::Path in Attrs.
+    let doc_attrs = block.doc_attrs().expect("doc attrs");
+    assert_eq!(
+        doc_attrs.get("cover"),
+        Some(&Data::Path(ResourcePath::from_canonical("docs/cover.png").unwrap()))
+    );
+
+    // 4. read_json never produces Data::Path (strings stay Data::String).
+    let parsed_json = Data::parse(r#"{"p": "docs/cover.png"}"#).unwrap();
+    assert!(matches!(parsed_json.get("p"), Data::String(_)));
+}

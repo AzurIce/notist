@@ -13,7 +13,7 @@ use notist_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +35,10 @@ pub enum ResolveMode {
 }
 
 /// Read-only [`FileTree`] backed by a directory on disk (live-read, no copy).
+///
+/// Enforces component-wise no-follow symlink rejection and the 64 MiB read size
+/// cap via [`crate::resources::RootedDir`] consistently across both `exists`
+/// and `read`.
 #[derive(Debug, Clone)]
 pub struct DiskFileTree {
     root: PathBuf,
@@ -50,37 +54,96 @@ impl DiskFileTree {
         &self.root
     }
 
-    fn resolve_safe(&self, rel_path: &str) -> Result<PathBuf, notist_core::ResolveError> {
-        let norm =
-            notist_core::normalize_path(rel_path).ok_or_else(|| notist_core::ResolveError::InvalidPath {
-                path: rel_path.to_owned(),
-                reason: "invalid relative package path".to_owned(),
-            })?;
-        let candidate = self.root.join(&norm);
-        let meta = std::fs::symlink_metadata(&candidate).map_err(|err| {
-            notist_core::ResolveError::Io(format!("{}: {err}", candidate.display()))
+    fn open_rooted(&self) -> Result<crate::resources::RootedDir, notist_core::ResolveError> {
+        crate::resources::RootedDir::open(&self.root)
+            .map_err(|err| notist_core::ResolveError::Io(err.to_string()))
+    }
+
+    /// List regular non-symlink files inside `sub_rel` (relative to package root)
+    /// WITHOUT skipping dot-prefixed directories when `sub_rel` itself was
+    /// explicitly declared (e.g. `[[component]] path = ".dist/chart.js"`).
+    pub fn list_files_under_explicit_dir(&self, sub_rel: &str) -> Result<Vec<String>, notist_core::ResolveError> {
+        let norm = notist_core::normalize_relative_path(sub_rel).map_err(|err| {
+            notist_core::ResolveError::InvalidPath {
+                path: sub_rel.to_owned(),
+                reason: err.to_string(),
+            }
         })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(notist_core::ResolveError::InvalidPath {
-                path: rel_path.to_owned(),
-                reason: "package files must be regular non-symlink files".to_owned(),
-            });
+        // Verify every component of `norm` is a non-symlink directory inside `self.root`.
+        let mut cur = self.root.clone();
+        for seg in norm.split('/') {
+            cur = cur.join(seg);
+            let meta = std::fs::symlink_metadata(&cur)
+                .map_err(|err| notist_core::ResolveError::Io(format!("{}: {err}", cur.display())))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(notist_core::ResolveError::InvalidPath {
+                    path: sub_rel.to_owned(),
+                    reason: "explicit component asset directory must be a real non-symlink directory".to_owned(),
+                });
+            }
         }
-        Ok(candidate)
+        fn walk_explicit(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    walk_explicit(root, &path, out);
+                } else if meta.is_file()
+                    && let Ok(rel) = path.strip_prefix(root)
+                {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if let Ok(canonical) = notist_core::normalize_relative_path(&rel_str) {
+                        out.push(canonical);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk_explicit(&self.root, &cur, &mut out);
+        out.sort();
+        Ok(out)
     }
 }
 
 impl FileTree for DiskFileTree {
     fn read(&self, rel_path: &str) -> Result<Arc<[u8]>, notist_core::ResolveError> {
-        let path = self.resolve_safe(rel_path)?;
-        let bytes = std::fs::read(&path).map_err(|err| {
-            notist_core::ResolveError::Io(format!("{}: {err}", path.display()))
-        })?;
+        let dir = self.open_rooted()?;
+        let bytes = dir
+            .read_bounded(rel_path, crate::resources::MAX_READ_BYTES)
+            .map_err(|err| match err {
+                crate::resources::RootedIoError::InvalidPath { path, reason } => {
+                    notist_core::ResolveError::InvalidPath { path, reason }
+                }
+                crate::resources::RootedIoError::Symlink(path) => {
+                    notist_core::ResolveError::InvalidPath {
+                        path,
+                        reason: "package files and parent directories must not be symlinks"
+                            .to_owned(),
+                    }
+                }
+                crate::resources::RootedIoError::NotRegularFile(path) => {
+                    notist_core::ResolveError::InvalidPath {
+                        path,
+                        reason: "package files must be regular files".to_owned(),
+                    }
+                }
+                other => notist_core::ResolveError::Io(other.to_string()),
+            })?;
         Ok(Arc::from(bytes))
     }
 
     fn exists(&self, rel_path: &str) -> bool {
-        self.resolve_safe(rel_path).is_ok()
+        self.open_rooted()
+            .is_ok_and(|dir| dir.exists_regular_file(rel_path))
     }
 
     fn list_files(&self) -> Vec<String> {
@@ -106,11 +169,18 @@ impl FileTree for DiskFileTree {
                     continue;
                 }
                 if meta.is_dir() {
+                    // Do not claim files inside a nested Notist package (with its own Notist.toml).
+                    if path.join(MANIFEST_FILE).is_file() {
+                        continue;
+                    }
                     walk(root, &path, out);
                 } else if meta.is_file()
                     && let Ok(rel) = path.strip_prefix(root)
                 {
-                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if let Ok(canonical) = notist_core::normalize_relative_path(&rel_str) {
+                        out.push(canonical);
+                    }
                 }
             }
         }
@@ -195,13 +265,63 @@ impl LockFile {
                 lock.version
             ));
         }
+        let mut seen: BTreeSet<(String, LockedGitRef)> = BTreeSet::new();
         for entry in &lock.git {
+            let validated_url = notist_core::validate_git_url(&entry.url).map_err(|err| {
+                format!("{}: invalid locked git URL: {err}", path.display())
+            })?;
+            if entry.url != validated_url {
+                let display_url = if entry.url.contains('@') {
+                    notist_core::normalize_git_url(&entry.url)
+                } else {
+                    entry.url.clone()
+                };
+                return Err(format!(
+                    "{}: non-canonical locked git URL `{display_url}` (expected `{validated_url}`)",
+                    path.display(),
+                ));
+            }
             if !is_valid_sha40(&entry.rev) {
                 return Err(format!(
                     "{}: invalid 40-char git rev `{}` for `{}`",
                     path.display(),
                     entry.rev,
-                    entry.url
+                    validated_url
+                ));
+            }
+            match &entry.git_ref {
+                LockedGitRef::Default { default: false } => {
+                    return Err(format!(
+                        "{}: malformed git ref `{{ default = false }}` for `{validated_url}` (default must be true)",
+                        path.display()
+                    ));
+                }
+                LockedGitRef::Default { default: true } => {}
+                LockedGitRef::Tag { tag } => {
+                    notist_core::validate_git_ref_name(tag, "tag")
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                LockedGitRef::Branch { branch } => {
+                    notist_core::validate_git_ref_name(branch, "branch")
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                LockedGitRef::Rev { rev } => {
+                    notist_core::validate_git_ref_name(rev, "rev")
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    if is_valid_sha40(rev) && !rev.eq_ignore_ascii_case(&entry.rev) {
+                        return Err(format!(
+                            "{}: inconsistent locked rev for `{validated_url}`: explicit rev `{rev}` does not match locked commit `{}`",
+                            path.display(),
+                            entry.rev
+                        ));
+                    }
+                }
+            }
+            if !seen.insert((entry.url.clone(), entry.git_ref.clone())) {
+                return Err(format!(
+                    "{}: duplicate lockfile entry for `{validated_url}` ({:?})",
+                    path.display(),
+                    entry.git_ref
                 ));
             }
         }
@@ -221,7 +341,7 @@ impl LockFile {
             .dedup_by(|a, b| a.url == b.url && a.git_ref == b.git_ref);
         let content =
             toml::to_string_pretty(&sorted).map_err(|e| format!("{}: {e}", path.display()))?;
-        std::fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))
+        write_file_atomic(path, content.as_bytes())
     }
 
     pub fn find_git(&self, norm_url: &str, git_ref: &LockedGitRef) -> Option<&str> {
@@ -267,16 +387,156 @@ pub fn default_git_cache_root() -> PathBuf {
     {
         return PathBuf::from(home).join(".cache/notist/git");
     }
-    std::env::temp_dir().join("notist-cache/git")
+    // Isolate fallback temp cache per-user so shared /tmp never mixes users.
+    #[cfg(unix)]
+    let suffix = {
+        let uid = unsafe { libc::geteuid() };
+        format!("notist-cache-{uid}")
+    };
+    #[cfg(not(unix))]
+    let suffix = {
+        let user = std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "user".to_owned());
+        format!("notist-cache-{}", notist_core::sanitize_slug_part(&user, "user"))
+    };
+    std::env::temp_dir().join(suffix).join("git")
 }
 
+/// Pure-Rust FIPS 180-4 SHA-256 digest (32 bytes).
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Strong cryptographic SHA-256 hex digest of a normalized Git repository URL.
 pub fn git_url_hash(norm_url: &str) -> String {
-    let h1 = notist_core::fnv1a_64(norm_url.as_bytes());
-    let mut second = String::with_capacity(norm_url.len() + 2);
-    second.push_str(norm_url);
-    second.push_str("\0v1");
-    let h2 = notist_core::fnv1a_64(second.as_bytes());
-    format!("{h1:016x}{h2:016x}")
+    let digest = sha256(norm_url.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+const CHECKOUT_META_VERSION: u32 = 1;
+
+/// Host-controlled checkout cache metadata stored OUTSIDE the checked-out
+/// repository tree (`checkouts/<sha>.meta.json`), so repository files can never
+/// spoof, collide with, or hijack cache control markers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct CheckoutMeta {
+    version: u32,
+    url: String,
+    sha: String,
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Err(format!("{}: missing parent directory", path.display()));
+    };
+    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let tmp = parent.join(format!(".{file_name}.tmp-{pid}-{seq}"));
+    if let Err(e) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -311,10 +571,44 @@ impl GitCache {
         self.repo_dir(norm_url).join("checkouts").join(sha)
     }
 
+    /// Sibling host-controlled metadata path OUTSIDE the checked-out tree:
+    /// `<repo-dir>/checkouts/<sha>.meta.toml`.
+    pub fn checkout_meta_path(&self, norm_url: &str, sha: &str) -> PathBuf {
+        self.repo_dir(norm_url)
+            .join("checkouts")
+            .join(format!("{sha}.meta.toml"))
+    }
+
     pub fn is_checked_out(&self, norm_url: &str, sha: &str) -> bool {
-        self.checkout_dir(norm_url, sha)
-            .join(".notist-checked-out")
-            .is_file()
+        let checkout = self.checkout_dir(norm_url, sha);
+        let Ok(dir_meta) = std::fs::symlink_metadata(&checkout) else {
+            return false;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return false;
+        }
+        let meta_path = self.checkout_meta_path(norm_url, sha);
+        let Ok(file_meta) = std::fs::symlink_metadata(&meta_path) else {
+            return false;
+        };
+        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(&meta_path) else {
+            return false;
+        };
+        let Ok(meta) = toml::from_str::<CheckoutMeta>(&text) else {
+            return false;
+        };
+        meta.version == CHECKOUT_META_VERSION && meta.url == norm_url && meta.sha == sha
+    }
+
+    fn sanitize_arg_for_log(arg: &str) -> String {
+        if arg.contains("://") || (arg.contains('@') && arg.contains(':')) {
+            notist_core::normalize_git_url(arg)
+        } else {
+            arg.to_owned()
+        }
     }
 
     fn run_git(args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
@@ -327,11 +621,12 @@ impl GitCache {
             .output()
             .map_err(|e| format!("failed to invoke `git`: {e}"))?;
         if !output.status.success() {
+            let safe_args: Vec<String> = args.iter().map(|a| Self::sanitize_arg_for_log(a)).collect();
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             return Err(format!(
                 "git {} failed: {}{}",
-                args.join(" "),
+                safe_args.join(" "),
                 stderr.trim(),
                 if stderr.trim().is_empty() {
                     stdout.trim()
@@ -344,6 +639,8 @@ impl GitCache {
     }
 
     fn ensure_bare_repo(&self, raw_url: &str, norm_url: &str) -> Result<PathBuf, String> {
+        notist_core::validate_git_url(raw_url).map_err(|e| e.to_string())?;
+        ensure_private_dir(&self.root)?;
         let bare = self.bare_dir(norm_url);
         if bare.join("HEAD").is_file() {
             let _ = Self::run_git(
@@ -353,6 +650,7 @@ impl GitCache {
                     "remote",
                     "set-url",
                     "origin",
+                    "--",
                     raw_url,
                 ],
                 &[],
@@ -360,15 +658,14 @@ impl GitCache {
             return Ok(bare);
         }
         if let Some(parent) = bare.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("{}: {e}", parent.display()))?;
+            ensure_private_dir(parent)?;
         }
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = bare.with_file_name(format!(".tmp-repo-{}-{seq}.git", std::process::id()));
         if tmp.exists() {
             let _ = std::fs::remove_dir_all(&tmp);
         }
-        let res = Self::run_git(&["clone", "--bare", raw_url, &tmp.to_string_lossy()], &[]);
+        let res = Self::run_git(&["clone", "--bare", "--", raw_url, &tmp.to_string_lossy()], &[]);
         if let Err(err) = res {
             let _ = std::fs::remove_dir_all(&tmp);
             return Err(err);
@@ -388,11 +685,13 @@ impl GitCache {
         norm_url: &str,
         git_ref: &GitRefSpec,
     ) -> Result<String, String> {
+        notist_core::validate_git_url(raw_url).map_err(|e| e.to_string())?;
         match git_ref {
             GitRefSpec::Tag(tag) => {
+                notist_core::validate_git_ref_name(tag, "tag").map_err(|e| e.to_string())?;
                 let peeled = format!("refs/tags/{tag}^{{}}");
                 let direct = format!("refs/tags/{tag}");
-                let out = Self::run_git(&["ls-remote", raw_url, &peeled, &direct], &[])?;
+                let out = Self::run_git(&["ls-remote", "--", raw_url, &peeled, &direct], &[])?;
                 let mut direct_sha = None;
                 let mut peeled_sha = None;
                 for line in out.lines() {
@@ -411,43 +710,51 @@ impl GitCache {
                 }
                 peeled_sha
                     .or(direct_sha)
-                    .ok_or_else(|| format!("git tag `{tag}` not found in `{raw_url}`"))
+                    .ok_or_else(|| format!("git tag `{tag}` not found in `{norm_url}`"))
             }
             GitRefSpec::Branch(branch) => {
+                notist_core::validate_git_ref_name(branch, "branch")
+                    .map_err(|e| e.to_string())?;
                 let target = format!("refs/heads/{branch}");
-                let out = Self::run_git(&["ls-remote", raw_url, &target], &[])?;
+                let out = Self::run_git(&["ls-remote", "--", raw_url, &target], &[])?;
                 out.lines()
                     .find_map(|line| {
                         let (sha, r) = line.split_once('\t')?;
                         (r.trim() == target && is_valid_sha40(sha.trim()))
                             .then(|| sha.trim().to_owned())
                     })
-                    .ok_or_else(|| format!("git branch `{branch}` not found in `{raw_url}`"))
+                    .ok_or_else(|| format!("git branch `{branch}` not found in `{norm_url}`"))
             }
             GitRefSpec::Default => {
-                let out = Self::run_git(&["ls-remote", raw_url, "HEAD"], &[])?;
+                let out = Self::run_git(&["ls-remote", "--", raw_url, "HEAD"], &[])?;
                 out.lines()
                     .find_map(|line| {
                         let (sha, r) = line.split_once('\t')?;
                         (r.trim() == "HEAD" && is_valid_sha40(sha.trim()))
                             .then(|| sha.trim().to_owned())
                     })
-                    .ok_or_else(|| format!("failed to resolve default HEAD for `{raw_url}`"))
+                    .ok_or_else(|| format!("failed to resolve default HEAD for `{norm_url}`"))
             }
             GitRefSpec::Rev(rev) => {
+                notist_core::validate_git_ref_name(rev, "rev").map_err(|e| e.to_string())?;
                 let bare = self.ensure_bare_repo(raw_url, norm_url)?;
                 let rev_commit = format!("{rev}^{{commit}}");
-                if let Ok(sha) = Self::run_git(
-                    &["-C", &bare.to_string_lossy(), "rev-parse", "--verify", &rev_commit],
-                    &[],
-                ) {
+                if is_valid_sha40(rev)
+                    && let Ok(sha) = Self::run_git(
+                        &["-C", &bare.to_string_lossy(), "rev-parse", "--verify", &rev_commit],
+                        &[],
+                    )
+                {
                     let sha = sha.trim().to_owned();
-                    if is_valid_sha40(&sha) {
+                    if is_valid_sha40(&sha) && sha.eq_ignore_ascii_case(rev) {
                         return Ok(sha);
                     }
                 }
-                if Self::run_git(&["-C", &bare.to_string_lossy(), "fetch", "origin", rev], &[])
-                    .is_err()
+                if Self::run_git(
+                    &["-C", &bare.to_string_lossy(), "fetch", "origin", "--", rev],
+                    &[],
+                )
+                .is_err()
                 {
                     Self::run_git(
                         &[
@@ -467,6 +774,11 @@ impl GitCache {
                 )?;
                 let sha = sha.trim().to_owned();
                 if is_valid_sha40(&sha) {
+                    if is_valid_sha40(rev) && !sha.eq_ignore_ascii_case(rev) {
+                        return Err(format!(
+                            "resolved commit `{sha}` does not match explicit rev `{rev}` for `{norm_url}`"
+                        ));
+                    }
                     Ok(sha)
                 } else {
                     Err(format!("invalid resolved commit `{sha}` for rev `{rev}`"))
@@ -482,14 +794,15 @@ impl GitCache {
         sha: &str,
     ) -> Result<PathBuf, String> {
         let checkout = self.checkout_dir(norm_url, sha);
-        if checkout.join(".notist-checked-out").is_file() {
+        if self.is_checked_out(norm_url, sha) {
             return Ok(checkout);
         }
+        ensure_private_dir(&self.root)?;
         let bare = self.ensure_bare_repo(raw_url, norm_url)?;
         let bare_str = bare.to_string_lossy().into_owned();
         let commit_obj = format!("{sha}^{{commit}}");
         if Self::run_git(&["-C", &bare_str, "cat-file", "-e", &commit_obj], &[]).is_err() {
-            if Self::run_git(&["-C", &bare_str, "fetch", "origin", sha], &[]).is_err() {
+            if Self::run_git(&["-C", &bare_str, "fetch", "origin", "--", sha], &[]).is_err() {
                 Self::run_git(
                     &["-C", &bare_str, "fetch", "--all", "--tags", "--prune"],
                     &[],
@@ -499,8 +812,7 @@ impl GitCache {
         }
 
         if let Some(parent) = checkout.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("{}: {e}", parent.display()))?;
+            ensure_private_dir(parent)?;
         }
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -534,8 +846,7 @@ impl GitCache {
                     &[("GIT_INDEX_FILE", &tmp_idx_str)],
                 )?;
             }
-            std::fs::write(tmp_dir.join(".notist-checked-out"), format!("{sha}\n"))
-                .map_err(|e| e.to_string())?;
+            // NEVER write any host control marker inside `tmp_dir`!
             Ok(())
         })();
         let _ = std::fs::remove_file(&tmp_index);
@@ -544,12 +855,30 @@ impl GitCache {
             return Err(err);
         }
 
+        // If a broken/corrupted checkout directory exists without valid sibling
+        // metadata, clear it before publishing the verified tree.
+        if checkout.exists() && !self.is_checked_out(norm_url, sha) {
+            let _ = std::fs::remove_dir_all(&checkout);
+            let _ = std::fs::remove_file(self.checkout_meta_path(norm_url, sha));
+        }
+
         if let Err(err) = std::fs::rename(&tmp_dir, &checkout) {
             let _ = std::fs::remove_dir_all(&tmp_dir);
-            if !checkout.join(".notist-checked-out").is_file() {
+            if !self.is_checked_out(norm_url, sha) {
                 return Err(format!("{}: {err}", checkout.display()));
             }
+            return Ok(checkout);
         }
+
+        let meta = CheckoutMeta {
+            version: CHECKOUT_META_VERSION,
+            url: norm_url.to_owned(),
+            sha: sha.to_owned(),
+        };
+        let meta_content = toml::to_string_pretty(&meta)
+            .map_err(|e| format!("failed to encode checkout metadata: {e}"))?;
+        let meta_path = self.checkout_meta_path(norm_url, sha);
+        write_file_atomic(&meta_path, meta_content.as_bytes())?;
         Ok(checkout)
     }
 }
@@ -589,44 +918,73 @@ pub struct PackageComponents {
 impl PackageComponents {
     /// Collect all asset `(pkg_rel_path, mount_out_rel_path)` pairs required when
     /// `used_component_names` from this package are referenced on a document/site.
+    ///
+    /// Guarantees that every explicit `[[component]]` entry (including entries in
+    /// dot-prefixed directories such as `.dist/chart.js`) is both validated and
+    /// present in the returned file list.
     pub fn collect_assets_for(
         &self,
         used_component_names: &[&str],
     ) -> Result<Vec<(String, String)>, String> {
         let mut dir_roots: BTreeSet<String> = BTreeSet::new();
-        let mut single_files: BTreeSet<String> = BTreeSet::new();
+        let mut required_entries: BTreeSet<String> = BTreeSet::new();
 
         for &name in used_component_names {
             let Some(comp) = self.by_name.get(name) else {
                 continue;
             };
-            match &comp.pkg_asset_dir {
-                Some(dir) => {
-                    dir_roots.insert(dir.clone());
-                }
-                None => {
-                    single_files.insert(comp.pkg_entry_rel.clone());
-                }
+            required_entries.insert(comp.pkg_entry_rel.clone());
+            if let Some(dir) = &comp.pkg_asset_dir {
+                dir_roots.insert(dir.clone());
             }
         }
 
         let mut all_pkg_files = BTreeSet::new();
-        if let Some(files) = &self.files {
-            if !dir_roots.is_empty() {
-                for rel in files.list_files() {
-                    if dir_roots.iter().any(|dir| {
-                        rel == *dir
-                            || rel
-                                .strip_prefix(dir.as_str())
-                                .is_some_and(|rest| rest.starts_with('/'))
-                    }) {
-                        all_pkg_files.insert(rel);
+        if let Some(files) = &self.files
+            && !dir_roots.is_empty()
+        {
+            for rel in files.list_files() {
+                if dir_roots.iter().any(|dir| {
+                    rel == *dir
+                        || rel
+                            .strip_prefix(dir.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                }) {
+                    all_pkg_files.insert(rel);
+                }
+            }
+            // Explicit `[[component]]` asset roots may live under dot-prefixed
+            // or otherwise filtered directories (e.g. `.dist/chart.js`). Enumerate
+            // them directly from the rooted disk tree when present.
+            if let Some(fs_root) = &self.fs_root {
+                let disk = DiskFileTree::new(fs_root.clone());
+                for dir in &dir_roots {
+                    let is_filtered_dir = dir.split('/').any(|seg| {
+                        seg.starts_with('.')
+                            || matches!(seg, "target" | "node_modules" | "notist-output")
+                    });
+                    if is_filtered_dir {
+                        for rel in disk
+                            .list_files_under_explicit_dir(dir)
+                            .map_err(|e| format!("package `{}` component dir `{dir}`: {e}", self.pkg_name))?
+                        {
+                            all_pkg_files.insert(rel);
+                        }
                     }
                 }
             }
         }
-        for rel in single_files {
-            all_pkg_files.insert(rel);
+
+        for entry_rel in &required_entries {
+            if let Some(files) = &self.files
+                && !files.exists(entry_rel)
+            {
+                return Err(format!(
+                    "package `{}` component entry `{entry_rel}` does not exist or is unreadable",
+                    self.pkg_name
+                ));
+            }
+            all_pkg_files.insert(entry_rel.clone());
         }
 
         Ok(all_pkg_files
@@ -640,7 +998,8 @@ impl PackageComponents {
 }
 
 /// Discover `components/<name>.js` / `components/<name>/index.js` and `[[component]]`
-/// overrides for `pkg`, failing on ambiguity or missing `[[component]]` path.
+/// overrides for `pkg`, failing on ambiguity, missing `[[component]]` path, duplicate
+/// overrides, or Custom Element tag collisions (e.g. `Chart` vs `chart`).
 pub fn discover_package_components(
     pkg: &Package,
     fs_root: Option<&Path>,
@@ -699,7 +1058,14 @@ pub fn discover_package_components(
         );
     }
 
+    let mut seen_overrides = BTreeSet::new();
     for override_entry in &pkg.manifest.components {
+        if !seen_overrides.insert(override_entry.name.clone()) {
+            return Err(format!(
+                "package `{}` declares duplicate [[component]] override for `{}`",
+                pkg.manifest.name, override_entry.name
+            ));
+        }
         let norm_path = notist_core::normalize_path(&override_entry.path).ok_or_else(|| {
             format!(
                 "package `{}` component `{}` has invalid path `{}`",
@@ -732,6 +1098,18 @@ pub fn discover_package_components(
                 fs_entry_path,
             },
         );
+    }
+
+    // Enforce unique Custom Element tag -> component entry mapping (`O2`).
+    let mut tag_owners: BTreeMap<String, (&str, &str)> = BTreeMap::new();
+    for comp in by_name.values() {
+        if let Some(&(prev_name, prev_entry)) = tag_owners.get(&comp.tag) {
+            return Err(format!(
+                "package `{}` has Custom Element tag collision `{}` between component `{prev_name}` (`{prev_entry}`) and `{}` (`{}`)",
+                pkg.manifest.name, comp.tag, comp.name, comp.pkg_entry_rel
+            ));
+        }
+        tag_owners.insert(comp.tag.clone(), (&comp.name, &comp.pkg_entry_rel));
     }
 
     Ok(PackageComponents {
@@ -846,18 +1224,17 @@ impl ResolvedPackageEnv {
         Some(fs_root.join(rel))
     }
 
-    /// Resolve `[[extensions]]` replacement rules from a manifest into `ReplacementSpec`s
-    /// (supporting both relative `.not` paths and `[dependencies]` package specifiers),
-    /// returning `(specs, extra_fs_seeds)`.
-    pub fn resolve_extensions(
+    /// Resolve all `[[extensions]]` replacement rules from `manifest` into
+    /// structured [`crate::ResolvedReplacement`] values covering all four
+    /// endpoint combinations (`local->local`, `local->pkg`, `pkg->local`,
+    /// `pkg->pkg`) plus built-in `notist` targets.
+    pub fn resolve_structured_extensions(
         &self,
         manifest_path: &Path,
         manifest: &Manifest,
-        vroot: &Path,
-    ) -> Result<(Vec<ReplacementSpec>, Vec<PathBuf>), String> {
+    ) -> Result<Vec<crate::ResolvedReplacement>, String> {
         let base_dir = manifest_path.parent().unwrap_or(Path::new("."));
-        let mut specs = Vec::with_capacity(manifest.extensions.len());
-        let mut fs_seeds = Vec::new();
+        let mut out = Vec::with_capacity(manifest.extensions.len());
         for (idx, ext) in manifest.extensions.iter().enumerate() {
             if ext.kind != "replace" {
                 return Err(format!(
@@ -866,160 +1243,50 @@ impl ResolvedPackageEnv {
                     ext.kind
                 ));
             }
-            let from = self.resolve_extension_target(
+            let (from, from_name) = self.resolve_endpoint(
                 manifest_path,
                 idx,
                 "from",
                 &ext.from,
                 &ext.imports,
                 base_dir,
-                vroot,
-                &mut fs_seeds,
             )?;
-            let to = self.resolve_extension_target(
+            let (to, to_name) = self.resolve_endpoint(
                 manifest_path,
                 idx,
                 "to",
                 &ext.to,
                 &ext.imports,
                 base_dir,
-                vroot,
-                &mut fs_seeds,
             )?;
-            specs.push(ReplacementSpec {
-                from_module: from.0,
-                from_name: from.1,
-                to_module: to.0,
-                to_name: to.1,
+            out.push(crate::ResolvedReplacement {
+                from,
+                from_name,
+                to,
+                to_name,
             });
         }
-        Ok((specs, fs_seeds))
+        Ok(out)
     }
 
-    /// Resolve `[[extensions]]` replacement rules from a manifest into a split of
-    /// canonical [`ReplacementSpec`]s (when package or builtin targets are involved)
-    /// and path-based [`crate::ReplacementRule`]s (when only relative `.not` /
-    /// `notist` targets are involved, preserving cross-root `vroot` computation),
-    /// plus `extra_fs_seeds` for watch tracking.
-    pub fn resolve_extensions_split(
+    /// Resolve `[[extensions]]` replacement rules from a manifest into `ReplacementSpec`s
+    /// relative to `vroot`, returning `(specs, extra_fs_seeds)`.
+    pub fn resolve_extensions(
         &self,
         manifest_path: &Path,
         manifest: &Manifest,
         vroot: &Path,
-    ) -> Result<(Vec<ReplacementSpec>, Vec<crate::ReplacementRule>, Vec<PathBuf>), String> {
-        enum Target<'a> {
-            Notist,
-            LocalFs(PathBuf),
-            Package(String),
-            #[allow(dead_code)]
-            Phantom(&'a ()),
-        }
-
-        let base_dir = manifest_path.parent().unwrap_or(Path::new("."));
-        let mut specs = Vec::new();
-        let mut rules = Vec::new();
+    ) -> Result<(Vec<ReplacementSpec>, Vec<PathBuf>), String> {
+        let structured = self.resolve_structured_extensions(manifest_path, manifest)?;
         let mut fs_seeds = Vec::new();
-
-        for (idx, ext) in manifest.extensions.iter().enumerate() {
-            if ext.kind != "replace" {
-                return Err(format!(
-                    "{}: extension #{idx}: unsupported kind `{}` (expected \"replace\")",
-                    manifest_path.display(),
-                    ext.kind
-                ));
+        let mut specs = Vec::with_capacity(structured.len());
+        for rule in &structured {
+            for p in rule.local_files() {
+                fs_seeds.push(p.clone());
             }
-            let parse_target = |field: &str,
-                                spec: &str,
-                                fs_seeds: &mut Vec<PathBuf>|
-             -> Result<(Target<'_>, String), String> {
-                let Some((alias, name)) = spec.split_once('.') else {
-                    return Err(format!(
-                        "{}: extension #{idx}: `{field}` must be `<module>.<function>`, got `{spec}`",
-                        manifest_path.display()
-                    ));
-                };
-                if alias.is_empty() || name.is_empty() || name.contains('.') {
-                    return Err(format!(
-                        "{}: extension #{idx}: invalid `{field}` target `{spec}`",
-                        manifest_path.display()
-                    ));
-                }
-                if alias == "notist" && !ext.imports.contains_key("notist") {
-                    return Ok((Target::Notist, name.to_owned()));
-                }
-                let Some(import_target) = ext.imports.get(alias) else {
-                    return Err(format!(
-                        "{}: extension #{idx}: `{field}` references unknown import alias `{alias}`",
-                        manifest_path.display()
-                    ));
-                };
-                let is_pkg_spec = self.is_package_import_spec(import_target);
-                if !is_pkg_spec
-                    && (import_target.starts_with("./")
-                        || import_target.starts_with("../")
-                        || import_target.ends_with(".not"))
-                {
-                    let fs_path = normalize(&base_dir.join(import_target));
-                    let canon = std::fs::canonicalize(&fs_path).unwrap_or(fs_path);
-                    fs_seeds.push(canon.clone());
-                    Ok((Target::LocalFs(canon), name.to_owned()))
-                } else {
-                    let mod_key = self.resolve_extension_target(
-                        manifest_path,
-                        idx,
-                        field,
-                        spec,
-                        &ext.imports,
-                        base_dir,
-                        vroot,
-                        fs_seeds,
-                    )?;
-                    Ok((Target::Package(mod_key.0), mod_key.1))
-                }
-            };
-
-            let (from_t, from_name) = parse_target("from", &ext.from, &mut fs_seeds)?;
-            let (to_t, to_name) = parse_target("to", &ext.to, &mut fs_seeds)?;
-
-            match (from_t, to_t) {
-                (
-                    from_local @ (Target::Notist | Target::LocalFs(_)),
-                    to_local @ (Target::Notist | Target::LocalFs(_)),
-                ) => {
-                    rules.push(crate::ReplacementRule {
-                        from_module: match from_local {
-                            Target::Notist => None,
-                            Target::LocalFs(p) => Some(p),
-                            Target::Package(_) | Target::Phantom(_) => unreachable!(),
-                        },
-                        from_name,
-                        to_module: match to_local {
-                            Target::Notist => None,
-                            Target::LocalFs(p) => Some(p),
-                            Target::Package(_) | Target::Phantom(_) => unreachable!(),
-                        },
-                        to_name,
-                    });
-                }
-                (from_other, to_other) => {
-                    let into_mod_key = |t: Target<'_>| -> String {
-                        match t {
-                            Target::Notist => "notist".to_owned(),
-                            Target::LocalFs(p) => to_posix_rel(vroot, &p),
-                            Target::Package(s) => s,
-                            Target::Phantom(_) => unreachable!(),
-                        }
-                    };
-                    specs.push(ReplacementSpec {
-                        from_module: into_mod_key(from_other),
-                        from_name,
-                        to_module: into_mod_key(to_other),
-                        to_name,
-                    });
-                }
-            }
+            specs.push(rule.to_spec(vroot));
         }
-        Ok((specs, rules, fs_seeds))
+        Ok((specs, fs_seeds))
     }
 
     fn is_package_import_spec(&self, import_target: &str) -> bool {
@@ -1041,8 +1308,7 @@ impl ResolvedPackageEnv {
                 .is_some_and(|deps| deps.contains_key(head))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn resolve_extension_target(
+    fn resolve_endpoint(
         &self,
         manifest_path: &Path,
         idx: usize,
@@ -1050,9 +1316,7 @@ impl ResolvedPackageEnv {
         spec: &str,
         imports: &BTreeMap<String, String>,
         base_dir: &Path,
-        vroot: &Path,
-        fs_seeds: &mut Vec<PathBuf>,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(crate::ReplacementEndpoint, String), String> {
         let Some((alias, name)) = spec.split_once('.') else {
             return Err(format!(
                 "{}: extension #{idx}: `{field}` must be `<module>.<function>`, got `{spec}`",
@@ -1066,7 +1330,7 @@ impl ResolvedPackageEnv {
             ));
         }
         if alias == "notist" && !imports.contains_key("notist") {
-            return Ok(("notist".to_owned(), name.to_owned()));
+            return Ok((crate::ReplacementEndpoint::BuiltinNotist, name.to_owned()));
         }
         let Some(import_target) = imports.get(alias) else {
             return Err(format!(
@@ -1082,9 +1346,7 @@ impl ResolvedPackageEnv {
         {
             let fs_path = normalize(&base_dir.join(import_target));
             let canon = std::fs::canonicalize(&fs_path).unwrap_or(fs_path);
-            fs_seeds.push(canon.clone());
-            let mod_key = to_posix_rel(vroot, &canon);
-            Ok((mod_key, name.to_owned()))
+            Ok((crate::ReplacementEndpoint::LocalFile(canon), name.to_owned()))
         } else {
             let mod_key = self
                 .import_context
@@ -1096,20 +1358,12 @@ impl ResolvedPackageEnv {
                         notist_core::format_type_error(&err)
                     )
                 })?;
-            Ok((mod_key, name.to_owned()))
+            Ok((
+                crate::ReplacementEndpoint::PackageModule(mod_key),
+                name.to_owned(),
+            ))
         }
     }
-}
-
-fn to_posix_rel(vroot: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(vroot).unwrap_or(path);
-    let mut parts = Vec::new();
-    for comp in rel.components() {
-        if let Component::Normal(s) = comp {
-            parts.push(s.to_string_lossy().into_owned());
-        }
-    }
-    parts.join("/")
 }
 
 #[derive(Debug, Clone)]
@@ -1118,6 +1372,8 @@ struct LoadedPkgNode {
     manifest: Manifest,
     files: Arc<DiskFileTree>,
     is_root: bool,
+    git_commit: Option<String>,
+    dep_chain: Vec<String>,
 }
 
 fn path_package_id(workspace_root: Option<&Path>, pkg_dir: &Path) -> PackageId {
@@ -1184,9 +1440,16 @@ fn discover_git_package_dir(
                 "git dependency `{alias}` subdir `{norm_sub}` has neither Notist.toml nor lib.not"
             ));
         }
+        // Derive deterministic package name independent of caller alias (`R4`).
+        let fallback_name = dep
+            .package
+            .as_deref()
+            .or_else(|| norm_sub.rsplit('/').next())
+            .unwrap_or("pkg")
+            .to_owned();
         let manifest = Manifest {
             package: Some(crate::manifest::PackageSection {
-                name: target_name.to_owned(),
+                name: fallback_name,
                 version: None,
                 entry: "lib.not".to_owned(),
             }),
@@ -1207,27 +1470,46 @@ fn discover_git_package_dir(
         ));
     }
     let root_manifest = read_manifest(&root_manifest_path)?;
-    if let Some(pkg) = &root_manifest.package
-        && pkg.name == target_name
-    {
-        let id = PackageId::git(norm_url, &pkg.name);
-        return Ok((canon_repo, id, root_manifest));
+    // Validate that no duplicate package names exist across the git workspace (`R4`).
+    let mut seen_names: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut matched: Option<(PathBuf, PackageId, Manifest)> = None;
+
+    if let Some(pkg) = &root_manifest.package {
+        seen_names.insert(pkg.name.clone(), root_manifest_path.clone());
+        if pkg.name == target_name {
+            let id = PackageId::git(norm_url, &pkg.name);
+            matched = Some((canon_repo.clone(), id, root_manifest.clone()));
+        }
     }
     if let Some(ws) = &root_manifest.workspace {
         let members = expand_workspace_members(&canon_repo, &ws.members)?;
         for member_manifest_path in members {
             let member_manifest = read_manifest(&member_manifest_path)?;
-            if let Some(pkg) = &member_manifest.package
-                && pkg.name == target_name
-            {
-                let member_dir = member_manifest_path
-                    .parent()
-                    .unwrap_or(&canon_repo)
-                    .to_path_buf();
-                let id = PackageId::git(norm_url, &pkg.name);
-                return Ok((member_dir, id, member_manifest));
+            if let Some(pkg) = &member_manifest.package {
+                if let Some(prev) = seen_names.insert(pkg.name.clone(), member_manifest_path.clone())
+                    && prev != member_manifest_path
+                {
+                    return Err(format!(
+                        "git repository `{norm_url}` defines duplicate package `{}` at `{}` and `{}`",
+                        pkg.name,
+                        prev.display(),
+                        member_manifest_path.display()
+                    ));
+                }
+                if pkg.name == target_name && matched.is_none() {
+                    let member_dir = member_manifest_path
+                        .parent()
+                        .unwrap_or(&canon_repo)
+                        .to_path_buf();
+                    let id = PackageId::git(norm_url, &pkg.name);
+                    matched = Some((member_dir, id, member_manifest));
+                }
             }
         }
+    }
+
+    if let Some(found) = matched {
+        return Ok(found);
     }
 
     Err(format!(
@@ -1245,30 +1527,87 @@ pub fn resolve_manifest_packages(
 ) -> Result<ResolvedPackageEnv, String> {
     let canon_manifest = std::fs::canonicalize(manifest_path)
         .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let root_manifest_parsed = read_manifest(&canon_manifest)?;
     let ws_discovery = discover_workspace(&canon_manifest)?;
     let workspace_root = ws_discovery.workspace_root.clone();
     let lock_path = workspace_root.join(LOCK_FILE);
     let mut lock = LockFile::load(&lock_path)?;
     let mut lock_dirty = false;
-
     let cache = match cache_override {
         Some(dir) => GitCache::new(dir.to_path_buf()),
         None => GitCache::default(),
     };
+    let mut remote_cache: BTreeMap<(String, LockedGitRef), String> = BTreeMap::new();
+    let mut matched_updates: BTreeSet<String> = BTreeSet::new();
 
+    let env = resolve_manifest_packages_with_lock(
+        &canon_manifest,
+        &workspace_root,
+        &lock_path,
+        mode,
+        update_filter,
+        &cache,
+        &mut lock,
+        &mut lock_dirty,
+        &mut remote_cache,
+        &mut matched_updates,
+    )?;
+
+    if mode == ResolveMode::OnlineUpdate
+        && let Some(filter) = update_filter
+        && !filter.is_empty()
+    {
+        let unmatched: Vec<&str> = filter
+            .iter()
+            .filter(|name| !matched_updates.contains(name.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !unmatched.is_empty() {
+            return Err(format!(
+                "update filter did not match any git dependency: {}",
+                unmatched.join(", ")
+            ));
+        }
+    }
+
+    // Write `Notist.lock` atomically ONLY AFTER full graph & component validation succeeds (`O4`).
+    if lock_dirty && matches!(mode, ResolveMode::OnlineFetch | ResolveMode::OnlineUpdate) {
+        lock.save(&lock_path)?;
+    }
+
+    Ok(env)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_manifest_packages_with_lock(
+    canon_manifest: &Path,
+    workspace_root: &Path,
+    lock_path: &Path,
+    mode: ResolveMode,
+    update_filter: Option<&[String]>,
+    cache: &GitCache,
+    lock: &mut LockFile,
+    lock_dirty: &mut bool,
+    remote_cache: &mut BTreeMap<(String, LockedGitRef), String>,
+    matched_updates: &mut BTreeSet<String>,
+) -> Result<ResolvedPackageEnv, String> {
+    let root_manifest_parsed = read_manifest(canon_manifest)?;
     let root_dir = canon_manifest
         .parent()
         .ok_or("manifest has no parent directory")?
         .to_path_buf();
-    let root_pkg_id = path_package_id(Some(&workspace_root), &root_dir);
+    let root_pkg_id = path_package_id(Some(workspace_root), &root_dir);
+    let root_label = root_manifest_parsed
+        .package
+        .as_ref()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| root_pkg_id.to_string());
 
     let mut env = ResolvedPackageEnv {
-        root_manifest: canon_manifest.clone(),
+        root_manifest: canon_manifest.to_path_buf(),
         root_dir: root_dir.clone(),
         root_entry_fs: None,
-        workspace_root: workspace_root.clone(),
-        lock_path: lock_path.clone(),
+        workspace_root: workspace_root.to_path_buf(),
+        lock_path: lock_path.to_path_buf(),
         root_pkg_id: root_pkg_id.clone(),
         import_context: PackageImportContext {
             default_package: Some(root_pkg_id.clone()),
@@ -1283,6 +1622,7 @@ pub fn resolve_manifest_packages(
     let mut nodes: BTreeMap<PackageId, LoadedPkgNode> = BTreeMap::new();
     let mut visiting: BTreeSet<PackageId> = BTreeSet::new();
     let mut visit_stack: Vec<PackageId> = Vec::new();
+    let mut chain_stack: Vec<String> = vec![root_label];
 
     resolve_pkg_recursive(
         root_pkg_id.clone(),
@@ -1290,21 +1630,21 @@ pub fn resolve_manifest_packages(
         root_manifest_parsed,
         true,
         None,
-        &workspace_root,
+        None,
+        workspace_root,
         mode,
         update_filter,
-        &cache,
-        &mut lock,
-        &mut lock_dirty,
+        cache,
+        lock,
+        lock_dirty,
+        remote_cache,
+        matched_updates,
         &mut nodes,
         &mut visiting,
         &mut visit_stack,
+        &mut chain_stack,
         &mut env,
     )?;
-
-    if lock_dirty && matches!(mode, ResolveMode::OnlineFetch | ResolveMode::OnlineUpdate) {
-        lock.save(&lock_path)?;
-    }
 
     // Discover & validate components on every loaded package (including root package).
     for (id, node) in &nodes {
@@ -1339,7 +1679,7 @@ pub fn resolve_manifest_packages(
         env.package_components.insert(id.clone(), comps);
     }
 
-    // Load all `.not` modules inside dependency packages (and map root entry module).
+    // Load all `.not` modules inside dependency packages (and register structured module origins).
     for (id, node) in &nodes {
         let not_files: BTreeSet<String> = node
             .files
@@ -1360,20 +1700,21 @@ pub fn resolve_manifest_packages(
                 if node.files.exists(&entry_norm) {
                     env.root_entry_fs = Some(node.dir.join(&entry_norm));
                     env.import_context
-                        .module_packages
-                        .insert(entry_norm, id.clone());
+                        .register_package_module(id, &entry_norm)
+                        .map_err(|e| e.to_string())?;
                 }
             }
             continue;
         }
         for rel in not_files {
-            let Ok(source) = node.files.read_str(&rel) else {
-                continue;
+            let source = match node.files.read_str(&rel) {
+                Ok(src) => src,
+                Err(_) => continue,
             };
-            let module_key = env.import_context.module_key(id, &rel);
-            env.import_context
-                .module_packages
-                .insert(module_key.clone(), id.clone());
+            let module_key = env
+                .import_context
+                .register_package_module(id, &rel)
+                .map_err(|e| e.to_string())?;
             env.dep_modules.push(LoadedPackageModule {
                 module_key,
                 fs_path: node.dir.join(&rel),
@@ -1393,18 +1734,42 @@ fn resolve_pkg_recursive(
     manifest: Manifest,
     is_root: bool,
     git_origin: Option<(String, PathBuf)>,
+    git_commit: Option<String>,
     workspace_root: &Path,
     mode: ResolveMode,
     update_filter: Option<&[String]>,
     cache: &GitCache,
     lock: &mut LockFile,
     lock_dirty: &mut bool,
+    remote_cache: &mut BTreeMap<(String, LockedGitRef), String>,
+    matched_updates: &mut BTreeSet<String>,
     nodes: &mut BTreeMap<PackageId, LoadedPkgNode>,
     visiting: &mut BTreeSet<PackageId>,
     visit_stack: &mut Vec<PackageId>,
+    chain_stack: &mut Vec<String>,
     env: &mut ResolvedPackageEnv,
 ) -> Result<(), String> {
-    if nodes.contains_key(&pkg_id) {
+    if let Some(existing) = nodes.get(&pkg_id) {
+        // V1 Single-Version Strategy (`R4`):
+        // Same normalized source + package name resolving to two different
+        // commits or canonical directories MUST fail with a clear conflict
+        // diagnostic showing BOTH dependency chains!
+        if existing.git_commit != git_commit || existing.dir != pkg_dir {
+            let first_desc = existing
+                .git_commit
+                .as_deref()
+                .map(|c| format!("commit `{c}`"))
+                .unwrap_or_else(|| format!("directory `{}`", existing.dir.display()));
+            let second_desc = git_commit
+                .as_deref()
+                .map(|c| format!("commit `{c}`"))
+                .unwrap_or_else(|| format!("directory `{}`", pkg_dir.display()));
+            return Err(format!(
+                "version conflict for package `{pkg_id}`:\n  first resolved to {first_desc} via: {}\n  also resolved to {second_desc} via: {}\nNotist v1 allows only a single commit/version per package in one workspace graph.",
+                existing.dep_chain.join(" -> "),
+                chain_stack.join(" -> "),
+            ));
+        }
         return Ok(());
     }
     if !visiting.insert(pkg_id.clone()) {
@@ -1429,111 +1794,189 @@ fn resolve_pkg_recursive(
 
     let mut deps_map = BTreeMap::new();
     for (alias, dep) in &manifest.dependencies {
-        let resolved_child = if let Some(rel_path) = &dep.path {
-            let target_raw = normalize(&pkg_dir.join(rel_path));
-            let target_dir = std::fs::canonicalize(&target_raw).map_err(|e| {
-                format!(
-                    "dependency `{alias}` path `{}` not found: {e}",
-                    target_raw.display()
-                )
-            })?;
-            if let Some((repo_url, repo_root)) = &git_origin
-                && !target_dir.starts_with(repo_root)
-            {
-                return Err(format!(
-                    "dependency `{alias}` path `{}` escapes git repository `{repo_url}`",
-                    rel_path
-                ));
-            }
-            let child_manifest_path = target_dir.join(MANIFEST_FILE);
-            let child_manifest = read_manifest(&child_manifest_path)?;
-            let child_pkg = child_manifest.package.as_ref().ok_or_else(|| {
-                format!(
-                    "dependency `{alias}` at `{}` requires [package]",
-                    child_manifest_path.display()
-                )
-            })?;
-            let child_id = if let Some((repo_url, _)) = &git_origin {
-                PackageId::git(repo_url, &child_pkg.name)
-            } else {
-                path_package_id(Some(workspace_root), &target_dir)
-            };
-            Ok((child_id, target_dir, child_manifest, git_origin.clone()))
-        } else if let Some(raw_url) = &dep.git {
-            let norm_url = notist_core::normalize_git_url(raw_url);
-            let git_ref_spec = dep.git_ref();
-            let locked_ref = LockedGitRef::from(&git_ref_spec);
-            let target_name = dep.package.as_deref().unwrap_or(alias);
-            let should_update = mode == ResolveMode::OnlineUpdate
-                && update_filter.is_none_or(|list| {
-                    list.is_empty()
-                        || list.iter().any(|item| item == alias || item == target_name)
-                });
-
-            let locked_sha = if should_update {
-                None
-            } else {
-                lock.find_git(&norm_url, &locked_ref).map(str::to_owned)
-            };
-
-            let sha_res: Result<String, String> = match (locked_sha, mode) {
-                (Some(sha), _) => Ok(sha),
-                (None, ResolveMode::OnlineFetch | ResolveMode::OnlineUpdate) => {
-                    let sha = cache.resolve_remote_sha(raw_url, &norm_url, &git_ref_spec)?;
-                    if lock.upsert_git(&norm_url, locked_ref.clone(), sha.clone()) {
-                        *lock_dirty = true;
-                    }
-                    Ok(sha)
+        // Isolate per-edge resolution so `CacheOnly` mode never aborts unrelated edges via `?`.
+        let resolved_child: Result<
+            (
+                PackageId,
+                PathBuf,
+                Manifest,
+                Option<(String, PathBuf)>,
+                Option<String>,
+                String,
+            ),
+            String,
+        > = (|| {
+            if let Some(rel_path) = &dep.path {
+                let target_raw = normalize(&pkg_dir.join(rel_path));
+                let target_dir = std::fs::canonicalize(&target_raw).map_err(|e| {
+                    format!(
+                        "dependency `{alias}` path `{}` not found: {e}",
+                        target_raw.display()
+                    )
+                })?;
+                if let Some((repo_url, repo_root)) = &git_origin
+                    && !target_dir.starts_with(repo_root)
+                {
+                    return Err(format!(
+                        "dependency `{alias}` path `{}` escapes git repository `{repo_url}`",
+                        rel_path
+                    ));
                 }
-                (None, ResolveMode::Offline) => Err(format!(
-                    "git dependency `{alias}` ({norm_url}) is missing from {LOCK_FILE} in --offline mode; run `notist fetch`"
-                )),
-                (None, ResolveMode::CacheOnly) => Err(format!(
-                    "git dependency `{alias}` ({norm_url}) is not cached locally; run `notist fetch`"
-                )),
-            };
-
-            match sha_res {
-                Ok(sha) => {
-                    let checkout_res = if cache.is_checked_out(&norm_url, &sha) {
-                        Ok(cache.checkout_dir(&norm_url, &sha))
-                    } else {
-                        match mode {
-                            ResolveMode::OnlineFetch | ResolveMode::OnlineUpdate => {
-                                cache.ensure_checkout_online(raw_url, &norm_url, &sha)
+                let child_manifest_path = target_dir.join(MANIFEST_FILE);
+                let child_manifest = read_manifest(&child_manifest_path)?;
+                let child_pkg = child_manifest.package.as_ref().ok_or_else(|| {
+                    format!(
+                        "dependency `{alias}` at `{}` requires [package]",
+                        child_manifest_path.display()
+                    )
+                })?;
+                let child_id = if let Some((repo_url, _)) = &git_origin {
+                    PackageId::git(repo_url, &child_pkg.name)
+                } else {
+                    path_package_id(Some(workspace_root), &target_dir)
+                };
+                let edge_label = format!("{alias} (path `{rel_path}`) -> {}", child_pkg.name);
+                Ok((
+                    child_id,
+                    target_dir,
+                    child_manifest,
+                    git_origin.clone(),
+                    git_commit.clone(),
+                    edge_label,
+                ))
+            } else if let Some(raw_url) = &dep.git {
+                let norm_url = notist_core::validate_git_url(raw_url).map_err(|e| e.to_string())?;
+                let git_ref_spec = dep.git_ref();
+                match &git_ref_spec {
+                    GitRefSpec::Tag(t) => {
+                        notist_core::validate_git_ref_name(t, "tag").map_err(|e| e.to_string())?;
+                    }
+                    GitRefSpec::Branch(b) => {
+                        notist_core::validate_git_ref_name(b, "branch")
+                            .map_err(|e| e.to_string())?;
+                    }
+                    GitRefSpec::Rev(r) => {
+                        notist_core::validate_git_ref_name(r, "rev").map_err(|e| e.to_string())?;
+                    }
+                    GitRefSpec::Default => {}
+                }
+                let locked_ref = LockedGitRef::from(&git_ref_spec);
+                let target_name = dep.package.as_deref().unwrap_or(alias);
+                let ref_desc = match &git_ref_spec {
+                    GitRefSpec::Tag(t) => format!("tag `{t}`"),
+                    GitRefSpec::Branch(b) => format!("branch `{b}`"),
+                    GitRefSpec::Rev(r) => format!("rev `{r}`"),
+                    GitRefSpec::Default => "default HEAD".to_owned(),
+                };
+                let should_update = mode == ResolveMode::OnlineUpdate
+                    && update_filter.is_none_or(|list| {
+                        let matched = list.is_empty()
+                            || list
+                                .iter()
+                                .any(|item| item == alias || item == target_name);
+                        if matched {
+                            for item in list {
+                                if item == alias || item == target_name {
+                                    matched_updates.insert(item.clone());
+                                }
                             }
-                            ResolveMode::Offline => Err(format!(
-                                "git dependency `{alias}` ({norm_url}@{sha}) is not cached locally in --offline mode; run `notist fetch`"
-                            )),
-                            ResolveMode::CacheOnly => Err(format!(
-                                "git dependency `{alias}` ({norm_url}) is not cached locally; run `notist fetch`"
-                            )),
                         }
-                    };
-                    match checkout_res {
-                        Ok(repo_dir) => {
-                            let (child_dir, child_id, child_manifest) =
-                                discover_git_package_dir(&repo_dir, &norm_url, alias, dep)?;
-                            Ok((
-                                child_id,
-                                child_dir,
-                                child_manifest,
-                                Some((norm_url, repo_dir)),
-                            ))
-                        }
-                        Err(msg) => Err(msg),
-                    }
+                        matched
+                    });
+
+                let existing_locked = lock.find_git(&norm_url, &locked_ref).map(str::to_owned);
+                // Strict explicit 40-char rev vs `Notist.lock` consistency check (`O4`):
+                // NEVER let `Notist.lock` silently override an explicit full 40-hex `rev`!
+                if let GitRefSpec::Rev(explicit_rev) = &git_ref_spec
+                    && is_valid_sha40(explicit_rev)
+                    && let Some(locked_sha) = &existing_locked
+                    && !locked_sha.eq_ignore_ascii_case(explicit_rev)
+                {
+                    return Err(format!(
+                        "lockfile mismatch for git dependency `{alias}` ({norm_url}): manifest pins explicit rev `{explicit_rev}` but {LOCK_FILE} records `{locked_sha}`"
+                    ));
                 }
-                Err(msg) => Err(msg),
+
+                let locked_sha = if should_update {
+                    None
+                } else {
+                    existing_locked
+                };
+
+                let sha: String = match (locked_sha, mode) {
+                    (Some(sha), _) => sha,
+                    (None, ResolveMode::OnlineFetch | ResolveMode::OnlineUpdate) => {
+                        let cache_key = (norm_url.clone(), locked_ref.clone());
+                        let sha = if let Some(cached) = remote_cache.get(&cache_key) {
+                            cached.clone()
+                        } else {
+                            let resolved =
+                                cache.resolve_remote_sha(raw_url, &norm_url, &git_ref_spec)?;
+                            remote_cache.insert(cache_key, resolved.clone());
+                            resolved
+                        };
+                        if lock.upsert_git(&norm_url, locked_ref.clone(), sha.clone()) {
+                            *lock_dirty = true;
+                        }
+                        sha
+                    }
+                    (None, ResolveMode::Offline) => {
+                        return Err(format!(
+                            "git dependency `{alias}` ({norm_url}) is missing from {LOCK_FILE} in --offline mode; run `notist fetch`"
+                        ));
+                    }
+                    (None, ResolveMode::CacheOnly) => {
+                        return Err(format!(
+                            "git dependency `{alias}` ({norm_url}) is not cached locally; run `notist fetch`"
+                        ));
+                    }
+                };
+
+                let repo_dir = if cache.is_checked_out(&norm_url, &sha) {
+                    cache.checkout_dir(&norm_url, &sha)
+                } else {
+                    match mode {
+                        ResolveMode::OnlineFetch | ResolveMode::OnlineUpdate => {
+                            cache.ensure_checkout_online(raw_url, &norm_url, &sha)?
+                        }
+                        ResolveMode::Offline => {
+                            return Err(format!(
+                                "git dependency `{alias}` ({norm_url}@{sha}) is not cached locally in --offline mode; run `notist fetch`"
+                            ));
+                        }
+                        ResolveMode::CacheOnly => {
+                            return Err(format!(
+                                "git dependency `{alias}` ({norm_url}) is not cached locally; run `notist fetch`"
+                            ));
+                        }
+                    }
+                };
+
+                let (child_dir, child_id, child_manifest) =
+                    discover_git_package_dir(&repo_dir, &norm_url, alias, dep)?;
+                let child_name = child_manifest
+                    .package
+                    .as_ref()
+                    .map(|p| p.name.as_str())
+                    .unwrap_or(target_name);
+                let edge_label = format!("{alias} ({ref_desc}) -> {child_name}");
+                Ok((
+                    child_id,
+                    child_dir,
+                    child_manifest,
+                    Some((norm_url, repo_dir)),
+                    Some(sha),
+                    edge_label,
+                ))
+            } else {
+                Err(format!(
+                    "dependency `{alias}` must specify `path` or `git`"
+                ))
             }
-        } else {
-            Err(format!(
-                "dependency `{alias}` must specify `path` or `git`"
-            ))
-        };
+        })();
 
         match resolved_child {
-            Ok((child_id, child_dir, child_manifest, child_git_origin)) => {
+            Ok((child_id, child_dir, child_manifest, child_git_origin, child_git_commit, edge_label)) => {
                 let child_entry = child_manifest
                     .package
                     .as_ref()
@@ -1561,24 +2004,45 @@ fn resolve_pkg_recursive(
                     visiting.remove(&pkg_id);
                     return Err(msg);
                 }
-                resolve_pkg_recursive(
+                chain_stack.push(edge_label);
+                let rec = resolve_pkg_recursive(
                     child_id.clone(),
                     child_dir,
                     child_manifest,
                     false,
                     child_git_origin,
+                    child_git_commit,
                     workspace_root,
                     mode,
                     update_filter,
                     cache,
                     lock,
                     lock_dirty,
+                    remote_cache,
+                    matched_updates,
                     nodes,
                     visiting,
                     visit_stack,
+                    chain_stack,
                     env,
-                )?;
-                deps_map.insert(alias.clone(), (child_id, child_entry));
+                );
+                chain_stack.pop();
+                match rec {
+                    Ok(()) => {
+                        deps_map.insert(alias.clone(), (child_id, child_entry));
+                    }
+                    Err(msg) if mode == ResolveMode::CacheOnly => {
+                        env.import_context
+                            .explicit_errors
+                            .insert((pkg_id.clone(), alias.clone()), msg.clone());
+                        env.warnings.push(msg);
+                    }
+                    Err(msg) => {
+                        visit_stack.pop();
+                        visiting.remove(&pkg_id);
+                        return Err(msg);
+                    }
+                }
             }
             Err(msg) if mode == ResolveMode::CacheOnly => {
                 env.import_context
@@ -1603,6 +2067,8 @@ fn resolve_pkg_recursive(
             manifest,
             files,
             is_root,
+            git_commit,
+            dep_chain: chain_stack.clone(),
         },
     );
     visit_stack.pop();
@@ -1611,7 +2077,9 @@ fn resolve_pkg_recursive(
 }
 
 /// Convenience helper for `notist fetch` and `notist update`: resolves all packages
-/// in the workspace (or the nearest manifest) with the requested [`ResolveMode`].
+/// in the workspace (or the nearest manifest) transactionally against a single
+/// workspace `Notist.lock`, writing it atomically ONCE only after every member
+/// graph and component table validates cleanly.
 pub fn sync_workspace_dependencies(
     start: &Path,
     config: Option<&Path>,
@@ -1622,11 +2090,56 @@ pub fn sync_workspace_dependencies(
     let manifest_path = locate_manifest(start, config)?
         .ok_or_else(|| "no Notist.toml found in this directory or its ancestors".to_owned())?;
     let ws = discover_workspace(&manifest_path)?;
+    let lock_path = ws.workspace_root.join(LOCK_FILE);
+    let mut lock = LockFile::load(&lock_path)?;
+    let mut lock_dirty = false;
+    let cache = match cache_override {
+        Some(dir) => GitCache::new(dir.to_path_buf()),
+        None => GitCache::default(),
+    };
+    let mut remote_cache: BTreeMap<(String, LockedGitRef), String> = BTreeMap::new();
+    let mut matched_updates: BTreeSet<String> = BTreeSet::new();
+
     let mut envs = Vec::with_capacity(ws.packages.len());
     for pkg in &ws.packages {
-        let env = resolve_manifest_packages(&pkg.manifest_path, mode, cache_override, update_filter)?;
+        let canon = std::fs::canonicalize(&pkg.manifest_path)
+            .map_err(|e| format!("{}: {e}", pkg.manifest_path.display()))?;
+        let env = resolve_manifest_packages_with_lock(
+            &canon,
+            &ws.workspace_root,
+            &lock_path,
+            mode,
+            update_filter,
+            &cache,
+            &mut lock,
+            &mut lock_dirty,
+            &mut remote_cache,
+            &mut matched_updates,
+        )?;
         envs.push(env);
     }
+
+    if mode == ResolveMode::OnlineUpdate
+        && let Some(filter) = update_filter
+        && !filter.is_empty()
+    {
+        let unmatched: Vec<&str> = filter
+            .iter()
+            .filter(|name| !matched_updates.contains(name.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !unmatched.is_empty() {
+            return Err(format!(
+                "update filter did not match any git dependency: {}",
+                unmatched.join(", ")
+            ));
+        }
+    }
+
+    if lock_dirty && matches!(mode, ResolveMode::OnlineFetch | ResolveMode::OnlineUpdate) {
+        lock.save(&lock_path)?;
+    }
+
     Ok(envs)
 }
 
@@ -1688,6 +2201,13 @@ pub fn resolve_resources_root_package(
             };
             match kind {
                 Some(crate::resources::ResourceKind::Directory) => {
+                    if res
+                        .kind(&entry.path.join(MANIFEST_FILE))
+                        .map_err(|e| e.to_string())?
+                        == Some(crate::resources::ResourceKind::File)
+                    {
+                        continue;
+                    }
                     walk_mem(res, pkg_root, &entry.path, tree)?;
                 }
                 Some(crate::resources::ResourceKind::File) => {
@@ -1826,6 +2346,28 @@ pub fn resolve_resources_root_package(
             .insert(pkg_id.clone(), deps_map);
         let mut tree = notist_core::MemoryFileTree::new();
         walk_mem(resources, &pkg_dir, &pkg_dir, &mut tree)?;
+        // Also populate explicit `[[component]]` paths (and their asset dirs)
+        // even when located inside dot-prefixed directories like `.dist/`.
+        for comp in &manifest.components {
+            if let Some(norm) = notist_core::normalize_path(&comp.path) {
+                let comp_fs = pkg_dir.join(&norm);
+                if let Ok(bytes) = resources.read(&comp_fs) {
+                    tree.insert(&norm, bytes);
+                }
+                if let Some((dir, _)) = norm.rsplit_once('/') {
+                    let dir_fs = pkg_dir.join(dir);
+                    if let Ok(entries) = resources.entries_with_kind(&dir_fs) {
+                        for entry in entries {
+                            if let Ok(rel) = entry.path.strip_prefix(&pkg_dir)
+                                && let Ok(bytes) = resources.read(&entry.path)
+                            {
+                                tree.insert(&rel.to_string_lossy().replace('\\', "/"), bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         nodes.insert(
             pkg_id.clone(),
             MemPkgNode {
@@ -1904,8 +2446,8 @@ pub fn resolve_resources_root_package(
                 if node.tree.exists(&entry_norm) {
                     env.root_entry_fs = Some(node.dir.join(&entry_norm));
                     env.import_context
-                        .module_packages
-                        .insert(entry_norm, id.clone());
+                        .register_package_module(id, &entry_norm)
+                        .map_err(|e| e.to_string())?;
                 }
             }
         } else {
@@ -1913,10 +2455,10 @@ pub fn resolve_resources_root_package(
                 let Ok(source) = node.tree.read_str(&rel) else {
                     continue;
                 };
-                let module_key = env.import_context.module_key(id, &rel);
-                env.import_context
-                    .module_packages
-                    .insert(module_key.clone(), id.clone());
+                let module_key = env
+                    .import_context
+                    .register_package_module(id, &rel)
+                    .map_err(|e| e.to_string())?;
                 env.dep_modules.push(LoadedPackageModule {
                     module_key,
                     fs_path: node.dir.join(&rel),

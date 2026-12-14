@@ -113,7 +113,13 @@ fn html_export_does_not_copy_symlink_or_directory_images() {
         .arg(out.path())
         .output()
         .unwrap();
-    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    assert!(
+        !res.status.success(),
+        "symlink and directory images must fail `notist html` instead of silently succeeding"
+    );
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(stderr.contains("link.svg"), "stderr: {stderr}");
+    assert!(stderr.contains("dir.svg"), "stderr: {stderr}");
     assert!(!out.path().join("link.svg").exists());
     assert!(!out.path().join("dir.svg").exists());
 }

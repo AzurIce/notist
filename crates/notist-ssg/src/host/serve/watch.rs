@@ -84,8 +84,8 @@ impl Plan {
                     }
                 }
             }
-            for rule in &prepared.replacements {
-                for mod_path in [&rule.from_module, &rule.to_module].into_iter().flatten() {
+            for rule in &prepared.resolved_replacements {
+                for mod_path in rule.local_files() {
                     plan.files.insert(normalize(&target.root.join(mod_path)));
                 }
             }
@@ -312,6 +312,7 @@ mod tests {
             None,
             None,
             &Default::default(),
+            false,
             false,
         )
         .unwrap()

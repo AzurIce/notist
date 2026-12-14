@@ -247,7 +247,7 @@ fn external_content_declarations_support_list_props_and_reject_function_lists() 
     assert_eq!(chart.name.as_ref(), "chart");
     assert_eq!(
         chart.props[0].1,
-        CustomValue::List(
+        CustomValue::DataList(
             vec![
                 CustomValue::Int(1),
                 CustomValue::Int(2),
@@ -256,7 +256,7 @@ fn external_content_declarations_support_list_props_and_reject_function_lists() 
             .into()
         )
     );
-    assert!(matches!(chart.props[1].1, CustomValue::List(ref items) if items.len() == 2));
+    assert!(matches!(chart.props[1].1, CustomValue::ContentList(ref items) if items.len() == 2));
     assert!(block.plain_text().contains("Alpha"));
     assert!(block.plain_text().contains("Beta"));
     assert_eq!(block.links().len(), 1);

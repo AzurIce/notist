@@ -12,13 +12,15 @@ use crate::builtin::notist_builtins;
 use crate::check::{
     Binding, CheckedDecl, CheckedExpr, CheckedFunction, CheckedProgram, CheckedStruct, DeclId,
     FunctionSig, InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleInterface, ModuleScope,
-    SemanticSink, SharedLowered, SignatureMismatch, StructSig, TypeError, check_module_bodies,
-    check_module_bodies_with_sink, check_standalone_expr, check_standalone_expr_expected,
-    collect_local_decls, format_type_error, resolve_module_interface,
+    SemanticSink, SharedLowered, SignatureMismatch, StructSig, StructSigKind, TypeError,
+    check_module_bodies, check_module_bodies_with_sink, check_standalone_expr,
+    check_standalone_expr_expected, check_struct_default_cycles, collect_local_decls,
+    collect_struct_schemas, format_type_error, resolve_module_interface,
     specialize_document_against_shared, specialize_roots, specialize_shared_modules,
     validate_replacement_signatures,
 };
 use crate::content::{Block, Inline};
+use crate::data::TypeId;
 use crate::editor::WidgetSlotKind;
 use crate::eval::{EvalLimits, ExecutionError, Value, eval_expr_with_shared_limits};
 use crate::frontend::{embedded, parse_markdown_document};
@@ -250,6 +252,7 @@ struct CheckedProjectInner {
     exports: Vec<HashMap<String, Binding>>,
     signatures: Vec<Vec<FunctionSig>>,
     structs: Vec<Vec<StructSig>>,
+    struct_schemas: HashMap<TypeId, StructSigKind>,
     local_methods: Vec<HashMap<(Type, String), MethodSig>>,
     scopes: Vec<ModuleScope>,
     decls: Vec<Vec<CheckedDecl>>,
@@ -553,6 +556,7 @@ impl CheckedProject {
             &self.replacements,
         )
         .map_err(|_| ExecutionError::UnknownEntry(entry.into()))?;
+        program.struct_schemas = collect_struct_schemas(&inner.structs);
         program.package_context = Some(Arc::clone(&inner.import_context));
         Ok(program)
     }
@@ -567,7 +571,7 @@ impl CheckedProject {
         &self,
         module_path: &str,
         entry: &str,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
     ) -> Result<Value, ExecutionError> {
         let normalized = normalize_module_key(module_path)
             .ok_or_else(|| ExecutionError::UnknownEntry(format!("{module_path}::{entry}")))?;
@@ -591,7 +595,7 @@ impl CheckedProject {
         module_path: &str,
         entry: &str,
         args: &[Value],
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
     ) -> Result<Value, ExecutionError> {
         self.call_with_options(module_path, entry, args, host, EvalLimits::default())
     }
@@ -602,7 +606,7 @@ impl CheckedProject {
         module_path: &str,
         entry: &str,
         args: &[Value],
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<Value, ExecutionError> {
         let normalized = normalize_module_key(module_path)
@@ -625,7 +629,7 @@ impl CheckedProject {
     pub fn eval_document_with_host(
         &self,
         document_path: &str,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
     ) -> Result<Block, ExecutionError> {
         self.eval_document_with_options(document_path, host, EvalLimits::default())
     }
@@ -634,7 +638,7 @@ impl CheckedProject {
     pub fn eval_document_with_options(
         &self,
         document_path: &str,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<Block, ExecutionError> {
         match self.call_with_options(document_path, DOC_ENTRY, &[], host, limits)? {
@@ -759,7 +763,7 @@ impl CheckedProject {
     pub fn eval_checked_document(
         &self,
         doc: &CheckedDocument,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
     ) -> Result<Block, ExecutionError> {
         self.eval_checked_document_with_limits(doc, host, EvalLimits::default())
     }
@@ -768,12 +772,13 @@ impl CheckedProject {
     pub fn eval_checked_document_with_limits(
         &self,
         doc: &CheckedDocument,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<Block, ExecutionError> {
         match eval_expr_with_shared_limits(
             &self.shared_lowered.functions,
             &doc.extra_functions,
+            &self.inner.struct_schemas,
             &doc.entry_body,
             &doc.doc_path,
             host,
@@ -795,7 +800,7 @@ impl CheckedProject {
         &self,
         expr_source: &str,
         in_module: Option<&str>,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<Value, DocumentError> {
         let expr_label = in_module.unwrap_or("<expr>");
@@ -903,6 +908,7 @@ impl CheckedProject {
         eval_expr_with_shared_limits(
             &self.shared_lowered.functions,
             &lowered.extra_functions,
+            &self.inner.struct_schemas,
             &lowered.entry_body,
             &doc_path,
             host,
@@ -918,7 +924,7 @@ impl CheckedProject {
         &self,
         doc_path: &str,
         doc_module: &Module,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
     ) -> Result<Block, DocumentError> {
         let checked = self
             .check_standalone_document(doc_path, doc_module)
@@ -937,7 +943,7 @@ impl CheckedProject {
         doc_imports: &[Import],
         snippet: &str,
         kind: WidgetSlotKind,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<WidgetValue, DocumentError> {
         let doc_path_norm = normalize_module_key(doc_path).unwrap_or_else(|| doc_path.to_owned());
@@ -1035,7 +1041,7 @@ impl CheckedProject {
         doc_imports: &[Import],
         expr: &Expr,
         is_block: bool,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<WidgetValue, DocumentError> {
         let inner = &self.inner;
@@ -1140,6 +1146,7 @@ impl CheckedProject {
         let value = eval_expr_with_shared_limits(
             &self.shared_lowered.functions,
             &lowered.extra_functions,
+            &self.inner.struct_schemas,
             &lowered.entry_body,
             &doc_path_norm,
             host,
@@ -1220,7 +1227,7 @@ fn extract_wrapped_inline_pieces(module: Module, prefix: &str, suffix: &str) -> 
 /// the built-in `notist` prelude with no external `DataHost`.
 pub fn eval_expr(source: &str) -> Result<Value, DocumentError> {
     let empty = check_parsed_modules(&[]).expect("empty module set always checks");
-    empty.eval_expr_with_options(source, None, &crate::json::NoDataHost, EvalLimits::default())
+    empty.eval_expr_with_options(source, None, &crate::data::NoDataHost, EvalLimits::default())
 }
 
 /// Parse and statically check an explicit in-memory set of `(path, source)`
@@ -1635,6 +1642,21 @@ pub(crate) fn analyze_shared_modules_with_context<'a>(
         checked_structs.push(mod_structs);
     }
 
+    let default_cycle_diags = check_struct_default_cycles(&checked_structs);
+    if !default_cycle_diags.is_empty() {
+        all_bodies_clean = false;
+        for (module_id, diag) in default_cycle_diags {
+            diagnostics.push(ProjectDiagnostic {
+                module: module_label(&graph.module_paths, module_id),
+                kind: ProjectDiagnosticKind::Type {
+                    declaration: diag.declaration,
+                    span: diag.span,
+                    error: diag.error,
+                },
+            });
+        }
+    }
+
     // Pre-lower concrete monomorphic shared declarations once when the shared
     // graph and bodies are clean, validating `compile_error` / deferred `where`.
     let shared_lowered = if dup_clean && graph_clean && all_bodies_clean {
@@ -1716,6 +1738,7 @@ pub fn check_parsed_modules_with_context(
         .shared_lowered
         .expect("clean shared modules always produce SharedLowered");
 
+    let struct_schemas = collect_struct_schemas(&analyzed.structs);
     Ok(CheckedProject {
         inner: Arc::new(CheckedProjectInner {
             module_paths: analyzed.module_paths,
@@ -1723,6 +1746,7 @@ pub fn check_parsed_modules_with_context(
             exports: analyzed.exports,
             signatures: analyzed.signatures,
             structs: analyzed.structs,
+            struct_schemas,
             local_methods: analyzed.local_methods,
             scopes: analyzed.scopes,
             decls: analyzed.decls,
@@ -2033,26 +2057,11 @@ pub fn normalize_module_key(path: &str) -> Option<String> {
 }
 
 /// Normalize a relative POSIX-style virtual module path (collapsing `.` and `..`).
-/// Returns `None` for empty paths, absolute paths, or paths escaping the root.
+/// Routes through the single canonical relative-path validator so leading `/`,
+/// backslashes, control chars, escapes above root, and post-normalization URL
+/// schemes or Windows drive prefixes are all rejected uniformly.
 pub fn normalize_path(path: &str) -> Option<String> {
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
-        return None;
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
+    crate::path::normalize_relative_path(path).ok()
 }
 
 /// Resolve a relative import path against a normalized importing module path.

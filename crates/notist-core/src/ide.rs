@@ -3353,19 +3353,25 @@ fn collect_explicit_ids(
     explicit_anchor_spans: &mut BTreeMap<String, Span>,
 ) {
     match block {
-        BlockPiece::Attr { .. } => {}
+        // Transparent nodes (`Attr`, `CodeBlock`, `Divider`) do not emit a DOM
+        // element carrying `id` in `notist-html`, so they must not claim anchor
+        // slugs or hide broken `#fragment` links.
+        BlockPiece::Attr { .. } | BlockPiece::CodeBlock { .. } | BlockPiece::Divider { .. } => {}
         BlockPiece::Paragraph { attrs, span, .. }
         | BlockPiece::Heading { attrs, span, .. }
-        | BlockPiece::CodeBlock { attrs, span, .. }
         | BlockPiece::Table { attrs, span, .. }
         | BlockPiece::Math { attrs, span, .. }
-        | BlockPiece::Divider { attrs, span }
         | BlockPiece::Expr { attrs, span, .. } => {
             record_attr_id(attrs, *span, anchors, explicit_anchor_spans);
         }
         BlockPiece::List { items, attrs, span, .. } => {
             record_attr_id(attrs, *span, anchors, explicit_anchor_spans);
             for item in items {
+                // Compact single-paragraph list items unwrap `<p>` in `notist-html`,
+                // so a `Paragraph`'s `id` is not emitted onto a DOM element.
+                if item.len() == 1 && matches!(item[0], BlockPiece::Paragraph { .. }) {
+                    continue;
+                }
                 for child in item {
                     collect_explicit_ids(child, anchors, explicit_anchor_spans);
                 }

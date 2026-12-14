@@ -31,7 +31,14 @@ impl Attrs {
     }
 
     pub fn from_items(items: Vec<Data>) -> Self {
-        Self(Arc::from(items))
+        let normalized: Vec<Data> = items
+            .into_iter()
+            .map(|item| match item {
+                Data::Dict(entries) => Data::dict(entries.iter().cloned().collect()),
+                other => other,
+            })
+            .collect();
+        Self(Arc::from(normalized))
     }
 
     /// Construct an `Attrs` carrying a single anonymous `Data::Dict` annotation.
@@ -82,12 +89,11 @@ impl Attrs {
         let mut items: Vec<Data> = self.0.iter().cloned().collect();
         if let Some(Data::Dict(entries)) = items.last_mut() {
             let mut next: Vec<(Arc<str>, Data)> = entries.iter().cloned().collect();
-            if let Some(existing) = next.iter_mut().find(|(k, _)| *k == key) {
-                existing.1 = value;
-            } else {
-                next.push((key, value));
-            }
-            *entries = Arc::from(next);
+            next.push((key, value));
+            let Data::Dict(dedup) = Data::dict(next) else {
+                unreachable!("Data::dict always returns Data::Dict")
+            };
+            *entries = dedup;
         } else {
             items.push(Data::Dict(Arc::from([(key, value)])));
         }
@@ -195,7 +201,10 @@ pub enum CustomValue {
     Data(Data),
     Inline(Inline),
     Block(Block),
-    List(Arc<[CustomValue]>),
+    /// A list of pure data/POD values (e.g. `List<Int>`, `List<String>`, `List<Path>`, `List<Data>`).
+    DataList(Arc<[CustomValue]>),
+    /// A list of content values (e.g. `List<Inline>`, `List<Block>`), even when empty.
+    ContentList(Arc<[CustomValue]>),
 }
 
 impl CustomValue {
@@ -203,7 +212,7 @@ impl CustomValue {
         match self {
             Self::Inline(i) => i.push_plain_text(out),
             Self::Block(b) => out.push_str(&b.plain_text()),
-            Self::List(items) => {
+            Self::DataList(items) | Self::ContentList(items) => {
                 for item in items.iter() {
                     item.push_plain_text_inline(out);
                 }
@@ -216,7 +225,7 @@ impl CustomValue {
         match self {
             Self::Inline(i) => out.push(i.plain_text()),
             Self::Block(b) => b.collect_plain_text(out),
-            Self::List(items) => {
+            Self::DataList(items) | Self::ContentList(items) => {
                 for item in items.iter() {
                     item.collect_plain_text_block(out);
                 }
@@ -228,7 +237,7 @@ impl CustomValue {
     fn collect_headings(&self, out: &mut Vec<(u8, String)>) {
         match self {
             Self::Block(b) => b.collect_headings(out),
-            Self::List(items) => {
+            Self::DataList(items) | Self::ContentList(items) => {
                 for item in items.iter() {
                     item.collect_headings(out);
                 }
@@ -241,7 +250,7 @@ impl CustomValue {
         match self {
             Self::Inline(i) => i.collect_links(out),
             Self::Block(b) => b.collect_links(out),
-            Self::List(items) => {
+            Self::DataList(items) | Self::ContentList(items) => {
                 for item in items.iter() {
                     item.collect_links(out);
                 }
@@ -254,7 +263,7 @@ impl CustomValue {
         match self {
             Self::Inline(i) => i.collect_images(out),
             Self::Block(b) => b.collect_images(out),
-            Self::List(items) => {
+            Self::DataList(items) | Self::ContentList(items) => {
                 for item in items.iter() {
                     item.collect_images(out);
                 }
@@ -267,7 +276,7 @@ impl CustomValue {
         match self {
             Self::Inline(i) => i.collect_ids(out),
             Self::Block(b) => b.collect_ids(out),
-            Self::List(items) => {
+            Self::DataList(items) | Self::ContentList(items) => {
                 for item in items.iter() {
                     item.collect_ids(out);
                 }
@@ -291,7 +300,7 @@ impl CustomValue {
                 let changed = !r.ptr_eq(b);
                 Ok((Self::Block(r), changed))
             }
-            Self::List(items) => {
+            Self::DataList(items) => {
                 let mut changed = false;
                 let mut next = Vec::with_capacity(items.len());
                 for item in items.iter() {
@@ -300,7 +309,21 @@ impl CustomValue {
                     next.push(r);
                 }
                 if changed {
-                    Ok((Self::List(Arc::from(next)), true))
+                    Ok((Self::DataList(Arc::from(next)), true))
+                } else {
+                    Ok((self.clone(), false))
+                }
+            }
+            Self::ContentList(items) => {
+                let mut changed = false;
+                let mut next = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    let (r, c) = item.rewrite_inlines(f)?;
+                    changed |= c;
+                    next.push(r);
+                }
+                if changed {
+                    Ok((Self::ContentList(Arc::from(next)), true))
                 } else {
                     Ok((self.clone(), false))
                 }
@@ -319,7 +342,7 @@ impl CustomValue {
                 let changed = !r.ptr_eq(b);
                 Ok((Self::Block(r), changed))
             }
-            Self::List(items) => {
+            Self::DataList(items) => {
                 let mut changed = false;
                 let mut next = Vec::with_capacity(items.len());
                 for item in items.iter() {
@@ -328,7 +351,21 @@ impl CustomValue {
                     next.push(r);
                 }
                 if changed {
-                    Ok((Self::List(Arc::from(next)), true))
+                    Ok((Self::DataList(Arc::from(next)), true))
+                } else {
+                    Ok((self.clone(), false))
+                }
+            }
+            Self::ContentList(items) => {
+                let mut changed = false;
+                let mut next = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    let (r, c) = item.rewrite_blocks(f)?;
+                    changed |= c;
+                    next.push(r);
+                }
+                if changed {
+                    Ok((Self::ContentList(Arc::from(next)), true))
                 } else {
                     Ok((self.clone(), false))
                 }

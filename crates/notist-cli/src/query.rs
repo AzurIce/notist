@@ -110,7 +110,7 @@ fn custom_value_json(value: &CustomValue, source: &str) -> Value {
         CustomValue::Data(d) => data_json(d),
         CustomValue::Inline(inline) => serialize_inline(inline, source),
         CustomValue::Block(block) => serialize_block(block, source),
-        CustomValue::List(items) => Value::Array(
+        CustomValue::DataList(items) | CustomValue::ContentList(items) => Value::Array(
             items
                 .iter()
                 .map(|item| custom_value_json(item, source))
@@ -471,7 +471,7 @@ fn collect_custom_value_matches(
     match value {
         CustomValue::Inline(inl) => collect_inline_matches(inl, kind, needle, source, out),
         CustomValue::Block(blk) => collect_block_matches(blk, kind, needle, source, out),
-        CustomValue::List(items) => {
+        CustomValue::DataList(items) | CustomValue::ContentList(items) => {
             for item in items.iter() {
                 collect_custom_value_matches(item, kind, needle, source, out);
             }

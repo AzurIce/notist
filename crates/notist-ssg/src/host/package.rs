@@ -1,8 +1,7 @@
 //! Package identity, workspace membership and isolated publication directories
 //! loaded from `Notist.toml`.
 use super::{publish::Files, runner};
-use crate::{ReplacementRule, SiteConfig};
-use notist::ReplacementSpec;
+use crate::{ResolvedReplacement, SiteConfig};
 use notist::manifest::{
     Manifest, discover_workspace, expand_workspace_members, locate_manifest, read_manifest,
 };
@@ -27,13 +26,13 @@ pub(super) struct Package {
     output_override: Option<PathBuf>,
     params: BTreeMap<String, String>,
     offline: bool,
+    drafts: bool,
 }
 
 pub(super) struct Prepared {
     pub files: Files,
     pub options: SiteConfig,
-    pub replacements: Vec<ReplacementRule>,
-    pub replacement_specs: Vec<ReplacementSpec>,
+    pub resolved_replacements: Vec<ResolvedReplacement>,
     pub packages: Option<Arc<ResolvedPackageEnv>>,
 }
 
@@ -89,6 +88,7 @@ fn discover(current: &Path, offline: bool) -> Result<Scope, String> {
             output_override: None,
             params: BTreeMap::new(),
             offline,
+            drafts: false,
         });
     }
 
@@ -159,6 +159,7 @@ impl Package {
         name: Option<&str>,
         params: &BTreeMap<String, String>,
         offline: bool,
+        drafts: bool,
     ) -> Result<Self, String> {
         let current = locate(config)?;
         let mut scope = discover(&current, offline)?;
@@ -182,6 +183,7 @@ impl Package {
             scope.validate()?;
         }
         scope.packages[index].params = params.clone();
+        scope.packages[index].drafts = drafts;
         Ok(scope.packages.remove(index))
     }
 
@@ -237,6 +239,9 @@ impl Package {
         let mut options: SiteConfig = toml::Value::Table(site)
             .try_into()
             .map_err(|e: toml::de::Error| format!("{}: {e}", self.manifest.display()))?;
+        if self.drafts {
+            options.include_drafts = true;
+        }
         options.params.extend(
             self.params
                 .iter()
@@ -262,20 +267,22 @@ impl Package {
             ResolveMode::OnlineFetch
         };
         let env = resolve_manifest_packages(&self.manifest, mode, None, None)?;
-        let (replacement_specs, replacements, fs_seeds) =
-            env.resolve_extensions_split(&self.manifest, &manifest, &self.root)?;
+        let resolved_replacements = env.resolve_structured_extensions(&self.manifest, &manifest)?;
 
         let mut inputs = fresh.inputs();
         inputs.extend(scope.packages.iter().map(|p| p.manifest.clone()));
-        inputs.extend(fs_seeds);
+        for rule in &resolved_replacements {
+            for p in rule.local_files() {
+                inputs.insert(p.clone());
+            }
+        }
         for dep_mod in &env.dep_modules {
             inputs.insert(dep_mod.fs_path.clone());
         }
         Ok(Prepared {
             files: Files::new(&self.root).with_inputs(inputs),
             options,
-            replacements,
-            replacement_specs,
+            resolved_replacements,
             packages: Some(Arc::new(env)),
         })
     }
@@ -290,7 +297,7 @@ pub fn build(
     jobs: Option<std::num::NonZeroUsize>,
     params: &BTreeMap<String, String>,
 ) -> ExitCode {
-    run_site(config, output, all, names, jobs, params, false, false)
+    run_site(config, output, all, names, jobs, params, false, false, false)
 }
 
 /// Build one or more package sites configured via `Notist.toml`, with offline control.
@@ -303,7 +310,22 @@ pub fn build_with_options(
     params: &BTreeMap<String, String>,
     offline: bool,
 ) -> ExitCode {
-    run_site(config, output, all, names, jobs, params, false, offline)
+    run_site(config, output, all, names, jobs, params, false, offline, false)
+}
+
+/// Build one or more package sites configured via `Notist.toml`, with offline and draft control.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_site_options(
+    config: Option<&Path>,
+    output: Option<&Path>,
+    all: bool,
+    names: &[String],
+    jobs: Option<std::num::NonZeroUsize>,
+    params: &BTreeMap<String, String>,
+    offline: bool,
+    drafts: bool,
+) -> ExitCode {
+    run_site(config, output, all, names, jobs, params, false, offline, drafts)
 }
 
 /// Dry-run check one or more package sites configured via `Notist.toml`.
@@ -314,7 +336,7 @@ pub fn check(
     jobs: Option<std::num::NonZeroUsize>,
     params: &BTreeMap<String, String>,
 ) -> ExitCode {
-    run_site(config, None, all, names, jobs, params, true, false)
+    run_site(config, None, all, names, jobs, params, true, false, false)
 }
 
 /// Dry-run check one or more package sites configured via `Notist.toml`, with offline control.
@@ -326,7 +348,21 @@ pub fn check_with_options(
     params: &BTreeMap<String, String>,
     offline: bool,
 ) -> ExitCode {
-    run_site(config, None, all, names, jobs, params, true, offline)
+    run_site(config, None, all, names, jobs, params, true, offline, false)
+}
+
+/// Dry-run check one or more package sites configured via `Notist.toml`, with offline and draft control.
+#[allow(clippy::too_many_arguments)]
+pub fn check_with_site_options(
+    config: Option<&Path>,
+    all: bool,
+    names: &[String],
+    jobs: Option<std::num::NonZeroUsize>,
+    params: &BTreeMap<String, String>,
+    offline: bool,
+    drafts: bool,
+) -> ExitCode {
+    run_site(config, None, all, names, jobs, params, true, offline, drafts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -339,6 +375,7 @@ fn run_site(
     params: &BTreeMap<String, String>,
     dry_run: bool,
     offline: bool,
+    drafts: bool,
 ) -> ExitCode {
     let result = (|| {
         let current = locate(config)?;
@@ -390,6 +427,7 @@ fn run_site(
         }
         for &index in &indices {
             scope.packages[index].params = params.clone();
+            scope.packages[index].drafts = drafts;
             scope.packages[index].prepare()?;
         }
         let executor = runner::executor(jobs)?;

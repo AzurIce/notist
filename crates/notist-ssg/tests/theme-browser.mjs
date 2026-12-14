@@ -146,7 +146,9 @@ syntax PlainText -> Token;
     const suffix = String(index).padStart(2, '0');
     await writeFile(join(vault, `_logs/more${suffix}.md`), `# Archive ${suffix}\n\nAnother log entry.`);
   }
-  await writeFile(join(vault, 'SUMMARY.md'), `# Summary
+  await writeFile(join(vault, 'SUMMARY.md'), `#import "notist/ssg/book": Collapsed
+
+# Summary
 
 [Home](README.md)
 
@@ -169,7 +171,7 @@ syntax PlainText -> Token;
 
 # Archive
 
-- @{ collapsed: true }[History](_logs/)
+- @Collapsed[History](_logs/)
 - [Empty](empty/)
 `);
   const build = spawnSync(process.env.NOTIST_BIN || join(repository, 'target/debug/notist'), ['build', '--config', join(vault, 'Notist.toml'), '--out-dir', output], { encoding: 'utf8' });

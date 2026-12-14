@@ -200,13 +200,17 @@ impl Assets {
         self.files[id].source = Some(source.into());
         Ok(())
     }
-    fn already_copied(&self, source: &Path, destination: &Path) -> Result<bool, Error> {
+    pub(crate) fn check_source_overlap(&self, source: &Path) -> Result<(), Error> {
         if self.output.starts_with(source) || source.starts_with(&self.output) {
             return Err(Error::Message(format!(
                 "resource source and site output overlap: {}",
                 source.display()
             )));
         }
+        Ok(())
+    }
+    fn already_copied(&self, source: &Path, destination: &Path) -> Result<bool, Error> {
+        self.check_source_overlap(source)?;
         if let Some(previous) = self
             .destinations
             .get(destination)

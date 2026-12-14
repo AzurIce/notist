@@ -447,6 +447,230 @@ impl Resources for FsResources {
     }
 }
 
+/// Maximum byte size permitted for a single host-bounded file read (64 MiB).
+pub const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
+
+/// Failure returned by [`RootedDir`] component-wise no-follow file operations.
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootedIoError {
+    InvalidPath { path: String, reason: String },
+    NotFound(String),
+    Symlink(String),
+    NotRegularFile(String),
+    TooLarge { path: String, limit: usize },
+    AccessDenied { path: String, message: String },
+    Io { path: String, message: String },
+}
+
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+impl std::fmt::Display for RootedIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPath { path, reason } => {
+                write!(f, "invalid relative path `{path}`: {reason}")
+            }
+            Self::NotFound(path) => write!(f, "file `{path}` not found"),
+            Self::Symlink(path) => {
+                write!(f, "refusing to traverse or read symlink `{path}`")
+            }
+            Self::NotRegularFile(path) => {
+                write!(f, "`{path}` is not a regular file")
+            }
+            Self::TooLarge { path, limit } => {
+                write!(f, "`{path}` exceeds maximum read size of {limit} bytes")
+            }
+            Self::AccessDenied { path, message } => {
+                write!(f, "access denied for `{path}`: {message}")
+            }
+            Self::Io { path, message } => write!(f, "{path}: {message}"),
+        }
+    }
+}
+
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+impl std::error::Error for RootedIoError {}
+
+/// Capability-rooted directory reader enforcing component-wise no-follow
+/// traversal, regular-file-only reads, and an explicit read size cap.
+///
+/// Rejects intermediate directory symlinks, leaf symlinks, non-regular files
+/// (FIFOs, sockets, devices, directories), path escapes, and oversized files
+/// consistently across both `exists` and `read`.
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+#[derive(Debug)]
+pub struct RootedDir {
+    root: PathBuf,
+    dir: cap_std::fs::Dir,
+}
+
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+impl RootedDir {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, RootedIoError> {
+        let root_path = root.as_ref().to_path_buf();
+        let dir = cap_std::fs::Dir::open_ambient_dir(&root_path, cap_std::ambient_authority())
+            .map_err(|err| classify_rooted_io(&root_path.display().to_string(), err))?;
+        Ok(Self {
+            root: root_path,
+            dir,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Walk every intermediate directory component under `self.dir` without
+    /// following symlinks, returning the parent directory handle and final
+    /// leaf filename.
+    fn walk_parent_no_follow(
+        &self,
+        rel_path: &str,
+    ) -> Result<(Option<cap_std::fs::Dir>, String, String), RootedIoError> {
+        let norm = notist_core::normalize_relative_path(rel_path).map_err(|err| {
+            RootedIoError::InvalidPath {
+                path: rel_path.to_owned(),
+                reason: err.to_string(),
+            }
+        })?;
+        let segments: Vec<&str> = norm.split('/').collect();
+        let (parents, leaf) = segments.split_at(segments.len() - 1);
+        let leaf_name = leaf[0].to_owned();
+
+        let mut owned_dir: Option<cap_std::fs::Dir> = None;
+        let mut prefix = String::new();
+        for &seg in parents {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            let cur: &cap_std::fs::Dir = owned_dir.as_ref().unwrap_or(&self.dir);
+            let meta = cur
+                .symlink_metadata(seg)
+                .map_err(|err| classify_rooted_io(&prefix, err))?;
+            if meta.file_type().is_symlink() {
+                return Err(RootedIoError::Symlink(prefix));
+            }
+            if !meta.is_dir() {
+                return Err(RootedIoError::NotRegularFile(norm.clone()));
+            }
+            let next_dir = cur
+                .open_dir(seg)
+                .map_err(|err| classify_rooted_io(&prefix, err))?;
+            owned_dir = Some(next_dir);
+        }
+        Ok((owned_dir, leaf_name, norm))
+    }
+
+    /// Open a regular non-symlink file under `self.dir`, rejecting intermediate
+    /// directory symlinks, leaf symlinks, and non-regular files.
+    fn open_regular_file(
+        &self,
+        rel_path: &str,
+    ) -> Result<(cap_std::fs::File, cap_std::fs::Metadata, String), RootedIoError> {
+        let (parent_opt, leaf, norm) = self.walk_parent_no_follow(rel_path)?;
+        let parent: &cap_std::fs::Dir = parent_opt.as_ref().unwrap_or(&self.dir);
+
+        let lmeta = parent
+            .symlink_metadata(&leaf)
+            .map_err(|err| classify_rooted_io(&norm, err))?;
+        if lmeta.file_type().is_symlink() {
+            return Err(RootedIoError::Symlink(norm));
+        }
+        if !lmeta.is_file() {
+            return Err(RootedIoError::NotRegularFile(norm));
+        }
+
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            // O_NOFOLLOW protects against a symlink swap between symlink_metadata and open.
+            // O_NONBLOCK avoids blocking if replaced with a FIFO before the metadata check.
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = parent.open_with(&leaf, &options).map_err(|err| {
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return RootedIoError::Symlink(norm.clone());
+            }
+            classify_rooted_io(&norm, err)
+        })?;
+        let fmeta = file
+            .metadata()
+            .map_err(|err| classify_rooted_io(&norm, err))?;
+        if !fmeta.is_file() {
+            return Err(RootedIoError::NotRegularFile(norm));
+        }
+        Ok((file, fmeta, norm))
+    }
+
+    /// Returns `true` iff `rel_path` resolves via strictly non-symlink
+    /// components to a regular file inside `self.dir`.
+    pub fn exists_regular_file(&self, rel_path: &str) -> bool {
+        self.open_regular_file(rel_path).is_ok()
+    }
+
+    /// Read a regular non-symlink file inside `self.dir`, enforcing `limit` bytes.
+    pub fn read_bounded(&self, rel_path: &str, limit: usize) -> Result<Vec<u8>, RootedIoError> {
+        use std::io::Read;
+        let (file, fmeta, norm) = self.open_regular_file(rel_path)?;
+        if fmeta.len() > limit as u64 {
+            return Err(RootedIoError::TooLarge { path: norm, limit });
+        }
+        let mut bytes = Vec::with_capacity((fmeta.len() as usize).min(limit));
+        (&file)
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|err| classify_rooted_io(&norm, err))?;
+        if bytes.len() > limit {
+            return Err(RootedIoError::TooLarge { path: norm, limit });
+        }
+        let after = file
+            .metadata()
+            .map_err(|err| classify_rooted_io(&norm, err))?;
+        if !same_metadata(&fmeta, &after) {
+            return Err(RootedIoError::Io {
+                path: norm,
+                message: "file changed while being read".into(),
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Read a UTF-8 regular non-symlink file inside `self.dir`, enforcing `limit` bytes.
+    pub fn read_to_string_bounded(
+        &self,
+        rel_path: &str,
+        limit: usize,
+    ) -> Result<String, RootedIoError> {
+        let bytes = self.read_bounded(rel_path, limit)?;
+        String::from_utf8(bytes).map_err(|err| RootedIoError::Io {
+            path: rel_path.to_owned(),
+            message: format!("invalid UTF-8: {err}"),
+        })
+    }
+}
+
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+fn classify_rooted_io(path: &str, err: std::io::Error) -> RootedIoError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => RootedIoError::NotFound(path.to_owned()),
+        std::io::ErrorKind::PermissionDenied => RootedIoError::AccessDenied {
+            path: path.to_owned(),
+            message: err.to_string(),
+        },
+        std::io::ErrorKind::IsADirectory | std::io::ErrorKind::NotADirectory => {
+            RootedIoError::NotRegularFile(path.to_owned())
+        }
+        _ => RootedIoError::Io {
+            path: path.to_owned(),
+            message: err.to_string(),
+        },
+    }
+}
+
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 fn input_io(error: std::io::Error) -> InputError {
     match error.kind() {
@@ -473,12 +697,50 @@ impl FsReader {
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true);
         // Opening a FIFO must not block before the regular-file check.
+        // Reject intermediate and leaf symlinks consistently across all rooted reads.
         #[cfg(unix)]
         {
             use cap_std::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
         }
-        let file = self.0.open_with(path, &options).map_err(input_io)?;
+        let mut owned_dir: Option<cap_std::fs::Dir> = None;
+        let components: Vec<&std::ffi::OsStr> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        if components.is_empty() {
+            return Err(InputError::NotFile);
+        }
+        let (parents, leaf) = components.split_at(components.len() - 1);
+        for &seg in parents {
+            let cur = owned_dir.as_ref().unwrap_or(&self.0);
+            let meta = cur.symlink_metadata(seg).map_err(input_io)?;
+            if meta.file_type().is_symlink() {
+                return Err(InputError::AccessDenied);
+            }
+            if !meta.is_dir() {
+                return Err(InputError::NotFile);
+            }
+            owned_dir = Some(cur.open_dir(seg).map_err(input_io)?);
+        }
+        let parent = owned_dir.as_ref().unwrap_or(&self.0);
+        let lmeta = parent.symlink_metadata(leaf[0]).map_err(input_io)?;
+        if lmeta.file_type().is_symlink() {
+            return Err(InputError::AccessDenied);
+        }
+        if !lmeta.is_file() {
+            return Err(InputError::NotFile);
+        }
+        let file = parent.open_with(leaf[0], &options).map_err(|err| {
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return InputError::AccessDenied;
+            }
+            input_io(err)
+        })?;
         let metadata = file.metadata().map_err(input_io)?;
         if !metadata.is_file() {
             return Err(InputError::NotFile);

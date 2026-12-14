@@ -77,6 +77,16 @@ impl BlockParser for NotistBlockParser {
                         State::NO_CHILDREN,
                     ));
                 }
+                AttrScan::Complete(_) => {
+                    // Explicit `@!...` header followed by trailing content on the same line:
+                    // capture as `DocAttr` so the parser emits a clean diagnostic instead of
+                    // silently degrading into paragraph text.
+                    reader.advance_to_eol();
+                    return Some((
+                        make_block(arena, NotistBlockKind::DocAttr, trimmed, start, true),
+                        State::NO_CHILDREN,
+                    ));
+                }
                 AttrScan::Incomplete => {
                     if let AttrScan::Complete(full_end) =
                         scan_attr_end(&self.source.as_bytes()[start..], 0, true, true)
@@ -88,8 +98,16 @@ impl BlockParser for NotistBlockParser {
                             State::NO_CHILDREN,
                         ));
                     }
+                    // Unclosed `@!{ ...` / `@!Type { ...` / `@!Type(...` header:
+                    // capture as a complete single-line `DocAttr` so the embedded parser
+                    // reports a span-accurate diagnostic instead of silently degrading into prose.
+                    reader.advance_to_eol();
+                    return Some((
+                        make_block(arena, NotistBlockKind::DocAttr, trimmed, start, true),
+                        State::NO_CHILDREN,
+                    ));
                 }
-                _ => {}
+                AttrScan::Invalid => {}
             }
             return None;
         }
@@ -381,8 +399,9 @@ impl InlineParser for NotistInlineParser {
                 )
             });
             if !preceded_by_attr && start > 0 {
-                let prev = self.source.as_bytes()[start - 1];
-                if prev.is_ascii_alphanumeric() || prev == b'_' {
+                if let Some(prev_char) = self.source[..start].chars().next_back()
+                    && (prev_char.is_alphanumeric() || prev_char == '_')
+                {
                     return None;
                 }
             }

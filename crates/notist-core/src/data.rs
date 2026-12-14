@@ -140,7 +140,12 @@ impl fmt::Display for StructValue {
 /// `Data { ... }`, `data(x)`) and content node annotations (`Attrs`).
 ///
 /// Preserves nominal `Struct` `TypeId` without flattening.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Data::Dict` has **map semantics**: duplicate keys are deduplicated on
+/// insertion (last write wins) while preserving deterministic insertion order
+/// for display/serialization, and `==` / `!=` compares dictionaries
+/// key-order-independently.
+#[derive(Debug, Clone)]
 pub enum Data {
     Unit,
     Bool(bool),
@@ -153,8 +158,56 @@ pub enum Data {
     Struct(TypeId, StructFields),
 }
 
-/// Backwards-compatible Rust alias for `Data`.
-pub type JsonValue = Data;
+impl PartialEq for Data {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unit, Self::Unit) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Path(a), Self::Path(b)) => a == b,
+            (Self::List(a), Self::List(b)) => a == b,
+            (Self::Dict(a), Self::Dict(b)) => dicts_equal(a, b),
+            (Self::Struct(ta, fa), Self::Struct(tb, fb)) => ta == tb && fa == fb,
+            _ => false,
+        }
+    }
+}
+
+fn dicts_equal(a: &[(Arc<str>, Data)], b: &[(Arc<str>, Data)]) -> bool {
+    // Compare effective last-write-wins key->value maps independent of key order.
+    fn last_value<'a>(entries: &'a [(Arc<str>, Data)], key: &str) -> Option<&'a Data> {
+        entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k.as_ref() == key)
+            .map(|(_, v)| v)
+    }
+
+    // Fast check: every key's effective value in `a` matches its effective value in `b`.
+    for (idx, (k, _)) in a.iter().enumerate() {
+        // Only evaluate each distinct key once (at its last occurrence).
+        if a[idx + 1..].iter().any(|(later_k, _)| later_k == k) {
+            continue;
+        }
+        let va = &a[idx].1;
+        match last_value(b, k) {
+            Some(vb) if va == vb => {}
+            _ => return false,
+        }
+    }
+    // Ensure `b` has no extra keys absent from `a`.
+    for (idx, (k, _)) in b.iter().enumerate() {
+        if b[idx + 1..].iter().any(|(later_k, _)| later_k == k) {
+            continue;
+        }
+        if last_value(a, k).is_none() {
+            return false;
+        }
+    }
+    true
+}
 
 /// Read-only external data host supplied by an embedder (such as `notist-ssg`)
 /// during document evaluation. `notist-core` itself performs zero filesystem IO.
@@ -239,8 +292,7 @@ impl Data {
     }
 
     pub fn at(&self, index: i64) -> Data {
-        if index >= 0 {
-            let idx = index as usize;
+        if let Ok(idx) = usize::try_from(index) {
             match self {
                 Self::List(items) | Self::Struct(_, StructFields::Tuple(items)) => {
                     if let Some(item) = items.get(idx) {
@@ -608,49 +660,9 @@ mod serde_impl {
                     while let Some((k, v)) = map.next_entry::<String, Data>()? {
                         entries.push((Arc::from(k), v));
                     }
-                    if entries.len() == 3 {
-                        let type_str = entries
-                            .iter()
-                            .find(|(k, _)| k.as_ref() == "$type")
-                            .and_then(|(_, v)| match v {
-                                Data::String(s) => Some(s.as_ref()),
-                                _ => None,
-                            });
-                        let kind_str = entries
-                            .iter()
-                            .find(|(k, _)| k.as_ref() == "kind")
-                            .and_then(|(_, v)| match v {
-                                Data::String(s) => Some(s.as_ref()),
-                                _ => None,
-                            });
-                        let fields_val = entries
-                            .iter()
-                            .find(|(k, _)| k.as_ref() == "fields")
-                            .map(|(_, v)| v);
-                        if let (Some(ts), Some(ks), Some(fv)) = (type_str, kind_str, fields_val)
-                            && let Some(type_id) = TypeId::parse_canonical(ts)
-                        {
-                            match (ks, fv) {
-                                ("unit", Data::Unit) => {
-                                    return Ok(Data::Struct(type_id, StructFields::Unit));
-                                }
-                                ("tuple", Data::List(items)) => {
-                                    return Ok(Data::Struct(
-                                        type_id,
-                                        StructFields::Tuple(Arc::clone(items)),
-                                    ));
-                                }
-                                ("named", Data::Dict(named)) => {
-                                    return Ok(Data::Struct(
-                                        type_id,
-                                        StructFields::Named(Arc::clone(named)),
-                                    ));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Ok(Data::Dict(Arc::from(entries)))
+                    // JSON deserialization is a one-way projection: never infer
+                    // nominal `Data::Struct` identity from plain JSON object keys.
+                    Ok(Data::dict(entries))
                 }
             }
 
@@ -916,7 +928,7 @@ impl<'a> JsonParser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    return Ok(Data::Dict(Arc::from(entries)));
+                    return Ok(Data::dict(entries));
                 }
                 _ => return Err(format!("expected `,` or `}}` at offset {}", self.pos)),
             }

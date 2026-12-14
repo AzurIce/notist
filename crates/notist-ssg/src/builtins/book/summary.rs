@@ -4,7 +4,7 @@
 //! document title, prefix/suffix links, part headings, chapter lists
 //! and separators follow mdBook's SUMMARY structure. Directory discovery,
 //! unlinked chapters and collapsed branches extend the chapter-list syntax.
-use notist_core::{Block, BlockKind, Data, Inline, InlineKind};
+use notist_core::{Block, BlockKind, Inline, InlineKind};
 use crate::{Diagnostic, Phase, TextRange};
 use notist::{Resources, resources::ResourceKind};
 use std::{
@@ -234,37 +234,11 @@ fn entry(item: &Block, errors: &mut Vec<Diagnostic>) -> Option<Entry> {
         .into_iter()
         .find(|child| !is_blank_inline(child));
     let collapsed_id = crate::book_collapsed_type_id();
-    let has_typed_collapsed = item.node().attrs.has_typed(&collapsed_id)
+    let collapsed = item.node().attrs.has_typed(&collapsed_id)
         || label_node.node().attrs.has_typed(&collapsed_id)
         || first_non_blank
             .as_ref()
             .is_some_and(|child| child.node().attrs.has_typed(&collapsed_id));
-
-    let collapsed = if has_typed_collapsed {
-        true
-    } else {
-        let collapsed_attr = item
-            .node()
-            .attrs
-            .get("collapsed")
-            .or_else(|| label_node.node().attrs.get("collapsed"))
-            .or_else(|| {
-                first_non_blank
-                    .as_ref()
-                    .and_then(|child| child.node().attrs.get("collapsed"))
-            });
-        match collapsed_attr {
-            None => false,
-            Some(Data::Bool(value)) => *value,
-            Some(_) => {
-                errors.push(diagnostic(
-                    item_span,
-                    "structure entry `collapsed` must be a boolean",
-                ));
-                false
-            }
-        }
-    };
 
     let (label, target) = interpret_label(label_inline, to_range(label_node.node().span), errors)?;
     let children = nested

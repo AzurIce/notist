@@ -33,7 +33,8 @@ fn Block.banner(self) -> Block {
 }
 "#;
     let index_doc = r#"
-@!{ title: "Notist Home" }
+@!Page { title: "Notist Home" }
+#import "notist/ssg": Page
 #import "../lib/ui.not" as ui
 
 @{ id: "welcome" }
@@ -203,11 +204,11 @@ fn ssg_routes_math_nodes_via_notc_replacement_and_supports_collapsed_plain_summa
         ("modules/katex/math/helper.js", "export const ok = true;"),
         (
             "content/SUMMARY.md",
-            "# Book\n\n- @{ collapsed: true }Section Group\n  - [Intro](./intro.md)\n",
+            "#import \"notist/ssg/book\": Collapsed\n\n# Book\n\n- @Collapsed\n  Section Group\n  - [Intro](./intro.md)\n",
         ),
         (
             "content/intro.md",
-            "@!{ title: \"Math Intro\" }\n\n# Math Intro\n\nInline $x + 1$ and block:\n\n$$\ny = x^2\n$$\n",
+            "@!Page { title: \"Math Intro\" }\n#import \"notist/ssg\": Page\n\n# Math Intro\n\nInline $x + 1$ and block:\n\n$$\ny = x^2\n$$\n",
         ),
     ]);
 
@@ -419,7 +420,7 @@ struct Agent { human: Bool = false }
         ),
         (
             "content/both.md",
-            "@!{ title: \"Real Doc\" }\n@!meta.Wide\n#import \"../modules/meta.not\" as meta\n\n@meta.Agent { human: true }\n@{ title: \"fig-title\", class: \"fig\" }\nSingle paragraph.\n",
+            "@!Page { title: \"Real Doc\" }\n@!meta.Wide\n#import \"notist/ssg\": Page\n#import \"../modules/meta.not\" as meta\n\n@meta.Agent { human: true }\n@{ title: \"fig-title\", class: \"fig\" }\nSingle paragraph.\n",
         ),
     ]);
 
@@ -484,19 +485,33 @@ fn builtin_notist_ssg_page_struct_and_fallback_defaults() {
         ),
     ]);
 
-    let out = Builder::default()
+    // Default build excludes `draft: true` pages.
+    let out_default = Builder::default()
         .build(&mut v, &SiteConfig::default())
         .expect("notist/ssg Page builds cleanly");
-
-    let custom_html = html(&out, "custom_page.html");
-    assert_eq!(custom_html, "CUSTOM|TITLE=Protocol Page|DRAFT=true");
-
-    let fallback_html = html(&out, "fallback_page.html");
+    assert!(
+        !out_default.files.contains_key(Path::new("custom_page.html")),
+        "draft page must be excluded by default"
+    );
+    let fallback_html = html(&out_default, "fallback_page.html");
     assert!(
         fallback_html.starts_with("DEFAULT|TITLE=Heading Title|"),
         "expected Heading Title + default template fallback, got: {fallback_html}"
     );
     assert!(fallback_html.contains("\"draft\":false"));
+
+    // Opting in with `include_drafts: true` includes the draft page.
+    let out_drafts = Builder::default()
+        .build(
+            &mut v,
+            &SiteConfig {
+                include_drafts: true,
+                ..SiteConfig::default()
+            },
+        )
+        .expect("notist/ssg Page with drafts builds cleanly");
+    let custom_html = html(&out_drafts, "custom_page.html");
+    assert_eq!(custom_html, "CUSTOM|TITLE=Protocol Page|DRAFT=true");
 }
 
 #[test]

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use comemo::{Track, Tracked, memoize, track};
 use notist_core::{
     Block, CheckedProject, CoreDiagnostic, DataHost, Decl, DiagnosticPhase, DocumentError,
-    EditorDocument, EvalLimits, Import, JsonValue, LineIndex, PackageImportContext, ParseResult,
+    Data, EditorDocument, EvalLimits, Import, LineIndex, PackageImportContext, ParseResult,
     ProjectDiagnosticKind, ReplacementErrorKind, ReplacementSpec, ResourcePath, ResourceRoot, Span,
     TypeError, Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue, check_project_with_context,
     format_replacement_error,
@@ -31,7 +31,7 @@ use notist_core::{
         extract_document_summary_with_context, is_valid_anchor_id, is_valid_ident,
         relative_posix_path, resolve_local_link_target,
     },
-    is_canonical_package_module, normalize_module_key, normalize_path, parse_document, parse_file,
+    normalize_module_key, normalize_path, parse_document, parse_file,
     parse_markdown_editor_decor,
 };
 
@@ -675,16 +675,24 @@ impl WorkspaceSession {
         if target_rel.is_empty() {
             return true;
         }
-        if !is_canonical_package_module(target_rel) && self.world.files.contains_key(target_rel) {
+        if !self
+            .world
+            .package_context
+            .ctx
+            .is_external_or_builtin_module(target_rel)
+            && self.world.files.contains_key(target_rel)
+        {
             return true;
         }
         let dir_prefix = format!("{target_rel}/");
-        if self
-            .world
-            .files
-            .keys()
-            .any(|k| !is_canonical_package_module(k) && k.starts_with(&dir_prefix))
-        {
+        if self.world.files.keys().any(|k| {
+            !self
+                .world
+                .package_context
+                .ctx
+                .is_external_or_builtin_module(k)
+                && k.starts_with(&dir_prefix)
+        }) {
             return true;
         }
         extra_exists(target_rel)
@@ -1511,7 +1519,7 @@ impl WorkspaceSession {
                 .world
                 .files
                 .keys()
-                .filter(|p| !is_canonical_package_module(p))
+                .filter(|p| !self.world.package_context.ctx.is_external_or_builtin_module(p))
                 .cloned()
                 .collect();
             for extra in extra_paths {
@@ -1618,7 +1626,7 @@ impl WorkspaceSession {
                     .filter(|p| {
                         p.ends_with(".not")
                             && p != norm
-                            && !is_canonical_package_module(p)
+                            && !self.world.package_context.ctx.is_external_or_builtin_module(p)
                     })
                     .filter_map(|p| {
                         let rel = relative_posix_path(norm, &p);
@@ -2437,9 +2445,9 @@ impl<'a> TrackedDataHost<'a> {
 }
 
 impl DataHost for TrackedDataHost<'_> {
-    fn read_json(&self, path: &ResourcePath) -> Result<JsonValue, String> {
+    fn read_json(&self, path: &ResourcePath) -> Result<Data, String> {
         let text = self.read_text(path)?;
-        JsonValue::parse(&text)
+        Data::parse(&text)
     }
 
     fn read_text(&self, path: &ResourcePath) -> Result<String, String> {

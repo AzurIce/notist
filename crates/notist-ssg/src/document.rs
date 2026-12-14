@@ -1,5 +1,5 @@
 use crate::{Diagnostic, Error, Route, SourceDiagnostic};
-use notist_core::{Block, BlockKind, Data, StructFields};
+use notist_core::{Block, Data, StructFields};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,6 +18,10 @@ pub struct Heading {
 pub struct Page {
     pub route: Route,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
     pub attrs: BTreeMap<String, serde_json::Value>,
     pub headings: Vec<Heading>,
     pub html: String,
@@ -99,126 +103,6 @@ fn data_to_json(value: &Data) -> serde_json::Value {
     }
 }
 
-fn collect_headings(
-    block: &Block,
-    ids: &mut BTreeSet<String>,
-    heading_ids: &mut Vec<String>,
-    out: &mut Vec<Heading>,
-) {
-    match &block.node().kind {
-        BlockKind::Document(body) => {
-            collect_headings(body, ids, heading_ids, out);
-        }
-        BlockKind::Fragment(children) => {
-            for child in children.iter() {
-                collect_headings(child, ids, heading_ids, out);
-            }
-        }
-        BlockKind::Heading { level, title } => {
-            let title_text = title.plain_text();
-            let explicit = match block.node().attrs.get("id") {
-                Some(Data::String(id)) => Some(id.to_string()),
-                _ => None,
-            };
-            let id = explicit.unwrap_or_else(|| {
-                let base = notist_core::heading_slug(&title_text);
-                let mut candidate = base.clone();
-                let mut n = 2;
-                while !ids.insert(candidate.clone()) {
-                    candidate = format!("{base}-{n}");
-                    n += 1;
-                }
-                candidate
-            });
-            ids.insert(id.clone());
-            heading_ids.push(id.clone());
-            out.push(Heading {
-                title: title_text,
-                anchor: crate::publication::url::fragment(&id),
-                id,
-                level: i64::from(*level),
-            });
-        }
-        BlockKind::Section { heading, body } => {
-            if let BlockKind::Heading { level, title } = &heading.node().kind {
-                let title_text = title.plain_text();
-                let explicit = match block
-                    .node()
-                    .attrs
-                    .get("id")
-                    .or_else(|| heading.node().attrs.get("id"))
-                {
-                    Some(Data::String(id)) => Some(id.to_string()),
-                    _ => None,
-                };
-                let id = explicit.unwrap_or_else(|| {
-                    let base = notist_core::heading_slug(&title_text);
-                    let mut candidate = base.clone();
-                    let mut n = 2;
-                    while !ids.insert(candidate.clone()) {
-                        candidate = format!("{base}-{n}");
-                        n += 1;
-                    }
-                    candidate
-                });
-                ids.insert(id.clone());
-                heading_ids.push(id.clone());
-                out.push(Heading {
-                    title: title_text,
-                    anchor: crate::publication::url::fragment(&id),
-                    id,
-                    level: i64::from(*level),
-                });
-            } else {
-                collect_headings(heading, ids, heading_ids, out);
-            }
-            collect_headings(body, ids, heading_ids, out);
-        }
-        BlockKind::Callout { body, .. }
-        | BlockKind::Quote(body)
-        | BlockKind::Div(body)
-        | BlockKind::SectionBox(body) => {
-            collect_headings(body, ids, heading_ids, out);
-        }
-        BlockKind::List { items, .. } => {
-            for item in items.iter() {
-                collect_headings(item, ids, heading_ids, out);
-            }
-        }
-        BlockKind::Custom(custom) => {
-            fn walk_cv(
-                val: &notist_core::CustomValue,
-                ids: &mut BTreeSet<String>,
-                heading_ids: &mut Vec<String>,
-                out: &mut Vec<Heading>,
-            ) {
-                match val {
-                    notist_core::CustomValue::Block(b) => {
-                        collect_headings(b, ids, heading_ids, out);
-                    }
-                    notist_core::CustomValue::List(items) => {
-                        for item in items.iter() {
-                            walk_cv(item, ids, heading_ids, out);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for (_, val) in custom.props.iter() {
-                walk_cv(val, ids, heading_ids, out);
-            }
-            if let Some(slot) = &custom.default_slot {
-                walk_cv(slot, ids, heading_ids, out);
-            }
-        }
-        BlockKind::Paragraph(_)
-        | BlockKind::CodeBlock { .. }
-        | BlockKind::Table { .. }
-        | BlockKind::Math(_)
-        | BlockKind::Divider => {}
-    }
-}
-
 impl Document {
     pub(crate) fn from_block(
         route: Route,
@@ -227,7 +111,15 @@ impl Document {
     ) -> Result<Self, Error> {
         let root = block.sectionize();
 
+        // SSG protocol fields (`title`, `template`, `draft`) are read EXCLUSIVELY
+        // from typed `@!Page` (`notist/ssg`). Legacy anonymous `@!{ title, template, draft }`
+        // keys are NOT interpreted by SSG. Non-SSG anonymous metadata remains available
+        // in `page.attrs` for custom templates.
         let mut attrs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut typed_title: Option<String> = None;
+        let mut typed_template: Option<String> = None;
+        let mut typed_draft = false;
+
         if let Some(doc_attrs) = root.doc_attrs() {
             let page_type = crate::ssg_page_type_id();
             for item in doc_attrs.items() {
@@ -239,44 +131,62 @@ impl Document {
                     }
                     Data::Struct(id, StructFields::Named(fields)) if id == &page_type => {
                         for (k, v) in fields.iter() {
-                            if (k.as_ref() == "title" || k.as_ref() == "template")
-                                && matches!(v, Data::String(s) if s.is_empty())
-                            {
-                                continue;
+                            match (k.as_ref(), v) {
+                                ("title", Data::String(s)) => {
+                                    if !s.is_empty() {
+                                        typed_title = Some(s.to_string());
+                                        attrs.insert(k.to_string(), data_to_json(v));
+                                    }
+                                }
+                                ("template", Data::String(s)) => {
+                                    if !s.is_empty() {
+                                        typed_template = Some(s.to_string());
+                                        attrs.insert(k.to_string(), data_to_json(v));
+                                    }
+                                }
+                                ("draft", Data::Bool(b)) => {
+                                    typed_draft = *b;
+                                    attrs.insert(k.to_string(), data_to_json(v));
+                                }
+                                _ => {
+                                    attrs.insert(k.to_string(), data_to_json(v));
+                                }
                             }
-                            attrs.insert(k.to_string(), data_to_json(v));
                         }
                     }
                     _ => {}
                 }
             }
         }
-        for key in ["title", "template"] {
-            if attrs.get(key).is_some_and(|v| !v.is_string()) {
-                return Err(Error::Message(format!(
-                    "{}: document `{key}` must be a string",
-                    route.path.display()
-                )));
-            }
-        }
 
-        let mut ids = BTreeSet::new();
-        for (id, _) in root.ids() {
-            if !ids.insert(id.to_string()) {
+        // Collect ONLY DOM-visible anchors (`notist_html::collect_visible_anchors`).
+        // Transparent nodes (`Document`, `Divider`, `CodeBlock`, compact list `Paragraph`)
+        // never emit DOM `id` attributes and therefore never reserve heading slugs or
+        // hide broken `#fragment` links.
+        let visible = notist_html::collect_visible_anchors(&root);
+        let mut seen_explicit = BTreeSet::new();
+        for (id, _) in &visible.explicit_ids {
+            if !seen_explicit.insert(id.as_str()) {
                 return Err(Error::Message(format!(
                     "{}: duplicate explicit id `{id}`",
                     route.path.display()
                 )));
             }
         }
-        let mut heading_ids = Vec::new();
-        let mut outline = Vec::new();
-        collect_headings(&root, &mut ids, &mut heading_ids, &mut outline);
+        let heading_ids: Vec<String> = visible.headings.iter().map(|h| h.id.clone()).collect();
+        let outline: Vec<Heading> = visible
+            .headings
+            .into_iter()
+            .map(|h| Heading {
+                title: h.text,
+                anchor: crate::publication::url::fragment(&h.id),
+                id: h.id,
+                level: i64::from(h.level),
+            })
+            .collect();
+        let ids = visible.all_ids;
 
-        let title = attrs
-            .get("title")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
+        let title = typed_title
             .or_else(|| outline.first().map(|h| h.title.clone()))
             .or_else(|| (route.url == "/").then(|| site_title.to_owned()))
             .unwrap_or_else(|| {
@@ -308,6 +218,8 @@ impl Document {
             page: Page {
                 route,
                 title,
+                template: typed_template,
+                draft: typed_draft,
                 attrs,
                 headings: outline,
                 html: String::new(),
@@ -325,13 +237,14 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notist_core::check_project;
+    use notist_core::{MemoryFileTree, PackageImportContext, check_project_with_context};
     use std::path::PathBuf;
 
     #[test]
     fn extracts_explicit_and_generated_heading_ids() {
         let doc = r#"
-@!{ title: "Doc Title" }
+#import "notist/ssg": Page
+@!Page { title: "Doc Title" }
 
 @{ id: "custom" }
 # Same title
@@ -340,7 +253,13 @@ mod tests {
 
 ## Same title
 "#;
-        let project = check_project(&[("index.md", doc)]).unwrap();
+        let mut ctx = PackageImportContext::default();
+        let mut tree = MemoryFileTree::new();
+        for (rel, src) in crate::virtual_modules() {
+            tree.insert(rel, src);
+        }
+        ctx.mount_notist_tree(&tree);
+        let project = check_project_with_context(&[("index.md", doc)], std::sync::Arc::new(ctx)).unwrap();
         let block = project.eval_document("index.md").unwrap();
         let route =
             Route::plan(PathBuf::from("content/index.md"), Path::new("content"), true).unwrap();

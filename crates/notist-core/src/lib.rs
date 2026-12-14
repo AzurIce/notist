@@ -15,7 +15,6 @@ pub mod editor;
 mod eval;
 pub mod frontend;
 pub mod ide;
-pub mod json;
 mod lexer;
 mod markdown;
 mod module;
@@ -37,7 +36,7 @@ pub use check::{
 pub use content::{
     Attrs, Block, BlockKind, BlockNode, CustomNode, CustomValue, Inline, InlineKind, InlineNode,
 };
-pub use data::{Data, DataHost, JsonValue, NoDataHost, StructFields, StructValue, TypeId};
+pub use data::{Data, DataHost, NoDataHost, StructFields, StructValue, TypeId};
 pub use editor::{
     EditorDecor, EditorDecorKind, EditorDocument, EditorFrontend, TaskCheckbox, WidgetSlot,
     WidgetSlotKind,
@@ -56,14 +55,18 @@ pub use module::{
     normalize_module_key, normalize_path, resolve_import_path,
 };
 pub use package::{
-    ComponentOverride, FileTree, LoadedPackageGraph, MemoryFileTree, Package, PackageId,
-    PackageImportContext, PackageManifest, PackageResolver, ResolveError, ResolvedImport,
-    fnv1a_64, is_canonical_package_module, load_package_graph,
+    ComponentOverride, FileTree, LoadedPackageGraph, MemoryFileTree, ModuleOrigin, Package,
+    PackageId, PackageImportContext, PackageManifest, PackageResolver, ResolveError,
+    ResolvedImport, fnv1a_64, is_canonical_package_module, load_package_graph,
     load_package_graph_with_notist_modules, normalize_git_url, notist_virtual_package,
-    package_slug, resolve_package_subpath, sanitize_slug_part,
+    package_slug, resolve_package_subpath, sanitize_slug_part, validate_git_ref_name,
+    validate_git_url,
 };
 pub use parser::{
     ParseResult, parse, parse_document, parse_expr, parse_file, parse_file_with_frontends,
 };
-pub use path::{PathError, ResourcePath, ResourceRoot, validate_path_literal};
+pub use path::{
+    PathError, ResourcePath, ResourceRoot, normalize_relative_path, validate_canonical_rel,
+    validate_path_literal,
+};
 pub use text::{LineIndex, Utf16OffsetMap, Utf16Position, Utf16Range, heading_slug};

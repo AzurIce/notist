@@ -19,6 +19,8 @@ fn cli_check_cst_core_json_query_and_html_run_end_to_end_on_notc() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
 
+    write(root, "Notist.toml", "[package]\nname = \"cli-demo\"\n");
+
     write(
         root,
         "lib/ui.not",
@@ -395,6 +397,8 @@ fn check_uses_lsp_pipeline_with_typst_severities_and_no_ssg_dependency() {
 fn query_json_serializes_path_values_as_normalized_strings() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+
+    write(root, "Notist.toml", "[package]\nname = \"query-demo\"\n");
 
     write(
         root,

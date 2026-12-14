@@ -82,7 +82,11 @@ fn has_url_scheme(s: &str) -> bool {
         .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-fn validate_canonical_rel(path: &str) -> Result<(), PathError> {
+/// Validate that `path` is already in canonical relative POSIX form:
+/// no leading/trailing `/`, no backslashes, no control characters, no Windows
+/// drive prefix, no URL scheme in the first segment, and no empty/`.`/`..` segments.
+/// The empty string `""` is permitted to represent the logical root directory itself.
+pub fn validate_canonical_rel(path: &str) -> Result<(), PathError> {
     if path.is_empty() {
         return Ok(());
     }
@@ -107,6 +111,25 @@ fn validate_canonical_rel(path: &str) -> Result<(), PathError> {
         }
     }
     Ok(())
+}
+
+/// Lexically normalize a non-empty relative POSIX path (collapsing `.` and `..`,
+/// rejecting leading `/`, backslashes, control characters, escapes above root,
+/// and re-validating the final normalized first segment against URL schemes and
+/// Windows drive prefixes).
+pub fn normalize_relative_path(raw: &str) -> Result<String, PathError> {
+    if raw.starts_with('/') {
+        return Err(PathError::AbsoluteJoin);
+    }
+    validate_path_literal(raw)?;
+    let mut segments: Vec<&str> = Vec::new();
+    apply_segments(&mut segments, raw)?;
+    let joined = segments.join("/");
+    if joined.is_empty() {
+        return Err(PathError::Empty);
+    }
+    validate_canonical_rel(&joined)?;
+    Ok(joined)
 }
 
 /// Logical root anchoring a [`ResourcePath`].
@@ -209,11 +232,12 @@ impl ResourcePath {
     }
 
     /// Resolve a path literal written inside `from_source` using exact package
-    /// ownership and prefix metadata from [`PackageImportContext`].
+    /// ownership and origin metadata from [`PackageImportContext`].
     ///
-    /// This accurately splits multi-segment `path+...` IDs and `git+...#sub/dir`
-    /// selectors even for nested submodules (`sub/mod.not`), falling back to
-    /// [`Self::resolve`] when `from_source` is not registered in `context`.
+    /// When `from_source` is not explicitly registered as a package or builtin
+    /// module in `context`, workspace files (including files under a user-owned
+    /// `notist/` directory) stay anchored to `Workspace` and are never guessed
+    /// as builtin `"notist"` modules.
     pub fn resolve_with_context(
         from_source: &str,
         raw: &str,
@@ -225,7 +249,13 @@ impl ResourcePath {
         if context.is_root_module(from_source) {
             return Self::resolve_in_workspace(from_source, raw);
         }
-        Self::resolve(from_source, raw)
+        let trimmed = from_source.trim_start_matches('/');
+        if (trimmed.starts_with("git+") || trimmed.starts_with("path+"))
+            && let Some((pkg_id, pkg_rel)) = parse_package_module_source(trimmed)
+        {
+            return Self::resolve_in_package(pkg_id, pkg_rel, raw);
+        }
+        Self::resolve_in_workspace(trimmed, raw)
     }
 
     /// Treat `self` as a logical directory and append a non-empty relative path,
@@ -242,9 +272,11 @@ impl ResourcePath {
             self.rel.split('/').collect()
         };
         apply_segments(&mut segments, relative)?;
+        let joined = segments.join("/");
+        validate_canonical_rel(&joined)?;
         Ok(Self {
             root: self.root.clone(),
-            rel: Arc::from(segments.join("/")),
+            rel: Arc::from(joined),
         })
     }
 
@@ -316,7 +348,9 @@ fn resolve_relative_to_root(from_rel: &str, raw: &str) -> Result<Arc<str>, PathE
         }
     }
     apply_segments(&mut segments, raw)?;
-    Ok(Arc::from(segments.join("/")))
+    let joined = segments.join("/");
+    validate_canonical_rel(&joined)?;
+    Ok(Arc::from(joined))
 }
 
 /// Best-effort split of a canonical package module key without a `PackageImportContext`.
@@ -337,6 +371,12 @@ fn parse_package_module_source(source: &str) -> Option<(PackageId, &str)> {
         }
     }
     if source.starts_with("path+") {
+        if let Some((pkg, rel)) = source.split_once('#')
+            && pkg.len() > "path+".len()
+            && !rel.is_empty()
+        {
+            return Some((PackageId::new(pkg), rel));
+        }
         let (pkg, rel) = source.rsplit_once('/')?;
         if pkg.len() > "path+".len() && !rel.is_empty() {
             return Some((PackageId::new(pkg), rel));

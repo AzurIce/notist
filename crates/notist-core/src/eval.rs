@@ -1,11 +1,14 @@
 use crate::ast::{BinaryOp, Span, Type, UnaryOp};
 use crate::builtin::BuiltinFn;
-use crate::check::{CheckedExpr, CheckedFunction, CheckedProgram, FunctionId, format_type};
+use crate::check::{
+    CheckedExpr, CheckedFunction, CheckedProgram, FunctionId, StructSigKind, format_type,
+};
 use crate::content::{Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind};
-use crate::data::{Data, DataHost, NoDataHost, StructFields, StructValue};
+use crate::data::{Data, DataHost, NoDataHost, StructFields, StructValue, TypeId};
 use crate::package::{PackageId, PackageImportContext};
 use crate::path::{ResourcePath, ResourceRoot};
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -365,6 +368,7 @@ pub enum ExecutionError {
         message: String,
         span: Span,
     },
+    RuntimeTypeError(String),
     HostError(String),
     Panic(String),
 }
@@ -404,6 +408,7 @@ impl fmt::Display for ExecutionError {
             Self::IntegerOverflow => f.write_str("integer arithmetic overflow"),
             Self::DivisionByZero => f.write_str("division by zero"),
             Self::InvalidPath { message, .. } => write!(f, "invalid path: {message}"),
+            Self::RuntimeTypeError(msg) => write!(f, "runtime type error: {msg}"),
             Self::HostError(msg) => write!(f, "host error: {msg}"),
             Self::Panic(msg) => write!(f, "panic: {msg}"),
         }
@@ -466,6 +471,7 @@ impl<T: FromValue> FromValue for Vec<T> {
 struct EvalCtx<'a> {
     shared_functions: &'a [CheckedFunction],
     extra_functions: &'a [CheckedFunction],
+    struct_schemas: &'a HashMap<TypeId, StructSigKind>,
     host: &'a dyn DataHost,
     package_context: Option<&'a PackageImportContext>,
     limits: EvalLimits,
@@ -511,6 +517,7 @@ impl<'a> EvalCtx<'a> {
 pub(crate) fn eval_expr_with_shared_limits(
     shared_functions: &[CheckedFunction],
     extra_functions: &[CheckedFunction],
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
     body: &CheckedExpr,
     _doc_path: &str,
     host: &dyn DataHost,
@@ -520,6 +527,7 @@ pub(crate) fn eval_expr_with_shared_limits(
     let ctx = EvalCtx {
         shared_functions,
         extra_functions,
+        struct_schemas,
         host,
         package_context,
         limits,
@@ -608,27 +616,41 @@ impl CheckedProgram {
         } else {
             (args, None)
         };
+        let mut normalized_reg_args = Vec::with_capacity(reg_args.len());
         for (index, (arg, expected_ty)) in reg_args.iter().zip(&function.params).enumerate() {
-            if !value_matches_type(arg, expected_ty, &self.functions) {
-                return Err(ExecutionError::InvalidArgumentType {
-                    index,
-                    expected: format_type(expected_ty),
-                    actual: value_type_name(arg),
-                });
+            match validate_and_normalize_value(arg, expected_ty, &self.functions, &self.struct_schemas)
+            {
+                Ok(val) => normalized_reg_args.push(val),
+                Err(reason) => {
+                    return Err(ExecutionError::InvalidArgumentType {
+                        index,
+                        expected: format_type(expected_ty),
+                        actual: reason,
+                    });
+                }
             }
         }
-        if let (Some(arg), Some(expected_ty)) = (slot_arg, &function.default_slot)
-            && !value_matches_type(arg, expected_ty, &self.functions)
+        let normalized_slot_arg = if let (Some(arg), Some(expected_ty)) =
+            (slot_arg, &function.default_slot)
         {
-            return Err(ExecutionError::InvalidArgumentType {
-                index: reg_len,
-                expected: format_type(expected_ty),
-                actual: value_type_name(arg),
-            });
-        }
+            match validate_and_normalize_value(arg, expected_ty, &self.functions, &self.struct_schemas)
+            {
+                Ok(val) => Some(val),
+                Err(reason) => {
+                    return Err(ExecutionError::InvalidArgumentType {
+                        index: reg_len,
+                        expected: format_type(expected_ty),
+                        actual: reason,
+                    });
+                }
+            }
+        } else {
+            None
+        };
         let ctx = EvalCtx {
             shared_functions: &self.functions,
             extra_functions: &[],
+            struct_schemas: &self.struct_schemas,
             host,
             package_context: self.package_context.as_deref(),
             limits,
@@ -637,8 +659,8 @@ impl CheckedProgram {
         call_value(
             &ctx,
             Value::Function(FunctionValue(id)),
-            reg_args.to_vec(),
-            slot_arg.cloned(),
+            normalized_reg_args,
+            normalized_slot_arg,
             &mut Vec::new(),
             0,
             Span::DUMMY,
@@ -646,7 +668,234 @@ impl CheckedProgram {
     }
 }
 
-fn value_matches_type(value: &Value, expected: &Type, functions: &[CheckedFunction]) -> bool {
+/// Validate a cross-boundary `StructValue` against its declared schema:
+/// checks `TypeId`, struct kind (`Unit`/`Tuple`/`Named`), field count,
+/// duplicate/unknown/missing fields, nested field types, and reorders `Named`
+/// fields into canonical declaration order.
+fn validate_and_normalize_struct(
+    sv: &StructValue,
+    expected_tid: Option<&TypeId>,
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
+) -> Result<StructValue, String> {
+    if let Some(tid) = expected_tid
+        && &sv.type_id != tid
+    {
+        return Err(format!(
+            "struct `{}` (expected `{}`)",
+            sv.type_id, tid
+        ));
+    }
+    let Some(schema) = struct_schemas.get(&sv.type_id) else {
+        if expected_tid.is_some() {
+            return Err(format!("unknown struct type `{}`", sv.type_id));
+        }
+        // Unknown struct inside dynamic `Data`: still recursively validate nested structs if known.
+        let fields = match &sv.fields {
+            StructFields::Unit => StructFields::Unit,
+            StructFields::Tuple(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    out.push(validate_and_normalize_dynamic_data(item, struct_schemas)?);
+                }
+                StructFields::Tuple(Arc::from(out))
+            }
+            StructFields::Named(entries) => {
+                let mut seen = HashSet::with_capacity(entries.len());
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries.iter() {
+                    if !seen.insert(k.as_ref()) {
+                        return Err(format!(
+                            "duplicate field `{k}` in struct `{}`",
+                            sv.type_id
+                        ));
+                    }
+                    out.push((
+                        Arc::clone(k),
+                        validate_and_normalize_dynamic_data(v, struct_schemas)?,
+                    ));
+                }
+                StructFields::Named(Arc::from(out))
+            }
+        };
+        return Ok(StructValue {
+            type_id: sv.type_id.clone(),
+            fields,
+        });
+    };
+
+    match (schema, &sv.fields) {
+        (StructSigKind::Unit, StructFields::Unit) => Ok(StructValue::unit(sv.type_id.clone())),
+        (StructSigKind::Unit, _) => Err(format!(
+            "struct `{}` expects unit fields, found non-unit payload",
+            sv.type_id
+        )),
+        (StructSigKind::Tuple { fields: expected_tys, .. }, StructFields::Tuple(items)) => {
+            if items.len() != expected_tys.len() {
+                return Err(format!(
+                    "tuple struct `{}` expects {} field(s), found {}",
+                    sv.type_id,
+                    expected_tys.len(),
+                    items.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, (item, expected_ty)) in items.iter().zip(expected_tys).enumerate() {
+                let normalized =
+                    validate_and_normalize_data(item, expected_ty, struct_schemas).map_err(
+                        |err| {
+                            format!(
+                                "tuple struct `{}` field `.{idx}` invalid: {err}",
+                                sv.type_id
+                            )
+                        },
+                    )?;
+                out.push(normalized);
+            }
+            Ok(StructValue::tuple(sv.type_id.clone(), out))
+        }
+        (StructSigKind::Tuple { .. }, _) => Err(format!(
+            "struct `{}` expects tuple fields, found different payload kind",
+            sv.type_id
+        )),
+        (StructSigKind::Named { fields: expected_fields }, StructFields::Named(entries)) => {
+            let mut by_name: HashMap<&str, &Data> = HashMap::with_capacity(entries.len());
+            for (k, v) in entries.iter() {
+                if by_name.insert(k.as_ref(), v).is_some() {
+                    return Err(format!(
+                        "duplicate field `{k}` in struct `{}`",
+                        sv.type_id
+                    ));
+                }
+            }
+            for (k, _) in entries.iter() {
+                if !expected_fields.iter().any(|(name, _, _)| name == k.as_ref()) {
+                    return Err(format!(
+                        "unknown field `{k}` in struct `{}`",
+                        sv.type_id
+                    ));
+                }
+            }
+            let mut ordered = Vec::with_capacity(expected_fields.len());
+            for (field_name, field_ty, _) in expected_fields {
+                let Some(raw_val) = by_name.get(field_name.as_str()) else {
+                    return Err(format!(
+                        "missing field `{field_name}` in struct `{}`",
+                        sv.type_id
+                    ));
+                };
+                let normalized =
+                    validate_and_normalize_data(raw_val, field_ty, struct_schemas).map_err(
+                        |err| {
+                            format!(
+                                "struct `{}` field `{field_name}` invalid: {err}",
+                                sv.type_id
+                            )
+                        },
+                    )?;
+                ordered.push((Arc::from(field_name.as_str()), normalized));
+            }
+            Ok(StructValue::named(sv.type_id.clone(), ordered))
+        }
+        (StructSigKind::Named { .. }, _) => Err(format!(
+            "struct `{}` expects named fields, found different payload kind",
+            sv.type_id
+        )),
+    }
+}
+
+fn validate_and_normalize_dynamic_data(
+    data: &Data,
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
+) -> Result<Data, String> {
+    match data {
+        Data::Unit
+        | Data::Bool(_)
+        | Data::Int(_)
+        | Data::Float(_)
+        | Data::String(_)
+        | Data::Path(_) => Ok(data.clone()),
+        Data::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(validate_and_normalize_dynamic_data(item, struct_schemas)?);
+            }
+            Ok(Data::List(Arc::from(out)))
+        }
+        Data::Dict(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries.iter() {
+                out.push((
+                    Arc::clone(k),
+                    validate_and_normalize_dynamic_data(v, struct_schemas)?,
+                ));
+            }
+            Ok(Data::dict(out))
+        }
+        Data::Struct(tid, fields) => {
+            let sv = StructValue {
+                type_id: tid.clone(),
+                fields: fields.clone(),
+            };
+            Ok(validate_and_normalize_struct(&sv, None, struct_schemas)?.to_data())
+        }
+    }
+}
+
+fn validate_and_normalize_data(
+    data: &Data,
+    expected: &Type,
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
+) -> Result<Data, String> {
+    match (expected, data) {
+        (Type::Data, _) => validate_and_normalize_dynamic_data(data, struct_schemas),
+        (Type::Unit, Data::Unit)
+        | (Type::Bool, Data::Bool(_))
+        | (Type::Int, Data::Int(_))
+        | (Type::Float, Data::Float(_))
+        | (Type::String, Data::String(_))
+        | (Type::Path, Data::Path(_)) => Ok(data.clone()),
+        (Type::List(elem), Data::List(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(validate_and_normalize_data(item, elem, struct_schemas)?);
+            }
+            Ok(Data::List(Arc::from(out)))
+        }
+        (Type::Struct(tid), Data::Struct(actual_tid, fields)) => {
+            let sv = StructValue {
+                type_id: actual_tid.clone(),
+                fields: fields.clone(),
+            };
+            Ok(validate_and_normalize_struct(&sv, Some(tid), struct_schemas)?.to_data())
+        }
+        _ => Err(format!(
+            "expected `{}`, found `{}`",
+            format_type(expected),
+            data_type_name(data)
+        )),
+    }
+}
+
+fn data_type_name(data: &Data) -> String {
+    match data {
+        Data::Unit => "Unit".into(),
+        Data::Bool(_) => "Bool".into(),
+        Data::Int(_) => "Int".into(),
+        Data::Float(_) => "Float".into(),
+        Data::String(_) => "String".into(),
+        Data::Path(_) => "Path".into(),
+        Data::List(_) => "List<_>".into(),
+        Data::Dict(_) => "Data".into(),
+        Data::Struct(tid, _) => tid.to_string(),
+    }
+}
+
+fn validate_and_normalize_value(
+    value: &Value,
+    expected: &Type,
+    functions: &[CheckedFunction],
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
+) -> Result<Value, String> {
     match (expected, value) {
         (Type::Unit, Value::Unit)
         | (Type::Bool, Value::Bool(_))
@@ -655,22 +904,43 @@ fn value_matches_type(value: &Value, expected: &Type, functions: &[CheckedFuncti
         | (Type::String, Value::String(_))
         | (Type::Path, Value::Path(_))
         | (Type::Inline, Value::Inline(_))
-        | (Type::Block, Value::Block(_))
-        | (Type::Data, Value::Data(_)) => true,
-        (Type::Struct(tid), Value::Struct(sv)) => sv.type_id == *tid,
+        | (Type::Block, Value::Block(_)) => Ok(value.clone()),
+        (Type::Data, Value::Data(d)) => {
+            Ok(Value::Data(validate_and_normalize_dynamic_data(d, struct_schemas)?))
+        }
+        (Type::Struct(tid), Value::Struct(sv)) => {
+            let normalized = validate_and_normalize_struct(sv, Some(tid), struct_schemas)?;
+            Ok(Value::Struct(Arc::new(normalized)))
+        }
         (Type::List(elem), Value::List(items)) => {
-            items.iter().all(|item| value_matches_type(item, elem, functions))
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                match validate_and_normalize_value(item, elem, functions, struct_schemas) {
+                    Ok(v) => out.push(v),
+                    Err(reason) => {
+                        if matches!(elem.as_ref(), Type::Struct(_)) {
+                            return Err(reason);
+                        }
+                        return Err(value_type_name(value));
+                    }
+                }
+            }
+            Ok(Value::List(Arc::from(out)))
         }
         (Type::Function(params, ret), Value::Function(FunctionValue(id))) => {
-            functions.get(id.0).is_some_and(|f| {
+            if functions.get(id.0).is_some_and(|f| {
                 let mut all_params = f.params.clone();
                 if let Some(slot) = &f.default_slot {
                     all_params.push(slot.clone());
                 }
                 all_params == *params && f.returns == **ret
-            })
+            }) {
+                Ok(value.clone())
+            } else {
+                Err(value_type_name(value))
+            }
         }
-        _ => false,
+        _ => Err(value_type_name(value)),
     }
 }
 
@@ -691,97 +961,159 @@ fn value_type_name(value: &Value) -> String {
     }
 }
 
-fn value_to_data(val: Value) -> Data {
+fn value_to_data(val: Value) -> Result<Data, ExecutionError> {
     match val {
-        Value::Unit => Data::Unit,
-        Value::Bool(b) => Data::Bool(b),
-        Value::Int(n) => Data::Int(n),
-        Value::Float(f) => Data::Float(f),
-        Value::String(s) => Data::String(s),
-        Value::Path(p) => Data::Path(p),
-        Value::Data(d) => d,
-        Value::Struct(sv) => sv.to_data(),
-        Value::List(items) => Data::List(
-            items
-                .iter()
-                .cloned()
-                .map(value_to_data)
-                .collect::<Vec<_>>()
-                .into(),
-        ),
+        Value::Unit => Ok(Data::Unit),
+        Value::Bool(b) => Ok(Data::Bool(b)),
+        Value::Int(n) => Ok(Data::Int(n)),
+        Value::Float(f) => Ok(Data::Float(f)),
+        Value::String(s) => Ok(Data::String(s)),
+        Value::Path(p) => Ok(Data::Path(p)),
+        Value::Data(d) => Ok(d),
+        Value::Struct(sv) => Ok(sv.to_data()),
+        Value::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter().cloned() {
+                out.push(value_to_data(item)?);
+            }
+            Ok(Data::List(Arc::from(out)))
+        }
         Value::Inline(_) | Value::Block(_) | Value::Function(_) | Value::Builtin(_, _) => {
-            unreachable!("checked POD value")
+            Err(ExecutionError::RuntimeTypeError(format!(
+                "non-POD value of type `{}` cannot be converted to `Data`",
+                value_type_name(&val)
+            )))
         }
     }
 }
 
-fn data_to_typed_value(data: &Data, ty: &Type) -> Value {
+fn data_to_typed_value(
+    data: &Data,
+    ty: &Type,
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
+) -> Result<Value, ExecutionError> {
     match ty {
-        Type::Data => Value::Data(data.clone()),
-        Type::Unit => Value::Unit,
+        Type::Data => Ok(Value::Data(data.clone())),
+        Type::Unit => match data {
+            Data::Unit => Ok(Value::Unit),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `Unit`, found `{}`",
+                data_type_name(data)
+            ))),
+        },
         Type::Bool => match data {
-            Data::Bool(b) => Value::Bool(*b),
-            _ => unreachable!("checked Bool field"),
+            Data::Bool(b) => Ok(Value::Bool(*b)),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `Bool`, found `{}`",
+                data_type_name(data)
+            ))),
         },
         Type::Int => match data {
-            Data::Int(n) => Value::Int(*n),
-            _ => unreachable!("checked Int field"),
+            Data::Int(n) => Ok(Value::Int(*n)),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `Int`, found `{}`",
+                data_type_name(data)
+            ))),
         },
         Type::Float => match data {
-            Data::Float(f) => Value::Float(*f),
-            _ => unreachable!("checked Float field"),
+            Data::Float(f) => Ok(Value::Float(*f)),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `Float`, found `{}`",
+                data_type_name(data)
+            ))),
         },
         Type::String => match data {
-            Data::String(s) => Value::String(Arc::clone(s)),
-            _ => unreachable!("checked String field"),
+            Data::String(s) => Ok(Value::String(Arc::clone(s))),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `String`, found `{}`",
+                data_type_name(data)
+            ))),
         },
         Type::Path => match data {
-            Data::Path(p) => Value::Path(p.clone()),
-            _ => unreachable!("checked Path field"),
+            Data::Path(p) => Ok(Value::Path(p.clone())),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `Path`, found `{}`",
+                data_type_name(data)
+            ))),
         },
         Type::List(elem) => match data {
-            Data::List(items) => Value::List(
-                items
-                    .iter()
-                    .map(|item| data_to_typed_value(item, elem))
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
-            _ => unreachable!("checked List field"),
+            Data::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    out.push(data_to_typed_value(item, elem, struct_schemas)?);
+                }
+                Ok(Value::List(Arc::from(out)))
+            }
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `{}`, found `{}`",
+                format_type(ty),
+                data_type_name(data)
+            ))),
         },
-        Type::Struct(_) => match data {
-            Data::Struct(type_id, fields) => Value::Struct(Arc::new(StructValue {
-                type_id: type_id.clone(),
-                fields: fields.clone(),
-            })),
-            _ => unreachable!("checked Struct field"),
+        Type::Struct(expected_tid) => match data {
+            Data::Struct(type_id, fields) => {
+                let sv = StructValue {
+                    type_id: type_id.clone(),
+                    fields: fields.clone(),
+                };
+                let normalized =
+                    validate_and_normalize_struct(&sv, Some(expected_tid), struct_schemas)
+                        .map_err(ExecutionError::RuntimeTypeError)?;
+                Ok(Value::Struct(Arc::new(normalized)))
+            }
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `{}`, found `{}`",
+                format_type(ty),
+                data_type_name(data)
+            ))),
         },
-        _ => unreachable!("checked POD field type"),
+        _ => Err(ExecutionError::RuntimeTypeError(format!(
+            "unsupported POD field type `{}`",
+            format_type(ty)
+        ))),
     }
 }
 
-fn value_to_custom_value(val: Value) -> CustomValue {
+fn type_contains_content(ty: &Type) -> bool {
+    match ty {
+        Type::Inline | Type::Block => true,
+        Type::List(elem) => type_contains_content(elem),
+        _ => false,
+    }
+}
+
+fn value_to_custom_value(val: Value, ty: &Type) -> Result<CustomValue, ExecutionError> {
     match val {
-        Value::Unit => CustomValue::Unit,
-        Value::Bool(b) => CustomValue::Bool(b),
-        Value::Int(n) => CustomValue::Int(n),
-        Value::Float(f) => CustomValue::Float(f),
-        Value::String(s) => CustomValue::String(s),
-        Value::Path(p) => CustomValue::Path(p),
-        Value::Inline(i) => CustomValue::Inline(i),
-        Value::Block(b) => CustomValue::Block(b),
-        Value::Data(d) => CustomValue::Data(d),
-        Value::Struct(sv) => CustomValue::Data(sv.to_data()),
-        Value::List(items) => CustomValue::List(
-            items
-                .iter()
-                .cloned()
-                .map(value_to_custom_value)
-                .collect::<Vec<_>>()
-                .into(),
-        ),
+        Value::Unit => Ok(CustomValue::Unit),
+        Value::Bool(b) => Ok(CustomValue::Bool(b)),
+        Value::Int(n) => Ok(CustomValue::Int(n)),
+        Value::Float(f) => Ok(CustomValue::Float(f)),
+        Value::String(s) => Ok(CustomValue::String(s)),
+        Value::Path(p) => Ok(CustomValue::Path(p)),
+        Value::Inline(i) => Ok(CustomValue::Inline(i)),
+        Value::Block(b) => Ok(CustomValue::Block(b)),
+        Value::Data(d) => Ok(CustomValue::Data(d)),
+        Value::Struct(sv) => Ok(CustomValue::Data(sv.to_data())),
+        Value::List(items) => {
+            let elem_ty = match ty {
+                Type::List(elem) => elem.as_ref(),
+                _ => &Type::Data,
+            };
+            let is_content = type_contains_content(elem_ty);
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter().cloned() {
+                out.push(value_to_custom_value(item, elem_ty)?);
+            }
+            if is_content {
+                Ok(CustomValue::ContentList(Arc::from(out)))
+            } else {
+                Ok(CustomValue::DataList(Arc::from(out)))
+            }
+        }
         Value::Function(_) | Value::Builtin(_, _) => {
-            unreachable!("checked extern prop")
+            Err(ExecutionError::RuntimeTypeError(
+                "function values cannot be passed as custom component properties".into(),
+            ))
         }
     }
 }
@@ -800,7 +1132,7 @@ fn eval_attr_list(
     let mut items = Vec::with_capacity(attr_exprs.len());
     for attr_expr in attr_exprs {
         let val = evaluate(ctx, attr_expr, stack, base, depth, call_span)?;
-        items.push(value_to_data(val));
+        items.push(value_to_data(val)?);
     }
     Ok(Attrs::from_items(items))
 }
@@ -924,20 +1256,20 @@ fn evaluate(
             let mut out = Vec::with_capacity(entries.len());
             for (k, v) in entries {
                 let val = evaluate(ctx, v, stack, base, depth, call_span)?;
-                out.push((Arc::clone(k), value_to_data(val)));
+                out.push((Arc::clone(k), value_to_data(val)?));
             }
             Ok(Value::Data(Data::dict(out)))
         }
         C::ToData(inner) => {
             let val = evaluate(ctx, inner, stack, base, depth, call_span)?;
-            Ok(Value::Data(value_to_data(val)))
+            Ok(Value::Data(value_to_data(val)?))
         }
         C::StructUnit(type_id) => Ok(Value::Struct(Arc::new(StructValue::unit(type_id.clone())))),
         C::StructTuple(type_id, args) => {
             let mut items = Vec::with_capacity(args.len());
             for arg in args {
                 let val = evaluate(ctx, arg, stack, base, depth, call_span)?;
-                items.push(value_to_data(val));
+                items.push(value_to_data(val)?);
             }
             Ok(Value::Struct(Arc::new(StructValue::tuple(
                 type_id.clone(),
@@ -948,7 +1280,7 @@ fn evaluate(
             let mut entries = Vec::with_capacity(fields.len());
             for (name, expr) in fields {
                 let val = evaluate(ctx, expr, stack, base, depth, call_span)?;
-                entries.push((Arc::clone(name), value_to_data(val)));
+                entries.push((Arc::clone(name), value_to_data(val)?));
             }
             Ok(Value::Struct(Arc::new(StructValue::named(
                 type_id.clone(),
@@ -957,21 +1289,43 @@ fn evaluate(
         }
         C::FieldAccess(receiver, idx, field_ty) => {
             let Value::Struct(sv) = evaluate(ctx, receiver, stack, base, depth, call_span)? else {
-                unreachable!("checked struct field receiver")
+                return Err(ExecutionError::RuntimeTypeError(
+                    "field access receiver is not a struct".into(),
+                ));
             };
             let StructFields::Named(fields) = &sv.fields else {
-                unreachable!("checked named struct field access")
+                return Err(ExecutionError::RuntimeTypeError(format!(
+                    "struct `{}` does not have named fields",
+                    sv.type_id
+                )));
             };
-            Ok(data_to_typed_value(&fields[*idx].1, field_ty))
+            let Some((_, field_val)) = fields.get(*idx) else {
+                return Err(ExecutionError::RuntimeTypeError(format!(
+                    "field index {idx} out of bounds for struct `{}`",
+                    sv.type_id
+                )));
+            };
+            data_to_typed_value(field_val, field_ty, ctx.struct_schemas)
         }
         C::TupleIndex(receiver, idx, field_ty) => {
             let Value::Struct(sv) = evaluate(ctx, receiver, stack, base, depth, call_span)? else {
-                unreachable!("checked tuple struct receiver")
+                return Err(ExecutionError::RuntimeTypeError(
+                    "tuple index receiver is not a struct".into(),
+                ));
             };
             let StructFields::Tuple(items) = &sv.fields else {
-                unreachable!("checked tuple struct index access")
+                return Err(ExecutionError::RuntimeTypeError(format!(
+                    "struct `{}` does not have tuple fields",
+                    sv.type_id
+                )));
             };
-            Ok(data_to_typed_value(&items[*idx], field_ty))
+            let Some(item) = items.get(*idx) else {
+                return Err(ExecutionError::RuntimeTypeError(format!(
+                    "tuple index {idx} out of bounds for struct `{}`",
+                    sv.type_id
+                )));
+            };
+            data_to_typed_value(item, field_ty, ctx.struct_schemas)
         }
         C::TypedAttrs {
             receiver,
@@ -982,12 +1336,19 @@ fn evaluate(
             let found = match (*is_block, recv) {
                 (true, Value::Block(b)) => b.node().attrs.typed(type_id),
                 (false, Value::Inline(i)) => i.node().attrs.typed(type_id),
-                _ => unreachable!("checked typed attrs receiver"),
+                _ => {
+                    return Err(ExecutionError::RuntimeTypeError(
+                        "typed attrs receiver has unexpected type".into(),
+                    ));
+                }
             };
-            let values: Vec<Value> = found
-                .into_iter()
-                .map(|sv| Value::Struct(Arc::new(sv)))
-                .collect();
+            let mut values = Vec::with_capacity(found.len());
+            for sv in found {
+                let normalized =
+                    validate_and_normalize_struct(&sv, Some(type_id), ctx.struct_schemas)
+                        .map_err(ExecutionError::RuntimeTypeError)?;
+                values.push(Value::Struct(Arc::new(normalized)));
+            }
             Ok(Value::List(Arc::from(values)))
         }
         C::TypedAttrOr {
@@ -1001,12 +1362,21 @@ fn evaluate(
             let found = match (*is_block, recv) {
                 (true, Value::Block(b)) => b.node().attrs.last_typed(type_id),
                 (false, Value::Inline(i)) => i.node().attrs.last_typed(type_id),
-                _ => unreachable!("checked typed attr_or receiver"),
+                _ => {
+                    return Err(ExecutionError::RuntimeTypeError(
+                        "typed attr_or receiver has unexpected type".into(),
+                    ));
+                }
             };
-            Ok(match found {
-                Some(sv) => Value::Struct(Arc::new(sv)),
-                None => def_val,
-            })
+            match found {
+                Some(sv) => {
+                    let normalized =
+                        validate_and_normalize_struct(&sv, Some(type_id), ctx.struct_schemas)
+                            .map_err(ExecutionError::RuntimeTypeError)?;
+                    Ok(Value::Struct(Arc::new(normalized)))
+                }
+                None => Ok(def_val),
+            }
         }
         C::HasTypedAttr {
             receiver,
@@ -1017,13 +1387,19 @@ fn evaluate(
             let has = match (*is_block, recv) {
                 (true, Value::Block(b)) => b.node().attrs.has_typed(type_id),
                 (false, Value::Inline(i)) => i.node().attrs.has_typed(type_id),
-                _ => unreachable!("checked has_typed_attr receiver"),
+                _ => {
+                    return Err(ExecutionError::RuntimeTypeError(
+                        "has_typed_attr receiver has unexpected type".into(),
+                    ));
+                }
             };
             Ok(Value::Bool(has))
         }
         C::For(iterable, body) => {
             let Value::List(items) = evaluate(ctx, iterable, stack, base, depth, call_span)? else {
-                unreachable!("checked for iterable")
+                return Err(ExecutionError::RuntimeTypeError(
+                    "`for` iterable is not a list".into(),
+                ));
             };
             let mut out = Vec::with_capacity(items.len());
             for item in items.iter() {
@@ -1043,14 +1419,16 @@ fn evaluate(
             span,
         } => {
             let mut eval_props = Vec::with_capacity(props.len());
-            for (k, expr) in props {
-                let val = value_to_custom_value(evaluate(ctx, expr, stack, base, depth, call_span)?);
+            for (k, expr, prop_ty) in props {
+                let raw_val = evaluate(ctx, expr, stack, base, depth, call_span)?;
+                let val = value_to_custom_value(raw_val, prop_ty)?;
                 eval_props.push((Arc::clone(k), val));
             }
             let eval_slot = match default_slot {
-                Some(expr) => Some(Box::new(value_to_custom_value(evaluate(
-                    ctx, expr, stack, base, depth, call_span,
-                )?))),
+                Some((expr, slot_ty)) => {
+                    let raw_val = evaluate(ctx, expr, stack, base, depth, call_span)?;
+                    Some(Box::new(value_to_custom_value(raw_val, slot_ty)?))
+                }
                 None => None,
             };
             let node_span = if !call_span.is_empty() {
@@ -1562,7 +1940,7 @@ fn eval_builtin(
         }
         BuiltinFn::ToData => {
             let val = args.next().expect("checked data() argument");
-            Value::Data(value_to_data(val))
+            Value::Data(value_to_data(val)?)
         }
         BuiltinFn::IntToString => Value::String(Arc::from(take_int(&mut args).to_string())),
         BuiltinFn::FloatToString => Value::String(Arc::from(take_float(&mut args).to_string())),

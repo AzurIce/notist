@@ -53,11 +53,42 @@ impl PackageId {
     }
 
     /// Canonical module path for `rel_path` inside this package
-    /// (e.g. `notist/ssg/lib.not`, `notist/ssg/book.not`, `git+https://...#pele/lib.not`).
+    /// (e.g. `notist/ssg/lib.not`, `notist/ssg/book.not`, `git+https://...#pele/lib.not`,
+    /// `path+vendor/cards#lib.not`).
+    ///
+    /// For `path+` packages, `#` separates the package identity from the
+    /// package-relative module path so nested path packages (`path+pkg` with
+    /// `nested/lib.not` vs `path+pkg/nested` with `lib.not`) never collide on
+    /// the same module key.
     pub fn module_path(&self, rel_path: &str) -> String {
         let norm = normalize_path(rel_path).unwrap_or_else(|| rel_path.to_owned());
-        format!("{}/{norm}", self.0)
+        if self.0.starts_with("path+") {
+            format!("{}#{norm}", self.0)
+        } else {
+            format!("{}/{norm}", self.0)
+        }
     }
+}
+
+/// Structured origin of a module key in a [`PackageImportContext`].
+///
+/// Explicitly distinguishes consumer workspace files (including files under a
+/// user-created `notist/` directory), external package modules, and virtual
+/// modules mounted on the built-in `"notist"` package — eliminating fragile
+/// string-prefix guessing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ModuleOrigin {
+    Workspace {
+        rel_path: String,
+    },
+    Package {
+        package_id: PackageId,
+        rel_path: String,
+    },
+    Builtin {
+        package_id: PackageId,
+        rel_path: String,
+    },
 }
 
 impl Default for PackageId {
@@ -354,6 +385,10 @@ pub fn resolve_package_subpath(
 
 /// Normalize a Git repository URL so equivalent URLs (`.git` suffix, trailing `/`,
 /// uppercase scheme/host) yield the same canonical string and `PackageId`.
+///
+/// Strips any embedded userinfo credentials from `http://` and `https://` URLs
+/// (and passwords from `ssh://` URLs) so credentials never leak into `PackageId`,
+/// `TypeId`, `Notist.lock`, or diagnostics.
 pub fn normalize_git_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     let stripped = trimmed
@@ -370,16 +405,33 @@ pub fn normalize_git_url(raw: &str) -> String {
             Some(pos) => (&rest[..pos], &rest[pos..]),
             None => (rest, ""),
         };
-        let norm_auth = if let Some((user, host)) = authority.split_once('@') {
-            format!("{user}@{}", host.to_ascii_lowercase())
+        let norm_auth = if let Some((user_info, host)) = authority.rsplit_once('@') {
+            let host_lower = host.to_ascii_lowercase();
+            if scheme == "http" || scheme == "https" {
+                host_lower
+            } else {
+                // For ssh:// keep only username (strip any `:password`).
+                let user = user_info.split(':').next().unwrap_or("");
+                if user.is_empty() {
+                    host_lower
+                } else {
+                    format!("{user}@{host_lower}")
+                }
+            }
         } else {
             authority.to_ascii_lowercase()
         };
         format!("{scheme}://{norm_auth}{path}")
     } else if let Some((left, path)) = stripped.split_once(':') {
         if !left.contains('/') {
-            let norm_left = if let Some((user, host)) = left.split_once('@') {
-                format!("{user}@{}", host.to_ascii_lowercase())
+            let norm_left = if let Some((user_info, host)) = left.rsplit_once('@') {
+                let user = user_info.split(':').next().unwrap_or("");
+                let host_lower = host.to_ascii_lowercase();
+                if user.is_empty() {
+                    host_lower
+                } else {
+                    format!("{user}@{host_lower}")
+                }
             } else {
                 left.to_ascii_lowercase()
             };
@@ -389,6 +441,137 @@ pub fn normalize_git_url(raw: &str) -> String {
     } else {
         stripped.to_owned()
     }
+}
+
+/// Validate a Git repository URL from a manifest or lockfile before passing it
+/// to `git` or recording it in `PackageId` / `Notist.lock`.
+///
+/// Rejects option-like (`-...`) arguments, control characters/whitespace,
+/// embedded credentials (`user:pass@` or any userinfo on `http`/`https`),
+/// disallowed schemes (such as `ext::`), and ambiguous relative paths.
+pub fn validate_git_url(raw: &str) -> Result<String, ResolveError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ResolveError::InvalidPath {
+            path: raw.to_owned(),
+            reason: "git URL cannot be empty".to_owned(),
+        });
+    }
+    if trimmed.starts_with('-') {
+        return Err(ResolveError::InvalidPath {
+            path: raw.to_owned(),
+            reason: "git URL cannot start with `-`".to_owned(),
+        });
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ResolveError::InvalidPath {
+            path: raw.to_owned(),
+            reason: "git URL cannot contain whitespace or control characters".to_owned(),
+        });
+    }
+    if let Some(scheme_end) = trimmed.find("://") {
+        let scheme = trimmed[..scheme_end].to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "https" | "http" | "ssh" | "file") {
+            return Err(ResolveError::InvalidPath {
+                path: normalize_git_url(trimmed),
+                reason: format!(
+                    "unsupported git URL scheme `{scheme}` (allowed: https, http, ssh, file)"
+                ),
+            });
+        }
+        let rest = &trimmed[scheme_end + 3..];
+        if scheme == "file" {
+            if rest.is_empty() || !rest.starts_with('/') {
+                return Err(ResolveError::InvalidPath {
+                    path: normalize_git_url(trimmed),
+                    reason: "file:// git URL must specify an absolute path".to_owned(),
+                });
+            }
+            return Ok(normalize_git_url(trimmed));
+        }
+        let (authority, _path) = match rest.find('/') {
+            Some(pos) => (&rest[..pos], &rest[pos..]),
+            None => (rest, ""),
+        };
+        if authority.is_empty() {
+            return Err(ResolveError::InvalidPath {
+                path: normalize_git_url(trimmed),
+                reason: "git URL is missing host".to_owned(),
+            });
+        }
+        if let Some((user_info, host)) = authority.rsplit_once('@') {
+            if host.is_empty() {
+                return Err(ResolveError::InvalidPath {
+                    path: normalize_git_url(trimmed),
+                    reason: "git URL is missing host".to_owned(),
+                });
+            }
+            if scheme == "http" || scheme == "https" {
+                return Err(ResolveError::InvalidPath {
+                    path: normalize_git_url(trimmed),
+                    reason: "embedded userinfo/credentials in http(s) git URLs are not allowed; configure host git credentials instead".to_owned(),
+                });
+            }
+            if user_info.contains(':') {
+                return Err(ResolveError::InvalidPath {
+                    path: normalize_git_url(trimmed),
+                    reason: "embedded password in ssh git URL is not allowed".to_owned(),
+                });
+            }
+        }
+        return Ok(normalize_git_url(trimmed));
+    }
+
+    // SCP-like SSH syntax: `[user@]host:path` (must NOT contain `::` like `ext::`).
+    if trimmed.contains("::") {
+        return Err(ResolveError::InvalidPath {
+            path: normalize_git_url(trimmed),
+            reason: "disallowed git remote helper syntax (`::`)".to_owned(),
+        });
+    }
+    if let Some((left, path)) = trimmed.split_once(':')
+        && !left.is_empty()
+        && !left.contains('/')
+        && !path.is_empty()
+    {
+        if let Some((user_info, host)) = left.rsplit_once('@') {
+            if host.is_empty() || user_info.contains(':') {
+                return Err(ResolveError::InvalidPath {
+                    path: normalize_git_url(trimmed),
+                    reason: "invalid SSH git URL".to_owned(),
+                });
+            }
+        }
+        return Ok(normalize_git_url(trimmed));
+    }
+
+    Err(ResolveError::InvalidPath {
+        path: normalize_git_url(trimmed),
+        reason: "git URL must use an explicit scheme (`https://`, `http://`, `ssh://`, `file://`) or SCP-style `git@host:path`".to_owned(),
+    })
+}
+
+/// Validate a git branch, tag, or rev selector against option injection and control chars.
+pub fn validate_git_ref_name(raw: &str, kind: &str) -> Result<(), ResolveError> {
+    if raw.is_empty() {
+        return Err(ResolveError::InvalidPath {
+            path: raw.to_owned(),
+            reason: format!("git {kind} cannot be empty"),
+        });
+    }
+    if raw.starts_with('-') {
+        return Err(ResolveError::InvalidPath {
+            path: raw.to_owned(),
+            reason: format!("git {kind} `{raw}` cannot start with `-`"),
+        });
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ResolveError::InvalidPath {
+            path: raw.to_owned(),
+            reason: format!("git {kind} `{raw}` cannot contain whitespace or control characters"),
+        });
+    }
+    Ok(())
 }
 
 /// Deterministic 64-bit FNV-1a hash used for platform-independent package slugs.
@@ -428,10 +611,14 @@ pub fn package_slug(pkg_id: &PackageId, pkg_name: &str) -> String {
     format!("{name_part}-{short:08x}")
 }
 
-/// Check if `path` is already a canonical package module key (`notist/...`,
-/// `git+...`, or `path+...`) whose prefix must not be mangled by `normalize_path`.
+/// Check if `path` is an explicit external package module key (`git+...` or
+/// `path+...`) whose prefix must not be mangled by `normalize_path`.
+///
+/// Built-in `"notist"` virtual modules are identified structurally via
+/// [`PackageImportContext::is_builtin_module`] rather than string-prefix
+/// guessing so workspace directories named `notist/` are never misclassified.
 pub fn is_canonical_package_module(path: &str) -> bool {
-    path.starts_with("git+") || path.starts_with("path+") || path.starts_with("notist/")
+    path.starts_with("git+") || path.starts_with("path+")
 }
 
 /// Pure in-memory package-aware import resolution context stored inside
@@ -439,10 +626,12 @@ pub fn is_canonical_package_module(path: &str) -> bool {
 /// [`crate::ide::SharedIdeModules`].
 #[derive(Debug, Clone, Default)]
 pub struct PackageImportContext {
+    /// Structured origin (`Workspace`, `Package`, or `Builtin`) for each module key.
+    pub module_origins: BTreeMap<String, ModuleOrigin>,
     /// Owning package for each module key in the graph.
     pub module_packages: BTreeMap<String, PackageId>,
     /// Prefix for module keys inside each package (`None` = root project relative keys;
-    /// `Some(pkg_id)` = `<pkg_id>/<rel_path>`).
+    /// `Some(pkg_id)` = `<pkg_id>/<rel_path>` or `<pkg_id>#<rel_path>` for `path+`).
     pub package_prefixes: BTreeMap<PackageId, Option<String>>,
     /// Per-package dependency alias table: `from_pkg -> (alias -> (target_pkg, target_entry))`.
     pub package_deps: BTreeMap<PackageId, BTreeMap<String, (PackageId, String)>>,
@@ -463,11 +652,16 @@ pub struct PackageImportContext {
     pub strict_packages: bool,
     /// Explicit per-`(from_pkg, alias)` resolution errors (e.g. uncached git dep or cycle).
     pub explicit_errors: BTreeMap<(PackageId, String), String>,
+    /// Explicit `(from_module, raw_relative_specifier) -> canonical_module_key`
+    /// overrides used when a standalone or package file imports a relative `.not`
+    /// module located outside its fixed logical root without shifting that root.
+    pub relative_import_overrides: BTreeMap<(String, String), String>,
 }
 
 impl PartialEq for PackageImportContext {
     fn eq(&self, other: &Self) -> bool {
-        self.module_packages == other.module_packages
+        self.module_origins == other.module_origins
+            && self.module_packages == other.module_packages
             && self.package_prefixes == other.package_prefixes
             && self.package_deps == other.package_deps
             && self.package_files == other.package_files
@@ -475,6 +669,7 @@ impl PartialEq for PackageImportContext {
             && self.default_package == other.default_package
             && self.strict_packages == other.strict_packages
             && self.explicit_errors == other.explicit_errors
+            && self.relative_import_overrides == other.relative_import_overrides
             && self.package_trees.len() == other.package_trees.len()
             && self
                 .package_trees
@@ -488,7 +683,8 @@ impl Eq for PackageImportContext {}
 
 impl PackageImportContext {
     pub fn is_empty(&self) -> bool {
-        self.module_packages.is_empty()
+        self.module_origins.is_empty()
+            && self.module_packages.is_empty()
             && self.package_deps.is_empty()
             && self.package_files.is_empty()
             && self.package_trees.is_empty()
@@ -496,6 +692,131 @@ impl PackageImportContext {
             && self.default_package.is_none()
             && !self.strict_packages
             && self.explicit_errors.is_empty()
+            && self.relative_import_overrides.is_empty()
+    }
+
+    /// Register the structured origin of `module_key`, rejecting conflicting
+    /// duplicate ownership by a different origin.
+    pub fn register_module_origin(
+        &mut self,
+        module_key: String,
+        origin: ModuleOrigin,
+    ) -> Result<(), ResolveError> {
+        if let Some(existing) = self.module_origins.get(&module_key)
+            && existing != &origin
+        {
+            return Err(ResolveError::InvalidPath {
+                path: module_key,
+                reason: format!(
+                    "conflicting module ownership: already owned by `{existing:?}`, cannot re-register as `{origin:?}`"
+                ),
+            });
+        }
+        match &origin {
+            ModuleOrigin::Workspace { .. } => {
+                if let Some(root_pkg) = self.default_package.clone() {
+                    self.module_packages.insert(module_key.clone(), root_pkg);
+                }
+            }
+            ModuleOrigin::Package { package_id, .. }
+            | ModuleOrigin::Builtin { package_id, .. } => {
+                self.module_packages
+                    .insert(module_key.clone(), package_id.clone());
+            }
+        }
+        self.module_origins.insert(module_key, origin);
+        Ok(())
+    }
+
+    /// Register a workspace-owned module key explicitly.
+    pub fn register_workspace_module(&mut self, rel_path: &str) -> Result<String, ResolveError> {
+        let norm = normalize_path(rel_path).ok_or_else(|| ResolveError::InvalidPath {
+            path: rel_path.to_owned(),
+            reason: "invalid workspace module path".to_owned(),
+        })?;
+        self.register_module_origin(
+            norm.clone(),
+            ModuleOrigin::Workspace {
+                rel_path: norm.clone(),
+            },
+        )?;
+        Ok(norm)
+    }
+
+    /// Register a package-owned module key explicitly.
+    pub fn register_package_module(
+        &mut self,
+        pkg: &PackageId,
+        rel_path: &str,
+    ) -> Result<String, ResolveError> {
+        let norm = normalize_path(rel_path).ok_or_else(|| ResolveError::InvalidPath {
+            path: rel_path.to_owned(),
+            reason: "invalid package module path".to_owned(),
+        })?;
+        let module_key = self.module_key(pkg, &norm);
+        let origin = if matches!(self.package_prefixes.get(pkg), Some(None)) {
+            ModuleOrigin::Workspace { rel_path: norm }
+        } else if pkg.is_builtin() {
+            ModuleOrigin::Builtin {
+                package_id: pkg.clone(),
+                rel_path: norm,
+            }
+        } else {
+            ModuleOrigin::Package {
+                package_id: pkg.clone(),
+                rel_path: norm,
+            }
+        };
+        self.register_module_origin(module_key.clone(), origin)?;
+        Ok(module_key)
+    }
+
+    pub fn module_origin(&self, module_key: &str) -> Option<&ModuleOrigin> {
+        let trimmed = module_key.trim_start_matches('/');
+        self.module_origins.get(trimmed)
+    }
+
+    /// Returns `true` when `module_key` is a virtual module mounted on the
+    /// built-in `"notist"` package (never matches a user workspace file under
+    /// `notist/`).
+    pub fn is_builtin_module(&self, module_key: &str) -> bool {
+        let trimmed = module_key.trim_start_matches('/');
+        matches!(
+            self.module_origins.get(trimmed),
+            Some(ModuleOrigin::Builtin { .. })
+        )
+    }
+
+    /// Returns `true` when `module_key` belongs to an external package or a
+    /// mounted built-in `"notist"` virtual module (not a user workspace file).
+    pub fn is_external_or_builtin_module(&self, module_key: &str) -> bool {
+        let trimmed = module_key.trim_start_matches('/');
+        match self.module_origins.get(trimmed) {
+            Some(ModuleOrigin::Workspace { .. }) => false,
+            Some(ModuleOrigin::Package { .. } | ModuleOrigin::Builtin { .. }) => true,
+            None => is_canonical_package_module(trimmed),
+        }
+    }
+
+    /// Merge `entries` into the virtual [`MemoryFileTree`] stored under the
+    /// built-in `"notist"` package without dropping previously mounted files.
+    fn merge_into_notist_tree(&mut self, entries: Vec<(String, Arc<[u8]>)>) {
+        let notist_id = PackageId::notist();
+        let mut merged = MemoryFileTree::new();
+        if let Some(existing) = self.package_trees.get(&notist_id) {
+            for rel in existing.list_files() {
+                if let Ok(bytes) = existing.read(&rel) {
+                    merged.insert(&rel, bytes);
+                }
+            }
+        }
+        for (rel, bytes) in entries {
+            merged.insert(&rel, bytes);
+        }
+        self.package_prefixes
+            .entry(notist_id.clone())
+            .or_insert_with(|| Some("notist".to_owned()));
+        self.package_trees.insert(notist_id, Arc::new(merged));
     }
 
     /// Mount a virtual `.not` module under the built-in `"notist"` package
@@ -506,17 +827,27 @@ impl PackageImportContext {
         source: impl Into<Arc<str>>,
     ) -> &mut Self {
         if let Some(norm) = normalize_path(rel_path) {
+            let src: Arc<str> = source.into();
             let notist_id = PackageId::notist();
             let module_key = notist_id.module_path(&norm);
-            self.notist_modules.insert(norm.clone(), source.into());
+            self.notist_modules.insert(norm.clone(), Arc::clone(&src));
             self.package_files
                 .entry(notist_id.clone())
                 .or_default()
-                .insert(norm);
+                .insert(norm.clone());
             self.package_prefixes
                 .entry(notist_id.clone())
                 .or_insert_with(|| Some("notist".to_owned()));
-            self.module_packages.insert(module_key, notist_id);
+            self.module_packages
+                .insert(module_key.clone(), notist_id.clone());
+            self.module_origins.insert(
+                module_key,
+                ModuleOrigin::Builtin {
+                    package_id: notist_id,
+                    rel_path: norm.clone(),
+                },
+            );
+            self.merge_into_notist_tree(vec![(norm, Arc::from(src.as_bytes()))]);
         }
         self
     }
@@ -536,25 +867,40 @@ impl PackageImportContext {
         self
     }
 
-    /// Mount all `.not` files (and attach the full file tree for package-anchored
-    /// `ResourcePath` reads/assets) from a [`FileTree`] under the built-in `"notist"` package.
+    /// Mount all files from a [`FileTree`] under the built-in `"notist"` package,
+    /// **merging** cleanly with any previously mounted `"notist"` trees/modules
+    /// instead of dropping prior entries.
     pub fn mount_notist_tree(&mut self, tree: &dyn FileTree) -> &mut Self {
-        let mut copy = MemoryFileTree::new();
+        let mut new_entries: Vec<(String, Arc<[u8]>)> = Vec::new();
+        let notist_id = PackageId::notist();
         for rel_path in tree.list_files() {
-            if let Ok(bytes) = tree.read(&rel_path) {
-                copy.insert(&rel_path, bytes);
-            }
-            if rel_path.ends_with(".not")
-                && let Ok(src) = tree.read_str(&rel_path)
+            if let Some(norm) = normalize_path(&rel_path)
+                && let Ok(bytes) = tree.read(&norm)
             {
-                self.mount_notist_module(&rel_path, src);
+                if norm.ends_with(".not")
+                    && let Ok(text) = std::str::from_utf8(&bytes)
+                {
+                    let src: Arc<str> = Arc::from(text);
+                    let module_key = notist_id.module_path(&norm);
+                    self.notist_modules.insert(norm.clone(), src);
+                    self.package_files
+                        .entry(notist_id.clone())
+                        .or_default()
+                        .insert(norm.clone());
+                    self.module_packages
+                        .insert(module_key.clone(), notist_id.clone());
+                    self.module_origins.insert(
+                        module_key,
+                        ModuleOrigin::Builtin {
+                            package_id: notist_id.clone(),
+                            rel_path: norm.clone(),
+                        },
+                    );
+                }
+                new_entries.push((norm, bytes));
             }
         }
-        let notist_id = PackageId::notist();
-        self.package_prefixes
-            .entry(notist_id.clone())
-            .or_insert_with(|| Some("notist".to_owned()));
-        self.package_trees.insert(notist_id, Arc::new(copy));
+        self.merge_into_notist_tree(new_entries);
         self
     }
 
@@ -566,27 +912,44 @@ impl PackageImportContext {
     }
 
     /// Return `(package_id, rel_within_package)` when `module_key` belongs to a
-    /// non-root package (i.e. has `Some(prefix)` in `package_prefixes`).
-    pub fn package_source_location<'a>(&self, module_key: &'a str) -> Option<(&PackageId, &'a str)> {
+    /// non-root package or a mounted built-in `"notist"` virtual module.
+    ///
+    /// Never misclassifies a workspace file (such as `notist/helpers.not`) as
+    /// belonging to the built-in `"notist"` package.
+    pub fn package_source_location<'a>(&'a self, module_key: &'a str) -> Option<(&'a PackageId, &'a str)> {
         let trimmed = module_key.trim_start_matches('/');
-        if let Some(pkg) = self.module_packages.get(trimmed)
-            && let Some(Some(prefix)) = self.package_prefixes.get(pkg)
-            && let Some(rel) = trimmed
-                .strip_prefix(prefix.as_str())
-                .and_then(|s| s.strip_prefix('/'))
-        {
-            return Some((pkg, rel));
-        }
-        let mut best: Option<(&PackageId, &'a str, usize)> = None;
-        for (pkg, maybe_prefix) in &self.package_prefixes {
-            if let Some(prefix) = maybe_prefix
-                && let Some(rel) = trimmed
-                    .strip_prefix(prefix.as_str())
-                    .and_then(|s| s.strip_prefix('/'))
-            {
-                if pkg.is_builtin() && !trimmed.ends_with(".not") {
-                    continue;
+        if let Some(origin) = self.module_origins.get(trimmed) {
+            return match origin {
+                ModuleOrigin::Workspace { .. } => None,
+                ModuleOrigin::Package {
+                    package_id,
+                    rel_path,
                 }
+                | ModuleOrigin::Builtin {
+                    package_id,
+                    rel_path,
+                } => Some((package_id, rel_path.as_str())),
+            };
+        }
+        if let Some(pkg) = self.module_packages.get(trimmed) {
+            return match self.package_prefixes.get(pkg) {
+                Some(None) => None,
+                Some(Some(prefix)) => strip_package_prefix(trimmed, prefix).map(|rel| (pkg, rel)),
+                None => None,
+            };
+        }
+        // Fallback only for explicit non-builtin package prefixes (`git+`, `path+`)
+        // that were registered without `module_origins` (e.g. manual unit test setup).
+        // Built-in `"notist"` modules MUST be registered in `module_origins` / `module_packages`
+        // so workspace directories named `notist/` are NEVER guessed as built-in!
+        let mut best: Option<(&'a PackageId, &'a str, usize)> = None;
+        for (pkg, maybe_prefix) in &self.package_prefixes {
+            if pkg.is_builtin() {
+                continue;
+            }
+            if let Some(prefix) = maybe_prefix
+                && let Some(rel) = strip_package_prefix(trimmed, prefix)
+            {
                 let len = prefix.len();
                 if best.is_none_or(|(_, _, best_len)| len > best_len) {
                     best = Some((pkg, rel, len));
@@ -597,9 +960,12 @@ impl PackageImportContext {
     }
 
     /// Returns `true` when `module_key` is explicitly known to belong to the
-    /// root consumer workspace (`package_prefixes[pkg] == None`).
+    /// root consumer workspace (`ModuleOrigin::Workspace` or `package_prefixes[pkg] == None`).
     pub fn is_root_module(&self, module_key: &str) -> bool {
         let trimmed = module_key.trim_start_matches('/');
+        if let Some(origin) = self.module_origins.get(trimmed) {
+            return matches!(origin, ModuleOrigin::Workspace { .. });
+        }
         self.module_packages
             .get(trimmed)
             .is_some_and(|pkg| matches!(self.package_prefixes.get(pkg), Some(None)))
@@ -695,6 +1061,12 @@ impl PackageImportContext {
     /// Look up the source of a mounted `"notist"` virtual module by its canonical
     /// module key (e.g. `"notist/ssg/lib.not"` or `"notist/ssg/book.not"`).
     pub fn notist_module_source(&self, module_key: &str) -> Option<&Arc<str>> {
+        if matches!(
+            self.module_origins.get(module_key),
+            Some(ModuleOrigin::Workspace { .. } | ModuleOrigin::Package { .. })
+        ) {
+            return None;
+        }
         let rel = module_key.strip_prefix("notist/")?;
         self.notist_modules.get(rel)
     }
@@ -702,13 +1074,26 @@ impl PackageImportContext {
     pub fn module_key(&self, pkg: &PackageId, rel_path: &str) -> String {
         let norm = normalize_path(rel_path).unwrap_or_else(|| rel_path.to_owned());
         match self.package_prefixes.get(pkg) {
-            Some(Some(prefix)) => format!("{prefix}/{norm}"),
+            Some(Some(prefix)) => {
+                if prefix.starts_with("path+") {
+                    format!("{prefix}#{norm}")
+                } else {
+                    format!("{prefix}/{norm}")
+                }
+            }
             Some(None) => norm,
             None => pkg.module_path(&norm),
         }
     }
 
     pub fn owning_package(&self, module_key: &str) -> Option<&PackageId> {
+        if let Some(origin) = self.module_origins.get(module_key) {
+            return match origin {
+                ModuleOrigin::Workspace { .. } => self.default_package.as_ref(),
+                ModuleOrigin::Package { package_id, .. }
+                | ModuleOrigin::Builtin { package_id, .. } => Some(package_id),
+            };
+        }
         self.module_packages
             .get(module_key)
             .or(self.default_package.as_ref())
@@ -775,15 +1160,15 @@ impl PackageImportContext {
 
         // 1. Intra-package / relative path (`./` or `../`)
         if specifier.starts_with("./") || specifier.starts_with("../") {
-            if let Some(pkg) = self.owning_package(from_module)
-                && let Some(Some(prefix)) = self.package_prefixes.get(pkg)
+            if let Some(override_key) = self
+                .relative_import_overrides
+                .get(&(from_module.to_owned(), specifier.to_owned()))
             {
-                let rel = from_module
-                    .strip_prefix(prefix.as_str())
-                    .and_then(|s| s.strip_prefix('/'))
-                    .unwrap_or(from_module);
+                return Ok(override_key.clone());
+            }
+            if let Some((pkg, rel)) = self.package_source_location(from_module) {
                 let target_rel = resolve_import_path(rel, specifier)?;
-                return Ok(format!("{prefix}/{target_rel}"));
+                return Ok(self.module_key(pkg, &target_rel));
             }
             return resolve_import_path(from_module, specifier);
         }
@@ -878,6 +1263,15 @@ impl PackageImportContext {
         }
 
         out
+    }
+}
+
+fn strip_package_prefix<'a>(module_key: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = module_key.strip_prefix(prefix)?;
+    if prefix.starts_with("path+") {
+        rest.strip_prefix('#').or_else(|| rest.strip_prefix('/'))
+    } else {
+        rest.strip_prefix('/')
     }
 }
 
@@ -1103,8 +1497,7 @@ where
             continue;
         };
         let src = pkg.files.read_str(&rel_path)?;
-        let mod_key = context.module_key(&pkg_id, &rel_path);
-        context.module_packages.insert(mod_key.clone(), pkg_id.clone());
+        let mod_key = context.register_package_module(&pkg_id, &rel_path)?;
         loaded_modules.insert(mod_key.clone(), Arc::clone(&src));
 
         let parsed = parse_file(&mod_key, &src);

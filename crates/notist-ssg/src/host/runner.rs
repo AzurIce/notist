@@ -47,8 +47,7 @@ pub(super) fn assemble(
     let mut vault = Vault::new(prepared.files);
     let mut builder = Builder::default()
         .with_executor(executor.clone())
-        .with_replacements(prepared.replacements)
-        .with_replacement_specs(prepared.replacement_specs);
+        .with_resolved_replacements(prepared.resolved_replacements);
     if let Some(pkg_env) = prepared.packages {
         builder = builder.with_packages(pkg_env);
     }

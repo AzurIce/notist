@@ -218,7 +218,6 @@ impl LspState {
             search_root,
             config_path,
             notist::packages::ResolveMode::CacheOnly,
-            Some(&self.vroot),
         ) {
             Ok(loaded) => loaded,
             Err(err) => {
@@ -261,31 +260,28 @@ impl LspState {
         };
         self.package_env = loaded.packages;
 
-        let mut specs = Vec::with_capacity(loaded.rules.len() + loaded.specs.len());
+        let mut specs = Vec::with_capacity(loaded.replacements.len());
         let mut module_paths: Vec<PathBuf> = Vec::new();
-        for rule in loaded.rules {
-            let from_module = match &rule.from_module {
-                Some(p) => {
-                    module_paths.push(p.clone());
-                    path_to_rel_under_vroot(&self.vroot, p)
+        for rule in loaded.replacements {
+            for p in rule.local_files() {
+                module_paths.push(p.clone());
+            }
+            let map_ep = |ep: &notist::ReplacementEndpoint| -> String {
+                match ep {
+                    notist::ReplacementEndpoint::BuiltinNotist => "notist".into(),
+                    notist::ReplacementEndpoint::LocalFile(p) => {
+                        path_to_rel_under_vroot(&self.vroot, p)
+                    }
+                    notist::ReplacementEndpoint::PackageModule(k) => k.clone(),
                 }
-                None => "notist".into(),
-            };
-            let to_module = match &rule.to_module {
-                Some(p) => {
-                    module_paths.push(p.clone());
-                    path_to_rel_under_vroot(&self.vroot, p)
-                }
-                None => "notist".into(),
             };
             specs.push(ReplacementSpec {
-                from_module,
+                from_module: map_ep(&rule.from),
                 from_name: rule.from_name,
-                to_module,
+                to_module: map_ep(&rule.to),
                 to_name: rule.to_name,
             });
         }
-        specs.extend(loaded.specs);
         for fs_path in module_paths {
             let rel = path_to_rel_under_vroot(&self.vroot, &fs_path);
             if !self.session.has_file(&rel)

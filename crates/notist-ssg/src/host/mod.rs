@@ -7,7 +7,10 @@ mod serve;
 
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, process::ExitCode};
 
-pub use package::{build, build_with_options, check, check_with_options};
+pub use package::{
+    build, build_with_options, build_with_site_options, check, check_with_options,
+    check_with_site_options,
+};
 
 /// Network listen options for the live-reload preview server.
 #[derive(Debug, Clone)]
@@ -27,6 +30,7 @@ pub struct ServeOptions {
     pub jobs: Option<NonZeroUsize>,
     pub timings: bool,
     pub offline: bool,
+    pub drafts: bool,
 }
 
 /// Serve a package site from `Notist.toml` with live reload.
@@ -40,7 +44,14 @@ pub fn serve(
     params: &BTreeMap<String, String>,
     observe: impl Fn(bool, &mut dyn FnMut()) + Send + Sync + 'static,
 ) -> ExitCode {
-    match package::Package::load(config, None, package, params, options.offline) {
+    match package::Package::load(
+        config,
+        None,
+        package,
+        params,
+        options.offline,
+        options.drafts,
+    ) {
         Ok(target) => serve::serve_package(target, options, observe),
         Err(error) => {
             eprintln!("{error}");

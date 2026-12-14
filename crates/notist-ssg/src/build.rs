@@ -10,7 +10,7 @@ use crate::{
     templates,
 };
 use notist::{
-    CompileError, Compiled, CompiledDoc, DataHost, Engine, InputRead, JsonValue, ResourcePath,
+    CompileError, Compiled, CompiledDoc, Data, DataHost, Engine, InputRead, ResourcePath,
     ResourceRoot, Resources,
     engine::to_virtual_path,
     resources::{ResourceKind, ResourceReader, normalize},
@@ -517,9 +517,8 @@ fn render_templates(
             });
             timing.attribute("source", || page.route.source.display().to_string());
             let template = page
-                .attrs
-                .get("template")
-                .and_then(|v| v.as_str())
+                .template
+                .as_deref()
                 .unwrap_or(&config.template);
             if current_directory != Some(page.directory.as_str()) {
                 context.insert_value("directory", values.directories[&page.directory].clone());
@@ -569,6 +568,7 @@ pub(crate) fn build<R: Resources + Send>(
     extensions: &[Box<dyn crate::extensions::ExtensionFactory>],
     replacements: &[crate::ReplacementRule],
     replacement_specs: &[notist::ReplacementSpec],
+    resolved_replacements: &[crate::ResolvedReplacement],
     #[cfg(not(target_arch = "wasm32"))] package_env: Option<&notist::packages::ResolvedPackageEnv>,
     recover: bool,
     executor: &notist::Executor,
@@ -737,6 +737,7 @@ pub(crate) fn build<R: Resources + Send>(
                 &input.documents,
                 replacements,
                 replacement_specs,
+                resolved_replacements,
                 #[cfg(not(target_arch = "wasm32"))]
                 effective_pkg_env.as_ref(),
             )?;
@@ -911,20 +912,61 @@ pub(crate) fn build<R: Resources + Send>(
             if !errors.is_empty() {
                 return Err(Error::Diagnostics(errors));
             }
+            // Exclude `@!Page { draft: true }` pages unless `--drafts` / `include_drafts` is set.
+            if !config.include_drafts {
+                let draft_outputs: BTreeSet<PathBuf> = documents
+                    .iter()
+                    .filter(|doc| doc.page.draft)
+                    .map(|doc| doc.page.route.output.clone())
+                    .collect();
+                if !draft_outputs.is_empty() {
+                    documents.retain(|doc| !doc.page.draft);
+                    outputs.retain(|out| !draft_outputs.contains(out));
+                }
+            }
             let asset_stage =
                 notist::progress::Span::stage("site.assets", || "Prepare assets and Sass".into());
             let mut assets = Assets::new(output);
+            let mut publish_plan = notist::PublishPlan::new();
             for document in &documents {
                 assets.reserve_generated(document.page.route.output.clone())?;
+                publish_plan
+                    .claim(
+                        &document.page.route.output,
+                        notist::PublishOwner::Page {
+                            source: document.page.route.path.display().to_string(),
+                        },
+                        format!("page:{}", document.page.route.source.display()),
+                    )
+                    .map_err(Error::Message)?;
             }
-            outputs.extend(assets::prepare(
+            let prepared_assets = assets::prepare(
                 vault.resources(),
                 config,
                 &content_assets,
                 &mounts,
                 &mut assets,
-            )?);
+            )?;
+            for asset_path in &prepared_assets {
+                let _ = publish_plan.claim(
+                    asset_path,
+                    notist::PublishOwner::WorkspaceAsset {
+                        source: asset_path.display().to_string(),
+                    },
+                    format!("site-asset:{}", asset_path.display()),
+                );
+            }
+            outputs.extend(prepared_assets);
             let highlight_css = PathBuf::from("_notist/highlight.css");
+            publish_plan
+                .claim(
+                    &highlight_css,
+                    notist::PublishOwner::Generated {
+                        kind: "highlight-css".into(),
+                    },
+                    "generated:_notist/highlight.css",
+                )
+                .map_err(Error::Message)?;
             assets.generated(
                 highlight_css.clone(),
                 notist_html::highlight::CSS.as_bytes().to_vec(),
@@ -961,10 +1003,8 @@ pub(crate) fn build<R: Resources + Send>(
             let mut warnings = vec![];
             let mut pages = vec![];
             let mut components: BTreeMap<PathBuf, String> = BTreeMap::new();
-            let mut published_component_files: BTreeSet<PathBuf> = BTreeSet::new();
+            #[allow(unused_mut)]
             let mut pkg_published_paths: BTreeMap<ResourcePath, PathBuf> = BTreeMap::new();
-            let mut site_web_components: BTreeMap<(String, String), (String, PathBuf)> =
-                BTreeMap::new();
             let rendering = notist::progress::Span::stage("site.render", || {
                 "Resolve links and render HTML".into()
             });
@@ -1006,7 +1046,18 @@ pub(crate) fn build<R: Resources + Send>(
                                 .any(|p| p.as_os_str().to_string_lossy().starts_with('.'))
                             && vault.resources().kind(&source)? == Some(ResourceKind::File)
                         {
-                            assets.copy(vault.resources(), &source, &destination)?;
+                            if publish_plan
+                                .claim(
+                                    &destination,
+                                    notist::PublishOwner::WorkspaceAsset {
+                                        source: source.display().to_string(),
+                                    },
+                                    format!("ws:{}", source.display()),
+                                )
+                                .map_err(Error::Message)?
+                            {
+                                assets.copy(vault.resources(), &source, &destination)?;
+                            }
                             outputs.insert(destination);
                         }
                     }
@@ -1035,7 +1086,18 @@ pub(crate) fn build<R: Resources + Send>(
                                     && vault.resources().kind(&source)?
                                         == Some(ResourceKind::File)
                                 {
-                                    assets.copy(vault.resources(), &source, &destination)?;
+                                    if publish_plan
+                                        .claim(
+                                            &destination,
+                                            notist::PublishOwner::WorkspaceAsset {
+                                                source: source.display().to_string(),
+                                            },
+                                            format!("ws:{}", source.display()),
+                                        )
+                                        .map_err(Error::Message)?
+                                    {
+                                        assets.copy(vault.resources(), &source, &destination)?;
+                                    }
                                     outputs.insert(destination);
                                 }
                             }
@@ -1052,7 +1114,17 @@ pub(crate) fn build<R: Resources + Send>(
                                     env.read_package_resource(pkg_id, path_ref.path.rel())
                             {
                                 let out_path = PathBuf::from(&mount_rel);
-                                if published_component_files.insert(out_path.clone()) {
+                                if publish_plan
+                                    .claim(
+                                        &out_path,
+                                        notist::PublishOwner::PackageAsset {
+                                            package_id: pkg_id.as_str().to_owned(),
+                                            rel: path_ref.path.rel().to_owned(),
+                                        },
+                                        format!("pkg:{}/{}", pkg_id.as_str(), path_ref.path.rel()),
+                                    )
+                                    .map_err(Error::Message)?
+                                {
                                     assets.generated(out_path.clone(), bytes.to_vec())?;
                                 }
                                 pkg_published_paths.insert(path_ref.path.clone(), out_path);
@@ -1067,8 +1139,8 @@ pub(crate) fn build<R: Resources + Send>(
                         BTreeMap::new();
                     for (module_rel, name) in &document.custom_nodes {
                         let key = (module_rel.clone(), name.clone());
-                        if let Some((tag, _)) = site_web_components.get(&key) {
-                            page_web_components.insert(key, tag.clone());
+                        if let Some((tag, _)) = publish_plan.get_component(module_rel, name) {
+                            page_web_components.insert(key, tag.to_owned());
                         } else {
                             #[cfg(not(target_arch = "wasm32"))]
                             let pkg_match = effective_pkg_env
@@ -1082,7 +1154,17 @@ pub(crate) fn build<R: Resources + Send>(
                                 if let Some(files) = &comps.files {
                                     for (pkg_rel, mount_rel) in pkg_assets {
                                         let out_path = PathBuf::from(&mount_rel);
-                                        if published_component_files.insert(out_path.clone()) {
+                                        if publish_plan
+                                            .claim(
+                                                &out_path,
+                                                notist::PublishOwner::ComponentAsset {
+                                                    component: comp.name.clone(),
+                                                    source: pkg_rel.clone(),
+                                                },
+                                                format!("pkg:{}/{}", comps.pkg_id.as_str(), pkg_rel),
+                                            )
+                                            .map_err(Error::Message)?
+                                        {
                                             let bytes = files
                                                 .read(&pkg_rel)
                                                 .map_err(|e| Error::Message(e.to_string()))?;
@@ -1091,20 +1173,39 @@ pub(crate) fn build<R: Resources + Send>(
                                     }
                                 }
                                 let entry_out = PathBuf::from(&comp.mount_entry_rel);
-                                site_web_components
-                                    .insert(key.clone(), (comp.tag.clone(), entry_out));
+                                publish_plan
+                                    .register_component(
+                                        module_rel.clone(),
+                                        name.clone(),
+                                        comp.tag.clone(),
+                                        entry_out,
+                                    )
+                                    .map_err(Error::Message)?;
                                 page_web_components.insert(key, comp.tag.clone());
                                 continue;
                             }
+                            let module_fs_override = shared_compiled
+                                .files()
+                                .iter()
+                                .find(|f| f.virtual_path == *module_rel)
+                                .map(|f| f.path.as_path());
                             if let Some((tag, entry_out)) = resolve_ssg_web_component(
                                 vault.resources(),
                                 &vroot,
                                 module_rel,
+                                module_fs_override,
                                 name,
                                 &mut assets,
-                                &mut published_component_files,
+                                &mut publish_plan,
                             )? {
-                                site_web_components.insert(key.clone(), (tag.clone(), entry_out));
+                                publish_plan
+                                    .register_component(
+                                        module_rel.clone(),
+                                        name.clone(),
+                                        tag.clone(),
+                                        entry_out,
+                                    )
+                                    .map_err(Error::Message)?;
                                 page_web_components.insert(key, tag);
                             }
                         }
@@ -1122,18 +1223,20 @@ pub(crate) fn build<R: Resources + Send>(
                     }
                 }
             }
-            if !site_web_components.is_empty() {
+            if !publish_plan.is_components_empty() {
                 let component_path = PathBuf::from("_notist/components.js");
-                let mut registrations = String::new();
-                for (idx, (_, (tag, entry_out))) in site_web_components.iter().enumerate() {
-                    let import_rel = relative_url(&component_path, entry_out, false);
-                    let _ = std::fmt::Write::write_fmt(
-                        &mut registrations,
-                        format_args!(
-                            "import * as _c_{idx} from \"./{import_rel}\";\nif (!customElements.get(\"{tag}\")) {{ const C = _c_{idx}.default ?? Object.values(_c_{idx}).find(v => typeof v === 'function'); if (C) customElements.define(\"{tag}\", C); }}\n",
-                        ),
-                    );
-                }
+                let registrations = publish_plan
+                    .generate_component_script(&component_path)
+                    .map_err(Error::Message)?;
+                publish_plan
+                    .claim(
+                        &component_path,
+                        notist::PublishOwner::Generated {
+                            kind: "component-registrations".into(),
+                        },
+                        "generated:_notist/components.js",
+                    )
+                    .map_err(Error::Message)?;
                 assets.generated(component_path, registrations.into_bytes())?;
             }
 
@@ -1269,15 +1372,19 @@ pub(crate) fn build<R: Resources + Send>(
 /// Resolve an SSG-only Web Component entry (`<dir>/<name>.js` or `<dir>/<name>/index.js`)
 /// by convention for a custom content node declared in `module_rel`.
 /// Returns `Some((custom_element_tag, published_entry_path))` if a JS implementation exists.
+#[allow(clippy::too_many_arguments)]
 fn resolve_ssg_web_component<R: Resources>(
     resources: &R,
     vroot: &Path,
     module_rel: &str,
+    module_fs_override: Option<&Path>,
     name: &str,
     assets: &mut Assets,
-    published: &mut BTreeSet<PathBuf>,
+    publish_plan: &mut notist::PublishPlan,
 ) -> Result<Option<(String, PathBuf)>, Error> {
-    let module_fs = vroot.join(module_rel);
+    let module_fs = module_fs_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| vroot.join(module_rel));
     let Some(module_dir) = module_fs.parent() else {
         return Ok(None);
     };
@@ -1296,11 +1403,21 @@ fn resolve_ssg_web_component<R: Resources>(
 
     let entry_out = if let Some(dir) = copy_dir {
         let dir_out = out_base.join(name);
-        copy_component_dir(resources, &dir, &dir_out, assets, published)?;
+        copy_component_dir(resources, &dir, &dir_out, name, assets, publish_plan)?;
         dir_out.join("index.js")
     } else {
         let file_out = out_base.join(format!("{name}.js"));
-        if published.insert(file_out.clone()) {
+        if publish_plan
+            .claim(
+                &file_out,
+                notist::PublishOwner::ComponentAsset {
+                    component: name.to_owned(),
+                    source: entry_fs.display().to_string(),
+                },
+                format!("local-comp:{}", entry_fs.display()),
+            )
+            .map_err(Error::Message)?
+        {
             assets.copy(resources, &entry_fs, &file_out)?;
         }
         file_out
@@ -1314,11 +1431,44 @@ fn copy_component_dir<R: Resources>(
     resources: &R,
     src_dir: &Path,
     out_dir: &Path,
+    component: &str,
     assets: &mut Assets,
-    published: &mut BTreeSet<PathBuf>,
+    publish_plan: &mut notist::PublishPlan,
 ) -> Result<(), Error> {
-    if published.insert(out_dir.to_path_buf()) {
-        assets.copy(resources, src_dir, out_dir)?;
+    assets.check_source_overlap(src_dir)?;
+    let mut stack = vec![(src_dir.to_path_buf(), out_dir.to_path_buf())];
+    while let Some((cur_src, cur_out)) = stack.pop() {
+        for entry in resources.entries_with_kind(&cur_src)? {
+            let Some(file_name) = entry.path.file_name() else {
+                continue;
+            };
+            let dst = cur_out.join(file_name);
+            let kind = match entry.kind_hint {
+                Some(kind) => Some(kind),
+                None => resources.kind(&entry.path)?,
+            };
+            match kind {
+                Some(ResourceKind::File) => {
+                    if publish_plan
+                        .claim(
+                            &dst,
+                            notist::PublishOwner::ComponentAsset {
+                                component: component.to_owned(),
+                                source: entry.path.display().to_string(),
+                            },
+                            format!("local-comp:{}", entry.path.display()),
+                        )
+                        .map_err(Error::Message)?
+                    {
+                        assets.copy(resources, &entry.path, &dst)?;
+                    }
+                }
+                Some(ResourceKind::Directory) => {
+                    stack.push((entry.path, dst));
+                }
+                None => {}
+            }
+        }
     }
     Ok(())
 }
@@ -1329,7 +1479,7 @@ struct SsgDataHost {
     vroot: PathBuf,
     project_root: PathBuf,
     reader: Option<Arc<dyn ResourceReader>>,
-    json_cache: RwLock<HashMap<PathBuf, JsonValue>>,
+    json_cache: RwLock<HashMap<PathBuf, Data>>,
     text_cache: RwLock<HashMap<PathBuf, String>>,
 }
 
@@ -1401,29 +1551,34 @@ impl DataHost for SsgDataHost {
         Ok(guard.entry(target_fs).or_insert(text).clone())
     }
 
-    fn read_json(&self, path: &ResourcePath) -> Result<JsonValue, String> {
+    fn read_json(&self, path: &ResourcePath) -> Result<Data, String> {
         let target_fs = self.resolve_target(path)?;
         if let Some(cached) = self.json_cache.read().unwrap().get(&target_fs) {
             return Ok(cached.clone());
         }
         let text = self.read_utf8(&target_fs, path, "JSON")?;
-        let parsed = JsonValue::parse(&text)
+        let parsed = Data::parse(&text)
             .map_err(|err| format!("invalid JSON in `{path}`: {err}"))?;
         let mut guard = self.json_cache.write().unwrap();
         Ok(guard.entry(target_fs).or_insert(parsed).clone())
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn compile_shared_notc_modules<R: Resources>(
     resources: &R,
     routes: &[crate::Route],
     documents: &BTreeMap<PathBuf, String>,
     replacements: &[crate::ReplacementRule],
     replacement_specs: &[notist::ReplacementSpec],
+    resolved_replacements: &[crate::ResolvedReplacement],
     #[cfg(not(target_arch = "wasm32"))] package_env: Option<&notist::packages::ResolvedPackageEnv>,
 ) -> Result<(PathBuf, Compiled, Vec<SourceDiagnostic>), Error> {
-    if routes.is_empty() && replacements.is_empty() && replacement_specs.is_empty() {
+    if routes.is_empty()
+        && replacements.is_empty()
+        && replacement_specs.is_empty()
+        && resolved_replacements.is_empty()
+    {
         let empty = Engine::new()
             .with_notist_modules(crate::virtual_modules())
             .compile_sources(&[])
@@ -1438,10 +1593,12 @@ fn compile_shared_notc_modules<R: Resources>(
         .map(|(route, text)| (route.source.as_path(), text.as_str()))
         .collect();
 
+    #[allow(unused_mut)]
     let mut engine = Engine::new()
         .with_notist_modules(crate::virtual_modules())
         .with_path_replacements(replacements.iter().cloned())
-        .with_replacements(replacement_specs.iter().cloned());
+        .with_replacements(replacement_specs.iter().cloned())
+        .with_resolved_replacements(resolved_replacements.iter().cloned());
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(env) = package_env {
         engine = engine.with_resolved_packages(env);
@@ -1497,8 +1654,15 @@ mod tests {
         ]
         .into_iter()
         .map(|(source, id)| {
-            let root = notist_core::Block::empty(notist_core::Span::DUMMY)
-                .with_attr(Arc::from("id"), notist_core::Data::String(Arc::from(id)));
+            let root = notist_core::Block::new(
+                notist_core::BlockKind::Paragraph(notist_core::Inline::text(
+                    Arc::from("x"),
+                    notist_core::Span::DUMMY,
+                )),
+                notist_core::Attrs::default(),
+                notist_core::Span::DUMMY,
+            )
+            .with_attr(Arc::from("id"), notist_core::Data::String(Arc::from(id)));
             Document::from_block(
                 Route::new(content.join(source), content).unwrap(),
                 root,
@@ -1539,6 +1703,8 @@ mod tests {
             .map(|path| Page {
                 route: Route::new(content.join(path), content).unwrap(),
                 title: path.into(),
+                template: None,
+                draft: false,
                 attrs: BTreeMap::from([(
                     "nested".into(),
                     serde_json::json!({"enabled": true, "values": [42, null, "<&>"]}),
@@ -1626,6 +1792,8 @@ mod tests {
             .map(|i| Page {
                 route: Route::new(content.join(format!("p{i}.md")), content).unwrap(),
                 title: format!("page-{i}"),
+                template: None,
+                draft: false,
                 attrs: BTreeMap::new(),
                 headings: vec![],
                 html: format!("<strong>{i}</strong>"),
@@ -1688,9 +1856,7 @@ mod tests {
         );
         let mut invalid = pages;
         for index in [3, 318] {
-            invalid[index]
-                .attrs
-                .insert("template".into(), serde_json::json!("missing"));
+            invalid[index].template = Some("missing".into());
         }
         let serial = render_templates(
             &engine,

@@ -47,6 +47,7 @@ pub struct CheckedProgram {
     /// Top-level entry lookup, not a table of lexical bindings.
     pub(crate) function_names: HashMap<String, FunctionId>,
     pub(crate) functions: Vec<CheckedFunction>,
+    pub(crate) struct_schemas: HashMap<TypeId, StructSigKind>,
     pub(crate) package_context: Option<Arc<PackageImportContext>>,
 }
 
@@ -75,7 +76,7 @@ pub(crate) struct CheckedFunction {
     pub(crate) body: CheckedExpr,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum CheckedExpr {
     Unit,
     Bool(bool),
@@ -125,8 +126,8 @@ pub(crate) enum CheckedExpr {
         is_block: bool,
         module: Arc<str>,
         name: Arc<str>,
-        props: Vec<(Arc<str>, Self)>,
-        default_slot: Option<Box<Self>>,
+        props: Vec<(Arc<str>, Self, Type)>,
+        default_slot: Option<(Box<Self>, Type)>,
         span: Span,
     },
     AttachAttrs(Box<Self>, Vec<Self>),
@@ -170,11 +171,13 @@ pub(crate) enum ModuleExpr {
         struct_id: StructId,
         type_id: TypeId,
         args: Vec<Self>,
+        span: Span,
     },
     StructNamed {
         struct_id: StructId,
         type_id: TypeId,
         fields: Vec<(usize, Self)>,
+        span: Span,
     },
     FieldAccess(Box<Self>, usize, Type),
     TupleIndex(Box<Self>, usize, Type),
@@ -226,6 +229,9 @@ pub(crate) enum ModuleExpr {
 
 #[derive(Debug)]
 pub(crate) struct CheckedStruct {
+    pub(crate) name: String,
+    pub(crate) span: Span,
+    pub(crate) field_spans: Vec<Span>,
     pub(crate) kind: CheckedStructKind,
 }
 
@@ -424,6 +430,9 @@ pub enum TypeError {
         ty: Type,
     },
     RecursiveStruct(String),
+    CyclicStructDefault {
+        cycle: Vec<String>,
+    },
     NonPodType(Type),
     DuplicateStructField(String),
     UnknownStructField {
@@ -562,6 +571,10 @@ pub fn check(program: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
 
     let all_decls = vec![checked_decls];
     let all_structs = vec![checked_structs];
+    let default_cycle_diags = check_struct_default_cycles(&all_structs);
+    if !default_cycle_diags.is_empty() {
+        return Err(default_cycle_diags.into_iter().map(|(_, d)| d).collect());
+    }
     let mut roots: Vec<(String, InstanceKey)> = Vec::new();
     for (name, binding) in &scope.bindings {
         if let Binding::Function(decl_id) = *binding
@@ -578,11 +591,286 @@ pub fn check(program: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
     }
     roots.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-    specialize_roots(&all_decls, &all_structs, &roots, &HashMap::new()).map_err(|errs| {
-        errs.into_iter()
-            .map(|(_, diag)| diag)
-            .collect::<Vec<_>>()
-    })
+    let mut prog = specialize_roots(&all_decls, &all_structs, &roots, &HashMap::new()).map_err(
+        |errs| {
+            errs.into_iter()
+                .map(|(_, diag)| diag)
+                .collect::<Vec<_>>()
+        },
+    )?;
+    prog.struct_schemas = collect_struct_schemas(&structs);
+    Ok(prog)
+}
+
+pub(crate) fn collect_struct_schemas(
+    structs: &[Vec<StructSig>],
+) -> HashMap<TypeId, StructSigKind> {
+    let mut map = HashMap::new();
+    for mod_structs in structs {
+        for sig in mod_structs {
+            map.insert(sig.type_id.clone(), sig.kind.clone());
+        }
+    }
+    map
+}
+
+/// Detect direct or indirect cycles in struct field default expressions
+/// (e.g. `struct A { x: Int = A {}.x }` or `A.x -> B.y -> A.x`) before
+/// specialization / lowering so default expansion can never overflow the stack.
+pub(crate) fn check_struct_default_cycles(
+    all_structs: &[Vec<CheckedStruct>],
+) -> Vec<(ModuleId, Diagnostic)> {
+    fn field_count(s: &CheckedStruct) -> usize {
+        match &s.kind {
+            CheckedStructKind::Unit => 0,
+            CheckedStructKind::Tuple { defaults } => defaults.len(),
+            CheckedStructKind::Named { fields } => fields.len(),
+        }
+    }
+
+    fn field_label(s: &CheckedStruct, field_idx: usize) -> String {
+        match &s.kind {
+            CheckedStructKind::Named { fields } => {
+                format!("{}.{}", s.name, fields[field_idx].0)
+            }
+            CheckedStructKind::Tuple { .. } => format!("{}.{field_idx}", s.name),
+            CheckedStructKind::Unit => s.name.clone(),
+        }
+    }
+
+    fn field_default(s: &CheckedStruct, field_idx: usize) -> Option<&ModuleExpr> {
+        match &s.kind {
+            CheckedStructKind::Unit => None,
+            CheckedStructKind::Tuple { defaults } => {
+                defaults.get(field_idx).and_then(|d| d.as_ref())
+            }
+            CheckedStructKind::Named { fields } => {
+                fields.get(field_idx).and_then(|(_, d)| d.as_ref())
+            }
+        }
+    }
+
+    fn collect_omitted_deps(
+        expr: &ModuleExpr,
+        all_structs: &[Vec<CheckedStruct>],
+        out: &mut Vec<(StructId, usize)>,
+    ) {
+        use ModuleExpr as M;
+        match expr {
+            M::Unit
+            | M::Bool(_)
+            | M::Int(_)
+            | M::Float(_)
+            | M::String(_)
+            | M::Path(_)
+            | M::Local(_)
+            | M::Function(_, _)
+            | M::Builtin(_, _)
+            | M::StructUnit(_)
+            | M::CompileError { .. } => {}
+            M::InlineFragment(items, _, _) | M::BlockFragment(items, _, _) | M::List(items) => {
+                for item in items {
+                    collect_omitted_deps(item, all_structs, out);
+                }
+            }
+            M::Document(body, attrs, _) => {
+                collect_omitted_deps(body, all_structs, out);
+                for a in attrs {
+                    collect_omitted_deps(a, all_structs, out);
+                }
+            }
+            M::BlockTable {
+                headers,
+                rows,
+                attrs,
+                ..
+            } => {
+                for c in headers {
+                    collect_omitted_deps(c, all_structs, out);
+                }
+                for row in rows {
+                    for c in row {
+                        collect_omitted_deps(c, all_structs, out);
+                    }
+                }
+                for a in attrs {
+                    collect_omitted_deps(a, all_structs, out);
+                }
+            }
+            M::DataDict(entries) => {
+                for (_, v) in entries {
+                    collect_omitted_deps(v, all_structs, out);
+                }
+            }
+            M::ToData(inner, _, _)
+            | M::FieldAccess(inner, _, _)
+            | M::TupleIndex(inner, _, _)
+            | M::TypedAttrs {
+                receiver: inner, ..
+            }
+            | M::HasTypedAttr {
+                receiver: inner, ..
+            }
+            | M::Unary(_, inner) => {
+                collect_omitted_deps(inner, all_structs, out);
+            }
+            M::TypedAttrOr {
+                receiver, default, ..
+            }
+            | M::For(receiver, default)
+            | M::Let(receiver, default)
+            | M::Seq(receiver, default)
+            | M::Binary(_, receiver, default) => {
+                collect_omitted_deps(receiver, all_structs, out);
+                collect_omitted_deps(default, all_structs, out);
+            }
+            M::If(c, t, e) => {
+                collect_omitted_deps(c, all_structs, out);
+                collect_omitted_deps(t, all_structs, out);
+                collect_omitted_deps(e, all_structs, out);
+            }
+            M::AttachAttrs(target, attrs) => {
+                collect_omitted_deps(target, all_structs, out);
+                for a in attrs {
+                    collect_omitted_deps(a, all_structs, out);
+                }
+            }
+            M::CustomNode {
+                props,
+                default_slot,
+                ..
+            } => {
+                for (_, _, v) in props {
+                    collect_omitted_deps(v, all_structs, out);
+                }
+                if let Some((_, v)) = default_slot {
+                    collect_omitted_deps(v, all_structs, out);
+                }
+            }
+            M::TypeMatch { arms, wildcard, .. } => {
+                for (_, arm) in arms {
+                    collect_omitted_deps(arm, all_structs, out);
+                }
+                collect_omitted_deps(wildcard, all_structs, out);
+            }
+            M::Call(callee, args, slot, _) => {
+                collect_omitted_deps(callee, all_structs, out);
+                for a in args {
+                    collect_omitted_deps(a, all_structs, out);
+                }
+                if let Some(s) = slot {
+                    collect_omitted_deps(s, all_structs, out);
+                }
+            }
+            M::StructTuple {
+                struct_id, args, ..
+            } => {
+                for a in args {
+                    collect_omitted_deps(a, all_structs, out);
+                }
+                if let Some(target) = all_structs
+                    .get(struct_id.module.0)
+                    .and_then(|m| m.get(struct_id.index))
+                {
+                    let total = field_count(target);
+                    for idx in args.len()..total {
+                        out.push((*struct_id, idx));
+                    }
+                }
+            }
+            M::StructNamed {
+                struct_id, fields, ..
+            } => {
+                for (_, v) in fields {
+                    collect_omitted_deps(v, all_structs, out);
+                }
+                if let Some(target) = all_structs
+                    .get(struct_id.module.0)
+                    .and_then(|m| m.get(struct_id.index))
+                {
+                    let total = field_count(target);
+                    for idx in 0..total {
+                        if !fields.iter().any(|(supplied, _)| *supplied == idx) {
+                            out.push((*struct_id, idx));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut state: HashMap<(StructId, usize), u8> = HashMap::new();
+    let mut stack: Vec<(StructId, usize, String)> = Vec::new();
+    let mut diagnostics: Vec<(ModuleId, Diagnostic)> = Vec::new();
+
+    fn dfs(
+        node: (StructId, usize),
+        all_structs: &[Vec<CheckedStruct>],
+        state: &mut HashMap<(StructId, usize), u8>,
+        stack: &mut Vec<(StructId, usize, String)>,
+        diagnostics: &mut Vec<(ModuleId, Diagnostic)>,
+    ) {
+        let Some(s) = all_structs
+            .get(node.0.module.0)
+            .and_then(|m| m.get(node.0.index))
+        else {
+            return;
+        };
+        let Some(def_expr) = field_default(s, node.1) else {
+            state.insert(node, 2);
+            return;
+        };
+        state.insert(node, 1);
+        stack.push((node.0, node.1, field_label(s, node.1)));
+
+        let mut deps = Vec::new();
+        collect_omitted_deps(def_expr, all_structs, &mut deps);
+        for dep in deps {
+            match state.get(&dep).copied().unwrap_or(0) {
+                1 => {
+                    let start = stack
+                        .iter()
+                        .position(|(sid, fidx, _)| (*sid, *fidx) == dep)
+                        .unwrap_or(0);
+                    let mut cycle: Vec<String> =
+                        stack[start..].iter().map(|(_, _, lbl)| lbl.clone()).collect();
+                    if let Some((_, _, first_lbl)) = stack.get(start) {
+                        cycle.push(first_lbl.clone());
+                    }
+                    let span = s.field_spans.get(node.1).copied().unwrap_or(s.span);
+                    diagnostics.push((
+                        node.0.module,
+                        Diagnostic {
+                            declaration: s.name.clone(),
+                            span,
+                            error: TypeError::CyclicStructDefault { cycle },
+                        },
+                    ));
+                }
+                0 => dfs(dep, all_structs, state, stack, diagnostics),
+                _ => {}
+            }
+        }
+
+        stack.pop();
+        state.insert(node, 2);
+    }
+
+    for (m_idx, mod_structs) in all_structs.iter().enumerate() {
+        for (s_idx, s) in mod_structs.iter().enumerate() {
+            let sid = StructId {
+                module: ModuleId(m_idx),
+                index: s_idx,
+            };
+            for f_idx in 0..field_count(s) {
+                if state.get(&(sid, f_idx)).copied().unwrap_or(0) == 0 {
+                    dfs((sid, f_idx), all_structs, &mut state, &mut stack, &mut diagnostics);
+                }
+            }
+        }
+    }
+
+    diagnostics
 }
 
 #[derive(Debug)]
@@ -631,8 +919,11 @@ struct LowerCtx<'a> {
     shared_mapping: Option<&'a HashMap<InstanceKey, FunctionId>>,
     id_offset: usize,
     mapping: HashMap<InstanceKey, FunctionId>,
+    call_sites: HashMap<InstanceKey, (ModuleId, String, Span)>,
     order: Vec<InstanceKey>,
     queue: VecDeque<InstanceKey>,
+    expanding_defaults: Vec<(StructId, usize, String)>,
+    lowered_defaults: HashMap<(StructId, usize), CheckedExpr>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -648,8 +939,11 @@ impl<'a> LowerCtx<'a> {
             shared_mapping,
             id_offset,
             mapping: HashMap::new(),
+            call_sites: HashMap::new(),
             order: Vec::new(),
             queue: VecDeque::new(),
+            expanding_defaults: Vec::new(),
+            lowered_defaults: HashMap::new(),
         }
     }
 
@@ -664,6 +958,14 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn intern(&mut self, key: InstanceKey) -> FunctionId {
+        self.intern_at(key, None)
+    }
+
+    fn intern_at(
+        &mut self,
+        key: InstanceKey,
+        caller: Option<(ModuleId, String, Span)>,
+    ) -> FunctionId {
         if let Some(&id) = self.shared_mapping.and_then(|m| m.get(&key)) {
             return id;
         }
@@ -673,11 +975,46 @@ impl<'a> LowerCtx<'a> {
                 let next = FunctionId(self.id_offset + self.order.len());
                 let key_clone = e.key().clone();
                 e.insert(next);
+                if let Some(site) = caller {
+                    self.call_sites.insert(key_clone.clone(), site);
+                }
                 self.order.push(key_clone.clone());
                 self.queue.push_back(key_clone);
                 next
             }
         }
+    }
+
+    fn lower_struct_default(
+        &mut self,
+        struct_id: StructId,
+        field_idx: usize,
+        label: String,
+        def_expr: &ModuleExpr,
+        use_span: Span,
+    ) -> Result<CheckedExpr, (Span, TypeError)> {
+        if let Some(cached) = self.lowered_defaults.get(&(struct_id, field_idx)) {
+            return Ok(cached.clone());
+        }
+        if let Some(pos) = self
+            .expanding_defaults
+            .iter()
+            .position(|(sid, fidx, _)| *sid == struct_id && *fidx == field_idx)
+        {
+            let mut cycle: Vec<String> = self.expanding_defaults[pos..]
+                .iter()
+                .map(|(_, _, lbl)| lbl.clone())
+                .collect();
+            cycle.push(label);
+            return Err((use_span, TypeError::CyclicStructDefault { cycle }));
+        }
+        self.expanding_defaults.push((struct_id, field_idx, label));
+        let res = lower_specialized_expr(self, None, def_expr, &[], &[]);
+        self.expanding_defaults.pop();
+        let lowered = res?;
+        self.lowered_defaults
+            .insert((struct_id, field_idx), lowered.clone());
+        Ok(lowered)
     }
 
     fn drain_queue(
@@ -753,14 +1090,28 @@ impl<'a> LowerCtx<'a> {
                     lowered_bodies[local_idx] = Some(function);
                 }
                 Err((span, error)) => {
-                    errors.push((
-                        instance.decl.module,
-                        Diagnostic {
-                            declaration: decl.name.clone(),
-                            span,
-                            error,
-                        },
-                    ));
+                    if (instance.decl.module == ModuleId::NOTIST || span.is_empty())
+                        && let Some((caller_mod, caller_decl, caller_span)) =
+                            self.call_sites.get(&instance).cloned()
+                    {
+                        errors.push((
+                            caller_mod,
+                            Diagnostic {
+                                declaration: caller_decl,
+                                span: caller_span,
+                                error,
+                            },
+                        ));
+                    } else {
+                        errors.push((
+                            instance.decl.module,
+                            Diagnostic {
+                                declaration: decl.name.clone(),
+                                span,
+                                error,
+                            },
+                        ));
+                    }
                 }
             }
         }
@@ -835,6 +1186,7 @@ pub(crate) fn specialize_roots(
     Ok(CheckedProgram {
         function_names,
         functions: lowered.functions,
+        struct_schemas: HashMap::new(),
         package_context: None,
     })
 }
@@ -938,10 +1290,26 @@ fn lower_specialized_expr(
                     },
                 ));
             }
-            let id = ctx.intern(InstanceKey {
-                decl: resolved_decl,
-                type_args: concrete_args,
+            if resolved_decl == DeclId::NOTIST_DATA
+                && let Some(arg_ty) = concrete_args.first()
+                && !is_pod_type(arg_ty)
+            {
+                return Err((*span, TypeError::NonPodType(arg_ty.clone())));
+            }
+            let caller = current_owner.map(|owner| {
+                (
+                    owner.module,
+                    ctx.decls.get(owner).name.clone(),
+                    *span,
+                )
             });
+            let id = ctx.intern_at(
+                InstanceKey {
+                    decl: resolved_decl,
+                    type_args: concrete_args,
+                },
+                caller,
+            );
             C::Function(id)
         }
         M::Builtin(builtin, span) => C::Builtin(*builtin, *span),
@@ -1089,11 +1457,13 @@ fn lower_specialized_expr(
             struct_id,
             type_id,
             args,
+            span,
         } => {
             let checked_struct = ctx.decls.get_struct(*struct_id);
             let CheckedStructKind::Tuple { defaults } = &checked_struct.kind else {
                 unreachable!("checked tuple struct")
             };
+            let struct_name = checked_struct.name.clone();
             let mut lowered_args = Vec::with_capacity(defaults.len());
             for arg in args {
                 lowered_args.push(lower_specialized_expr(
@@ -1104,11 +1474,19 @@ fn lower_specialized_expr(
                     type_args,
                 )?);
             }
-            for default_opt in &defaults[args.len()..] {
+            for (offset, default_opt) in defaults[args.len()..].iter().enumerate() {
+                let field_idx = args.len() + offset;
                 let Some(def_expr) = default_opt else {
                     unreachable!("checked tuple struct default")
                 };
-                lowered_args.push(lower_specialized_expr(ctx, None, def_expr, &[], &[])?);
+                let label = format!("{struct_name}.{field_idx}");
+                lowered_args.push(ctx.lower_struct_default(
+                    *struct_id,
+                    field_idx,
+                    label,
+                    def_expr,
+                    *span,
+                )?);
             }
             C::StructTuple(type_id.clone(), lowered_args)
         }
@@ -1116,6 +1494,7 @@ fn lower_specialized_expr(
             struct_id,
             type_id,
             fields,
+            span,
         } => {
             let checked_struct = ctx.decls.get_struct(*struct_id);
             let CheckedStructKind::Named {
@@ -1124,6 +1503,7 @@ fn lower_specialized_expr(
             else {
                 unreachable!("checked named struct")
             };
+            let struct_name = checked_struct.name.clone();
             let mut lowered_fields = Vec::with_capacity(decl_fields.len());
             for (idx, (name, default_opt)) in decl_fields.iter().enumerate() {
                 let val_expr = if let Some((_, supplied)) = fields.iter().find(|(i, _)| *i == idx) {
@@ -1132,7 +1512,8 @@ fn lower_specialized_expr(
                     let Some(def_expr) = default_opt else {
                         unreachable!("checked named struct default")
                     };
-                    lower_specialized_expr(ctx, None, def_expr, &[], &[])?
+                    let label = format!("{struct_name}.{name}");
+                    ctx.lower_struct_default(*struct_id, idx, label, def_expr, *span)?
                 };
                 lowered_fields.push((Arc::clone(name), val_expr));
             }
@@ -1244,7 +1625,7 @@ fn lower_specialized_expr(
                     return Err((*span, TypeError::InvalidExternParam(concrete_prop_ty)));
                 }
                 let lv = lower_specialized_expr(ctx, current_owner, v, type_params, type_args)?;
-                lowered_props.push((Arc::clone(k), lv));
+                lowered_props.push((Arc::clone(k), lv, concrete_prop_ty));
             }
             let lowered_slot = match default_slot {
                 Some((slot_ty, v)) => {
@@ -1253,7 +1634,7 @@ fn lower_specialized_expr(
                         return Err((*span, TypeError::InvalidDefaultSlot(concrete_slot_ty)));
                     }
                     let lv = lower_specialized_expr(ctx, current_owner, v, type_params, type_args)?;
-                    Some(Box::new(lv))
+                    Some((Box::new(lv), concrete_slot_ty))
                 }
                 None => None,
             };
@@ -2663,6 +3044,12 @@ pub fn format_type_error(error: &TypeError) -> String {
         TypeError::RecursiveStruct(name) => {
             format!("recursive POD struct `{name}` has infinite size")
         }
+        TypeError::CyclicStructDefault { cycle } => {
+            format!(
+                "cyclic struct field default expression: {}",
+                cycle.join(" -> ")
+            )
+        }
         TypeError::NonPodType(ty) => format!(
             "type `{}` is not a POD type and cannot be converted to `Data`",
             format_type(ty)
@@ -2970,11 +3357,13 @@ impl<'a> Checker<'a> {
 
     fn struct_decl(&mut self, s: &'a StructDecl) -> Result<CheckedStruct, (Span, TypeError)> {
         let mut first_err: Option<(Span, TypeError)> = None;
+        let mut field_spans = Vec::new();
         let kind = match &s.kind {
             StructKind::Unit => CheckedStructKind::Unit,
             StructKind::Tuple(fields) => {
                 let mut defaults = Vec::with_capacity(fields.len());
                 for field in fields {
+                    field_spans.push(field.span);
                     let field_ty = match self.resolve_surface_ty(&field.ty) {
                         Ok(ty) => ty,
                         Err(unknown) => {
@@ -3010,6 +3399,7 @@ impl<'a> Checker<'a> {
             StructKind::Named(fields) => {
                 let mut out_fields = Vec::with_capacity(fields.len());
                 for field in fields {
+                    field_spans.push(field.span);
                     let field_ty = match self.resolve_surface_ty(&field.ty) {
                         Ok(ty) => ty,
                         Err(unknown) => {
@@ -3046,7 +3436,12 @@ impl<'a> Checker<'a> {
         if let Some(err) = first_err {
             return Err(err);
         }
-        Ok(CheckedStruct { kind })
+        Ok(CheckedStruct {
+            name: s.name.clone(),
+            span: s.name_span,
+            field_spans,
+            kind,
+        })
     }
 
     fn function(&mut self, function: &'a Function) -> Result<CheckedDecl, (Span, TypeError)> {
@@ -4013,6 +4408,7 @@ impl<'a> Checker<'a> {
                         struct_id,
                         type_id: sig.type_id,
                         args: checked_args,
+                        span: call_span,
                     },
                     ty,
                 ))
@@ -4059,7 +4455,14 @@ impl<'a> Checker<'a> {
                                 first_err = Some(err);
                             }
                         } else {
-                            checked_entries.push((Arc::from(field.name.as_str()), checked_val));
+                            // Always lower through `ToData` with original type & span so
+                            // generic instantiations re-check POD validity at specialization.
+                            let wrapped = ModuleExpr::ToData(
+                                Box::new(checked_val),
+                                val_ty,
+                                field.value.span,
+                            );
+                            checked_entries.push((Arc::from(field.name.as_str()), wrapped));
                         }
                     }
                     Err(err) => {
@@ -4195,6 +4598,7 @@ impl<'a> Checker<'a> {
                 struct_id,
                 type_id: sig.type_id,
                 fields: checked_fields,
+                span,
             },
             ty,
         ))

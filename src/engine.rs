@@ -19,7 +19,7 @@ use crate::{
 use notist_core::{
     Block, CheckedDocument, CheckedProgram, CheckedProject, CoreDiagnostic, DataHost, Decl,
     DiagnosticPhase, DocumentError, DocumentFrontend, EvalLimits, ExecutionError, FromValue,
-    IntoArgs, JsonValue, Module, NoDataHost, PackageImportContext, ProjectDiagnosticKind,
+    Data, IntoArgs, Module, NoDataHost, PackageImportContext, ProjectDiagnosticKind,
     ReplacementError, ReplacementSpec, ResourcePath, Span, check_parsed_modules_with_context,
     format_replacement_error,
     ide::{
@@ -181,6 +181,70 @@ impl From<EvalError> for Error {
     }
 }
 
+/// Structured endpoint of a replacement rule, preserving exact origin
+/// (`BuiltinNotist`, `LocalFile`, or `PackageModule`) across all four
+/// replacement directions (`local->local`, `local->pkg`, `pkg->local`, `pkg->pkg`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacementEndpoint {
+    BuiltinNotist,
+    LocalFile(PathBuf),
+    PackageModule(String),
+}
+
+/// Structured replacement rule retaining exact source/target endpoint identities
+/// so every local `.not` file referenced by a replacement is loaded into the
+/// compilation graph regardless of whether the opposite side is a package or builtin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedReplacement {
+    pub from: ReplacementEndpoint,
+    pub from_name: String,
+    pub to: ReplacementEndpoint,
+    pub to_name: String,
+}
+
+impl ResolvedReplacement {
+    /// Yield every local `.not` filesystem path referenced by either endpoint.
+    pub fn local_files(&self) -> Vec<&PathBuf> {
+        let mut out = Vec::new();
+        if let ReplacementEndpoint::LocalFile(p) = &self.from {
+            out.push(p);
+        }
+        if let ReplacementEndpoint::LocalFile(p) = &self.to {
+            out.push(p);
+        }
+        out
+    }
+
+    /// Yield every canonical package module key referenced by either endpoint.
+    pub fn package_modules(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let ReplacementEndpoint::PackageModule(k) = &self.from {
+            out.push(k.as_str());
+        }
+        if let ReplacementEndpoint::PackageModule(k) = &self.to {
+            out.push(k.as_str());
+        }
+        out
+    }
+
+    /// Lower this structured replacement into a core [`ReplacementSpec`] relative to `vroot`.
+    pub fn to_spec(&self, vroot: &Path) -> ReplacementSpec {
+        let map_ep = |ep: &ReplacementEndpoint| -> String {
+            match ep {
+                ReplacementEndpoint::BuiltinNotist => "notist".to_owned(),
+                ReplacementEndpoint::LocalFile(p) => to_virtual_path(vroot, p),
+                ReplacementEndpoint::PackageModule(k) => k.clone(),
+            }
+        };
+        ReplacementSpec {
+            from_module: map_ep(&self.from),
+            from_name: self.from_name.clone(),
+            to_module: map_ep(&self.to),
+            to_name: self.to_name.clone(),
+        }
+    }
+}
+
 /// A filesystem/resource-path declaration replacement rule.
 ///
 /// `None` for `from_module` / `to_module` refers to the built-in `notist`
@@ -192,6 +256,23 @@ pub struct ReplacementRule {
     pub from_name: String,
     pub to_module: Option<PathBuf>,
     pub to_name: String,
+}
+
+impl From<ReplacementRule> for ResolvedReplacement {
+    fn from(rule: ReplacementRule) -> Self {
+        Self {
+            from: match rule.from_module {
+                Some(p) => ReplacementEndpoint::LocalFile(p),
+                None => ReplacementEndpoint::BuiltinNotist,
+            },
+            from_name: rule.from_name,
+            to: match rule.to_module {
+                Some(p) => ReplacementEndpoint::LocalFile(p),
+                None => ReplacementEndpoint::BuiltinNotist,
+            },
+            to_name: rule.to_name,
+        }
+    }
 }
 
 /// A single source file loaded into a [`Compiled`] program or [`Analysis`].
@@ -207,6 +288,7 @@ pub struct LoadedSource {
 #[derive(Clone, Default)]
 pub struct Engine {
     resources: Option<Arc<dyn Resources + Send + Sync>>,
+    logical_root: Option<PathBuf>,
     inline_sources: Vec<(String, Arc<str>)>,
     package_context: Arc<PackageImportContext>,
     overlays: Vec<(PathBuf, String)>,
@@ -214,6 +296,7 @@ pub struct Engine {
     frontends: Vec<Arc<dyn DocumentFrontend + Send + Sync>>,
     replacements: Vec<ReplacementSpec>,
     path_replacements: Vec<ReplacementRule>,
+    resolved_replacements: Vec<ResolvedReplacement>,
     data_host: Option<Arc<dyn DataHost + Send + Sync>>,
     limits: EvalLimits,
 }
@@ -322,7 +405,15 @@ impl Engine {
         self
     }
 
-    /// Attach a [`crate::packages::ResolvedPackageEnv`] (package import graph + dependency `.not` modules).
+    /// Fix the workspace logical root directory used for `p"/..."` paths and
+    /// virtual module naming (never shifted by relative `../` imports or `[site] content`).
+    pub fn with_logical_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.logical_root = Some(root.into());
+        self
+    }
+
+    /// Attach a [`crate::packages::ResolvedPackageEnv`] (package import graph + dependency `.not` modules)
+    /// and lock the logical root to the package's `Notist.toml` directory (`env.root_dir`).
     /// Any virtual `"notist"` modules already mounted on this engine are preserved.
     #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
     pub fn with_resolved_packages(mut self, env: &crate::packages::ResolvedPackageEnv) -> Self {
@@ -333,6 +424,9 @@ impl Engine {
             }
         }
         self.package_context = Arc::new(context);
+        if !env.root_dir.as_os_str().is_empty() && self.logical_root.is_none() {
+            self.logical_root = Some(env.root_dir.clone());
+        }
         for module in &env.dep_modules {
             self.inline_sources
                 .push((module.module_key.clone(), Arc::clone(&module.source)));
@@ -364,6 +458,19 @@ impl Engine {
         rules: impl IntoIterator<Item = ReplacementRule>,
     ) -> Self {
         self.path_replacements.extend(rules);
+        self
+    }
+
+    /// Register structured [`ResolvedReplacement`] rules spanning any combination
+    /// of local `.not` files, package modules, and the built-in `notist` module.
+    ///
+    /// Every referenced local `.not` file and package module is loaded into the
+    /// compilation graph uniformly across all four directions.
+    pub fn with_resolved_replacements(
+        mut self,
+        rules: impl IntoIterator<Item = ResolvedReplacement>,
+    ) -> Self {
+        self.resolved_replacements.extend(rules);
         self
     }
 
@@ -460,27 +567,34 @@ impl Engine {
     #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
     pub fn compile_file(&self, entry: impl AsRef<Path>) -> Result<Compiled, CompileError> {
         let seeds = self.path_replacement_seeds();
-        let (vroot, entry_rel, mut loaded) = load_graph_from_path(
+        let mut pkg_ctx = (*self.package_context).clone();
+        let (vroot, entry_rel, mut loaded, ext_fs_keys) = load_graph_from_path(
             entry.as_ref(),
+            self.logical_root.as_deref(),
             &seeds,
             &self.frontends,
-            self.package_context.strict_packages,
+            &mut pkg_ctx,
         )?;
-        let extra_keys: Vec<&str> = self
-            .replacements
-            .iter()
-            .flat_map(|r| [r.from_module.as_str(), r.to_module.as_str()])
-            .collect();
+        let extra_keys = self.extra_replacement_virtual_keys();
+        let extra_refs: Vec<&str> = extra_keys.iter().map(String::as_str).collect();
         expand_package_imports(
             &mut loaded,
-            &self.package_context,
+            &pkg_ctx,
             &self.inline_sources,
-            &extra_keys,
+            &extra_refs,
             &[],
             &self.frontend_refs(),
         );
         let default_host = self.resolve_default_host(Some(&vroot));
-        self.check_loaded(vroot, entry_rel, loaded, default_host, None)
+        self.check_loaded_with_ctx(
+            vroot,
+            entry_rel,
+            loaded,
+            Arc::new(pkg_ctx),
+            default_host,
+            None,
+            &ext_fs_keys,
+        )
     }
 
     /// Discover and compile shared `.not` modules reachable from document
@@ -495,23 +609,37 @@ impl Engine {
         import_seeds: &[(&Path, &str)],
     ) -> Result<Compiled, CompileError> {
         let required_seeds = self.path_replacement_seeds();
-        let extra_keys: Vec<&str> = self
-            .replacements
-            .iter()
-            .flat_map(|r| [r.from_module.as_str(), r.to_module.as_str()])
-            .collect();
-        let (vroot, loaded) = load_shared_modules_from_resources(
+        let extra_keys = self.extra_replacement_virtual_keys();
+        let extra_refs: Vec<&str> = extra_keys.iter().map(String::as_str).collect();
+        let (vroot, loaded, mut pkg_ctx) = load_shared_modules_from_resources(
             resources,
+            self.logical_root.as_deref(),
             base_paths,
             import_seeds,
             &required_seeds,
             &self.package_context,
             &self.inline_sources,
-            &extra_keys,
+            &extra_refs,
             &self.frontend_refs(),
         )?;
+        for file in &loaded {
+            if !pkg_ctx.is_external_or_builtin_module(&file.virtual_path)
+                && pkg_ctx.module_origin(&file.virtual_path).is_none()
+            {
+                let _ = pkg_ctx.register_workspace_module(&file.virtual_path);
+            }
+        }
         let default_host = self.resolve_default_host(None);
-        self.check_loaded(vroot, None, loaded, default_host, Some(&|p| normalize(&resources.resolve(p))))
+        let empty_ext = HashMap::new();
+        self.check_loaded_with_ctx(
+            vroot,
+            None,
+            loaded,
+            Arc::new(pkg_ctx),
+            default_host,
+            Some(&|p| normalize(&resources.resolve(p))),
+            &empty_ext,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -536,26 +664,25 @@ impl Engine {
     #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
     pub fn analyze_file(&self, entry: impl AsRef<Path>) -> Result<Analysis, CompileError> {
         let seeds = self.path_replacement_seeds();
-        let (vroot, entry_rel, mut loaded) = load_graph_from_path(
+        let mut pkg_ctx = (*self.package_context).clone();
+        let (vroot, entry_rel, mut loaded, _) = load_graph_from_path(
             entry.as_ref(),
+            self.logical_root.as_deref(),
             &seeds,
             &self.frontends,
-            self.package_context.strict_packages,
+            &mut pkg_ctx,
         )?;
-        let extra_keys: Vec<&str> = self
-            .replacements
-            .iter()
-            .flat_map(|r| [r.from_module.as_str(), r.to_module.as_str()])
-            .collect();
+        let extra_keys = self.extra_replacement_virtual_keys();
+        let extra_refs: Vec<&str> = extra_keys.iter().map(String::as_str).collect();
         expand_package_imports(
             &mut loaded,
-            &self.package_context,
+            &pkg_ctx,
             &self.inline_sources,
-            &extra_keys,
+            &extra_refs,
             &[],
             &self.frontend_refs(),
         );
-        Ok(self.run_analysis(vroot, entry_rel, loaded))
+        Ok(self.run_analysis_with_ctx(vroot, entry_rel, loaded, &pkg_ctx))
     }
 
     /// Discover workspace sources with unsaved overlays applied, returning both
@@ -617,11 +744,32 @@ impl Engine {
     // -------------------------------------------------------------------------
 
     fn path_replacement_seeds(&self) -> Vec<PathBuf> {
-        self.path_replacements
+        let mut out: Vec<PathBuf> = self
+            .path_replacements
             .iter()
             .flat_map(|rule| [&rule.from_module, &rule.to_module].into_iter().flatten())
             .cloned()
-            .collect()
+            .collect();
+        for rule in &self.resolved_replacements {
+            for p in rule.local_files() {
+                out.push(p.clone());
+            }
+        }
+        out
+    }
+
+    fn extra_replacement_virtual_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for r in &self.replacements {
+            out.push(r.from_module.clone());
+            out.push(r.to_module.clone());
+        }
+        for r in &self.resolved_replacements {
+            for k in r.package_modules() {
+                out.push(k.to_owned());
+            }
+        }
+        out
     }
 
     fn resolve_default_host(&self, fs_vroot: Option<&Path>) -> Option<Arc<dyn DataHost + Send + Sync>> {
@@ -696,33 +844,55 @@ impl Engine {
         &self,
         vroot: &Path,
         resolve_path: Option<&dyn Fn(&Path) -> PathBuf>,
+        ext_fs_keys: &HashMap<PathBuf, String>,
     ) -> Vec<ReplacementSpec> {
+        let map_local = |path: &Path| -> String {
+            let resolved = if let Some(resolver) = resolve_path {
+                resolver(path)
+            } else {
+                #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+                {
+                    canonical_or_norm(path)
+                }
+                #[cfg(not(all(feature = "fs", not(target_arch = "wasm32"))))]
+                {
+                    normalize(path)
+                }
+            };
+            if let Some(ext_key) = ext_fs_keys.get(&resolved) {
+                return ext_key.clone();
+            }
+            to_virtual_path(vroot, &resolved)
+        };
         let mut specs = self.replacements.clone();
         for rule in &self.path_replacements {
-            let map_mod = |opt: &Option<PathBuf>| -> String {
-                match opt {
-                    Some(path) => {
-                        let resolved = if let Some(resolver) = resolve_path {
-                            resolver(path)
-                        } else {
-                            #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
-                            {
-                                canonical_or_norm(path)
-                            }
-                            #[cfg(not(all(feature = "fs", not(target_arch = "wasm32"))))]
-                            {
-                                normalize(path)
-                            }
-                        };
-                        to_virtual_path(vroot, &resolved)
-                    }
-                    None => "notist".to_owned(),
+            specs.push(ReplacementSpec {
+                from_module: rule
+                    .from_module
+                    .as_deref()
+                    .map(&map_local)
+                    .unwrap_or_else(|| "notist".to_owned()),
+                from_name: rule.from_name.clone(),
+                to_module: rule
+                    .to_module
+                    .as_deref()
+                    .map(&map_local)
+                    .unwrap_or_else(|| "notist".to_owned()),
+                to_name: rule.to_name.clone(),
+            });
+        }
+        for rule in &self.resolved_replacements {
+            let map_ep = |ep: &ReplacementEndpoint| -> String {
+                match ep {
+                    ReplacementEndpoint::BuiltinNotist => "notist".to_owned(),
+                    ReplacementEndpoint::LocalFile(p) => map_local(p),
+                    ReplacementEndpoint::PackageModule(k) => k.clone(),
                 }
             };
             specs.push(ReplacementSpec {
-                from_module: map_mod(&rule.from_module),
+                from_module: map_ep(&rule.from),
                 from_name: rule.from_name.clone(),
-                to_module: map_mod(&rule.to_module),
+                to_module: map_ep(&rule.to),
                 to_name: rule.to_name.clone(),
             });
         }
@@ -736,6 +906,29 @@ impl Engine {
         files: Vec<LoadedSource>,
         data_host: Option<Arc<dyn DataHost + Send + Sync>>,
         resolve_path: Option<&dyn Fn(&Path) -> PathBuf>,
+    ) -> Result<Compiled, CompileError> {
+        let empty_ext = HashMap::new();
+        self.check_loaded_with_ctx(
+            vroot,
+            entry,
+            files,
+            Arc::clone(&self.package_context),
+            data_host,
+            resolve_path,
+            &empty_ext,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_loaded_with_ctx(
+        &self,
+        vroot: PathBuf,
+        entry: Option<String>,
+        files: Vec<LoadedSource>,
+        package_context: Arc<PackageImportContext>,
+        data_host: Option<Arc<dyn DataHost + Send + Sync>>,
+        resolve_path: Option<&dyn Fn(&Path) -> PathBuf>,
+        ext_fs_keys: &HashMap<PathBuf, String>,
     ) -> Result<Compiled, CompileError> {
         let frontends = self.frontend_refs();
         let mut diagnostics = Vec::new();
@@ -764,7 +957,7 @@ impl Engine {
             .map(|(rel, module)| (*rel, module))
             .collect();
 
-        let project = match check_parsed_modules_with_context(&module_refs, Arc::clone(&self.package_context)) {
+        let project = match check_parsed_modules_with_context(&module_refs, package_context) {
             Ok(project) if diagnostics.is_empty() => project,
             Ok(_) => return Err(CompileError::Diagnostics(diagnostics)),
             Err(type_diags) => {
@@ -779,7 +972,7 @@ impl Engine {
             }
         };
 
-        let specs = self.resolve_all_replacements(&vroot, resolve_path);
+        let specs = self.resolve_all_replacements(&vroot, resolve_path, ext_fs_keys);
         let project = if specs.is_empty() {
             project
         } else {
@@ -805,6 +998,16 @@ impl Engine {
         entry: Option<String>,
         files: Vec<LoadedSource>,
     ) -> Analysis {
+        self.run_analysis_with_ctx(vroot, entry, files, &self.package_context)
+    }
+
+    fn run_analysis_with_ctx(
+        &self,
+        vroot: PathBuf,
+        entry: Option<String>,
+        files: Vec<LoadedSource>,
+        package_context: &PackageImportContext,
+    ) -> Analysis {
         let frontends = self.frontend_refs();
         let pairs: Vec<(&str, &str)> = files
             .iter()
@@ -813,7 +1016,7 @@ impl Engine {
         let workspace = WorkspaceAnalysis::analyze_with_context(
             &pairs,
             &frontends,
-            &self.package_context,
+            package_context,
         );
 
         let meta_by_rel: HashMap<&str, (&Path, &Arc<str>)> = files
@@ -1249,13 +1452,13 @@ impl ResourcesDataHost {
 }
 
 impl DataHost for ResourcesDataHost {
-    fn read_json(&self, path: &ResourcePath) -> Result<JsonValue, String> {
+    fn read_json(&self, path: &ResourcePath) -> Result<Data, String> {
         let target = self.resolve_target(path)?;
         let text = self
             .resources
             .source(&target)
             .map_err(|err| err.to_string())?;
-        JsonValue::parse(&text)
+        Data::parse(&text)
     }
 
     fn read_text(&self, path: &ResourcePath) -> Result<String, String> {
@@ -1267,7 +1470,7 @@ impl DataHost for ResourcesDataHost {
 }
 
 /// Read-only filesystem [`DataHost`] rooted at a virtual root (`vroot`) that
-/// rejects symlinks and non-regular files.
+/// enforces component-wise no-follow symlink rejection and a 64 MiB size cap.
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub struct FsDataHost {
     vroot: PathBuf,
@@ -1288,15 +1491,9 @@ impl FsDataHost {
         if rel.is_empty() {
             return Err(format!("{kind} `{path}` must be a regular file"));
         }
-        let target_fs = normalize(&self.vroot.join(rel));
-        let meta = std::fs::symlink_metadata(&target_fs)
-            .map_err(|err| format!("failed to read {kind} `{path}`: {err}"))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "{kind} `{path}` must be a regular file (symlinks and directories are not allowed)"
-            ));
-        }
-        std::fs::read_to_string(&target_fs)
+        let dir = crate::resources::RootedDir::open(&self.vroot)
+            .map_err(|err| format!("failed to open root for {kind} `{path}`: {err}"))?;
+        dir.read_to_string_bounded(rel, crate::resources::MAX_READ_BYTES)
             .map_err(|err| format!("failed to read {kind} `{path}`: {err}"))
     }
 }
@@ -1307,9 +1504,9 @@ impl DataHost for FsDataHost {
         self.read_regular_text(path, "text")
     }
 
-    fn read_json(&self, path: &ResourcePath) -> Result<JsonValue, String> {
+    fn read_json(&self, path: &ResourcePath) -> Result<Data, String> {
         let text = self.read_regular_text(path, "JSON")?;
-        JsonValue::parse(&text).map_err(|err| format!("invalid JSON in `{path}`: {err}"))
+        Data::parse(&text).map_err(|err| format!("invalid JSON in `{path}`: {err}"))
     }
 }
 
@@ -1317,7 +1514,9 @@ impl DataHost for FsDataHost {
 /// relative imports across files.
 pub fn common_root_dir(paths: &[PathBuf]) -> PathBuf {
     let mut iter = paths.iter().map(|p| {
-        if p.extension().is_some() {
+        if p.is_dir() {
+            p.as_path()
+        } else if p.is_file() || p.extension().is_some() {
             p.parent().unwrap_or(p.as_path())
         } else {
             p.as_path()
@@ -1399,10 +1598,11 @@ fn canonical_or_norm(path: &Path) -> PathBuf {
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 fn load_graph_from_path(
     entry: &Path,
+    logical_root: Option<&Path>,
     extra_seeds: &[PathBuf],
     frontends: &[Arc<dyn DocumentFrontend + Send + Sync>],
-    strict_packages: bool,
-) -> Result<(PathBuf, Option<String>, Vec<LoadedSource>), CompileError> {
+    pkg_ctx: &mut PackageImportContext,
+) -> Result<(PathBuf, Option<String>, Vec<LoadedSource>, HashMap<PathBuf, String>), CompileError> {
     let abs = std::fs::canonicalize(entry).unwrap_or_else(|_| {
         if entry.is_absolute() {
             entry.to_path_buf()
@@ -1412,6 +1612,18 @@ fn load_graph_from_path(
                 .unwrap_or_else(|_| entry.to_path_buf())
         }
     });
+
+    // Unique Workspace Logical Root (`R1`):
+    // - Packaged: always the package's `Notist.toml` directory (`logical_root`).
+    // - Standalone: always the entry file's directory (or the entry dir itself),
+    //   NEVER shifted by adding a relative `../foo.not` import.
+    let vroot = if let Some(root) = logical_root {
+        canonical_or_norm(root)
+    } else if abs.is_dir() {
+        abs.clone()
+    } else {
+        abs.parent().unwrap_or(abs.as_path()).to_path_buf()
+    };
 
     let mut raw_files: Vec<(PathBuf, Arc<str>)> = Vec::new();
     let mut visited: HashSet<PathBuf> = HashSet::new();
@@ -1443,7 +1655,7 @@ fn load_graph_from_path(
         let mut discovered = Vec::new();
         walk_dir(&abs, &mut discovered);
         for fs_path in discovered {
-            let norm = normalize(&fs_path);
+            let norm = canonical_or_norm(&fs_path);
             if let Ok(src) = std::fs::read_to_string(&norm)
                 && visited.insert(norm.clone())
             {
@@ -1452,7 +1664,7 @@ fn load_graph_from_path(
             }
         }
     } else {
-        let norm = normalize(&abs);
+        let norm = canonical_or_norm(&abs);
         let src = std::fs::read_to_string(&norm)
             .map_err(|err| CompileError::io(format!("{}: {err}", norm.display())))?;
         visited.insert(norm.clone());
@@ -1470,10 +1682,60 @@ fn load_graph_from_path(
         }
     }
 
+    let strict_packages = pkg_ctx.strict_packages;
     let frontend_refs: Vec<&dyn DocumentFrontend> = frontends
         .iter()
         .map(|f| f.as_ref() as &dyn DocumentFrontend)
         .collect();
+
+    // Assign a stable virtual key for every filesystem path:
+    // - Inside `vroot`: POSIX path relative to `vroot`, registered as `Workspace`.
+    // - Outside `vroot` (e.g. standalone `sub/page.md` importing `../helper.not`):
+    //   anchored under its own external `PackageId::path(<parent>)` with its own
+    //   `DiskFileTree` so `vroot` (the logical root of `p"/..."`) NEVER shifts!
+    let mut path_to_vkey: HashMap<PathBuf, String> = HashMap::new();
+    let mut ext_fs_keys: HashMap<PathBuf, String> = HashMap::new();
+    let assign_key = |fs_path: &Path,
+                      vroot: &Path,
+                      pkg_ctx: &mut PackageImportContext,
+                      path_to_vkey: &mut HashMap<PathBuf, String>,
+                      ext_fs_keys: &mut HashMap<PathBuf, String>|
+     -> String {
+        if let Some(existing) = path_to_vkey.get(fs_path) {
+            return existing.clone();
+        }
+        let vkey = if fs_path.starts_with(vroot) {
+            let rel = to_virtual_path(vroot, fs_path);
+            let _ = pkg_ctx.register_workspace_module(&rel);
+            rel
+        } else {
+            let parent_dir = fs_path.parent().unwrap_or(Path::new("/"));
+            let file_name = fs_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "mod.not".to_owned());
+            let ext_pkg = notist_core::PackageId::path(&parent_dir.to_string_lossy().replace('\\', "/"));
+            pkg_ctx
+                .package_prefixes
+                .entry(ext_pkg.clone())
+                .or_insert_with(|| Some(ext_pkg.as_str().to_owned()));
+            pkg_ctx
+                .package_trees
+                .entry(ext_pkg.clone())
+                .or_insert_with(|| Arc::new(crate::packages::DiskFileTree::new(parent_dir.to_path_buf())));
+            let key = pkg_ctx
+                .register_package_module(&ext_pkg, &file_name)
+                .unwrap_or_else(|_| ext_pkg.module_path(&file_name));
+            ext_fs_keys.insert(fs_path.to_path_buf(), key.clone());
+            key
+        };
+        path_to_vkey.insert(fs_path.to_path_buf(), vkey.clone());
+        vkey
+    };
+
+    for (p, _) in &raw_files {
+        assign_key(p, &vroot, pkg_ctx, &mut path_to_vkey, &mut ext_fs_keys);
+    }
 
     while let Some(fs_path) = queue.pop_front() {
         let Some(src) = raw_files
@@ -1483,6 +1745,7 @@ fn load_graph_from_path(
         else {
             continue;
         };
+        let from_vkey = assign_key(&fs_path, &vroot, pkg_ctx, &mut path_to_vkey, &mut ext_fs_keys);
         let hint = fs_path
             .file_name()
             .unwrap_or_default()
@@ -1496,29 +1759,50 @@ fn load_graph_from_path(
                     || import.path.starts_with("./")
                     || import.path.starts_with("../"))
             {
-                let target_fs = normalize(&parent.join(&import.path));
+                let target_raw = normalize(&parent.join(&import.path));
+                let target_fs = canonical_or_norm(&target_raw);
                 if visited.insert(target_fs.clone())
                     && let Ok(target_src) = std::fs::read_to_string(&target_fs)
                 {
                     queue.push_back(target_fs.clone());
-                    raw_files.push((target_fs, Arc::from(target_src)));
+                    raw_files.push((target_fs.clone(), Arc::from(target_src)));
+                }
+                // If either importer or target is outside `vroot`, record an explicit
+                // relative import override so core resolves the edge without shifting `vroot`.
+                if !target_fs.starts_with(&vroot) || !fs_path.starts_with(&vroot) {
+                    if target_fs.is_file() {
+                        let target_vkey = assign_key(
+                            &target_fs,
+                            &vroot,
+                            pkg_ctx,
+                            &mut path_to_vkey,
+                            &mut ext_fs_keys,
+                        );
+                        pkg_ctx
+                            .relative_import_overrides
+                            .insert((from_vkey.clone(), import.path.clone()), target_vkey);
+                    }
                 }
             }
         }
     }
 
-    let all_paths: Vec<PathBuf> = raw_files.iter().map(|(p, _)| p.clone()).collect();
-    let vroot = common_root_dir(&all_paths);
     let files: Vec<LoadedSource> = raw_files
         .into_iter()
-        .map(|(path, source)| LoadedSource {
-            virtual_path: to_virtual_path(&vroot, &path),
-            path,
-            source,
+        .map(|(path, source)| {
+            let virtual_path = path_to_vkey
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| to_virtual_path(&vroot, &path));
+            LoadedSource {
+                virtual_path,
+                path,
+                source,
+            }
         })
         .collect();
     let entry_rel = files.first().map(|f| f.virtual_path.clone());
-    Ok((vroot, entry_rel, files))
+    Ok((vroot, entry_rel, files, ext_fs_keys))
 }
 
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
@@ -1630,6 +1914,7 @@ fn load_graph_with_overlays(
 #[allow(clippy::too_many_arguments)]
 fn load_shared_modules_from_resources<R: Resources + ?Sized>(
     resources: &R,
+    logical_root: Option<&Path>,
     base_paths: &[PathBuf],
     import_seeds: &[(&Path, &str)],
     required_seeds: &[PathBuf],
@@ -1637,7 +1922,7 @@ fn load_shared_modules_from_resources<R: Resources + ?Sized>(
     inline_sources: &[(String, Arc<str>)],
     extra_virtual_keys: &[&str],
     frontends: &[&dyn DocumentFrontend],
-) -> Result<(PathBuf, Vec<LoadedSource>), CompileError> {
+) -> Result<(PathBuf, Vec<LoadedSource>, PackageImportContext), CompileError> {
     let mut all_paths: Vec<PathBuf> = Vec::with_capacity(1 + base_paths.len());
     all_paths.push(resources.root().to_path_buf());
     all_paths.extend(base_paths.iter().cloned());
@@ -1647,6 +1932,7 @@ fn load_shared_modules_from_resources<R: Resources + ?Sized>(
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
     let mut required_set: HashSet<PathBuf> = HashSet::new();
     let mut doc_pkg_seeds: Vec<String> = Vec::new();
+    let mut rel_edges: Vec<(PathBuf, String, PathBuf)> = Vec::new();
 
     for mod_path in required_seeds {
         let target_fs = normalize(&resources.resolve(mod_path));
@@ -1668,6 +1954,7 @@ fn load_shared_modules_from_resources<R: Resources + ?Sized>(
                 || import_path.starts_with("../")
             {
                 let target_fs = normalize(&parent.join(&import_path));
+                rel_edges.push((normalize(doc_path), import_path.clone(), target_fs.clone()));
                 if visited.insert(target_fs.clone()) {
                     queue.push_back(target_fs);
                 }
@@ -1714,6 +2001,7 @@ fn load_shared_modules_from_resources<R: Resources + ?Sized>(
                     || import.path.starts_with("../"))
             {
                 let next_fs = normalize(&parent.join(&import.path));
+                rel_edges.push((target_fs.clone(), import.path.clone(), next_fs.clone()));
                 if visited.insert(next_fs.clone()) {
                     queue.push_back(next_fs);
                 }
@@ -1722,24 +2010,52 @@ fn load_shared_modules_from_resources<R: Resources + ?Sized>(
         raw_modules.push((target_fs, source_arc));
     }
 
-    let vroot = common_root_dir(&all_paths);
+    let vroot = if let Some(root) = logical_root {
+        normalize(root)
+    } else {
+        common_root_dir(&all_paths)
+    };
+    let mut pkg_ctx = package_context.clone();
+    let vkey_for = |path: &Path| -> String {
+        if path.starts_with(&vroot) {
+            to_virtual_path(&vroot, path)
+        } else {
+            let shared = common_root_dir(&[vroot.clone(), path.to_path_buf()]);
+            to_virtual_path(&shared, path)
+        }
+    };
     let mut files: Vec<LoadedSource> = raw_modules
         .into_iter()
-        .map(|(path, source)| LoadedSource {
-            virtual_path: to_virtual_path(&vroot, &path),
-            path,
-            source,
+        .map(|(path, source)| {
+            let virtual_path = vkey_for(&path);
+            LoadedSource {
+                virtual_path,
+                path,
+                source,
+            }
         })
         .collect();
+    let loaded_paths: HashSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+    for (from_fs, raw_spec, target_fs) in rel_edges {
+        if (!target_fs.starts_with(&vroot) || !from_fs.starts_with(&vroot))
+            && loaded_paths.contains(&target_fs)
+        {
+            let from_key = vkey_for(&from_fs);
+            let target_key = vkey_for(&target_fs);
+            pkg_ctx
+                .relative_import_overrides
+                .insert((from_key, raw_spec), target_key);
+        }
+    }
     expand_package_imports(
         &mut files,
-        package_context,
+        &pkg_ctx,
         inline_sources,
         extra_virtual_keys,
         &doc_pkg_seeds,
         frontends,
     );
-    Ok((vroot, files))
+    Ok((vroot, files, pkg_ctx))
 }
 
 fn expand_package_imports(

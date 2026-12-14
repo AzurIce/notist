@@ -588,7 +588,7 @@ fn collect_custom_value_references(
         CustomValue::Block(b) => {
             collect_block_references(b, origin, source_text, out, path_refs, customs);
         }
-        CustomValue::List(items) => {
+        CustomValue::DataList(items) | CustomValue::ContentList(items) => {
             for item in items.iter() {
                 collect_custom_value_references(
                     item,

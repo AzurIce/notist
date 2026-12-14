@@ -17,6 +17,7 @@ pub mod inputs;
 pub mod manifest;
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub mod packages;
+pub mod publish;
 pub mod resources;
 pub mod session;
 
@@ -31,7 +32,8 @@ pub use discover::{
 pub use engine::FsDataHost;
 pub use engine::{
     Analysis, CompileError, Compiled, CompiledDoc, Diagnostic, Engine, Error, EvalError,
-    LoadedSource, PreparedFn, ReplacementRule, ResourcesDataHost,
+    LoadedSource, PreparedFn, ReplacementEndpoint, ReplacementRule, ResolvedReplacement,
+    ResourcesDataHost,
 };
 pub use execution::Executor;
 pub use inputs::{InputError, InputRead};
@@ -53,13 +55,22 @@ pub use notist_core::{
     Attrs, Block, BlockKind, BlockNode, ComponentOverride, CoreDiagnostic, CustomNode, CustomValue,
     Data, DataHost, DiagnosticPhase, DocumentFrontend, EditorDecor, EditorDecorKind,
     EditorDocument, EditorFrontend, EvalLimits, FileTree, FromValue, Inline, InlineKind,
-    InlineNode, IntoArgs, JsonValue, LineIndex, LoadedPackageGraph, MemoryFileTree, NoDataHost,
+    InlineNode, IntoArgs, LineIndex, LoadedPackageGraph, MemoryFileTree, ModuleOrigin, NoDataHost,
     Package, PackageId, PackageImportContext, PackageManifest, PackageResolver, PathError,
     ReplacementError, ReplacementSpec, ResolveError, ResolvedImport, ResourcePath, ResourceRoot,
-    Span,
-    StructFields, StructValue, TaskCheckbox, TypeId, Utf16OffsetMap, Utf16Position, Utf16Range,
-    Value, WidgetSlot, WidgetSlotKind, WidgetValue, heading_slug, is_canonical_package_module,
-    load_package_graph, load_package_graph_with_notist_modules, normalize_git_url,
-    notist_virtual_package, package_slug, resolve_package_subpath, validate_path_literal,
+    Span, StructFields, StructValue, TaskCheckbox, TypeId, Utf16OffsetMap, Utf16Position,
+    Utf16Range, Value, WidgetSlot, WidgetSlotKind, WidgetValue, heading_slug,
+    is_canonical_package_module, load_package_graph, load_package_graph_with_notist_modules,
+    normalize_git_url, normalize_relative_path, notist_virtual_package, package_slug,
+    resolve_package_subpath, validate_canonical_rel, validate_git_ref_name, validate_git_url,
+    validate_path_literal,
 };
-pub use resources::{FsResources, MemoryResources, OverlayResources, ResourceError, Resources};
+pub use publish::{
+    PublishOwner, PublishPlan, encode_url_path, js_string_literal, percent_decode_path,
+    percent_encode_segment, relative_posix_specifier,
+};
+pub use resources::{
+    FsResources, MAX_READ_BYTES, MemoryResources, OverlayResources, ResourceError, Resources,
+};
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+pub use resources::{RootedDir, RootedIoError};

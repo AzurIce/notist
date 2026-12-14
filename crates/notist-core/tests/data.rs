@@ -1,11 +1,11 @@
 use notist_core::{
-    BlockKind, Data, DataHost, JsonValue, ProjectDiagnosticKind, ResourcePath, TypeError, Value,
+    BlockKind, Data, DataHost, ProjectDiagnosticKind, ResourcePath, TypeError, Value,
     check_project,
 };
 use std::collections::HashMap;
 
 struct MemoryDataHost {
-    json_files: HashMap<String, JsonValue>,
+    json_files: HashMap<String, Data>,
     text_files: HashMap<String, String>,
 }
 
@@ -15,7 +15,7 @@ impl MemoryDataHost {
         for &(path, raw) in entries {
             json_files.insert(
                 path.to_owned(),
-                JsonValue::parse(raw).expect("valid test json"),
+                Data::parse(raw).expect("valid test json"),
             );
         }
         Self {
@@ -40,7 +40,7 @@ impl DataHost for MemoryDataHost {
             .ok_or_else(|| format!("missing text `{path}`"))
     }
 
-    fn read_json(&self, path: &ResourcePath) -> Result<JsonValue, String> {
+    fn read_json(&self, path: &ResourcePath) -> Result<Data, String> {
         self.json_files
             .get(path.as_str())
             .cloned()
@@ -63,7 +63,7 @@ fn parses_json_including_escapes_surrogates_and_nested_containers() {
         ]
     }
     "#;
-    let json = JsonValue::parse(raw).expect("parses json");
+    let json = Data::parse(raw).expect("parses json");
     assert_eq!(json.get("count").as_int(0), 51225);
     assert!(json.get("active").as_bool(false));
     assert!(json.get("missing").is_null());
@@ -79,9 +79,9 @@ fn parses_json_including_escapes_surrogates_and_nested_containers() {
     assert!(items.at(99).is_null());
     assert!(items.at(-1).is_null());
 
-    assert!(JsonValue::parse("{bad").is_err());
-    assert!(JsonValue::parse("[1, 2] trailing").is_err());
-    assert!(JsonValue::parse("\"\\uD800\"").is_err());
+    assert!(Data::parse("{bad").is_err());
+    assert!(Data::parse("[1, 2] trailing").is_err());
+    assert!(Data::parse("\"\\uD800\"").is_err());
 }
 
 #[test]

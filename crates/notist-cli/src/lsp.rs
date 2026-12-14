@@ -589,7 +589,12 @@ impl LanguageServer for Backend {
                     ),
                 ),
                 completion_provider: Some(CompletionOptions {
-                    trigger_characters: Some(vec!["#".into(), ".".into(), "/".into()]),
+                    trigger_characters: Some(vec![
+                        "#".into(),
+                        "@".into(),
+                        ".".into(),
+                        "/".into(),
+                    ]),
                     ..Default::default()
                 }),
                 experimental: Some(serde_json::json!({
@@ -1056,6 +1061,7 @@ impl LanguageServer for Backend {
                 kind: match item.kind {
                     NotcSymbolKind::Function => SymbolKind::FUNCTION,
                     NotcSymbolKind::Method => SymbolKind::METHOD,
+                    NotcSymbolKind::Struct => SymbolKind::STRUCT,
                     NotcSymbolKind::Heading => SymbolKind::STRING,
                 },
                 tags: None,
@@ -2006,6 +2012,7 @@ fn to_lsp_symbol(sym: &NotcSymbol, source: &str, lines: &LineIndex) -> DocumentS
         kind: match sym.kind {
             NotcSymbolKind::Function => SymbolKind::FUNCTION,
             NotcSymbolKind::Method => SymbolKind::METHOD,
+            NotcSymbolKind::Struct => SymbolKind::STRUCT,
             NotcSymbolKind::Heading => SymbolKind::STRING,
         },
         tags: None,

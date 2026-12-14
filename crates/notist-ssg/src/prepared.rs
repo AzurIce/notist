@@ -349,7 +349,8 @@ fn collect_block_references(
             collect_block_references(heading, origin, source_text, out, customs);
             collect_block_references(body, origin, source_text, out, customs);
         }
-        BlockKind::Callout { body, .. }
+        BlockKind::Document(body)
+        | BlockKind::Callout { body, .. }
         | BlockKind::Quote(body)
         | BlockKind::Div(body)
         | BlockKind::SectionBox(body) => {

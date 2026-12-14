@@ -1284,7 +1284,7 @@ mod tests {
         .into_iter()
         .map(|(source, id)| {
             let root = notist_core::Block::empty(notist_core::Span::DUMMY)
-                .with_attr(Arc::from("id"), notist_core::AttrValue::String(Arc::from(id)));
+                .with_attr(Arc::from("id"), notist_core::Data::String(Arc::from(id)));
             Document::from_block(
                 Route::new(content.join(source), content).unwrap(),
                 root,

@@ -44,7 +44,8 @@ fn is_ident_cont(b: u8) -> bool {
 fn is_keyword(ident: &str) -> bool {
     matches!(
         ident,
-        "fn" | "import"
+        "fn" | "struct"
+            | "import"
             | "as"
             | "let"
             | "if"
@@ -66,6 +67,7 @@ fn is_builtin_type(ident: &str) -> bool {
             | "String"
             | "Inline"
             | "Block"
+            | "Data"
             | "Json"
             | "List"
             | "Type"
@@ -428,18 +430,50 @@ fn highlight_inline_markup(line: &str, html: &mut String) {
                 continue;
             }
         }
-        // Attribute annotation @(...) or @!(...)
-        if b == b'@'
-            && (bytes.get(i + 1) == Some(&b'(')
-                || (bytes.get(i + 1) == Some(&b'!') && bytes.get(i + 2) == Some(&b'(')))
-        {
+        // Attribute annotation `@{...}`, `@!{...}`, `@Type { ... }`, `@Tag(...)`, `@Wide`
+        if b == b'@' && (i == 0 || !is_ident_cont(bytes[i - 1])) {
             let prefix_len = if bytes.get(i + 1) == Some(&b'!') { 2 } else { 1 };
-            let open = i + prefix_len;
-            let end = scan_balanced_paren(bytes, open);
-            emit(html, Some("z-keyword"), &line[i..open]);
-            highlight_code(&line[open..end], html);
-            i = end;
-            continue;
+            let after_prefix = i + prefix_len;
+            if bytes.get(after_prefix) == Some(&b'{') {
+                let end = scan_balanced_brace(bytes, after_prefix);
+                emit(html, Some("z-keyword"), &line[i..after_prefix]);
+                highlight_code(&line[after_prefix..end], html);
+                i = end;
+                continue;
+            }
+            if bytes.get(after_prefix).is_some_and(|&c| is_ident_start(c)) {
+                let mut p = after_prefix;
+                while p < bytes.len() && (is_ident_cont(bytes[p]) || bytes[p] == b'.') {
+                    p += 1;
+                }
+                let mut ws = p;
+                while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+                    ws += 1;
+                }
+                if bytes.get(p) == Some(&b'(') {
+                    let end = scan_balanced_paren(bytes, p);
+                    emit(html, Some("z-keyword"), &line[i..after_prefix]);
+                    emit(html, Some("z-support z-type"), &line[after_prefix..p]);
+                    highlight_code(&line[p..end], html);
+                    i = end;
+                    continue;
+                } else if bytes.get(ws) == Some(&b'{') {
+                    let end = scan_balanced_brace(bytes, ws);
+                    emit(html, Some("z-keyword"), &line[i..after_prefix]);
+                    emit(html, Some("z-support z-type"), &line[after_prefix..p]);
+                    emit(html, None, &line[p..ws]);
+                    highlight_code(&line[ws..end], html);
+                    i = end;
+                    continue;
+                } else if line[..i].trim().is_empty()
+                    && line[p..].trim().is_empty()
+                {
+                    emit(html, Some("z-keyword"), &line[i..after_prefix]);
+                    emit(html, Some("z-support z-type"), &line[after_prefix..p]);
+                    i = p;
+                    continue;
+                }
+            }
         }
         // Code interpolation #ident...(...)
         if b == b'#' && bytes.get(i + 1).is_some_and(|&c| is_ident_start(c)) {
@@ -505,6 +539,29 @@ fn highlight_inline_markup(line: &str, html: &mut String) {
         emit(html, None, &line[i..i + ch_len]);
         i += ch_len;
     }
+}
+
+fn scan_balanced_brace(bytes: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i = scan_string(bytes, i),
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
 }
 
 fn scan_balanced_paren(bytes: &[u8], open: usize) -> usize {

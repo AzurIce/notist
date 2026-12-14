@@ -1687,7 +1687,9 @@ fn collect_link_paths(expr: &Expr, out: &mut Vec<String>) {
                 collect_block_link_paths(b, out);
             }
         }
-        ExprKind::AttachAttrs(_, inner) => collect_link_paths(inner, out),
+        ExprKind::Document { body, .. } | ExprKind::AttachAttrs(_, body) => {
+            collect_link_paths(body, out)
+        }
         _ => {}
     }
 }

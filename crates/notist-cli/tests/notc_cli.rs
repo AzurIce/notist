@@ -43,12 +43,12 @@ fn main() -> Int {
     write(
         root,
         "docs/page.md",
-        r#"@!(title: "CLI Demo")
+        r#"@!{ title: "CLI Demo" }
 #import "../lib/ui.not" as ui
 
 #ui.item_title("../data/item.json")
 
-@(id: "intro", tags: "alpha, beta")
+@{ id: "intro", tags: "alpha, beta" }
 Hello #ui.badge("Notist") ![logo](./pic.svg)
 
 ```rust,ignore
@@ -116,7 +116,7 @@ let x = 1;
     assert!(json_cmd.status.success());
     let json_val: serde_json::Value = serde_json::from_slice(&json_cmd.stdout).unwrap();
     assert_eq!(json_val["diagnostics"].as_array().unwrap().len(), 0);
-    assert_eq!(json_val["core"]["ctor"], "fragment");
+    assert_eq!(json_val["core"]["ctor"], "document");
 
     // 5. `notist query` selects nodes by id, tag, and ctor
     let query_id = Command::new(notist_bin())

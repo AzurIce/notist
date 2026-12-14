@@ -1,4 +1,4 @@
-use notist_core::{AttrValue, BlockKind, CustomValue, InlineKind, check_project};
+use notist_core::{BlockKind, CustomValue, Data, InlineKind, check_project};
 
 #[test]
 fn parses_checks_and_evaluates_md_document_with_imports_and_doc_attrs() {
@@ -12,10 +12,10 @@ fn parses_checks_and_evaluates_md_document_with_imports_and_doc_attrs() {
         }
     "#;
     let doc = r#"
-@!(title: "Welcome Guide", draft: false)
+@!{ title: "Welcome Guide", draft: false }
 #import "./ui.not" as ui
 
-@(id: "top")
+@{ id: "top" }
 # Hello #ui.badge[Notist]
 
 Visit [the guide](./other.md#intro) with ![logo](./logo.png).
@@ -40,9 +40,9 @@ Visit [the guide](./other.md#intro) with ![logo](./logo.png).
 
     assert_eq!(
         block.node().attrs.get("title"),
-        Some(&AttrValue::String("Welcome Guide".into()))
+        Some(&Data::String("Welcome Guide".into()))
     );
-    assert_eq!(block.node().attrs.get("draft"), Some(&AttrValue::Bool(false)));
+    assert_eq!(block.node().attrs.get("draft"), Some(&Data::Bool(false)));
     assert_eq!(block.headings(), vec![(1, "Hello ⚡ Notist".into())]);
 
     let links = block.links();
@@ -58,7 +58,7 @@ Visit [the guide](./other.md#intro) with ![logo](./logo.png).
     assert_eq!(ids.len(), 1);
     assert_eq!(ids[0].0.as_ref(), "top");
 
-    let BlockKind::Fragment(children) = &block.node().kind else {
+    let BlockKind::Fragment(children) = &block.doc_body().node().kind else {
         panic!("expected root fragment, got {block}");
     };
     assert!(matches!(
@@ -149,7 +149,7 @@ $ \sum_{i=1}^n i = \frac{n(n+1)}{2} $
     assert_eq!(block.links().len(), 1);
     assert_eq!(block.links()[0].0.as_ref(), "./other.md");
 
-    let BlockKind::Fragment(children) = &block.node().kind else {
+    let BlockKind::Fragment(children) = &block.doc_body().node().kind else {
         panic!("expected fragment, got {block}");
     };
     assert!(matches!(
@@ -241,7 +241,7 @@ fn external_content_declarations_support_list_props_and_reject_function_lists() 
     let project = check_project(&[("components.not", components), ("doc.md", doc)])
         .expect("list props on extern component should check");
     let block = project.eval_document("doc.md").expect("eval");
-    let BlockKind::Custom(ref chart) = block.node().kind else {
+    let BlockKind::Custom(ref chart) = block.doc_body().node().kind else {
         panic!("expected Custom block, got {block}");
     };
     assert_eq!(chart.name.as_ref(), "chart");

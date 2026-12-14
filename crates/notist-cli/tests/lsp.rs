@@ -54,7 +54,7 @@ impl Lsp {
         );
         assert_eq!(
             init["result"]["capabilities"]["completionProvider"]["triggerCharacters"],
-            json!(["#", ".", "/"])
+            json!(["#", "@", ".", "/"])
         );
         assert_eq!(init["result"]["capabilities"]["textDocumentSync"], json!(2));
         assert_eq!(init["result"]["capabilities"]["referencesProvider"], json!(true));
@@ -397,7 +397,7 @@ fn document_outline_and_cross_document_anchor_definition() {
     let target_path = temp.path().join("target.md");
     std::fs::write(
         &target_path,
-        "# Guide\n\n@(id: \"sec\")\n## Target Section\n\nDetails.\n",
+        "# Guide\n\n@{ id: \"sec\" }\n## Target Section\n\nDetails.\n",
     )
     .unwrap();
     let target_uri = url::Url::from_file_path(&target_path).unwrap().to_string();
@@ -421,7 +421,7 @@ fn document_outline_and_cross_document_anchor_definition() {
     server.open(
         &target_uri,
         1,
-        "# Guide\n\n@(id: \"sec\")\n## Target Section\n\nDetails.\n",
+        "# Guide\n\n@{ id: \"sec\" }\n## Target Section\n\nDetails.\n",
     );
     let outline = server.request(
         3,
@@ -1092,7 +1092,7 @@ fn path_import_and_anchor_completions() {
     .unwrap();
     std::fs::write(
         root.join("notes/guide.md"),
-        "# Guide\n\n@(id: \"custom-sec\")\n## Custom\n\n## System Architecture\n",
+        "# Guide\n\n@{ id: \"custom-sec\" }\n## Custom\n\n## System Architecture\n",
     )
     .unwrap();
     let doc_path = root.join("notes/doc.md");
@@ -1172,7 +1172,7 @@ fn rename_and_auto_import_code_actions() {
     let guide_path = root.join("notes/guide.md");
     std::fs::write(
         &guide_path,
-        "# Guide\n\n@(id: \"old-sec\")\n## Section\n",
+        "# Guide\n\n@{ id: \"old-sec\" }\n## Section\n",
     )
     .unwrap();
     let a_path = root.join("notes/a.md");
@@ -1410,4 +1410,143 @@ to = "bad.math"
             && d["message"].as_str().unwrap().contains("missing_rep.not")),
         "expected replacement error on Notist.toml, got: {manifest_diags:?}"
     );
+}
+
+#[test]
+fn struct_data_and_nextgen_attrs_work_end_to_end_in_lsp() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta_src = "\
+struct Wide;
+struct Tag(String);
+struct Agent {
+    human: Bool = false,
+    prompt: String = \"\",
+}
+
+fn Agent.is_locked(self) -> Bool {
+    self.human
+}
+
+fn check_agent(a: Agent) -> Bool {
+    a.is_locked()
+}
+";
+    let doc_src = "\
+@!{ title: \"Spec\" }
+#import \"./meta.not\" as meta
+#import \"./meta.not\": Agent, Wide
+
+@Wide
+@meta.Tag(\"rust\")
+@Agent { human: true }
+# Heading
+
+Email foo@bar.com and contact @Alice.
+";
+    let meta_path = dir.path().join("meta.not");
+    let doc_path = dir.path().join("doc.md");
+    std::fs::write(&meta_path, meta_src).unwrap();
+    std::fs::write(&doc_path, doc_src).unwrap();
+    let meta_uri = url::Url::from_file_path(&meta_path).unwrap().to_string();
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized(dir.path());
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": { "uri": meta_uri, "languageId": "not", "version": 1, "text": meta_src }
+        }
+    }));
+    let meta_diags = server.diagnostics(&meta_uri, 1);
+    assert!(
+        meta_diags["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected meta.not diagnostics: {meta_diags:?}"
+    );
+
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": { "uri": doc_uri, "languageId": "markdown", "version": 1, "text": doc_src }
+        }
+    }));
+    let doc_diags = server.diagnostics(&doc_uri, 1);
+    assert!(
+        doc_diags["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected doc.md diagnostics: {doc_diags:?}"
+    );
+
+    // 1. `documentSymbol` reports `SymbolKind::STRUCT` (23) for struct decls
+    let syms = server.request(
+        10,
+        "textDocument/documentSymbol",
+        json!({"textDocument": {"uri": meta_uri}}),
+    );
+    let sym_arr = syms["result"].as_array().unwrap();
+    assert!(
+        sym_arr.iter().any(|s| s["name"] == "Agent" && s["kind"] == 23),
+        "expected Agent with SymbolKind::STRUCT (23): {sym_arr:?}"
+    );
+
+    // 2. Hover & Goto-definition on `@Agent { human: true }` (line 6, char 2) in `doc.md`
+    let hover = server.request(
+        11,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 6, "character": 2}}),
+    );
+    let hover_val = hover["result"]["contents"]["value"].as_str().unwrap();
+    assert!(hover_val.contains("struct Agent {"), "hover: {hover_val}");
+
+    let def = server.request(
+        12,
+        "textDocument/definition",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 6, "character": 2}}),
+    );
+    assert_eq!(def["result"]["uri"], meta_uri);
+    assert_eq!(def["result"]["range"]["start"]["line"], 2);
+
+    // 3. `@` completion in `doc.md` (line 4, char 1 right after `@`)
+    let at_comp = server.request(
+        13,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 4, "character": 1}}),
+    );
+    let at_labels: Vec<&str> = at_comp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(at_labels.contains(&"Agent"), "at_labels: {at_labels:?}");
+    assert!(at_labels.contains(&"Data"), "at_labels: {at_labels:?}");
+
+    // 4. Dot-completion on `a.` in `meta.not` (line 12, char 6) offers struct fields + methods
+    let dot_comp = server.request(
+        14,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": meta_uri}, "position": {"line": 12, "character": 6}}),
+    );
+    let dot_labels: Vec<&str> = dot_comp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(dot_labels.contains(&"human"), "dot_labels: {dot_labels:?}");
+    assert!(dot_labels.contains(&"prompt"), "dot_labels: {dot_labels:?}");
+    assert!(dot_labels.contains(&"is_locked"), "dot_labels: {dot_labels:?}");
+
+    // 5. `notist/editorDecor` reports `notist_attr` for new syntax without flagging email/@Alice
+    let decor = server.request(
+        15,
+        "notist/editorDecor",
+        json!({ "uri": doc_uri }),
+    );
+    let decors = decor["result"]["decors"].as_array().unwrap();
+    let attr_count = decors
+        .iter()
+        .filter(|d| d["kind"]["type"] == "notist-attr")
+        .count();
+    assert_eq!(attr_count, 4, "expected 4 NotistAttr decors (@!{{}}, @Wide, @meta.Tag, @Agent), got {decors:?}");
 }

@@ -18,10 +18,10 @@ fn Block.banner(self) -> Block {
 }
 "#;
     let doc = r#"
-@!(title: "Home")
+@!{ title: "Home" }
 #import "./ui.not" as ui
 
-@(id: "welcome")
+@{ id: "welcome" }
 # Welcome
 
 See [details](./other.md#sec) and #ui.badge[Notist].
@@ -31,7 +31,7 @@ See [details](./other.md#sec) and #ui.badge[Notist].
 ]
 "#;
     let other = r#"
-@(id: "sec")
+@{ id: "sec" }
 # Details
 
 ## Subtopic

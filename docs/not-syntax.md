@@ -35,9 +35,9 @@ Notist 对三种括号做了严格正交分工，避免语法歧义：
 | `Unit` | `()` | 空括号；当上下文期望 `List<T>` 时自动视为空列表，否则为 `Unit` |
 | `Bool` | `true`、`false` | 布尔值 |
 | `Int` | `0`、`42`、`1_000` | 64 位有符号整数（`i64`） |
-| `Float` | `3.14`、`1.0e-3` | 64 位浮点数（`f64`） |
+| `Float` | `3.14`、`0.001` | 64 位浮点数（`f64`；当前词法支持十进制整数与小数部分，不支持科学记数法如 `1.0e-3`） |
 | `String` | `"hello\n"`、`"""..."""`、`r#"raw "text""#` | 支持常规转义字符串、三引号多行字符串与原始字符串（任意数量 `#`，支持单行/多行） |
-| `Path` | `p"./data.json"`、`p"/assets/logo.png"`、`p"."` | 单行逻辑资源路径字面量（`p` 非保留字）；与 `String` 严格隔离无隐式互转；按定义点静态锚定（消费方 Workspace 文件锚定至 `Workspace` 逻辑根，外部/内置包模块锚定至所属包的 `Package(PackageId)` 逻辑根，包括包内 `p"/..."` 锚定到该包自身根）；纯词法归一化并禁止 `..` 逃逸所属逻辑根；`?`/`#`/`%` 视为普通文件名字符，静态拒绝空串、`\`、控制字符、URL 协议与 Windows 盘符 |
+| `Path` | `p"./data.json"`、`p"/assets/logo.png"`、`p"."` | 单行逻辑资源路径字面量（`p` 非保留字）；与 `String` 严格隔离无隐式互转；按定义点静态锚定（消费方 Workspace 文件锚定至该项目的规范逻辑根——最近祖先 `[package]` 清单目录，独立文件则为其所在目录；外部/内置包模块锚定至所属包的 `Package(PackageId)` 逻辑根，包内 `p"/..."` 指向该包自身根）；纯词法归一化后再次校验规范形态，禁止 `..` 逃逸所属逻辑根；`?`/`#`/`%` 视为普通文件名字符，静态拒绝空串、`\`、控制字符、URL 协议与 Windows 盘符 |
 
 ### 列表字面量
 
@@ -95,7 +95,7 @@ Notist 是严格静态类型语言，**不做隐式类型转换**（例如 `Int`
 
 | 领域 | 类型写法 | 含义与边界 |
 | :--- | :--- | :--- |
-| **Code（计算与控制）** | `Unit`、`Bool`、`Int`、`Float`、`String`、`Path` | 基础值类型（同时属于 POD 集合；`Path` 为归一化后的 workspace 逻辑路径，支持 `==`/`!=` 与 `.join(...)`） |
+| **Code（计算与控制）** | `Unit`、`Bool`、`Int`、`Float`、`String`、`Path` | 基础值类型（同时属于 POD 集合；`Path` 为锚定到 `Workspace` 或 `Package(PackageId)` 逻辑根的归一化路径，支持 `==`/`!=` 与 `.join(...)`） |
 | | `List<T>` | 同质不可变列表（当 `T` 为 POD 时，`List<T>` 亦为 POD） |
 | | `fn(T1, T2) -> R` | 一等函数值类型（不可序列化，非 POD） |
 | | `Never` | 发散类型（`panic` 返回），可兼容任意期望类型 |
@@ -176,9 +176,11 @@ fn demo() -> Bool {
 2. **默认值规则**：
    - Tuple 结构体仅允许**尾部默认值**（无默认值的字段不能跟在有默认值的字段之后）；
    - Named 结构体任意字段均可带默认值，构造时按字段名匹配（顺序无关），缺省必填字段、出现未知字段或重复字段均静态报错。
-3. **严格 POD 字段限制**：
+   - **默认表达式依赖与展开**：静态拒绝默认表达式直接或间接形成无限展开环（如 `struct A { b: B = B {} }` 与 `struct B { a: A = A {} }`，或经 `List` 容器在默认表达式中自构造形成死循环）。结构体声明中允许以 `read_text(p"...")` / `read_json(p"...")` 作为字段默认值；当字段被省略并展开该默认值时，其读取作为确定性的编译期输入执行，并由宿主依赖跟踪系统记录（包括在 `.md` 文档中使用 `@!Tag {}` 触发的包内/工作区文件读取）。
+3. **严格 POD 字段限制与递归边界**：
    - 结构体字段只允许 POD 类型（标量含 `Path`、`Data`、其它 POD `struct`、`List<POD>`）。
-   - 静态禁止包含 `fn(...) -> ...`、`Inline`、`Block` 或 `List<Block>` 等非 POD 字段；静态禁止结构体直接或间接循环递归（如 `A { b: B }` 与 `B { a: A }`）。
+   - 静态禁止包含 `fn(...) -> ...`、`Inline`、`Block` 或 `List<Block>` 等非 POD 字段（包含泛型函数特化后的 POD 约束检查）。
+   - **递归区分**：静态禁止**按值直接/间接循环递归**（如 `A { b: B }` 与 `B { a: A }`，因按值无法有限构造）；**允许经容器间接递归**（如 `struct Tree { name: String, children: List<Tree> = () }`，以有限列表终止）；默认表达式展开环单独静态拒绝。
    - 保留内置类型名（`Unit`、`Bool`、`Int`、`Float`、`String`、`Path`、`Inline`、`Block`、`Data`、`Json`、`List`、`Never`）不可用作 `struct` 名。
 4. **`if` / `for` 的 `NO_STRUCT_LITERAL` 消歧**：
    - 在 `if <cond> { ... }` 的条件表达式和 `for x in <iter> { ... }` 的可迭代表达式顶层，**禁用结构体字面量解析**，避免 `if flag { ... }` 或 `for x in items { ... }` 与代码块 `{` 发生语法歧义。
@@ -215,8 +217,9 @@ fn demo() -> Bool {
        "custom:key": "value",   // 也允许字符串字面量作为键名
    };
    ```
-   - 字典的每个值位置可写任意 POD 表达式（标量、`List<POD>`、`Data`、POD `struct`），非 POD 值（`Inline`、`Block`、`fn`）静态报错。
+   - 字典的每个值位置可写任意 POD 表达式（标量、`List<POD>`、`Data`、POD `struct`），非 POD 值（`Inline`、`Block`、`fn`）在直接构造及泛型特化阶段均静态报错。
    - 同一字面量中重复的键名静态报错。
+   - **映射（Map）语义与相等性**：`Data::Dict` 采用**映射语义**——通过所有入口（语言字面量、`read_json`、`serde`、Rust 构造器）对重复键统一采取“后写覆盖先写”去重；`==` / `!=` 按键比较，**与键插入顺序无关**（`Data { a: 1, b: 2 } == Data { b: 2, a: 1 }` 为 `true`），同时打印/JSON 投影保留确定性的插入顺序。标量相等性区分数值类型（`data(1) == data(1.0)` 为 `false`）。
 2. **显式打包函数 `data(x)`（无隐式向上转型）**：
    - 签名：`fn data<T: Type>(value: T) -> Data`
    - Notist **不做隐式向上转型**——将 `Int`、`String` 或 `Wide` 直接传给期望 `Data` 的参数会静态报错，必须显式调用 `data(x)`：
@@ -224,16 +227,16 @@ fn demo() -> Bool {
      let d1: Data = data(42);
      let d2: Data = data(Agent { human: true, prompt: "keep" }); // 保留名义 TypeId，不拍平
      ```
-   - 若 `x` 的具体类型不是 POD（如 `Inline`、`Block`、`fn`），`data(x)` 静态报错。
+   - 若 `x` 的具体类型（包含泛型特化实参）不是 POD（如 `Inline`、`Block`、`fn`），`data(x)` 静态报错。
 3. **宿主读取 `read_json(path: Path) -> Data`**：
-   - 接收经词法归一化的 `Path`（不接受裸 `String`），将外部 JSON 解析为 `Data`（`null` → `Unit`、数组 → `List`、对象 → `Dict`；字符串保持为 `Data::String`，永不凭空产出 `Data::Path`）。
+   - 接收经词法归一化的 `Path`（不接受裸 `String`），将外部 JSON 解析为 `Data`（`null` → `Unit`、数组 → `List`、对象 → `Dict`，重复键后写覆盖；字符串保持为 `Data::String`，永不凭空产出 `Data::Path` 或名义 `Struct`）。
 
 ### 查询方法
 
-`Data`（及 `Json` 别名）支持链式安全查询（越界或缺失键时返回 `Data::Unit` 即 null，不会 panic）：
+`Data`（及 `Json` 别名）支持链式安全查询（越界、负下标、32 位平台上超出 `usize` 范围的大整数下标或缺失键时均返回 `Data::Unit` 即 null，不会 panic 或截断回绕）：
 
 - `.get(key: String) -> Data`：读取 `Dict` 或 Named `Struct` 的指定键/字段；
-- `.at(idx: Int) -> Data`：读取 `List` 或 Tuple `Struct` 的下标元素；
+- `.at(idx: Int) -> Data`：读取 `List` 或 Tuple `Struct` 的下标元素（内部使用 `usize::try_from` 安全转换，负数或越界返回 `Unit`）；
 - `.as_string(def: String) -> String`、`.as_int(def: Int) -> Int`、`.as_bool(def: Bool) -> Bool`；
 - `.as_list() -> List<Data>`；
 - `.len() -> Int`（支持 `List`、Tuple `Struct`、`Dict`、Named `Struct` 与 `String`）；
@@ -243,7 +246,7 @@ fn demo() -> Bool {
 
 ## 6. 属性注解（`@` 与 `@!`）
 
-Notist 使用统一的 `@`（元素级）和 `@!`（文档级）语法为 `Block`、`Inline` 与整篇文档挂载**结构化元数据**。每个 `@...` / `@!...` 后的表达式必须静态求值为 **POD `struct`** 或 **`Data`**。
+Notist 使用统一的 `@`（元素级）和 `@!`（文档级）语法为 `Block`、`Inline` 与整篇文档挂载**结构化元数据**。词法上外层注解支持下表五种表面形态，其求值结果必须静态检查为 **POD `struct`** 或 **`Data`**。
 
 ### 五种书写形态
 
@@ -276,14 +279,15 @@ Notist 使用统一的 `@`（元素级）和 `@!`（文档级）语法为 `Block
 正文中的 @Wide@Tag("a")@{ class: "hi" }**重点内容**，以及普通文本 foo@bar.com 与 @Alice（均保持纯文本）。
 ```
 
-- **多注解叠加与重复保留**：同一节点可连续挂载多个 `@` / `@!` 注解（支持换行多行书写）；**允许同一结构体类型重复挂载**（如连续两个 `@Tag(...)`），求值后按挂载顺序完整保留在 `Attrs` 列表中。
-- **文档级 `@!` 隔离**：文档顶层的 `@!` 注解挂载在不可解包的 `BlockKind::Document` 根节点上，与正文首个块上的 `@` 注解严格隔离（即使整篇文档只有一个段落）。
+- **多注解叠加与重复保留**：同一节点可连续挂载多个 `@` / `@!` 注解（支持换行多行书写，也支持同一行连续书写如 `@A@B`）；**允许同一结构体类型重复挂载**（如连续两个 `@Tag(...)`），求值后按挂载顺序完整保留在 `Attrs` 列表中。块级节点前连续书写 `@A@B #para[Hello]` 时，扫描器会完整消耗整组块级注解前缀并挂载到目标块节点上。
+- **文档级 `@!` 隔离与诊断**：文档顶层的 `@!` 注解挂载在不可解包的 `BlockKind::Document` 根节点上，与正文首个块上的 `@` 注解严格隔离（即使整篇文档只有一个段落）。明确的 `@!` 注解起始若出现未闭合定界符（如 `@!{ title: "oops"`）或同行尾随正文（如 `@!{ title: "oops" } # Title`），会产生带源码定位的解析诊断，不再静默降级为普通正文。
 - **`.md` 声明式约束 vs `.not` 表达式模式**：
-  - 在 `.md` 文档中，注解保持纯声明式：只允许字面量（含 `p"..."` 路径字面量，如 `@!{ cover: p"./banner.png" }`）、列表与纯 POD `struct` / `Data` 构造器，**禁止**调用任意计算函数或书写控制流（如 `@make_tag()`、`@{ ok: if true { 1 } else { 2 } }` 会静态报错）；
-  - 在 `.not` 的内容字面量 `[...]` 内，注解允许任意求值结果为 `Data` 或 POD `struct` 的表达式。
-- **行内散文安全**：
-  - 邮箱（`foo@bar.com`）和常规 `@mention`（`contact @Alice`、`contact @Bob (lead)`）不会被误判为注解；
-  - 行内裸 Unit 注解（`@Wide`、`@meta.Wide`）仅在紧邻行内格式定界符（`*`、`~`、`` ` ``、`[`、`$`、`#`）或紧接下一个 `@...` 注解时触发；带 `{...}` 或 `(...)` 的注解在非字母数字/下划线之后均可触发。
+  - 在 `.md` 文档中，注解书写表面保持纯声明式：外层仅支持五种构造形态（Unit / Tuple / Named `struct`、`Data { ... }` 与 `{ ... }` 语法糖），字段值只允许字面量（含 `p"..."` 路径字面量，如 `@!{ cover: p"./banner.png" }`）、列表与纯 POD `struct` / `Data` 构造器，**禁止**直接调用任意计算函数或书写控制流（如 `@make_tag()`、`@{ ok: if true { 1 } else { 2 } }` 会静态报错）；若省略的字段在 `struct` 声明中带有 `read_text`/`read_json` 默认值，该默认值仍作为受依赖跟踪的确定性编译期输入求值；
+  - 在 `.not` 的内容字面量 `[...]` 内，外层同样识别字典语法糖或标识符路径（配合相邻 `(...)` / `{...}`），其字段表达式允许任意求值结果为 `Data` 或 POD `struct` 的合法 `.not` 表达式。
+- **Unicode 词法边界与散文转义**：
+  - 块级与行内注解共用按 Unicode 字符判定的词边界：邮箱（`foo@bar.com`）、常规 `@mention`（`contact @Alice`、`contact @Bob (lead)`）以及紧接非 ASCII 字符（含中文，如 `中文@Bob(lead)`）的正文均不会误判为行内注解；
+  - 行内裸 Unit 注解（`@Wide`、`@meta.Wide`）仅在紧邻行内格式定界符（`*`、`~`、`` ` ``、`[`、`$`、`#`）或紧接下一个 `@...` 注解时触发；带 `{...}` 或 `(...)` 的行内注解在非字母/数字/下划线（Unicode `is_alphanumeric() || '_'`, 含 CJK 字符）之后触发；
+  - 独立成行且形如合法注解的文本（如单独一行 `@Alice`）在块级上下文会被视为块级注解；若需要在正文中按字面输出 `@` 或 `@!`，使用反斜杠转义（`\@Alice`、`\@!{ ... }`）。
 
 ### 注解查询方法（类型化 vs 匿名字典）
 
@@ -318,7 +322,7 @@ fn inspect(b: Block) -> Bool {
 
 ## 7. 模块导入
 
-`.not` 模块顶层只允许导入、结构体声明、函数声明与类型方法声明。导入路径目前为相对路径字符串（以 `./` 或 `../` 开头），支持四种形态：
+`.not` 模块顶层只允许导入、结构体声明、函数声明与类型方法声明。导入目标支持**相对路径**、**裸包名**、**包内子模块路径**与**可注入内置包路径**，每种目标均支持四种导入形态：
 
 #grammar.diagram(r#"""
 syntax Module -> Decl*;
@@ -334,13 +338,28 @@ syntax ImportMember -> IDENT (`as` IDENT)?;
 """#)
 
 ```notist
+// 1. 相对导入（以 `./` 或 `../` 开头，相对于当前文件目录解析）
 import "./ui.not";                              // 默认命名空间，别名取文件名 `ui`
 import "./ui.not" as components;                // 显式命名空间别名
 import "./meta.not": Agent, Wide, Tag as Label; // 按名导入结构体或函数（可选别名）
 import "./ui.not": *;                           // 通配符导入该模块全部函数、结构体与类型方法
+
+// 2. 包导入（不以 `./` 或 `../` 开头，按当前项目 `Notist.toml` 的 `[dependencies]` 解析）
+import "pele";                                  // 裸包入口 -> `<pele>/lib.not`，默认别名 `pele`
+import "theme-kit" as theme_kit;                // 包名含 `-` 非合法标识符时，必须显式写 `as <IDENT>`
+import "ui/cards" as cards;                     // 包内子模块 -> `<ui>/cards.not` 或 `<ui>/cards/lib.not`
+import "ui/cards.not" as cards_file;            // 显式 `.not` 后缀直指单个文件
+
+// 3. 保留内置命名空间 `notist` 的可注入子模块（需宿主挂载或启用对应 feature，如 `ssg`）
+import "notist/ssg": Page;
+import "notist/ssg/book": Collapsed;
 ```
 
-内置函数模块同时作为 prelude 直接可用，也可通过保留命名空间 `notist` 显式限定调用（如 `notist.math<Block>("x^2")`、`notist.data(x)`）。在 `.md` 文档中导入语法前加 `#`（分号可选）：`#import "./ui.not" as ui`。
+关键解析与诊断规则：
+- **子模块歧义显式报错**：对无 `.not` 后缀的包内子路径（如 `"ui/cards"`），若目标包中**同时存在** `cards.not` 与 `cards/lib.not`，编译器直接报歧义错误，要求改写为显式后缀或消除重名。
+- **默认别名合法性校验**：省略 `as` 时，默认别名取路径最后一段（去掉 `.not`），且必须通过 `.not` 标识符校验（ASCII 字母/`_` 开头，仅含字母/数字/`_`）。因此包含连字符的包名（如 `"theme-kit"`）**必须**使用 `as theme_kit`（或按名/通配符导入），否则静态报错。
+- **`notist` 根 prelude vs 可注入子模块**：核心内置函数始终通过 prelude 直接可用，也可通过保留命名空间 `notist` 显式限定调用（如 `notist.math<Block>("x^2")`、`notist.data(x)`）。`notist` 根本身没有可导入的 `lib.not`（`import "notist"` 会报明确诊断）；`notist/ssg` 与 `notist/ssg/book` 属于宿主按需注入的虚拟子模块（在 CLI 启用 `ssg` feature 或显式挂载 SSG 内置包时可用）。
+- **`.md` 中的导入**：在 `.md` 文档顶部书写时在 `import` 前加 `#`（分号可选），例如 `#import "pele" as pele`、`#import "notist/ssg": Page`。更多包解析与工作区细节参见[包与组件系统](./packages.md)。
 
 ---
 

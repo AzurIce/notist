@@ -19,7 +19,7 @@ flowchart TB
     attrs["Attrs = Arc&lt;[Data]&gt;\n有序注解列表（允许同类型重复）"]
     data["Data (POD 统一数据)\nUnit | Bool | Int | Float | String | Path\nList | Dict | Struct(TypeId, StructFields)"]
     custom["CustomNode\n{ module, name, props, default_slot }"]
-    cval["CustomValue\nUnit | Bool | Int | Float | String | Path\nData | Inline | Block | List"]
+    cval["CustomValue\nUnit | Bool | Int | Float | String | Path\nData | Inline | Block | DataList | ContentList"]
 
     block --> attrs
     inline --> attrs
@@ -45,7 +45,7 @@ flowchart TB
 
 ### 统一 `Data`、`ResourcePath`、`TypeId` 与 `StructFields`
 
-`crates/notist-core/src/data.rs` 与 `crates/notist-core/src/path.rs` 定义了零外部依赖、不可变值语义的统一 POD 数据枚举 `Data`（Rust 层保留兼容别名 `pub type JsonValue = Data;`），同时承载外部 JSON、逻辑资源路径 `ResourcePath`、匿名字典 `Data { ... }` / `@{ ... }` 与名义 POD 结构体值：
+`crates/notist-core/src/data.rs` 与 `crates/notist-core/src/path.rs` 定义了零外部依赖、不可变值语义的统一 POD 数据枚举 `Data`（语言层面保留 `Json` 作为 `Data` 的表面类型别名；Rust API 统一使用 `Data`），同时承载外部 JSON、逻辑资源路径 `ResourcePath`、匿名字典 `Data { ... }` / `@{ ... }` 与名义 POD 结构体值：
 
 ```rust
 pub struct TypeId {
@@ -79,18 +79,20 @@ pub enum Data {
 
 - **保留名义身份、永不拍平**：`Data::Struct(type_id, fields)` 完整保留源头 `TypeId` 与结构体形态（`Unit` / `Tuple` / `Named`），不会在进入 `Data` 或 `Attrs` 时退化为匿名 `Dict`。
 - **一等逻辑路径 `ResourcePath`**：`ResourcePath` 显式区分所属逻辑根 `ResourceRoot::Workspace`（消费方工作区根）与 `ResourceRoot::Package(PackageId)`（定义所在包的逻辑根），并持有 POSIX `/` 分隔、无前导 `/` 与 `..` 的规范化相对路径；`==`/`!=` 同时比较逻辑根与相对路径（因此 `Workspace("logo.png") != Package(foo, "logo.png")`）。在内存 IR 中与 `Data::String` 严格隔离（例如 `data(p"...").as_string("fallback")` 返回 `"fallback"`，且 `notist-html` 仅对 `Data::Path` / `CustomValue::Path` / `LinkPath` / `ImagePath` 调用 `RenderHooks::resolve_path`）。`read_json(...)` / `Data::parse(...)` 仅产出标准 JSON 变体，绝不凭空产出 `Data::Path`。
-- **JSON 序列化与反序列化格式（`Data::to_json_string()` / `serde` / `notist query`）**：
-  - `Data::Unit` → `null`；标量与 `Data::List` 对应标准 JSON 标量与数组；
-  - `Data::Path` → `Workspace` 路径直接输出规范化路径字符串（如 `"docs/item-assembly.json.gz"`，无 `$path` 包装）；`Package` 路径输出无歧义且支持 `ResourcePath` 无损往返反序列化的双字段对象 `{"package":"<PackageId>","path":"<rel>"}`（跨纯 JSON 边界反序列化回 `Data` 时会作为普通 `Data::String` / `Data::Dict` 读入，需要类型化路径语义的 Rust 宿主应直接反序列化为 `ResourcePath` 或消费内存 IR）；
-  - `Data::Dict` → 普通 JSON 对象 `{"title":"hello","count":3}`；
-  - `Data::Struct` → 带名义类型标签的固定三字段信封对象，并在启用 `serde` 时支持无损反序列化回 `Data::Struct`：
+- **JSON 单向投影（`Data::to_json_string()` / `serde` / `notist query`）**：
+  - `Data` 到 JSON 是面向展示与查询的**单向投影**，**不是**无损的持久化 IR 序列化协议。
+  - `Data::Unit` 与非有限浮点（`NaN` / `±Inf`）均投影为 `null`；普通标量与 `Data::List` 对应标准 JSON 标量与数组（注意普通 JS `number` 无法精确保留全部 `i64`）；
+  - `Data::Path`：`Workspace` 路径投影为规范化路径字符串（如 `"docs/item-assembly.json.gz"`），`Package` 路径投影为双字段对象 `{"package":"<PackageId>","path":"<rel>"}`（Rust 宿主可直接反序列化为 `ResourcePath`）；在 `notist-html` 组件属性渲染中，路径会改写为宿主公开 URL 或 `null`；
+  - `Data::Dict`：采用映射语义（重复键后写覆盖、按插入顺序确定性输出、`==` 与键顺序无关），投影为普通 JSON 对象 `{"title":"hello","count":3}`；
+  - `Data::Struct`：投影为带名义类型标签的三字段信封对象，供 `notist query` 与下游展示/消费：
     ```json
     {"$type":"meta.not::Wide","kind":"unit","fields":null}
     {"$type":"meta.not::Tag","kind":"tuple","fields":["rust"]}
     {"$type":"meta.not::Agent","kind":"named","fields":{"human":true,"prompt":"keep"}}
     ```
+  - **反序列化边界**：普通 JSON 解析（`read_json` / `Data::parse`）和 `serde` 反序列化 `Data` 均**不会**将普通 JSON 对象猜测或提升为名义 `Data::Struct` 或 `Data::Path`，也不会把用户恰好带有 `$type`/`kind`/`fields` 键的普通字典伪装成可信结构体实例。需要完整类型身份的宿主应直接消费内存中的 `Data` / Content IR。
 
-### `Attrs`（有序注解列表）
+### `Attrs`（规范化有序注解列表）
 
 每个 `BlockNode` 和 `InlineNode` 都携带一个有序的 `Attrs`（来自 `@Type`、`@Tag(...)`、`@Agent { ... }`、`@Data { ... }`、`@{ ... }`、`@!...` 或 `.with_attr(...)`）：
 
@@ -98,7 +100,7 @@ pub enum Data {
 pub struct Attrs(Arc<[Data]>);
 ```
 
-- **保留顺序与同类型重复**：`Attrs` 按挂载顺序存储所有注解（包括匿名字典 `Data::Dict` 与类型化 `Data::Struct`），允许同一结构体类型多次挂载（例如多个 `@Tag(...)`）且不合并、不丢弃。
+- **入口规范化与重复保留**：`Attrs::from_items` 会在入口处对每个 `Data::Dict` 执行映射规范化（重复键后写覆盖），确保 `attrs.with(k, v).get(k)` 始终返回 `v`。列表本身按挂载顺序保留全部注解（包括匿名字典 `Data::Dict` 与类型化 `Data::Struct`），允许同一结构体类型多次挂载（例如多个 `@Tag(...)`）且不合并、不丢弃。
 - **类型化查询**：`attrs.typed(&type_id) -> Vec<StructValue>` 返回全部匹配项，`attrs.last_typed(&type_id) -> Option<StructValue>` 返回最后一项，`attrs.has_typed(&type_id) -> bool` 判断是否存在。
 - **匿名字典查询隔离**：`attrs.get(key)`、`attrs.dict_entries()` 与 `attrs.with(key, value)` **仅操作 `Data::Dict` 条目**（同名 key 按后者覆盖前者），**绝不**匹配或拍平任何 `Data::Struct` 的字段。
 - **文档级挂载**：文档顶层 `@!...` 注解全部挂载在根 `BlockKind::Document(body)` 节点的 `attrs` 上，可通过 `block.doc_attrs()` 与 `block.doc_body()` 读取。
@@ -122,17 +124,18 @@ pub enum CustomValue {
     Float(f64),
     String(Arc<str>),
     Path(ResourcePath),
-    Data(Data),          // Data 及 POD struct 参数均保留名义信息存于此
+    Data(Data),                 // Data 及 POD struct 参数均保留名义信息存于此
     Inline(Inline),
     Block(Block),
-    List(Arc<[CustomValue]>),
+    DataList(Arc<[CustomValue]>),    // 纯数据列表（如 List<Int> / List<Path> / List<Data>）
+    ContentList(Arc<[CustomValue]>), // 内容列表（如 List<Inline> / List<Block>），即使为空也保留槽语义
 }
 ```
 
 `CustomNode` 遵循**「实现不透明、内容透明」**原则：
 - Notist 不需要知道这个原子组件在浏览器或其他后端里怎么画；
-- 传入的 `Data` 与 POD `struct` 均作为 `CustomValue::Data(Data)` 透传给后端；
-- 凡存放在 `props` 或 `default_slot` 里的 `Inline`、`Block` 和 `List<...>`，都会被所有树遍历与重写操作（`plain_text`、`headings`、`links`、`images`、`ids`、`rewrite_*`）递归穿透。
+- 传入的 `Data` 与 POD `struct` 均作为 `CustomValue::Data(Data)` 透传给后端；`List<Inline>` / `List<Block>` 与纯数据列表分别用 `ContentList` 和 `DataList` 表达，因此空内容列表 `()` 不会被误序列化成 `notist-*="[]"` 属性；
+- 存放在 `props` 或 `default_slot` 里的 `Inline`、`Block` 和内容列表会被块级与行内树遍历、重写及资源收集逻辑递归穿透（`Paragraph`/`Heading`/`Table` 内的 `InlineKind::Custom` 所携带的嵌套 `Block` 亦纳入统一遍历）。
 
 ---
 
@@ -189,7 +192,7 @@ pub enum CustomValue {
 由 `build_document_module` 生成的 `.md` 文档求值入口始终调用 `Block::document(body, doc_attrs, span)` 构造 `BlockKind::Document(body)`：
 
 - **主体隔离**：即使整篇文档正文只有一个块（如单段落），文档级 `@!{ title: "doc" }` 挂在 `Document` 上，正文块级 `@{ title: "fig" }` 挂在内部的 `Paragraph` 上，两者不会覆盖或混淆；
-- **空属性亦保留边界**：即使文档没有写任何 `@!...`（`doc_attrs` 为空），`BlockKind::Document` 也不会被展平或解包，且在调用 `sectionize()`、`rewrite_inlines()`、`rewrite_blocks()` 后始终保持 `BlockKind::Document` 外壳。
+- **空属性亦保留边界**：即使文档没有写任何 `@!...`（`doc_attrs` 为空），`BlockKind::Document` 也不会被展平或解包；`sectionize()` 与 `rewrite_inlines()` 始终保持 `BlockKind::Document` 外壳（对于 `rewrite_blocks(f)` / `map_blocks(f)`，重建后的根 `Document` 仍会传给回调 `f`，只要回调不显式替换根节点，外壳即保持不变）。
 
 ### 5.2 `Fragment` 规范化展平
 
@@ -204,7 +207,7 @@ pub enum CustomValue {
 解析与求值默认产出扁平的 `Heading` + 兄弟块序列，这样用户函数可以自由拼接和变换块。需要按标题层次构建文档大纲或输出 `<section>` 时，显式调用 `block.sectionize()`：
 
 - **保留 `Document` 边界**：若输入为 `BlockKind::Document(body)`，对其内部 `body` 递归执行 `sectionize()` 后仍返回 `Block::document(sectioned, self.attrs, self.span)`（即使文档 `attrs` 为空）。
-- **按层级嵌套折叠**：遇到 `Heading(level)` 时，将后续所有非更高级别标题的兄弟块收入其 `body`，递归构造嵌套的 `BlockKind::Section { heading, body }`。
+- **按层级嵌套折叠**：遇到 `Heading(level)` 时，若栈顶已有**同级或更高级**（`top.level >= level`）的 `Section`，先闭合出栈，再将当前标题入栈；仅更低级（数字更大）的标题嵌套成为子节，直至遇到下一个同级或更高级标题。
 - **精细化属性提升（`split_section_anchor`）**：仅将标题匿名 `Data::Dict` 中的 **`id`** 键提升到外层 `Section` 的 `attrs` 上；标题上其余匿名属性（如 `class`、`data-*`）以及全部类型化 `Data::Struct` 注解（如 `@Wide`、`@Agent { ... }`）**均保留在 `Heading` 节点本身**。
 - **容器递归**：递归处理 `Document`、`Div`、`SectionBox` 内部，保持 `CustomNode` 与其他块边界清晰。
 
@@ -212,15 +215,19 @@ pub enum CustomValue {
 
 - `Inline::rewrite(f)`：先递归重写子节点，再对当前节点调用 `f`；若所有子节点均指针相等（`ptr_eq`），避免重新分配 `Arc`。
 - `Block::rewrite_inlines(f)`：遍历所有 `Document`、`Paragraph`、`Heading`、`Table` 单元格及 `CustomNode`（含 `props` 与 `default_slot`）中的 `Inline` 树执行重写。
-- `Block::rewrite_blocks(f)`：自底向上重写整棵 `Block` 树（保留 `Document` 边界，并穿透 `CustomNode.props` 与 `CustomNode.default_slot`）。
+- `Block::rewrite_blocks(f)`：自底向上重写整棵 `Block` 树（穿透 `CustomNode.props` 与 `CustomNode.default_slot`；重建后的根 `Document` 本身也会调用一次 `f`，若需仅改写正文并确保保留根边界，可对 `doc_body()` 调用或仅对非 `Document` 变体做变换）。
 
-### 5.5 内置只读抽取方法
+### 5.5 内置只读抽取方法与统一目标遍历
 
 `Block`（及相应的 `Inline`）直接提供常用语义提取接口，均自动穿透 `Document` 以及 `CustomNode.props` / `CustomNode.default_slot`：
 
 - `doc_attrs() -> Option<&Attrs>` / `doc_body() -> &Block`：读取文档根元数据与正文主体。
 - `plain_text() -> String`：提取纯文本（块间以 `\n` 连接）。
 - `headings() -> Vec<(u8, String)>`：按文档顺序列出全部标题层级与纯文本。
-- `links() -> Vec<(Arc<str>, Span)>`：收集全部链接目标与源码位置（供断链检查、正反链索引）。
-- `images() -> Vec<(Arc<str>, Arc<str>, Span)>`：收集全部图片 `(target, alt, span)`（供资产打包）。
-- `ids() -> Vec<(Arc<str>, Span)>`：收集全部显式匿名 `@{ id: "..." }` 锚点。
+- `links() -> Vec<(Arc<str>, Span)>`：仅收集**字符串目标**链接 `InlineKind::Link`（不含 `LinkPath`）。
+- `images() -> Vec<(Arc<str>, Arc<str>, Span)>`：仅收集**字符串目标**图片 `InlineKind::Image`（不含 `ImagePath`）。
+- `ids() -> Vec<(Arc<str>, Span)>`：收集 IR 中所有节点上显式声明的匿名 `@{ id: "..." }`。
+
+> **注意区分 IR 摘要方法与完整发布/DOM 锚点**：
+> - 若索引器或发布器需要**同时**覆盖字符串目标与类型化 `ResourcePath`（`LinkPath`、`ImagePath`、组件 `CustomValue::Path` 以及嵌套在 `Data` 中的 `Data::Path`），应使用统一的类型化目标遍历与 `PublishPlan`（参见[HTML 映射规范](./html-mapping.md)与[架构文档](./architecture.md)），不要仅靠 `links()` / `images()`。
+> - `ids()` 返回的是 IR 上声明的全部 `id`，但并非所有 IR 节点都会生成可见 DOM 锚点（例如 `Document`、`Divider`、`CodeBlock` 及紧凑列表项中的 `Paragraph` 均不产出 DOM `id`）。最终可见 DOM 锚点集合由 `notist-html` 按真实渲染规则统一生成。

@@ -2,7 +2,7 @@ version = 1
 
 [[git]]
 url = "https://github.com/AzurIce/notist-components"
-rev = "f81c23a6326feafab0c44089ba891231c0cbc78a"
+rev = "c4b6e6cdef44bdc5d0dae19b212f3db9323c7330"
 
 [git.ref]
 default = true

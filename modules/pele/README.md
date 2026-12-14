@@ -11,7 +11,7 @@ source 是图形源码。theme 支持 auto、light、dark；其他值按 auto �
 
 浏览器组件使用固定版本 [Pele 1.6.0](https://github.com/obsidianmd/pele/releases/tag/1.6.0) 的 CDN ESM，首次呈现需要网络，无需单独构建模块。Notist 管线只保存调用参数；HTML host 注册 diagram/index.js 默认导出的 HTMLElement 类，由它在 Shadow DOM 中绘图。宿主的普通标签样式不影响 SVG，CSS 变量仍可继承。
 
-组件复用 Pele 的 mount，随源码、可用宽度和加载中的字体更新布局，图形缩小时提供缩放控件。断开时释放观察器与交互事件，重连时重新挂载；加载期间的旧请求不会覆盖新输入。颜色变化通过 CSS 生效，不重新绘图。renderedSvg 在当前输入成功绘制且组件连接时返回 SVG，更新中或失败时返回 null。
+组件复用 Pele 的 mount，随源码、可用宽度和加载中的字体更新布局，图形缩小时提供缩放控件；右下角提供展开按钮，通过 Shadow DOM 内原生 `<dialog>` Lightbox 放大查看并支持缩放与平移，可按 Esc、关闭按钮或点击遮罩层返回内联视图。断开时释放观察器与交互事件，重连时重新挂载；加载期间的旧请求不会覆盖新输入。颜色变化通过 CSS 生效，不重新绘图。renderedSvg 在当前输入成功绘制且组件连接时返回 SVG，更新中或失败时返回 null。
 
 源码错误由 Pele 在组件内显示，并保留上一次成功图形作为淡化预览；修改源码后可恢复。依赖加载失败也显示在组件内。
 
@@ -73,4 +73,4 @@ python3 -m http.server
 
 通过 HTTP 打开 /target/pele-demo/。Web 预览的资源根使用 ../modules/pele/，输出配置留空，源码路径使用 README.md。组件资源发布与参数协议见 [内容函数与输出绑定](https://github.com/AzurIce/notist/blob/main/docs/designs/content-functions.md)。
 
-tests/browser.cjs 使用 Playwright 检查发布后的 HTML、中文与长标签、CSS 隔离、主题、窄屏与缩放、更新与重连、错误恢复。先生成 target/pele-demo，再通过 HTTP 服务仓库，并在 NODE_PATH 上提供 Playwright，执行 `node modules/pele/tests/browser.cjs`。NOTIST_TEST_URL 指定服务地址，NOTIST_CHROMIUM 可指定浏览器路径。
+tests/browser.cjs 使用 Playwright 检查发布后的 HTML、中文与长标签、CSS 隔离、主题、窄屏与缩放、Lightbox 展开与交互、更新与重连、错误恢复。先生成 target/pele-demo，再通过 HTTP 服务仓库，并在 NODE_PATH 上提供 Playwright，执行 `node modules/pele/tests/browser.cjs`。NOTIST_TEST_URL 指定服务地址，NOTIST_CHROMIUM 可指定浏览器路径。

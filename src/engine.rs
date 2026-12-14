@@ -287,16 +287,52 @@ impl Engine {
         self
     }
 
+    /// Mount a virtual `.not` module under the built-in `"notist"` package
+    /// (e.g. `rel_path = "ssg/lib.not"` -> `#import "notist/ssg"`).
+    pub fn with_notist_module(
+        mut self,
+        rel_path: impl AsRef<str>,
+        source: impl Into<Arc<str>>,
+    ) -> Self {
+        Arc::make_mut(&mut self.package_context).mount_notist_module(rel_path.as_ref(), source);
+        self
+    }
+
+    /// Mount multiple virtual `(rel_path, source)` `.not` modules under the
+    /// built-in `"notist"` package.
+    pub fn with_notist_modules<P, S>(mut self, modules: impl IntoIterator<Item = (P, S)>) -> Self
+    where
+        P: AsRef<str>,
+        S: Into<Arc<str>>,
+    {
+        Arc::make_mut(&mut self.package_context).mount_notist_modules(modules);
+        self
+    }
+
     /// Configure pure in-memory [`PackageImportContext`] for package & builtin resolution.
-    pub fn with_package_context(mut self, context: PackageImportContext) -> Self {
+    /// Any virtual `"notist"` modules already mounted on this engine are preserved
+    /// unless overridden by `context`.
+    pub fn with_package_context(mut self, mut context: PackageImportContext) -> Self {
+        for (rel_path, source) in &self.package_context.notist_modules {
+            if !context.notist_modules.contains_key(rel_path) {
+                context.mount_notist_module(rel_path, Arc::clone(source));
+            }
+        }
         self.package_context = Arc::new(context);
         self
     }
 
     /// Attach a [`crate::packages::ResolvedPackageEnv`] (package import graph + dependency `.not` modules).
+    /// Any virtual `"notist"` modules already mounted on this engine are preserved.
     #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
     pub fn with_resolved_packages(mut self, env: &crate::packages::ResolvedPackageEnv) -> Self {
-        self.package_context = Arc::new(env.import_context.clone());
+        let mut context = env.import_context.clone();
+        for (rel_path, source) in &self.package_context.notist_modules {
+            if !context.notist_modules.contains_key(rel_path) {
+                context.mount_notist_module(rel_path, Arc::clone(source));
+            }
+        }
+        self.package_context = Arc::new(context);
         for module in &env.dep_modules {
             self.inline_sources
                 .push((module.module_key.clone(), Arc::clone(&module.source)));

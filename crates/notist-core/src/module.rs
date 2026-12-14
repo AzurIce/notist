@@ -23,10 +23,10 @@ use crate::editor::WidgetSlotKind;
 use crate::eval::{EvalLimits, ExecutionError, Value, eval_expr_with_shared_limits};
 use crate::frontend::{embedded, parse_markdown_document};
 use crate::lexer::ParseDiagnostic;
-use crate::package::{PackageImportContext, builtin_packages, is_canonical_package_module};
+use crate::package::{PackageId, PackageImportContext, is_canonical_package_module};
 use crate::parser::{parse_expr, parse_file};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticPhase {
@@ -1536,11 +1536,11 @@ pub(crate) fn analyze_shared_modules_with_context<'a>(
     collect_sinks: bool,
     import_context: &PackageImportContext,
 ) -> AnalyzedShared<'a> {
-    let mut module_paths = Vec::with_capacity(modules.len() + builtin_packages().len());
-    let mut module_ids = HashMap::with_capacity(modules.len() + builtin_packages().len());
+    let mut module_paths = Vec::with_capacity(modules.len());
+    let mut module_ids = HashMap::with_capacity(modules.len());
     let mut diagnostics = Vec::new();
-    let mut module_refs: Vec<&'a Module> = Vec::with_capacity(modules.len() + builtin_packages().len());
-    let mut kept_sources: Vec<&'a str> = Vec::with_capacity(modules.len() + builtin_packages().len());
+    let mut module_refs: Vec<&'a Module> = Vec::with_capacity(modules.len());
+    let mut kept_sources: Vec<&'a str> = Vec::with_capacity(modules.len());
 
     for &(raw_path, source, module) in modules {
         let path = normalize_module_key(raw_path).unwrap_or_else(|| raw_path.to_owned());
@@ -1558,17 +1558,6 @@ pub(crate) fn analyze_shared_modules_with_context<'a>(
         let idx = module_paths.len();
         module_ids.insert(path.clone(), ModuleId(idx));
         module_paths.push(path);
-        module_refs.push(module);
-        kept_sources.push(source);
-    }
-
-    for (path, source, module) in parsed_builtin_modules() {
-        if module_ids.contains_key(path) {
-            continue;
-        }
-        let idx = module_paths.len();
-        module_ids.insert(path.clone(), ModuleId(idx));
-        module_paths.push(path.clone());
         module_refs.push(module);
         kept_sources.push(source);
     }
@@ -1685,10 +1674,25 @@ pub fn check_parsed_modules_with_context(
     modules: &[(&str, &Module)],
     import_context: Arc<PackageImportContext>,
 ) -> Result<CheckedProject, Vec<ProjectDiagnostic>> {
-    let inputs: Vec<(&str, &str, &Module)> = modules.iter().map(|&(p, m)| (p, "", m)).collect();
+    let (mounted_notist, mut parse_diags) = parse_mounted_notist_modules(&import_context);
+    let mut seen: std::collections::HashSet<String> = modules
+        .iter()
+        .map(|&(p, _)| normalize_module_key(p).unwrap_or_else(|| p.to_owned()))
+        .collect();
+    let mut inputs: Vec<(&str, &str, &Module)> =
+        Vec::with_capacity(modules.len() + mounted_notist.len());
+    for &(p, m) in modules {
+        inputs.push((p, "", m));
+    }
+    for (path, src, module) in &mounted_notist {
+        if seen.insert(path.clone()) {
+            inputs.push((path.as_str(), src.as_ref(), module));
+        }
+    }
     let analyzed = analyze_shared_modules_with_context(&inputs, false, &import_context);
-    if !analyzed.diagnostics.is_empty() {
-        return Err(analyzed.diagnostics);
+    if !parse_diags.is_empty() || !analyzed.diagnostics.is_empty() {
+        parse_diags.extend(analyzed.diagnostics);
+        return Err(parse_diags);
     }
     let shared_lowered = analyzed
         .shared_lowered
@@ -1982,17 +1986,24 @@ fn resilient_topological_order(
     order
 }
 
-pub(crate) fn parsed_builtin_modules() -> &'static Vec<(String, &'static str, Module)> {
-    static PARSED: OnceLock<Vec<(String, &'static str, Module)>> = OnceLock::new();
-    PARSED.get_or_init(|| {
-        builtin_packages()
-            .iter()
-            .map(|pkg| {
-                let parsed = parse_file(pkg.module_path, pkg.source);
-                (pkg.module_path.to_owned(), pkg.source, parsed.program.root)
-            })
-            .collect()
-    })
+pub(crate) fn parse_mounted_notist_modules(
+    import_context: &PackageImportContext,
+) -> (Vec<(String, Arc<str>, Module)>, Vec<ProjectDiagnostic>) {
+    let notist_id = PackageId::notist();
+    let mut parsed_modules = Vec::with_capacity(import_context.notist_modules.len());
+    let mut diagnostics = Vec::new();
+    for (rel_path, source) in &import_context.notist_modules {
+        let mod_path = notist_id.module_path(rel_path);
+        let parsed = parse_file(&mod_path, source);
+        for diag in parsed.diagnostics {
+            diagnostics.push(ProjectDiagnostic {
+                module: mod_path.clone(),
+                kind: ProjectDiagnosticKind::Parse(diag),
+            });
+        }
+        parsed_modules.push((mod_path, Arc::clone(source), parsed.program.root));
+    }
+    (parsed_modules, diagnostics)
 }
 
 pub fn normalize_module_key(path: &str) -> Option<String> {

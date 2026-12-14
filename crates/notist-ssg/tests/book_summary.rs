@@ -1042,10 +1042,10 @@ fn handwritten_numbers_are_preserved_in_navigation_and_breadcrumbs() {
 }
 
 #[test]
-fn builtin_notist_book_collapsed_annotation_works_in_summary() {
+fn builtin_notist_ssg_book_collapsed_annotation_works_in_summary_and_rejects_legacy_notist_book() {
     let summary = "\
-#import \"notist/book\": Collapsed
-#import \"notist/book\" as b
+#import \"notist/ssg/book\": Collapsed
+#import \"notist/ssg/book\" as b
 
 # Summary
 
@@ -1053,16 +1053,38 @@ fn builtin_notist_book_collapsed_annotation_works_in_summary() {
 
 - @Collapsed[History](_logs/)
 - @b.Collapsed[Notes](_notes/)
+- @{ collapsed: true }[Archive](_archive/)
 ";
     let site = render(&[
         ("README.md", "# Home"),
         ("_logs/entry1.md", "# One"),
         ("_notes/note1.md", "# Note One"),
+        ("_archive/old.md", "# Old"),
         ("SUMMARY.md", summary),
     ]);
     let index = html(&site, "index.html");
     assert!(!branch_open(&index, "History"));
     assert!(!branch_open(&index, "Notes"));
+    assert!(!branch_open(&index, "Archive"));
     assert!(branch_open(&html(&site, "_logs/entry1/index.html"), "History"));
     assert!(branch_open(&html(&site, "_notes/note1/index.html"), "Notes"));
+    assert!(branch_open(&html(&site, "_archive/old/index.html"), "Archive"));
+
+    // Legacy removed `"notist/book"` produces a clean missing-module error.
+    let legacy_summary = "\
+#import \"notist/book\": Collapsed
+
+# Summary
+
+- @Collapsed[History](_logs/)
+";
+    let err = fail(&[
+        ("README.md", "# Home"),
+        ("_logs/entry1.md", "# One"),
+        ("SUMMARY.md", legacy_summary),
+    ]);
+    assert!(
+        err.to_string().contains("notist/book"),
+        "expected missing module error for legacy notist/book, got: {err}"
+    );
 }

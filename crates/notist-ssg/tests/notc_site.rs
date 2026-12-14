@@ -636,3 +636,82 @@ fn package_component_ambiguity_and_missing_override_errors() {
         "expected missing component override error, got: {err}"
     );
 }
+
+#[test]
+fn path_package_extensionless_submodules_and_ambiguity_in_ssg() {
+    let mut v = vault(&[
+        (
+            "Notist.toml",
+            "[package]\nname = \"site\"\n\n[dependencies]\nui = { path = \"packages/ui\" }\n",
+        ),
+        ("packages/ui/Notist.toml", "[package]\nname = \"ui\"\n"),
+        (
+            "packages/ui/lib.not",
+            "fn label() -> Inline { text(\"root\") }\n",
+        ),
+        (
+            "packages/ui/card.not",
+            "fn badge() -> Inline { text(\"card-sub\") }\n",
+        ),
+        (
+            "packages/ui/layout/grid/lib.not",
+            "fn grid_tag() -> Inline { text(\"grid-nested\") }\n",
+        ),
+        (
+            "packages/ui/dup.not",
+            "fn which() -> Inline { text(\"file\") }\n",
+        ),
+        (
+            "packages/ui/dup/lib.not",
+            "fn which() -> Inline { text(\"dir\") }\n",
+        ),
+        (
+            "content/index.md",
+            "\
+#import \"ui\" as ui
+#import \"ui/card\" as card
+#import \"ui/layout/grid\" as grid
+#import \"ui/dup.not\" as dup_file
+#import \"ui/dup/lib.not\" as dup_dir
+
+#ui.label()|#card.badge()|#grid.grid_tag()|#dup_file.which()|#dup_dir.which()
+",
+        ),
+    ]);
+
+    let out = Builder::default()
+        .build(&mut v, &SiteConfig::default())
+        .expect("path package submodules build cleanly");
+    let page = html(&out, "index.html");
+    assert!(
+        page.contains("root|card-sub|grid-nested|file|dir"),
+        "unexpected rendered page: {page}"
+    );
+
+    // Ambiguous extensionless `ui/dup` fails with a clear ambiguity error.
+    let mut amb_vault = vault(&[
+        (
+            "Notist.toml",
+            "[package]\nname = \"site\"\n\n[dependencies]\nui = { path = \"packages/ui\" }\n",
+        ),
+        ("packages/ui/Notist.toml", "[package]\nname = \"ui\"\n"),
+        ("packages/ui/lib.not", ""),
+        ("packages/ui/dup.not", "fn which() -> String { \"file\" }\n"),
+        (
+            "packages/ui/dup/lib.not",
+            "fn which() -> String { \"dir\" }\n",
+        ),
+        (
+            "content/index.md",
+            "#import \"ui/dup\" as d\n\n#d.which()\n",
+        ),
+    ]);
+    let err = Builder::default()
+        .build(&mut amb_vault, &SiteConfig::default())
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ambiguous") && msg.contains("dup.not") && msg.contains("dup/lib.not"),
+        "expected ambiguity diagnostic, got: {msg}"
+    );
+}

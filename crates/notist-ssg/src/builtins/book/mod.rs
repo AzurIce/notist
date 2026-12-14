@@ -99,7 +99,12 @@ impl SiteExtension for Book {
                 })
                 .collect();
             let virtual_name = "SUMMARY.md";
-            let block = match notist_core::check_parsed_modules(&[(virtual_name, &parsed.program.root)]) {
+            let mut summary_ctx = notist_core::PackageImportContext::default();
+            crate::mount_virtual_modules(&mut summary_ctx);
+            let block = match notist_core::check_parsed_modules_with_context(
+                &[(virtual_name, &parsed.program.root)],
+                std::sync::Arc::new(summary_ctx),
+            ) {
                 Ok(project) => match project.eval_document(virtual_name) {
                     Ok(block) => Some(block),
                     Err(err) => {

@@ -348,6 +348,10 @@ fn engine_for_file(
     let mut engine = notist::Engine::fs()
         .with_path_replacements(loaded.rules.clone())
         .with_replacements(loaded.specs.clone());
+    #[cfg(feature = "ssg")]
+    {
+        engine = engine.with_notist_modules(notist_ssg::virtual_modules());
+    }
     if let Some(env) = &loaded.packages {
         engine = engine.with_resolved_packages(env);
     }
@@ -922,6 +926,8 @@ fn check(file: &Path, config: Option<&Path>, offline: bool) -> ExitCode {
     let vroot = notist::engine::common_root_dir(&root_candidates);
 
     let mut session = notist::WorkspaceSession::new();
+    #[cfg(feature = "ssg")]
+    session.mount_notist_modules(notist_ssg::virtual_modules());
     let mut rel_to_fs: HashMap<String, PathBuf> = HashMap::with_capacity(loaded.len());
     for (fs_path, src) in &loaded {
         let rel = notist::engine::to_virtual_path(&vroot, fs_path);

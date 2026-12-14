@@ -1042,3 +1042,140 @@ fn badge_v() -> Inline { text(\"v2\") }
         std::fs::read_to_string(proj.join("notist-output/consumer/index.html")).unwrap();
     assert!(updated_html.contains("Version v2"), "updated: {updated_html}");
 }
+
+#[test]
+fn cli_unified_submodules_notist_protocols_and_reserved_name_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repos_dir = root.join("repos");
+    let cache_dir = root.join("xdg-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let env = [("XDG_CACHE_HOME", cache_dir.as_path())];
+
+    // Git package with extensionless submodules (`sub.not`, `nested/lib.not`, and ambiguous `dup`).
+    let (bare_ui, _) = make_bare_repo(
+        &repos_dir,
+        "uikit",
+        &[
+            ("Notist.toml", "[package]\nname = \"uikit\"\n"),
+            ("lib.not", "fn root_fn() -> Inline { text(\"git-root\") }\n"),
+            ("sub.not", "fn sub_fn() -> Inline { text(\"git-sub\") }\n"),
+            (
+                "nested/lib.not",
+                "fn nested_fn() -> Inline { text(\"git-nested\") }\n",
+            ),
+            ("dup.not", "fn pick() -> Inline { text(\"dup-file\") }\n"),
+            ("dup/lib.not", "fn pick() -> Inline { text(\"dup-dir\") }\n"),
+        ],
+    );
+    let git_url = url::Url::from_directory_path(&bare_ui).unwrap().to_string();
+
+    // Local path package with extensionless submodules.
+    write(
+        root,
+        "local-ui/Notist.toml",
+        "[package]\nname = \"local-ui\"\n",
+    );
+    write(
+        root,
+        "local-ui/lib.not",
+        "fn root_fn() -> Inline { text(\"path-root\") }\n",
+    );
+    write(
+        root,
+        "local-ui/card.not",
+        "fn card_fn() -> Inline { text(\"path-card\") }\n",
+    );
+    write(
+        root,
+        "local-ui/layout/grid/lib.not",
+        "fn grid_fn() -> Inline { text(\"path-grid\") }\n",
+    );
+
+    let site = root.join("site");
+    write(
+        &site,
+        "Notist.toml",
+        &format!(
+            r#"
+[package]
+name = "site"
+
+[dependencies]
+git_ui = {{ git = "{git_url}", branch = "main", package = "uikit" }}
+path_ui = {{ path = "../local-ui" }}
+
+[site]
+content = "content"
+"#
+        ),
+    );
+    write(
+        &site,
+        "content/index.md",
+        r#"
+@!Page { title: "Unified Submodules" }
+#import "notist/ssg": Page
+#import "notist/ssg/book": Collapsed
+#import "git_ui" as gu
+#import "git_ui/sub" as gsub
+#import "git_ui/nested" as gnest
+#import "git_ui/dup.not" as gdup_f
+#import "git_ui/dup/lib.not" as gdup_d
+#import "path_ui/card" as pcard
+#import "path_ui/layout/grid" as pgrid
+
+- @Collapsed [Home](index.md)
+
+#gu.root_fn()|#gsub.sub_fn()|#gnest.nested_fn()|#gdup_f.pick()|#gdup_d.pick()|#pcard.card_fn()|#pgrid.grid_fn()
+"#,
+    );
+
+    success(run_with_env(&site, &["fetch"], &env));
+    success(run_with_env(&site, &["--offline", "check"], &env));
+    success(run_with_env(&site, &["--offline", "build"], &env));
+    let html = std::fs::read_to_string(site.join("notist-output/site/index.html")).unwrap();
+    assert!(
+        html.contains("git-root|git-sub|git-nested|dup-file|dup-dir|path-card|path-grid"),
+        "unexpected html: {html}"
+    );
+
+    // Ambiguous extensionless submodule `git_ui/dup` fails cleanly in both `check` and `build`.
+    write(
+        &site,
+        "content/ambiguous.md",
+        "#import \"git_ui/dup\" as d\n\n#d.pick()\n",
+    );
+    failure(
+        run_with_env(&site, &["--offline", "check", "content/ambiguous.md"], &env),
+        "ambiguous",
+    );
+    std::fs::remove_file(site.join("content/ambiguous.md")).unwrap();
+
+    // Legacy removed `notist/book` fails cleanly.
+    write(
+        &site,
+        "content/legacy.md",
+        "#import \"notist/book\": Collapsed\n\nHi\n",
+    );
+    failure(
+        run_with_env(&site, &["--offline", "check", "content/legacy.md"], &env),
+        "notist/book",
+    );
+    std::fs::remove_file(site.join("content/legacy.md")).unwrap();
+
+    // Reserved package name `"notist"` is rejected in `[package].name` and `[dependencies]`.
+    let bad_pkg = root.join("bad-pkg");
+    write(&bad_pkg, "Notist.toml", "[package]\nname = \"notist\"\n");
+    write(&bad_pkg, "index.md", "# Hi\n");
+    failure(run(&bad_pkg, &["check", "index.md"]), "reserved");
+
+    let bad_dep = root.join("bad-dep");
+    write(
+        &bad_dep,
+        "Notist.toml",
+        "[package]\nname = \"app\"\n\n[dependencies]\nnotist = { path = \"../local-ui\" }\n",
+    );
+    write(&bad_dep, "index.md", "# Hi\n");
+    failure(run(&bad_dep, &["check", "index.md"]), "reserved");
+}

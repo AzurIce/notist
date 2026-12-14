@@ -21,8 +21,7 @@ use notist_core::{
     Block, CheckedProject, CoreDiagnostic, DataHost, Decl, DiagnosticPhase, DocumentError,
     EditorDocument, EvalLimits, Import, JsonValue, LineIndex, PackageImportContext, ParseResult,
     ProjectDiagnosticKind, ReplacementErrorKind, ReplacementSpec, Span, TypeError, Utf16OffsetMap,
-    Utf16Range, WidgetSlotKind, WidgetValue, builtin_package_source, builtin_packages,
-    check_project_with_context, format_replacement_error,
+    Utf16Range, WidgetSlotKind, WidgetValue, check_project_with_context, format_replacement_error,
     ide::{
         CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
         HoverInfo, LinkWarning, SemanticToken, SharedIdeModules, SignatureHelpInfo,
@@ -30,7 +29,7 @@ use notist_core::{
         check_document_links, extract_document_summary_with_context, is_valid_anchor_id,
         is_valid_ident, relative_posix_path, resolve_local_link_target,
     },
-    is_canonical_package_module, normalize_module_key, parse_document, parse_file,
+    is_canonical_package_module, normalize_module_key, normalize_path, parse_document, parse_file,
     parse_markdown_editor_decor, resolve_import_path,
 };
 
@@ -313,6 +312,7 @@ pub struct CodeActionSuggestion {
 /// Incremental, pure-memory workspace session backed by [`comemo`].
 pub struct WorkspaceSession {
     world: WorkspaceWorld,
+    mounted_notist_modules: BTreeMap<String, Arc<str>>,
     widget_limits: EvalLimits,
     evict_age: usize,
 }
@@ -327,6 +327,7 @@ impl WorkspaceSession {
     pub fn new() -> Self {
         Self {
             world: WorkspaceWorld::default(),
+            mounted_notist_modules: BTreeMap::new(),
             widget_limits: EvalLimits {
                 max_call_depth: 64,
                 max_steps: Some(100_000),
@@ -339,6 +340,58 @@ impl WorkspaceSession {
     pub fn with_widget_limits(mut self, limits: EvalLimits) -> Self {
         self.widget_limits = limits;
         self
+    }
+
+    /// Mount a virtual `.not` module under the built-in `"notist"` package.
+    /// Mounted modules are preserved across [`Self::set_package_context`] calls.
+    pub fn mount_notist_module(&mut self, rel_path: &str, source: impl Into<Arc<str>>) -> bool {
+        let Some(norm) = normalize_path(rel_path) else {
+            return false;
+        };
+        let src: Arc<str> = source.into();
+        if self
+            .mounted_notist_modules
+            .get(&norm)
+            .is_some_and(|existing| existing.as_ref() == src.as_ref())
+        {
+            return false;
+        }
+        self.mounted_notist_modules.insert(norm.clone(), Arc::clone(&src));
+        let mut ctx = (*self.world.package_context.ctx).clone();
+        ctx.mount_notist_module(&norm, src);
+        self.world.package_context = VersionedPackageContext {
+            rev: next_global_rev(),
+            ctx: Arc::new(ctx),
+        };
+        true
+    }
+
+    /// Mount multiple virtual `(rel_path, source)` `.not` modules under `"notist"`.
+    pub fn mount_notist_modules<P, S>(
+        &mut self,
+        modules: impl IntoIterator<Item = (P, S)>,
+    ) -> bool
+    where
+        P: AsRef<str>,
+        S: Into<Arc<str>>,
+    {
+        let mut changed = false;
+        for (rel_path, source) in modules {
+            if self.mount_notist_module(rel_path.as_ref(), source) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Look up the source of a mounted virtual `"notist"` module by its canonical
+    /// module key (e.g. `"notist/ssg/lib.not"` or `"notist/ssg/book.not"`).
+    pub fn notist_module_source(&self, module_key: &str) -> Option<Arc<str>> {
+        self.world
+            .package_context
+            .ctx
+            .notist_module_source(module_key)
+            .cloned()
     }
 
     /// Update active `Notist.toml` declaration replacement specifications.
@@ -355,8 +408,15 @@ impl WorkspaceSession {
     }
 
     /// Update active package & builtin import context for this workspace.
+    /// Any virtual `"notist"` modules mounted via [`Self::mount_notist_module`] /
+    /// [`Self::mount_notist_modules`] are preserved automatically.
     /// Returns `true` if the effective context changed.
-    pub fn set_package_context(&mut self, ctx: PackageImportContext) -> bool {
+    pub fn set_package_context(&mut self, mut ctx: PackageImportContext) -> bool {
+        for (rel_path, source) in &self.mounted_notist_modules {
+            if !ctx.notist_modules.contains_key(rel_path) {
+                ctx.mount_notist_module(rel_path, Arc::clone(source));
+            }
+        }
         if self.world.package_context.ctx.as_ref() == &ctx {
             return false;
         }
@@ -1349,27 +1409,13 @@ impl WorkspaceSession {
                         }
                     })
                     .collect();
-                for builtin in builtin_packages() {
-                    let spec = builtin.id.as_str();
+                for (spec, detail) in self.world.package_context.ctx.import_completion_targets(norm) {
                     let is_prefix = spec.starts_with(partial);
                     if partial.is_empty()
                         || is_prefix
                         || spec.to_lowercase().contains(&partial.to_lowercase())
                     {
-                        candidates.push((
-                            !is_prefix,
-                            spec.to_owned(),
-                            format!("builtin package {}", builtin.id),
-                        ));
-                    }
-                }
-                for (alias, pkg_id) in self.world.package_context.ctx.dependency_aliases_for(norm) {
-                    let is_prefix = alias.starts_with(partial);
-                    if partial.is_empty()
-                        || is_prefix
-                        || alias.to_lowercase().contains(&partial.to_lowercase())
-                    {
-                        candidates.push((!is_prefix, alias, format!("package {pkg_id}")));
+                        candidates.push((!is_prefix, spec, detail));
                     }
                 }
                 candidates.sort();
@@ -1896,7 +1942,7 @@ fn collect_not_closure(
             let Ok(target) = pkg_ctx.ctx.resolve_import(&cur, &imp.path) else {
                 continue;
             };
-            if builtin_package_source(&target).is_some() {
+            if pkg_ctx.ctx.notist_module_source(&target).is_some() {
                 continue;
             }
             if !visited.insert(target.clone()) {
@@ -2282,7 +2328,7 @@ fn memo_eval_single_widget(
     let mut queue: VecDeque<String> = VecDeque::new();
     for imp in doc_imports.iter() {
         if let Ok(target) = pkg_ctx.ctx.resolve_import(doc_path, &imp.path)
-            && builtin_package_source(&target).is_none()
+            && pkg_ctx.ctx.notist_module_source(&target).is_none()
             && visited.insert(target.clone())
             && world.file(&target).is_some()
         {
@@ -2294,7 +2340,7 @@ fn memo_eval_single_widget(
         let nested = memo_file_imports(world, &cur);
         for imp in nested.iter() {
             if let Ok(target) = pkg_ctx.ctx.resolve_import(&cur, &imp.path)
-                && builtin_package_source(&target).is_none()
+                && pkg_ctx.ctx.notist_module_source(&target).is_none()
                 && visited.insert(target.clone())
                 && world.file(&target).is_some()
             {

@@ -19,6 +19,10 @@ mod themes;
 pub mod vault;
 
 pub use build::BuildOutput;
+pub use builtins::{
+    SSG_BOOK_REL_PATH, SSG_BOOK_SOURCE, SSG_LIB_REL_PATH, SSG_LIB_SOURCE, book_collapsed_type_id,
+    mount_virtual_modules, ssg_page_type_id, virtual_modules,
+};
 pub use config::{Mount, SiteConfig};
 pub use diag::{Diagnostic, DiagnosticCode, Phase, SourceDiagnostic, TextRange, TextSize};
 pub use document::{Heading, Page};

@@ -1,20 +1,18 @@
 //! Pure in-memory package identity, virtual file trees, resolver trait, and
-//! embedded `notist/*` virtual protocol packages (`notist/ssg`, `notist/book`).
+//! injectable virtual module mounting on the single built-in `"notist"` package.
 //!
-//! `notist-core` performs zero filesystem IO and zero network calls; native
-//! hosts populate [`Package`]s and [`PackageResolver`]s and inject them here.
+//! `notist-core` performs zero filesystem IO, zero network calls, and contains
+//! zero hardcoded downstream protocol definitions (such as SSG or book schemas).
+//! Hosts mount virtual `.not` modules onto `"notist"` and inject resolved
+//! third-party packages via [`Package`] / [`PackageResolver`] / [`PackageImportContext`].
 
 use crate::ast::Decl;
 use crate::check::TypeError;
-use crate::data::TypeId;
 use crate::module::{normalize_path, resolve_import_path};
 use crate::parser::parse_file;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::{Arc, OnceLock};
-
-const BUILTIN_SSG_LIB: &str = include_str!("../builtins/ssg/lib.not");
-const BUILTIN_BOOK_LIB: &str = include_str!("../builtins/book/lib.not");
+use std::sync::Arc;
 
 /// Canonical global identity of a Notist package, decoupled from any local
 /// alias in `[dependencies]`.
@@ -27,12 +25,9 @@ impl PackageId {
         Self(raw.into())
     }
 
+    /// Canonical identity of the single unified built-in `"notist"` package.
     pub fn notist() -> Self {
         Self(Arc::from("notist"))
-    }
-
-    pub fn builtin(name: &str) -> Self {
-        Self(Arc::from(format!("notist/{name}")))
     }
 
     pub fn git(normalized_url: &str, selector: &str) -> Self {
@@ -47,12 +42,18 @@ impl PackageId {
         &self.0
     }
 
+    /// Returns `true` if this is the canonical built-in `"notist"` package.
     pub fn is_builtin(&self) -> bool {
+        self.0.as_ref() == "notist"
+    }
+
+    /// Returns `true` if this ID is `"notist"` or claims the reserved `"notist/*"` prefix.
+    pub fn is_reserved_builtin(&self) -> bool {
         self.0.as_ref() == "notist" || self.0.starts_with("notist/")
     }
 
     /// Canonical module path for `rel_path` inside this package
-    /// (e.g. `notist/book/lib.not`, `git+https://...#pele/lib.not`).
+    /// (e.g. `notist/ssg/lib.not`, `notist/ssg/book.not`, `git+https://...#pele/lib.not`).
     pub fn module_path(&self, rel_path: &str) -> String {
         let norm = normalize_path(rel_path).unwrap_or_else(|| rel_path.to_owned());
         format!("{}/{norm}", self.0)
@@ -166,12 +167,67 @@ pub struct Package {
     pub files: Arc<dyn FileTree>,
 }
 
+impl Package {
+    /// Resolve a bare package import (`None` for the package entry, or `Some(subpath)`
+    /// for a submodule) against this package's [`FileTree`] using the unified
+    /// `.not` / `/lib.not` resolution rule.
+    pub fn resolve_subpath(
+        &self,
+        specifier: &str,
+        sub_rel: Option<&str>,
+    ) -> Result<String, ResolveError> {
+        match sub_rel {
+            None => {
+                let norm = normalize_path(&self.manifest.entry).ok_or_else(|| {
+                    ResolveError::InvalidPath {
+                        path: specifier.to_owned(),
+                        reason: "invalid package entry path".to_owned(),
+                    }
+                })?;
+                if self.files.exists(&norm) {
+                    Ok(norm)
+                } else {
+                    Err(ResolveError::MissingEntry {
+                        package: self.id.clone(),
+                        path: norm,
+                    })
+                }
+            }
+            Some(sub) => resolve_package_subpath(&self.id, specifier, sub, |p| self.files.exists(p)),
+        }
+    }
+}
+
 impl fmt::Debug for Package {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Package")
             .field("id", &self.id)
             .field("manifest", &self.manifest)
             .finish()
+    }
+}
+
+/// Build a virtual [`Package`] representing the built-in `"notist"` package
+/// populated with caller-supplied `(rel_path, source)` virtual `.not` files.
+pub fn notist_virtual_package<P, S>(modules: impl IntoIterator<Item = (P, S)>) -> Package
+where
+    P: AsRef<str>,
+    S: AsRef<str>,
+{
+    let mut files = MemoryFileTree::new();
+    for (rel_path, source) in modules {
+        files.insert(rel_path.as_ref(), source.as_ref().as_bytes());
+    }
+    Package {
+        id: PackageId::notist(),
+        manifest: PackageManifest {
+            name: "notist".to_owned(),
+            version: None,
+            entry: "lib.not".to_owned(),
+            dependencies: BTreeMap::new(),
+            components: Vec::new(),
+        },
+        files: Arc::new(files),
     }
 }
 
@@ -183,11 +239,30 @@ pub struct ResolvedImport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
-    UnknownPackage { from: PackageId, alias: String },
-    MissingEntry { package: PackageId, path: String },
-    InvalidPath { path: String, reason: String },
-    NotCached { package: String, message: String },
-    DependencyCycle { cycle: Vec<String> },
+    UnknownPackage {
+        from: PackageId,
+        alias: String,
+    },
+    MissingEntry {
+        package: PackageId,
+        path: String,
+    },
+    AmbiguousSubmodule {
+        package: PackageId,
+        specifier: String,
+        candidates: [String; 2],
+    },
+    InvalidPath {
+        path: String,
+        reason: String,
+    },
+    NotCached {
+        package: String,
+        message: String,
+    },
+    DependencyCycle {
+        cycle: Vec<String>,
+    },
     Io(String),
 }
 
@@ -200,6 +275,15 @@ impl fmt::Display for ResolveError {
             Self::MissingEntry { package, path } => {
                 write!(f, "missing module `{path}` in package `{package}`")
             }
+            Self::AmbiguousSubmodule {
+                package,
+                specifier,
+                candidates,
+            } => write!(
+                f,
+                "ambiguous submodule import `{specifier}` in package `{package}`: both `{}` and `{}` exist",
+                candidates[0], candidates[1]
+            ),
             Self::InvalidPath { path, reason } => {
                 write!(f, "invalid package path `{path}`: {reason}")
             }
@@ -223,90 +307,48 @@ pub trait PackageResolver: Send + Sync {
     fn load_package(&self, id: &PackageId) -> Result<Arc<Package>, ResolveError>;
 }
 
-/// Embedded official protocol package (`notist/ssg`, `notist/book`).
-#[derive(Debug, Clone)]
-pub struct BuiltinPackageInfo {
-    pub id: PackageId,
-    pub name: &'static str,
-    pub entry: &'static str,
-    pub module_path: &'static str,
-    pub source: &'static str,
-}
-
-/// All embedded virtual protocol packages (`notist/ssg`, `notist/book`).
-pub fn builtin_packages() -> &'static [BuiltinPackageInfo] {
-    static BUILTINS: OnceLock<Vec<BuiltinPackageInfo>> = OnceLock::new();
-    BUILTINS.get_or_init(|| {
-        vec![
-            BuiltinPackageInfo {
-                id: PackageId::builtin("ssg"),
-                name: "ssg",
-                entry: "lib.not",
-                module_path: "notist/ssg/lib.not",
-                source: BUILTIN_SSG_LIB,
-            },
-            BuiltinPackageInfo {
-                id: PackageId::builtin("book"),
-                name: "book",
-                entry: "lib.not",
-                module_path: "notist/book/lib.not",
-                source: BUILTIN_BOOK_LIB,
-            },
-        ]
-    })
-}
-
-/// Resolve a `notist/*` specifier (e.g. `"notist/ssg"`, `"notist/book"`,
-/// or `"notist/ssg/lib.not"`) to a [`BuiltinPackageInfo`].
-pub fn builtin_package(specifier: &str) -> Option<&'static BuiltinPackageInfo> {
-    let builtins = builtin_packages();
-    builtins
-        .iter()
-        .find(|pkg| pkg.id.as_str() == specifier || pkg.module_path == specifier)
-}
-
-/// Return the embedded `.not` source for a builtin module path (e.g. `"notist/ssg/lib.not"`).
-pub fn builtin_package_source(module_path: &str) -> Option<&'static str> {
-    builtin_packages()
-        .iter()
-        .find(|pkg| pkg.module_path == module_path)
-        .map(|pkg| pkg.source)
-}
-
-/// Return the builtin [`Package`] wrapper for a builtin [`PackageId`].
-pub fn load_builtin_package(id: &PackageId) -> Option<Package> {
-    let info = builtin_packages().iter().find(|p| &p.id == id)?;
-    let mut files = MemoryFileTree::new();
-    files.insert(info.entry, info.source.as_bytes());
-    Some(Package {
-        id: info.id.clone(),
-        manifest: PackageManifest {
-            name: info.name.to_owned(),
-            version: None,
-            entry: info.entry.to_owned(),
-            dependencies: BTreeMap::new(),
-            components: Vec::new(),
-        },
-        files: Arc::new(files),
-    })
-}
-
-/// Canonical `TypeId` for `notist/ssg`'s `Page` struct (`notist/ssg/lib.not::Page`).
-pub fn ssg_page_type_id() -> TypeId {
-    TypeId::new("notist/ssg/lib.not", "Page")
-}
-
-/// Canonical `TypeId` for `notist/book`'s `Collapsed` struct (`notist/book/lib.not::Collapsed`).
-pub fn book_collapsed_type_id() -> TypeId {
-    TypeId::new("notist/book/lib.not", "Collapsed")
-}
-
-/// Resolve a `notist/*` import specifier.
-pub fn resolve_builtin_specifier(specifier: &str) -> Result<String, TypeError> {
-    if let Some(pkg) = builtin_package(specifier) {
-        Ok(pkg.module_path.to_owned())
-    } else {
-        Err(TypeError::MissingModule(specifier.to_owned()))
+/// Resolve a submodule path `subpath` inside `package` using `exists(rel_path)`.
+///
+/// Unified resolution rule for ALL packages (builtin `"notist"` and external alike):
+/// - If `subpath` ends with `.not`: look up exact `<subpath>`.
+/// - Otherwise (extensionless, e.g. `"ssg"`, `"ssg/book"`, `"card"`, `"layout/grid"`):
+///   check BOTH `<subpath>.not` AND `<subpath>/lib.not`:
+///   - Exactly one exists -> `Ok(resolved)`
+///   - Both exist -> `Err(ResolveError::AmbiguousSubmodule { .. })`
+///   - Neither exists -> `Err(ResolveError::MissingEntry { .. })`
+pub fn resolve_package_subpath(
+    package: &PackageId,
+    specifier: &str,
+    subpath: &str,
+    exists: impl Fn(&str) -> bool,
+) -> Result<String, ResolveError> {
+    let norm = normalize_path(subpath).ok_or_else(|| ResolveError::InvalidPath {
+        path: specifier.to_owned(),
+        reason: "invalid submodule path".to_owned(),
+    })?;
+    if norm.ends_with(".not") {
+        if exists(&norm) {
+            return Ok(norm);
+        }
+        return Err(ResolveError::MissingEntry {
+            package: package.clone(),
+            path: norm,
+        });
+    }
+    let file_candidate = format!("{norm}.not");
+    let dir_candidate = format!("{norm}/lib.not");
+    match (exists(&file_candidate), exists(&dir_candidate)) {
+        (true, false) => Ok(file_candidate),
+        (false, true) => Ok(dir_candidate),
+        (true, true) => Err(ResolveError::AmbiguousSubmodule {
+            package: package.clone(),
+            specifier: specifier.to_owned(),
+            candidates: [file_candidate, dir_candidate],
+        }),
+        (false, false) => Err(ResolveError::MissingEntry {
+            package: package.clone(),
+            path: norm,
+        }),
     }
 }
 
@@ -386,12 +428,10 @@ pub fn package_slug(pkg_id: &PackageId, pkg_name: &str) -> String {
     format!("{name_part}-{short:08x}")
 }
 
-/// Check if `path` is already a canonical package module key (`notist/<pkg>/...`,
+/// Check if `path` is already a canonical package module key (`notist/...`,
 /// `git+...`, or `path+...`) whose prefix must not be mangled by `normalize_path`.
 pub fn is_canonical_package_module(path: &str) -> bool {
-    path.starts_with("git+")
-        || path.starts_with("path+")
-        || builtin_packages().iter().any(|p| p.module_path == path)
+    path.starts_with("git+") || path.starts_with("path+") || path.starts_with("notist/")
 }
 
 /// Pure in-memory package-aware import resolution context stored inside
@@ -406,6 +446,12 @@ pub struct PackageImportContext {
     pub package_prefixes: BTreeMap<PackageId, Option<String>>,
     /// Per-package dependency alias table: `from_pkg -> (alias -> (target_pkg, target_entry))`.
     pub package_deps: BTreeMap<PackageId, BTreeMap<String, (PackageId, String)>>,
+    /// Known normalized `.not` file paths inside each package (used for unified
+    /// `<pkg>/<subpath>` resolution and IDE import completions).
+    pub package_files: BTreeMap<PackageId, BTreeSet<String>>,
+    /// Virtual `.not` modules mounted under the single built-in `"notist"` package,
+    /// keyed by normalized relative path (e.g. `"ssg/lib.not"`, `"ssg/book.not"`).
+    pub notist_modules: BTreeMap<String, Arc<str>>,
     /// Default package for standalone documents evaluated against this context.
     pub default_package: Option<PackageId>,
     /// When `true`, bare specifiers without `./` or `../` are strictly treated as
@@ -419,9 +465,84 @@ impl PackageImportContext {
     pub fn is_empty(&self) -> bool {
         self.module_packages.is_empty()
             && self.package_deps.is_empty()
+            && self.package_files.is_empty()
+            && self.notist_modules.is_empty()
             && self.default_package.is_none()
             && !self.strict_packages
             && self.explicit_errors.is_empty()
+    }
+
+    /// Mount a virtual `.not` module under the built-in `"notist"` package
+    /// (e.g. `rel_path = "ssg/lib.not"` -> canonical module key `"notist/ssg/lib.not"`).
+    pub fn mount_notist_module(
+        &mut self,
+        rel_path: &str,
+        source: impl Into<Arc<str>>,
+    ) -> &mut Self {
+        if let Some(norm) = normalize_path(rel_path) {
+            let notist_id = PackageId::notist();
+            let module_key = notist_id.module_path(&norm);
+            self.notist_modules.insert(norm.clone(), source.into());
+            self.package_files
+                .entry(notist_id.clone())
+                .or_default()
+                .insert(norm);
+            self.package_prefixes
+                .entry(notist_id.clone())
+                .or_insert_with(|| Some("notist".to_owned()));
+            self.module_packages.insert(module_key, notist_id);
+        }
+        self
+    }
+
+    /// Mount multiple virtual `(rel_path, source)` `.not` modules under `"notist"`.
+    pub fn mount_notist_modules<P, S>(
+        &mut self,
+        modules: impl IntoIterator<Item = (P, S)>,
+    ) -> &mut Self
+    where
+        P: AsRef<str>,
+        S: Into<Arc<str>>,
+    {
+        for (rel_path, source) in modules {
+            self.mount_notist_module(rel_path.as_ref(), source);
+        }
+        self
+    }
+
+    /// Mount all `.not` files from a [`FileTree`] under the built-in `"notist"` package.
+    pub fn mount_notist_tree(&mut self, tree: &dyn FileTree) -> &mut Self {
+        for rel_path in tree.list_files() {
+            if rel_path.ends_with(".not")
+                && let Ok(src) = tree.read_str(&rel_path)
+            {
+                self.mount_notist_module(&rel_path, src);
+            }
+        }
+        self
+    }
+
+    /// Builder-style variant of [`Self::mount_notist_module`].
+    pub fn with_notist_module(mut self, rel_path: &str, source: impl Into<Arc<str>>) -> Self {
+        self.mount_notist_module(rel_path, source);
+        self
+    }
+
+    /// Builder-style variant of [`Self::mount_notist_modules`].
+    pub fn with_notist_modules<P, S>(mut self, modules: impl IntoIterator<Item = (P, S)>) -> Self
+    where
+        P: AsRef<str>,
+        S: Into<Arc<str>>,
+    {
+        self.mount_notist_modules(modules);
+        self
+    }
+
+    /// Look up the source of a mounted `"notist"` virtual module by its canonical
+    /// module key (e.g. `"notist/ssg/lib.not"` or `"notist/ssg/book.not"`).
+    pub fn notist_module_source(&self, module_key: &str) -> Option<&Arc<str>> {
+        let rel = module_key.strip_prefix("notist/")?;
+        self.notist_modules.get(rel)
     }
 
     pub fn module_key(&self, pkg: &PackageId, rel_path: &str) -> String {
@@ -439,7 +560,60 @@ impl PackageImportContext {
             .or(self.default_package.as_ref())
     }
 
+    fn resolve_in_package(
+        &self,
+        target_pkg: &PackageId,
+        target_entry: &str,
+        specifier: &str,
+        sub_rel: Option<&str>,
+    ) -> Result<String, TypeError> {
+        let pkg_files = self.package_files.get(target_pkg);
+        let exists = |rel: &str| -> bool {
+            if target_pkg.is_builtin() {
+                self.notist_modules.contains_key(rel)
+                    || pkg_files.is_some_and(|files| files.contains(rel))
+            } else {
+                pkg_files.is_some_and(|files| files.contains(rel))
+            }
+        };
+
+        let rel = match sub_rel {
+            None => {
+                let norm_entry = normalize_path(target_entry)
+                    .ok_or_else(|| TypeError::InvalidImportPath(specifier.to_owned()))?;
+                if (target_pkg.is_builtin() || pkg_files.is_some()) && !exists(&norm_entry) {
+                    return Err(TypeError::MissingModule(specifier.to_owned()));
+                }
+                norm_entry
+            }
+            Some(sub) => {
+                if target_pkg.is_builtin() || pkg_files.is_some() {
+                    resolve_package_subpath(target_pkg, specifier, sub, exists).map_err(|err| {
+                        match err {
+                            ResolveError::InvalidPath { .. } => {
+                                TypeError::InvalidImportPath(specifier.to_owned())
+                            }
+                            ResolveError::MissingEntry { .. } => {
+                                TypeError::MissingModule(specifier.to_owned())
+                            }
+                            other => TypeError::PackageResolve(other.to_string()),
+                        }
+                    })?
+                } else {
+                    normalize_path(sub)
+                        .ok_or_else(|| TypeError::InvalidImportPath(specifier.to_owned()))?
+                }
+            }
+        };
+        Ok(self.module_key(target_pkg, &rel))
+    }
+
     /// Resolve `specifier` imported from `from_module`.
+    ///
+    /// All bare import specifiers split uniformly on the first `/`:
+    /// - `<pkg>` -> resolves package `<pkg>`'s entry (`lib.not` or manifest `entry`)
+    /// - `<pkg>/<subpath>` -> resolves submodule `<subpath>` inside `<pkg>`
+    ///   (exact if ending in `.not`, otherwise checking `<subpath>.not` and `<subpath>/lib.not`)
     pub fn resolve_import(&self, from_module: &str, specifier: &str) -> Result<String, TypeError> {
         if specifier.is_empty() || specifier.starts_with('/') || specifier.contains('\\') {
             return Err(TypeError::InvalidImportPath(specifier.to_owned()));
@@ -460,33 +634,33 @@ impl PackageImportContext {
             return resolve_import_path(from_module, specifier);
         }
 
-        // 2. Builtin reserved namespace (`notist/*`)
-        if specifier == "notist" || specifier.starts_with("notist/") {
-            return resolve_builtin_specifier(specifier);
-        }
-
-        // 3. Bare package specifier (`<alias>` or `<alias>/<rel_path>`)
-        let (alias, sub_rel) = match specifier.split_once('/') {
-            Some((a, rest)) => (a, Some(rest)),
+        // 2. Unified bare package specifier: split on the FIRST `/` for ALL packages.
+        let (pkg_name, sub_rel) = match specifier.split_once('/') {
+            Some((head, rest)) => (head, Some(rest)),
             None => (specifier, None),
         };
-        if alias.is_empty() {
+        if pkg_name.is_empty() {
             return Err(TypeError::InvalidImportPath(specifier.to_owned()));
         }
 
+        // 2a. Built-in `"notist"` package (implicitly available without manifest declaration).
+        if pkg_name == "notist" {
+            let notist_id = PackageId::notist();
+            return self.resolve_in_package(&notist_id, "lib.not", specifier, sub_rel);
+        }
+
+        // 2b. External dependency alias declared in the importing package's `[dependencies]`.
         if let Some(from_pkg) = self.owning_package(from_module) {
-            if let Some(msg) = self.explicit_errors.get(&(from_pkg.clone(), alias.to_owned())) {
+            if let Some(msg) = self
+                .explicit_errors
+                .get(&(from_pkg.clone(), pkg_name.to_owned()))
+            {
                 return Err(TypeError::PackageResolve(msg.clone()));
             }
             if let Some(deps) = self.package_deps.get(from_pkg)
-                && let Some((target_pkg, target_entry)) = deps.get(alias)
+                && let Some((target_pkg, target_entry)) = deps.get(pkg_name)
             {
-                let rel = match sub_rel {
-                    Some(sub) => normalize_path(sub)
-                        .ok_or_else(|| TypeError::InvalidImportPath(specifier.to_owned()))?,
-                    None => target_entry.clone(),
-                };
-                return Ok(self.module_key(target_pkg, &rel));
+                return self.resolve_in_package(target_pkg, target_entry, specifier, sub_rel);
             }
             if self.strict_packages {
                 return Err(TypeError::MissingModule(specifier.to_owned()));
@@ -495,11 +669,11 @@ impl PackageImportContext {
             return Err(TypeError::MissingModule(specifier.to_owned()));
         }
 
-        // 4. Legacy unpackaged fallback (`check_project(&[("ui.not", ...)])` without Notist.toml)
+        // 3. Legacy unpackaged fallback (`check_project(&[("ui.not", ...)])` without Notist.toml)
         resolve_import_path(from_module, specifier)
     }
 
-    /// Dependency aliases visible to `from_module` (used for LSP `#import "..."` completion).
+    /// Dependency aliases visible to `from_module`.
     pub fn dependency_aliases_for(&self, from_module: &str) -> Vec<(String, PackageId)> {
         let Some(pkg) = self.owning_package(from_module) else {
             return Vec::new();
@@ -513,6 +687,67 @@ impl PackageImportContext {
             })
             .unwrap_or_default()
     }
+
+    /// Suggest `(specifier, detail)` import completion candidates visible to `from_module`,
+    /// covering mounted `"notist"` virtual submodules as well as declared dependency aliases
+    /// and their submodules.
+    pub fn import_completion_targets(&self, from_module: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+
+        // 1. Mounted virtual submodules on the unified `"notist"` package.
+        if !self.notist_modules.is_empty() {
+            let files: BTreeSet<&str> = self.notist_modules.keys().map(String::as_str).collect();
+            for &rel in &files {
+                let spec = format_submodule_specifier("notist", rel, "lib.not", &files);
+                out.push((spec, format!("builtin module notist/{rel}")));
+            }
+        }
+
+        // 2. Declared dependency aliases and their submodules.
+        if let Some(from_pkg) = self.owning_package(from_module)
+            && let Some(deps) = self.package_deps.get(from_pkg)
+        {
+            for (alias, (target_pkg, entry)) in deps {
+                out.push((alias.clone(), format!("package {target_pkg}")));
+                if let Some(pkg_files) = self.package_files.get(target_pkg) {
+                    let norm_entry = normalize_path(entry).unwrap_or_else(|| entry.clone());
+                    let file_set: BTreeSet<&str> = pkg_files.iter().map(String::as_str).collect();
+                    for &rel in &file_set {
+                        if rel == norm_entry {
+                            continue;
+                        }
+                        let spec = format_submodule_specifier(alias, rel, &norm_entry, &file_set);
+                        out.push((spec, format!("module {rel} in {target_pkg}")));
+                    }
+                }
+            }
+        }
+
+        out
+    }
+}
+
+fn format_submodule_specifier(
+    pkg_prefix: &str,
+    rel_path: &str,
+    entry_rel: &str,
+    all_files: &BTreeSet<&str>,
+) -> String {
+    if rel_path == entry_rel {
+        return pkg_prefix.to_owned();
+    }
+    if let Some(dir) = rel_path.strip_suffix("/lib.not") {
+        let sibling_file = format!("{dir}.not");
+        if !all_files.contains(sibling_file.as_str()) {
+            return format!("{pkg_prefix}/{dir}");
+        }
+    } else if let Some(stem) = rel_path.strip_suffix(".not") {
+        let sibling_dir = format!("{stem}/lib.not");
+        if !all_files.contains(sibling_dir.as_str()) {
+            return format!("{pkg_prefix}/{stem}");
+        }
+    }
+    format!("{pkg_prefix}/{rel_path}")
 }
 
 /// Pure in-memory result of loading a transitive package graph via [`PackageResolver`].
@@ -523,21 +758,72 @@ pub struct LoadedPackageGraph {
     pub context: PackageImportContext,
 }
 
+impl LoadedPackageGraph {
+    /// Mount a virtual `.not` module under `"notist"` on this loaded graph.
+    pub fn mount_notist_module(
+        &mut self,
+        rel_path: &str,
+        source: impl Into<Arc<str>>,
+    ) -> &mut Self {
+        self.context.mount_notist_module(rel_path, source);
+        self
+    }
+
+    /// Mount multiple virtual `(rel_path, source)` `.not` modules under `"notist"`.
+    pub fn mount_notist_modules<P, S>(
+        &mut self,
+        modules: impl IntoIterator<Item = (P, S)>,
+    ) -> &mut Self
+    where
+        P: AsRef<str>,
+        S: Into<Arc<str>>,
+    {
+        self.context.mount_notist_modules(modules);
+        self
+    }
+
+    /// Builder-style variant of [`Self::mount_notist_modules`].
+    pub fn with_notist_modules<P, S>(mut self, modules: impl IntoIterator<Item = (P, S)>) -> Self
+    where
+        P: AsRef<str>,
+        S: Into<Arc<str>>,
+    {
+        self.mount_notist_modules(modules);
+        self
+    }
+}
+
 /// Load a complete transitive package & module graph starting from `root_pkg` and
-/// optional initial `(package_id, rel_path)` entry files using a pure [`PackageResolver`].
+/// optional initial entry files using a pure [`PackageResolver`].
 ///
-/// Enforces per-package dependency alias isolation and detects package dependency cycles.
+/// Enforces per-package dependency alias isolation, rejects reserved `"notist"`
+/// third-party declarations, and detects package dependency cycles.
 pub fn load_package_graph(
     resolver: &dyn PackageResolver,
     root_pkg: &PackageId,
     entry_files: &[&str],
 ) -> Result<LoadedPackageGraph, ResolveError> {
+    load_package_graph_with_notist_modules::<&str, &str>(resolver, root_pkg, entry_files, [])
+}
+
+/// Same as [`load_package_graph`], also mounting virtual `.not` modules under `"notist"`.
+pub fn load_package_graph_with_notist_modules<P, S>(
+    resolver: &dyn PackageResolver,
+    root_pkg: &PackageId,
+    entry_files: &[&str],
+    notist_modules: impl IntoIterator<Item = (P, S)>,
+) -> Result<LoadedPackageGraph, ResolveError>
+where
+    P: AsRef<str>,
+    S: Into<Arc<str>>,
+{
     let mut packages: BTreeMap<PackageId, Arc<Package>> = BTreeMap::new();
     let mut context = PackageImportContext {
         default_package: Some(root_pkg.clone()),
         strict_packages: true,
         ..PackageImportContext::default()
     };
+    context.mount_notist_modules(notist_modules);
 
     // 1. Package-level DFS for cycle detection & dependency map construction.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -569,17 +855,22 @@ pub fn load_package_graph(
                 }
             }
         }
-        if pkg_id.is_builtin() {
+        if pkg_id.is_reserved_builtin() {
             return Err(ResolveError::InvalidPath {
                 path: pkg_id.to_string(),
-                reason: "the `notist/*` namespace is reserved for built-in virtual packages"
-                    .to_owned(),
+                reason: "the `notist` package name is reserved for the built-in package".to_owned(),
             });
         }
         visit_state.insert(pkg_id.clone(), VisitState::Visiting);
         stack.push(pkg_id.clone());
 
         let pkg = resolver.load_package(pkg_id)?;
+        if pkg.manifest.name == "notist" || pkg.manifest.name.starts_with("notist/") {
+            return Err(ResolveError::InvalidPath {
+                path: pkg.manifest.name.clone(),
+                reason: "the `notist` package name is reserved for the built-in package".to_owned(),
+            });
+        }
         context.package_prefixes.insert(
             pkg_id.clone(),
             if is_root {
@@ -588,9 +879,23 @@ pub fn load_package_graph(
                 Some(pkg_id.as_str().to_owned())
             },
         );
+        let not_files: BTreeSet<String> = pkg
+            .files
+            .list_files()
+            .into_iter()
+            .filter(|p| p.ends_with(".not"))
+            .collect();
+        context.package_files.insert(pkg_id.clone(), not_files);
 
         let mut deps_map = BTreeMap::new();
         for (alias, dep_id) in &pkg.manifest.dependencies {
+            if alias == "notist" || alias.starts_with("notist/") {
+                return Err(ResolveError::InvalidPath {
+                    path: alias.clone(),
+                    reason: "the `notist` dependency alias is reserved for the built-in package"
+                        .to_owned(),
+                });
+            }
             visit_package(
                 dep_id,
                 false,
@@ -657,11 +962,19 @@ pub fn load_package_graph(
                 {
                     queue.push_back((pkg_id.clone(), target_rel));
                 }
-            } else if import.path == "notist" || import.path.starts_with("notist/") {
-                // Builtin virtual packages are injected automatically by notist-core.
-                continue;
-            } else if let Ok(resolved) = resolver.resolve(&pkg_id, &import.path) {
-                if packages.contains_key(&resolved.package)
+            } else {
+                let (head, _) = match import.path.split_once('/') {
+                    Some((h, r)) => (h, Some(r)),
+                    None => (import.path.as_str(), None),
+                };
+                if head == "notist" {
+                    // Built-in virtual modules are mounted on `context.notist_modules`.
+                    continue;
+                }
+                if let Ok(resolved) = resolver.resolve(&pkg_id, &import.path)
+                    && packages
+                        .get(&resolved.package)
+                        .is_some_and(|p| p.files.exists(&resolved.rel_path))
                     && queued.insert((resolved.package.clone(), resolved.rel_path.clone()))
                 {
                     queue.push_back((resolved.package, resolved.rel_path));

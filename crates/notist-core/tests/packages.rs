@@ -1,7 +1,8 @@
 use notist_core::{
-    CheckedProject, Data, MemoryFileTree, Package, PackageId, PackageManifest, PackageResolver,
-    ProjectDiagnosticKind, ResolveError, ResolvedImport, TypeError, Value, builtin_package_source,
-    check_project_with_context, load_package_graph,
+    CheckedProject, Data, MemoryFileTree, Package, PackageId, PackageImportContext,
+    PackageManifest, PackageResolver, ProjectDiagnosticKind, ResolveError, ResolvedImport,
+    TypeError, TypeId, Value, check_project_with_context, load_package_graph,
+    load_package_graph_with_notist_modules,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -37,9 +38,7 @@ impl PackageResolver for MapResolver {
                 alias: alias.to_owned(),
             })?;
         let target_pkg = self.load_package(target_id)?;
-        let rel_path = sub
-            .unwrap_or(target_pkg.manifest.entry.as_str())
-            .to_owned();
+        let rel_path = target_pkg.resolve_subpath(specifier, sub)?;
         Ok(ResolvedImport {
             package: target_id.clone(),
             rel_path,
@@ -184,35 +183,276 @@ fn canonical_type_id_equivalence_across_aliases_and_alias_isolation() {
 }
 
 #[test]
-fn builtins_are_embedded_pure_in_memory_and_third_party_cannot_claim_notist_namespace() {
-    assert!(builtin_package_source("notist/ssg/lib.not").is_some());
-    assert!(builtin_package_source("notist/book/lib.not").is_some());
-
+fn core_has_no_hardcoded_ssg_or_book_and_mounts_notist_virtual_modules_cleanly() {
     let doc_source = r#"
 @!ssg.Page { title: "Built-In Docs", draft: true }
 #import "notist/ssg" as ssg
-#import "notist/book" as book
+#import "notist/ssg/book" as book
 
 - @book.Collapsed [Chapter](chap.md)
 "#;
-    let project = check_project_with_context(&[("doc.md", doc_source)], Default::default())
-        .expect("builtins check purely in memory without Notist.toml");
+
+    // 1. Without mounting virtual modules, `notist-core` has ZERO hardcoded `ssg`/`book` definitions.
+    let unmounted_diags =
+        check_project_with_context(&[("doc.md", doc_source)], Default::default()).unwrap_err();
+    assert!(
+        unmounted_diags.iter().any(|d| matches!(
+            &d.kind,
+            ProjectDiagnosticKind::Type {
+                error: TypeError::MissingModule(m),
+                ..
+            } if m == "notist/ssg"
+        )),
+        "expected MissingModule(\"notist/ssg\"), got: {unmounted_diags:?}"
+    );
+    assert!(
+        unmounted_diags.iter().any(|d| matches!(
+            &d.kind,
+            ProjectDiagnosticKind::Type {
+                error: TypeError::MissingModule(m),
+                ..
+            } if m == "notist/ssg/book"
+        )),
+        "expected MissingModule(\"notist/ssg/book\"), got: {unmounted_diags:?}"
+    );
+
+    // 2. Mounting virtual `.not` files under `"notist"` resolves via the unified `<pkg>/<subpath>` rule.
+    let mut ctx = PackageImportContext::default();
+    ctx.mount_notist_modules([
+        (
+            "ssg/lib.not",
+            "struct Page { title: String = \"\", template: String = \"\", draft: Bool = false }\n",
+        ),
+        ("ssg/book.not", "struct Collapsed;\n"),
+    ]);
+    assert!(ctx.notist_module_source("notist/ssg/lib.not").is_some());
+    assert!(ctx.notist_module_source("notist/ssg/book.not").is_some());
+    assert!(ctx.notist_module_source("notist/book/lib.not").is_none());
+
+    let project = check_project_with_context(&[("doc.md", doc_source)], Arc::new(ctx.clone()))
+        .expect("mounted notist virtual modules check cleanly");
     let block = project.eval_document("doc.md").expect("evals cleanly");
     assert!(
         block
             .doc_attrs()
             .unwrap()
-            .has_typed(&notist_core::ssg_page_type_id())
+            .has_typed(&TypeId::new("notist/ssg/lib.not", "Page"))
     );
 
-    // Reserved namespace guard: third-party package cannot declare `notist/custom`.
-    let fake_id = PackageId::builtin("custom");
-    let fake = mem_pkg(fake_id.clone(), "custom", "lib.not", &[], &[("lib.not", "")]);
+    // 3. Legacy removed `"notist/book"` fails cleanly with `MissingModule`.
+    let legacy_doc = "#import \"notist/book\": Collapsed\n\nHello\n";
+    let legacy_diags =
+        check_project_with_context(&[("legacy.md", legacy_doc)], Arc::new(ctx)).unwrap_err();
+    assert!(
+        legacy_diags.iter().any(|d| matches!(
+            &d.kind,
+            ProjectDiagnosticKind::Type {
+                error: TypeError::MissingModule(m),
+                ..
+            } if m == "notist/book"
+        )),
+        "expected MissingModule(\"notist/book\"), got: {legacy_diags:?}"
+    );
+
+    // 4. Mounting via `load_package_graph_with_notist_modules` works identically.
+    let root_id = PackageId::path(".");
+    let root = mem_pkg(
+        root_id.clone(),
+        "root",
+        "lib.not",
+        &[],
+        &[(
+            "lib.not",
+            "import \"notist/ssg\": Page;\nimport \"notist/ssg/book\": Collapsed;\nfn make_page() -> Page { Page { title: \"From Graph\" } }\n",
+        )],
+    );
+    let resolver = MapResolver::new([root]);
+    let loaded = load_package_graph_with_notist_modules(
+        &resolver,
+        &root_id,
+        &["lib.not"],
+        [
+            (
+                "ssg/lib.not",
+                "struct Page { title: String = \"\", template: String = \"\", draft: Bool = false }\n",
+            ),
+            ("ssg/book.not", "struct Collapsed;\n"),
+        ],
+    )
+    .expect("graph with mounted notist modules loads");
+    let sources: Vec<(&str, &str)> = loaded
+        .modules
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_ref()))
+        .collect();
+    let checked =
+        check_project_with_context(&sources, Arc::new(loaded.context)).expect("graph checks");
+    let page_val = checked.call("lib.not", "make_page", &[]).unwrap();
+    match page_val {
+        Value::Struct(sv) => {
+            assert_eq!(sv.type_id, TypeId::new("notist/ssg/lib.not", "Page"));
+        }
+        other => panic!("expected Value::Struct(Page), got {other:?}"),
+    }
+}
+
+#[test]
+fn third_party_cannot_claim_reserved_notist_package_name_or_alias() {
+    // Package ID `"notist"` is reserved.
+    let fake_id = PackageId::notist();
+    let fake = mem_pkg(fake_id.clone(), "notist", "lib.not", &[], &[("lib.not", "")]);
     let resolver = MapResolver::new([fake]);
     let err = load_package_graph(&resolver, &fake_id, &["lib.not"]).unwrap_err();
     assert!(
         err.to_string().contains("reserved"),
-        "expected reserved namespace error, got: {err}"
+        "expected reserved package error, got: {err}"
+    );
+
+    // Package manifest name `"notist"` is reserved even with a path PackageId.
+    let named_id = PackageId::path("fake-notist");
+    let named = mem_pkg(
+        named_id.clone(),
+        "notist",
+        "lib.not",
+        &[],
+        &[("lib.not", "")],
+    );
+    let resolver = MapResolver::new([named]);
+    let err = load_package_graph(&resolver, &named_id, &["lib.not"]).unwrap_err();
+    assert!(
+        err.to_string().contains("reserved"),
+        "expected reserved name error, got: {err}"
+    );
+
+    // Dependency alias `"notist"` is reserved.
+    let dep_id = PackageId::path("dep");
+    let dep = mem_pkg(dep_id.clone(), "dep", "lib.not", &[], &[("lib.not", "")]);
+    let root_id = PackageId::path("root");
+    let root = mem_pkg(
+        root_id.clone(),
+        "root",
+        "lib.not",
+        &[("notist", dep_id)],
+        &[("lib.not", "")],
+    );
+    let resolver = MapResolver::new([dep, root]);
+    let err = load_package_graph(&resolver, &root_id, &["lib.not"]).unwrap_err();
+    assert!(
+        err.to_string().contains("reserved"),
+        "expected reserved alias error, got: {err}"
+    );
+}
+
+#[test]
+fn unified_extensionless_package_submodule_resolution_and_ambiguity() {
+    let ui_id = PackageId::git("https://github.com/acme/ui", "ui");
+    let ui = mem_pkg(
+        ui_id.clone(),
+        "ui",
+        "lib.not",
+        &[],
+        &[
+            ("lib.not", "fn root_name() -> String { \"root\" }\n"),
+            ("card.not", "fn kind() -> String { \"card-file\" }\n"),
+            (
+                "layout/grid/lib.not",
+                "fn kind() -> String { \"grid-dir\" }\n",
+            ),
+            ("dup.not", "fn which() -> String { \"file\" }\n"),
+            ("dup/lib.not", "fn which() -> String { \"dir\" }\n"),
+        ],
+    );
+
+    let root_id = PackageId::path(".");
+    let root = mem_pkg(
+        root_id.clone(),
+        "root",
+        "lib.not",
+        &[("ui", ui_id.clone())],
+        &[(
+            "lib.not",
+            r#"
+import "ui" as ui;
+import "ui/card" as card;
+import "ui/layout/grid" as grid;
+import "ui/dup.not" as dup_file;
+import "ui/dup/lib.not" as dup_dir;
+
+fn summary() -> String {
+    ui.root_name() + ":" + card.kind() + ":" + grid.kind() + ":" + dup_file.which() + ":" + dup_dir.which()
+}
+"#,
+        )],
+    );
+
+    let resolver = MapResolver::new([ui.clone(), root]);
+    let project = compile_graph_with_doc(&root_id, &resolver, None);
+    let val = project.call("lib.not", "summary", &[]).expect("calls cleanly");
+    assert!(
+        matches!(val, Value::String(ref s) if s.as_ref() == "root:card-file:grid-dir:file:dir"),
+        "unexpected result: {val:?}"
+    );
+
+    // Ambiguous extensionless import (`dup.not` AND `dup/lib.not` both exist) emits clear error.
+    let amb_root_id = PackageId::path("amb");
+    let amb_root = mem_pkg(
+        amb_root_id.clone(),
+        "amb",
+        "lib.not",
+        &[("ui", ui_id.clone())],
+        &[("lib.not", "import \"ui/dup\" as dup;\n")],
+    );
+    let amb_resolver = MapResolver::new([ui.clone(), amb_root]);
+    let resolve_err = amb_resolver.resolve(&amb_root_id, "ui/dup").unwrap_err();
+    assert!(
+        matches!(resolve_err, ResolveError::AmbiguousSubmodule { .. }),
+        "expected AmbiguousSubmodule, got: {resolve_err:?}"
+    );
+
+    let loaded = load_package_graph(&amb_resolver, &amb_root_id, &["lib.not"]).unwrap();
+    let sources: Vec<(&str, &str)> = loaded
+        .modules
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_ref()))
+        .collect();
+    let diags = check_project_with_context(&sources, Arc::new(loaded.context)).unwrap_err();
+    assert!(
+        diags.iter().any(|d| matches!(
+            &d.kind,
+            ProjectDiagnosticKind::Type {
+                error: TypeError::PackageResolve(msg),
+                ..
+            } if msg.contains("ambiguous") && msg.contains("dup.not") && msg.contains("dup/lib.not")
+        )),
+        "expected ambiguity diagnostic, got: {diags:?}"
+    );
+
+    // Missing submodule emits `MissingModule`.
+    let miss_root_id = PackageId::path("miss");
+    let miss_root = mem_pkg(
+        miss_root_id.clone(),
+        "miss",
+        "lib.not",
+        &[("ui", ui_id)],
+        &[("lib.not", "import \"ui/nonexistent\" as n;\n")],
+    );
+    let miss_resolver = MapResolver::new([ui, miss_root]);
+    let loaded = load_package_graph(&miss_resolver, &miss_root_id, &["lib.not"]).unwrap();
+    let sources: Vec<(&str, &str)> = loaded
+        .modules
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_ref()))
+        .collect();
+    let diags = check_project_with_context(&sources, Arc::new(loaded.context)).unwrap_err();
+    assert!(
+        diags.iter().any(|d| matches!(
+            &d.kind,
+            ProjectDiagnosticKind::Type {
+                error: TypeError::MissingModule(m),
+                ..
+            } if m == "ui/nonexistent"
+        )),
+        "expected MissingModule(\"ui/nonexistent\"), got: {diags:?}"
     );
 }
 

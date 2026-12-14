@@ -217,7 +217,7 @@ impl Document {
 
         let mut attrs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
         if let Some(doc_attrs) = root.doc_attrs() {
-            let page_type = notist_core::ssg_page_type_id();
+            let page_type = crate::ssg_page_type_id();
             for item in doc_attrs.items() {
                 match item {
                     Data::Dict(entries) => {

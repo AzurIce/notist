@@ -2,7 +2,7 @@
 members = ["examples/site", "examples/ssg-extensions"]
 
 [package]
-name = "notist"
+name = "notist-docs"
 
 [site]
 title = "Notist"

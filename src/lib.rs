@@ -49,14 +49,15 @@ pub use session::{
     WorkspaceDiagnosticKind, WorkspaceSession, WorkspaceSymbolItem,
 };
 pub use notist_core::{
-    Attrs, Block, BlockKind, BlockNode, BuiltinPackageInfo, ComponentOverride, CoreDiagnostic,
-    CustomNode, CustomValue, Data, DataHost, DiagnosticPhase, DocumentFrontend, EditorDecor,
-    EditorDecorKind, EditorDocument, EditorFrontend, EvalLimits, FileTree, FromValue, Inline,
-    InlineKind, InlineNode, IntoArgs, JsonValue, LineIndex, MemoryFileTree, NoDataHost, Package,
-    PackageId, PackageImportContext, PackageManifest, PackageResolver, ReplacementError,
+    Attrs, Block, BlockKind, BlockNode, ComponentOverride, CoreDiagnostic, CustomNode, CustomValue,
+    Data, DataHost, DiagnosticPhase, DocumentFrontend, EditorDecor, EditorDecorKind,
+    EditorDocument, EditorFrontend, EvalLimits, FileTree, FromValue, Inline, InlineKind,
+    InlineNode, IntoArgs, JsonValue, LineIndex, LoadedPackageGraph, MemoryFileTree, NoDataHost,
+    Package, PackageId, PackageImportContext, PackageManifest, PackageResolver, ReplacementError,
     ReplacementSpec, ResolveError, ResolvedImport, Span, StructFields, StructValue, TaskCheckbox,
     TypeId, Utf16OffsetMap, Utf16Position, Utf16Range, Value, WidgetSlot, WidgetSlotKind,
-    WidgetValue, book_collapsed_type_id, builtin_package_source, heading_slug,
-    is_canonical_package_module, normalize_git_url, package_slug, ssg_page_type_id,
+    WidgetValue, heading_slug, is_canonical_package_module, load_package_graph,
+    load_package_graph_with_notist_modules, normalize_git_url, notist_virtual_package,
+    package_slug, resolve_package_subpath,
 };
 pub use resources::{FsResources, MemoryResources, OverlayResources, ResourceError, Resources};

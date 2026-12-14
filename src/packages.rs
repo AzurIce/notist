@@ -913,9 +913,11 @@ impl ResolvedPackageEnv {
                         manifest_path.display()
                     ));
                 };
-                if import_target.starts_with("./")
-                    || import_target.starts_with("../")
-                    || import_target.ends_with(".not")
+                let is_pkg_spec = self.is_package_import_spec(import_target);
+                if !is_pkg_spec
+                    && (import_target.starts_with("./")
+                        || import_target.starts_with("../")
+                        || import_target.ends_with(".not"))
                 {
                     let fs_path = normalize(&base_dir.join(import_target));
                     let canon = std::fs::canonicalize(&fs_path).unwrap_or(fs_path);
@@ -980,6 +982,25 @@ impl ResolvedPackageEnv {
         Ok((specs, rules, fs_seeds))
     }
 
+    fn is_package_import_spec(&self, import_target: &str) -> bool {
+        if import_target.starts_with("./") || import_target.starts_with("../") {
+            return false;
+        }
+        let head = import_target
+            .split_once('/')
+            .map_or(import_target, |(a, _)| a);
+        head == "notist"
+            || self
+                .import_context
+                .explicit_errors
+                .contains_key(&(self.root_pkg_id.clone(), head.to_owned()))
+            || self
+                .import_context
+                .package_deps
+                .get(&self.root_pkg_id)
+                .is_some_and(|deps| deps.contains_key(head))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_extension_target(
         &self,
@@ -1013,9 +1034,11 @@ impl ResolvedPackageEnv {
                 manifest_path.display()
             ));
         };
-        if import_target.starts_with("./")
-            || import_target.starts_with("../")
-            || import_target.ends_with(".not")
+        let is_pkg_spec = self.is_package_import_spec(import_target);
+        if !is_pkg_spec
+            && (import_target.starts_with("./")
+                || import_target.starts_with("../")
+                || import_target.ends_with(".not"))
         {
             let fs_path = normalize(&base_dir.join(import_target));
             let canon = std::fs::canonicalize(&fs_path).unwrap_or(fs_path);
@@ -1023,39 +1046,17 @@ impl ResolvedPackageEnv {
             let mod_key = to_posix_rel(vroot, &canon);
             Ok((mod_key, name.to_owned()))
         } else {
-            let (dep_alias, sub_rel) = match import_target.split_once('/') {
-                Some((a, r)) => (a, Some(r)),
-                None => (import_target.as_str(), None),
-            };
-            if let Some(err) = self
+            let mod_key = self
                 .import_context
-                .explicit_errors
-                .get(&(self.root_pkg_id.clone(), dep_alias.to_owned()))
-            {
-                return Err(err.clone());
-            }
-            let Some(deps) = self.import_context.package_deps.get(&self.root_pkg_id) else {
-                return Err(format!(
-                    "{}: extension #{idx}: unknown package import `{import_target}`",
-                    manifest_path.display()
-                ));
-            };
-            let Some((target_pkg, target_entry)) = deps.get(dep_alias) else {
-                return Err(format!(
-                    "{}: extension #{idx}: `{field}` references unknown package dependency `{import_target}`",
-                    manifest_path.display()
-                ));
-            };
-            let rel = match sub_rel {
-                Some(sub) => notist_core::normalize_path(sub).ok_or_else(|| {
+                .resolve_import("", import_target)
+                .map_err(|err| {
                     format!(
-                        "{}: extension #{idx}: invalid module subpath `{import_target}`",
-                        manifest_path.display()
+                        "{}: extension #{idx}: `{field}` import `{import_target}`: {}",
+                        manifest_path.display(),
+                        notist_core::format_type_error(&err)
                     )
-                })?,
-                None => target_entry.clone(),
-            };
-            Ok((self.import_context.module_key(target_pkg, &rel), name.to_owned()))
+                })?;
+            Ok((mod_key, name.to_owned()))
         }
     }
 }
@@ -1300,6 +1301,15 @@ pub fn resolve_manifest_packages(
 
     // Load all `.not` modules inside dependency packages (and map root entry module).
     for (id, node) in &nodes {
+        let not_files: BTreeSet<String> = node
+            .files
+            .list_files()
+            .into_iter()
+            .filter(|rel| rel.ends_with(".not"))
+            .collect();
+        env.import_context
+            .package_files
+            .insert(id.clone(), not_files.clone());
         if node.is_root {
             if let Some(pkg_meta) = &node.manifest.package {
                 let entry_norm = notist_core::normalize_path(&pkg_meta.entry)
@@ -1313,10 +1323,7 @@ pub fn resolve_manifest_packages(
             }
             continue;
         }
-        for rel in node.files.list_files() {
-            if !rel.ends_with(".not") {
-                continue;
-            }
+        for rel in not_files {
             let Ok(source) = node.files.read_str(&rel) else {
                 continue;
             };
@@ -1834,6 +1841,16 @@ pub fn resolve_resources_root_package(
         let comps = discover_package_components(&pkg, None)?;
         env.package_components.insert(id.clone(), comps);
 
+        let not_files: BTreeSet<String> = node
+            .tree
+            .list_files()
+            .into_iter()
+            .filter(|rel| rel.ends_with(".not"))
+            .collect();
+        env.import_context
+            .package_files
+            .insert(id.clone(), not_files.clone());
+
         if node.is_root {
             if let Some(pkg_meta) = pkg_meta {
                 let entry_norm = notist_core::normalize_path(&pkg_meta.entry)
@@ -1846,10 +1863,7 @@ pub fn resolve_resources_root_package(
                 }
             }
         } else {
-            for rel in node.tree.list_files() {
-                if !rel.ends_with(".not") {
-                    continue;
-                }
+            for rel in not_files {
                 let Ok(source) = node.tree.read_str(&rel) else {
                     continue;
                 };

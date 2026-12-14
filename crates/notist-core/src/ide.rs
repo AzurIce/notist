@@ -21,7 +21,7 @@ use crate::data::TypeId;
 use crate::lexer::{TokenKind, lex_with_comments};
 use crate::module::{
     ProjectDiagnostic, ProjectDiagnosticKind, analyze_shared_modules_with_context,
-    bind_standalone_document, normalize_module_key, normalize_path, parsed_builtin_modules,
+    bind_standalone_document, normalize_module_key, normalize_path, parse_mounted_notist_modules,
     resolve_import_path, resolve_module_graph,
 };
 use crate::package::PackageImportContext;
@@ -546,16 +546,19 @@ impl WorkspaceAnalysis {
             parsed_modules.push(parsed.program.root);
         }
 
-        let mut module_refs: Vec<&Module> = Vec::with_capacity(files.len() + 2);
+        let (mounted_notist, mounted_diags) = parse_mounted_notist_modules(import_context);
+        diagnostics.extend(mounted_diags);
+        let mut module_refs: Vec<&Module> =
+            Vec::with_capacity(files.len() + mounted_notist.len());
         module_refs.extend(parsed_modules.iter());
-        for (path, source, module) in parsed_builtin_modules() {
+        for (path, source, module) in &mounted_notist {
             if module_indices.contains_key(path) {
                 continue;
             }
             let idx = module_paths.len();
             module_indices.insert(path.clone(), idx);
             module_paths.push(path.clone());
-            sources.push((*source).to_owned());
+            sources.push(source.to_string());
             module_refs.push(module);
         }
 
@@ -588,7 +591,7 @@ impl WorkspaceAnalysis {
             let is_doc = !path.ends_with(".not");
 
             let (locs, slocs) = extract_decl_locations(path, module);
-            let summary = extract_document_summary(path, module);
+            let summary = extract_document_summary_with_context(path, module, import_context);
             if is_doc {
                 doc_ids.insert(path.clone(), summary.anchors);
             }
@@ -965,10 +968,19 @@ impl SharedIdeModules {
             parsed_files.push((path, source, parsed.program.root));
         }
 
-        let inputs: Vec<(&str, &str, &Module)> = parsed_files
-            .iter()
-            .map(|(p, s, m)| (p.as_str(), *s, m))
-            .collect();
+        let (mounted_notist, mounted_diags) = parse_mounted_notist_modules(&import_context);
+        diagnostics.extend(mounted_diags);
+        let mut seen: HashSet<&str> = parsed_files.iter().map(|(p, _, _)| p.as_str()).collect();
+        let mut inputs: Vec<(&str, &str, &Module)> =
+            Vec::with_capacity(parsed_files.len() + mounted_notist.len());
+        for (p, s, m) in &parsed_files {
+            inputs.push((p.as_str(), *s, m));
+        }
+        for (p, s, m) in &mounted_notist {
+            if seen.insert(p.as_str()) {
+                inputs.push((p.as_str(), s.as_ref(), m));
+            }
+        }
         let analyzed = analyze_shared_modules_with_context(&inputs, true, &import_context);
         diagnostics.extend(analyzed.diagnostics);
 

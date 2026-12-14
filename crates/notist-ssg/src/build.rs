@@ -1268,6 +1268,7 @@ fn compile_shared_notc_modules<R: Resources>(
 ) -> Result<(PathBuf, Compiled, Vec<SourceDiagnostic>), Error> {
     if routes.is_empty() && replacements.is_empty() && replacement_specs.is_empty() {
         let empty = Engine::new()
+            .with_notist_modules(crate::virtual_modules())
             .compile_sources(&[])
             .expect("empty module set always checks");
         return Ok((resources.root().to_path_buf(), empty, Vec::new()));
@@ -1281,6 +1282,7 @@ fn compile_shared_notc_modules<R: Resources>(
         .collect();
 
     let mut engine = Engine::new()
+        .with_notist_modules(crate::virtual_modules())
         .with_path_replacements(replacements.iter().cloned())
         .with_replacements(replacement_specs.iter().cloned());
     #[cfg(not(target_arch = "wasm32"))]
@@ -1313,6 +1315,7 @@ fn compile_shared_notc_modules<R: Resources>(
                 ));
             }
             let empty = Engine::new()
+                .with_notist_modules(crate::virtual_modules())
                 .compile_sources(&[])
                 .expect("empty module set always checks");
             Ok((resources.root().to_path_buf(), empty, errors))

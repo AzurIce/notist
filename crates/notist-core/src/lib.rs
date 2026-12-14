@@ -55,12 +55,11 @@ pub use module::{
     normalize_module_key, normalize_path, resolve_import_path,
 };
 pub use package::{
-    BuiltinPackageInfo, ComponentOverride, FileTree, LoadedPackageGraph, MemoryFileTree, Package,
-    PackageId, PackageImportContext, PackageManifest, PackageResolver, ResolveError,
-    ResolvedImport, book_collapsed_type_id, builtin_package, builtin_package_source,
-    builtin_packages, fnv1a_64, is_canonical_package_module, load_builtin_package,
-    load_package_graph, normalize_git_url, package_slug, resolve_builtin_specifier,
-    sanitize_slug_part, ssg_page_type_id,
+    ComponentOverride, FileTree, LoadedPackageGraph, MemoryFileTree, Package, PackageId,
+    PackageImportContext, PackageManifest, PackageResolver, ResolveError, ResolvedImport,
+    fnv1a_64, is_canonical_package_module, load_package_graph,
+    load_package_graph_with_notist_modules, normalize_git_url, notist_virtual_package,
+    package_slug, resolve_package_subpath, sanitize_slug_part,
 };
 pub use parser::{
     ParseResult, parse, parse_document, parse_expr, parse_file, parse_file_with_frontends,

@@ -233,7 +233,7 @@ fn entry(item: &Block, errors: &mut Vec<Diagnostic>) -> Option<Entry> {
     let first_non_blank = inline_children(label_inline)
         .into_iter()
         .find(|child| !is_blank_inline(child));
-    let collapsed_id = notist_core::book_collapsed_type_id();
+    let collapsed_id = crate::book_collapsed_type_id();
     let has_typed_collapsed = item.node().attrs.has_typed(&collapsed_id)
         || label_node.node().attrs.has_typed(&collapsed_id)
         || first_non_blank

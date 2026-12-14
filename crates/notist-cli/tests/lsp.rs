@@ -1694,6 +1694,17 @@ fn lsp_builtin_packages_hover_definition_completion_and_cache_only_git() {
         "/// Render a card component.\nfn card(title: String) -> Block;\n",
     )
     .unwrap();
+    std::fs::write(
+        work.join("theme.not"),
+        "fn accent() -> String { \"blue\" }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(work.join("layout/grid")).unwrap();
+    std::fs::write(
+        work.join("layout/grid/lib.not"),
+        "fn cols() -> Int { 12 }\n",
+    )
+    .unwrap();
     std::fs::create_dir_all(work.join("components")).unwrap();
     std::fs::write(
         work.join("components/card.js"),
@@ -1739,7 +1750,7 @@ fn lsp_builtin_packages_hover_definition_completion_and_cache_only_git() {
     let doc_text = "\
 @!ssg.Page { title: \"LSP Builtins\", draft: true }
 #import \"notist/ssg\" as ssg
-#import \"notist/book\": Collapsed
+#import \"notist/ssg/book\": Collapsed
 #import \"cards\" as cards
 
 - @Collapsed[Part](sub/)
@@ -1787,7 +1798,7 @@ fn lsp_builtin_packages_hover_definition_completion_and_cache_only_git() {
     };
 
     // 1. Before `notist fetch`, LSP MUST stay strictly offline (`CacheOnly`), report missing cache without fetching,
-    //    AND still provide hover/definition/completion for `notist/ssg` and `notist/book`!
+    //    AND still provide hover/definition/completion for `notist/ssg` and `notist/ssg/book`!
     let mut lsp_uncached = spawn_lsp_with_cache(&proj, &cache_dir);
     let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
     let diags_uncached = lsp_uncached.open(&doc_uri, 1, doc_text);
@@ -1828,7 +1839,30 @@ fn lsp_builtin_packages_hover_definition_completion_and_cache_only_git() {
         "builtin goto_definition: {def}"
     );
 
-    // `#import ""` completion offers builtins (`notist/ssg`, `notist/book`) & declared alias `cards`
+    // Builtin hover & goto-definition on `Collapsed` -> `notist-builtin:///notist/ssg/book.not`
+    // Line 5: `- @Collapsed[Part](sub/)` -> `Collapsed` starts at char 3
+    let book_hover = lsp_uncached.request(
+        31,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 5, "character": 4}}),
+    );
+    let book_hover_val = book_hover["result"]["contents"]["value"].as_str().unwrap_or("");
+    assert!(
+        book_hover_val.contains("struct Collapsed"),
+        "builtin book hover: {book_hover_val}"
+    );
+    let book_def = lsp_uncached.request(
+        32,
+        "textDocument/definition",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 5, "character": 4}}),
+    );
+    assert_eq!(
+        book_def["result"]["uri"],
+        json!("notist-builtin:///notist/ssg/book.not"),
+        "builtin book goto_definition: {book_def}"
+    );
+
+    // `#import ""` completion offers mounted `notist` submodules (`notist/ssg`, `notist/ssg/book`)
     let imp_doc_path = proj.join("content/comp.md");
     let imp_doc_uri = url::Url::from_file_path(&imp_doc_path).unwrap().to_string();
     let _ = lsp_uncached.open(&imp_doc_uri, 1, "#import \"\"\n");
@@ -1844,7 +1878,8 @@ fn lsp_builtin_packages_hover_definition_completion_and_cache_only_git() {
         .filter_map(|item| item["label"].as_str())
         .collect();
     assert!(labels.contains(&"notist/ssg"), "labels: {labels:?}");
-    assert!(labels.contains(&"notist/book"), "labels: {labels:?}");
+    assert!(labels.contains(&"notist/ssg/book"), "labels: {labels:?}");
+    assert!(!labels.contains(&"notist/book"), "labels: {labels:?}");
     drop(lsp_uncached);
 
     // 2. Run `notist fetch`, then re-open LSP: cached git dependency resolves with zero errors
@@ -1905,5 +1940,8 @@ fn lsp_builtin_packages_hover_definition_completion_and_cache_only_git() {
         .filter_map(|item| item["label"].as_str())
         .collect();
     assert!(cached_labels.contains(&"cards"), "labels: {cached_labels:?}");
+    assert!(cached_labels.contains(&"cards/theme"), "labels: {cached_labels:?}");
+    assert!(cached_labels.contains(&"cards/layout/grid"), "labels: {cached_labels:?}");
     assert!(cached_labels.contains(&"notist/ssg"), "labels: {cached_labels:?}");
+    assert!(cached_labels.contains(&"notist/ssg/book"), "labels: {cached_labels:?}");
 }

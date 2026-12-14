@@ -114,9 +114,13 @@ struct LspState {
 
 impl LspState {
     fn new() -> Self {
+        #[allow(unused_mut)]
+        let mut session = WorkspaceSession::new();
+        #[cfg(feature = "ssg")]
+        session.mount_notist_modules(notist_ssg::virtual_modules());
         Self {
             vroot: PathBuf::from("."),
-            session: WorkspaceSession::new(),
+            session,
             files: HashMap::new(),
             uri_to_rel: HashMap::new(),
             data_files: HashMap::new(),
@@ -179,6 +183,9 @@ impl LspState {
                     if target_rel.ends_with(".not") {
                         queue.push_back(target_rel);
                     }
+                    continue;
+                }
+                if self.session.notist_module_source(&target_rel).is_some() {
                     continue;
                 }
                 if !is_safe_rel_path(&target_rel) {
@@ -1011,14 +1018,14 @@ impl LanguageServer for Backend {
         let Some(target) = state.session.file_goto_definition(rel, offset) else {
             return Ok(None);
         };
-        if let Some(builtin_src) = notist::builtin_package_source(&target.module) {
+        if let Some(builtin_src) = state.session.notist_module_source(&target.module) {
             let Ok(builtin_uri) = Url::parse(&format!("notist-builtin:///{}", target.module)) else {
                 return Ok(None);
             };
-            let target_lines = LineIndex::new(builtin_src);
+            let target_lines = LineIndex::new(&builtin_src);
             return Ok(Some(GotoDefinitionResponse::Scalar(Location {
                 uri: builtin_uri,
-                range: to_lsp_range(&target_lines, builtin_src, target.span),
+                range: to_lsp_range(&target_lines, &builtin_src, target.span),
             })));
         }
         let Some(target_uri) = state.files.get(&target.module) else {

@@ -177,9 +177,9 @@ fn demo() -> Bool {
    - Tuple 结构体仅允许**尾部默认值**（无默认值的字段不能跟在有默认值的字段之后）；
    - Named 结构体任意字段均可带默认值，构造时按字段名匹配（顺序无关），缺省必填字段、出现未知字段或重复字段均静态报错。
 3. **严格 POD 字段限制**：
-   - 结构体字段只允许 POD 类型（标量、`Data`、其它 POD `struct`、`List<POD>`）。
+   - 结构体字段只允许 POD 类型（标量含 `Path`、`Data`、其它 POD `struct`、`List<POD>`）。
    - 静态禁止包含 `fn(...) -> ...`、`Inline`、`Block` 或 `List<Block>` 等非 POD 字段；静态禁止结构体直接或间接循环递归（如 `A { b: B }` 与 `B { a: A }`）。
-   - 保留内置类型名（`Unit`、`Bool`、`Int`、`Float`、`String`、`Inline`、`Block`、`Data`、`Json`、`List`、`Never`）不可用作 `struct` 名。
+   - 保留内置类型名（`Unit`、`Bool`、`Int`、`Float`、`String`、`Path`、`Inline`、`Block`、`Data`、`Json`、`List`、`Never`）不可用作 `struct` 名。
 4. **`if` / `for` 的 `NO_STRUCT_LITERAL` 消歧**：
    - 在 `if <cond> { ... }` 的条件表达式和 `for x in <iter> { ... }` 的可迭代表达式顶层，**禁用结构体字面量解析**，避免 `if flag { ... }` 或 `for x in items { ... }` 与代码块 `{` 发生语法歧义。
    - 若确实需要在条件或迭代位置内联构造具名结构体，用圆括号包裹即可（如 `if (Flag {}).on { ... }`）。
@@ -225,8 +225,8 @@ fn demo() -> Bool {
      let d2: Data = data(Agent { human: true, prompt: "keep" }); // 保留名义 TypeId，不拍平
      ```
    - 若 `x` 的具体类型不是 POD（如 `Inline`、`Block`、`fn`），`data(x)` 静态报错。
-3. **宿主读取 `read_json(path: String) -> Data`**：
-   - 将外部 JSON 解析为 `Data`（`null` → `Unit`、数组 → `List`、对象 → `Dict`）。
+3. **宿主读取 `read_json(path: Path) -> Data`**：
+   - 接收经词法归一化的 `Path`（不接受裸 `String`），将外部 JSON 解析为 `Data`（`null` → `Unit`、数组 → `List`、对象 → `Dict`；字符串保持为 `Data::String`，永不凭空产出 `Data::Path`）。
 
 ### 查询方法
 
@@ -279,7 +279,7 @@ Notist 使用统一的 `@`（元素级）和 `@!`（文档级）语法为 `Block
 - **多注解叠加与重复保留**：同一节点可连续挂载多个 `@` / `@!` 注解（支持换行多行书写）；**允许同一结构体类型重复挂载**（如连续两个 `@Tag(...)`），求值后按挂载顺序完整保留在 `Attrs` 列表中。
 - **文档级 `@!` 隔离**：文档顶层的 `@!` 注解挂载在不可解包的 `BlockKind::Document` 根节点上，与正文首个块上的 `@` 注解严格隔离（即使整篇文档只有一个段落）。
 - **`.md` 声明式约束 vs `.not` 表达式模式**：
-  - 在 `.md` 文档中，注解保持纯声明式：只允许字面量、列表与纯 POD `struct` / `Data` 构造器，**禁止**调用任意计算函数或书写控制流（如 `@make_tag()`、`@{ ok: if true { 1 } else { 2 } }` 会静态报错）；
+  - 在 `.md` 文档中，注解保持纯声明式：只允许字面量（含 `p"..."` 路径字面量，如 `@!{ cover: p"./banner.png" }`）、列表与纯 POD `struct` / `Data` 构造器，**禁止**调用任意计算函数或书写控制流（如 `@make_tag()`、`@{ ok: if true { 1 } else { 2 } }` 会静态报错）；
   - 在 `.not` 的内容字面量 `[...]` 内，注解允许任意求值结果为 `Data` 或 POD `struct` 的表达式。
 - **行内散文安全**：
   - 邮箱（`foo@bar.com`）和常规 `@mention`（`contact @Alice`、`contact @Bob (lead)`）不会被误判为注解；

@@ -161,6 +161,13 @@ URL 规范化会统一剥离末尾 `.git` 与多余 `/`、小写协议与主机�
 - **原子组件 `CustomNode` 身份**：同样锚定在 `PackageId` 与包内模块路径上。
 - 即使包 A 以 `pele` 引入、包 B 以 `diag = { package = "pele", ... }` 重命名引入，两处构造的 `Data::Struct` 拥有完全相同的 `TypeId`（`==`、`.attrs<T>()`、JSON `$type` 均无缝互通），且 `CustomNode` 映射到同一个 Web Component 定义。
 
+### 3.4 包模块中的 `Path`（`p"..."`）行为约定
+
+`ResourcePath` 始终表达**消费方 Workspace 逻辑根下的资源路径**（而非依赖包自身的内部 `FileTree` 路径），以维持包私有文件隔离与可移植性（Git 缓存 / Nix Store / 内置虚拟模块均同构）：
+
+- **禁止包内相对路径字面量**：在规范外部包或内置包模块（`git+...`、`path+...`、`notist/.../*.not`）中书写相对路径 `p"./..."` / `p"../..."` / `p"."` 会触发静态错误（`PathError::RelativeInPackage`），杜绝跨包根逃逸或拼接出无效的包键路径；
+- **推荐通过 `Path` 参数传递或使用根路径 `p"/..."`**：包内函数、POD `struct` 与外部原子组件应优先接收调用方传入的 `Path` 参数（在调用方 `.md` / `.not` 所在目录静态锚定后透传进包内，在 SSG 与 LSP 中自动完成资产收集、URL 解析与 `/_notist/pkgs/<pkg-slug>/...` 组件挂载），或使用以 `/` 开头的 Workspace 逻辑根路径（如 `p"/assets/default.png"`）作为默认值。
+
 ---
 
 ## 4. Workspace、`Notist.lock`、传递依赖与离线 LSP

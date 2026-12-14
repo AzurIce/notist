@@ -78,10 +78,10 @@ pub enum Data {
 ```
 
 - **保留名义身份、永不拍平**：`Data::Struct(type_id, fields)` 完整保留源头 `TypeId` 与结构体形态（`Unit` / `Tuple` / `Named`），不会在进入 `Data` 或 `Attrs` 时退化为匿名 `Dict`。
-- **一等逻辑路径 `ResourcePath`**：`Data::Path(ResourcePath)` 持有词法归一化后的 workspace 相对逻辑路径（POSIX `/` 分隔，不含前导 `/`、`..` 或协议头）；`read_json(...)` 仅产出标准 JSON 变体，绝不凭空产出 `Data::Path`。
-- **JSON 序列化与反序列化格式（`Data::to_json_string()` / `serde`）**：
+- **一等逻辑路径 `ResourcePath`**：`Data::Path(ResourcePath)` 持有词法归一化后的 workspace 相对逻辑路径（POSIX `/` 分隔，不含前导 `/`、`..` 或协议头）；在内存 IR 中与 `Data::String` 严格隔离（例如 `data(p"...").as_string("fallback")` 返回 `"fallback"`，且 `notist-html` 仅对 `Data::Path` 调用 `RenderHooks::resolve_path`）。`read_json(...)` / `Data::parse(...)` 仅产出标准 JSON 变体，绝不凭空产出 `Data::Path`。
+- **JSON 序列化与反序列化格式（`Data::to_json_string()` / `serde` / `notist query`）**：
   - `Data::Unit` → `null`；标量与 `Data::List` 对应标准 JSON 标量与数组；
-  - `Data::Path` → 规范化路径字符串（如 `"docs/item-assembly.json.gz"`）；
+  - `Data::Path` → 直接输出规范化路径字符串（如 `"docs/item-assembly.json.gz"`，无 `$path` 包装；跨纯 JSON 边界反序列化回 `Data` 时会作为普通 `Data::String` 读入，需要类型化路径语义的 Rust 宿主应直接反序列化为 `ResourcePath` 或消费内存 IR）；
   - `Data::Dict` → 普通 JSON 对象 `{"title":"hello","count":3}`；
   - `Data::Struct` → 带名义类型标签的固定三字段信封对象，并在启用 `serde` 时支持无损反序列化回 `Data::Struct`：
     ```json

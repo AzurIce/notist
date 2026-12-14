@@ -20,12 +20,15 @@ use crate::check::{
 use crate::data::TypeId;
 use crate::lexer::{TokenKind, lex_with_comments};
 use crate::module::{
-    ProjectDiagnostic, ProjectDiagnosticKind, analyze_shared_modules, bind_standalone_document,
-    normalize_path, resolve_import_path, resolve_module_graph,
+    ProjectDiagnostic, ProjectDiagnosticKind, analyze_shared_modules_with_context,
+    bind_standalone_document, normalize_module_key, normalize_path, parsed_builtin_modules,
+    resolve_import_path, resolve_module_graph,
 };
+use crate::package::PackageImportContext;
 use crate::parser::parse_file_with_frontends;
 use crate::text::heading_slug;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 pub use crate::module::DiagnosticPhase;
 
@@ -162,13 +165,23 @@ pub struct SemanticToken {
 
 /// Extract a lightweight [`DocumentSummary`] from a single file's source text.
 pub fn summarize_source(path: &str, source: &str) -> DocumentSummary {
-    let norm = normalize_path(path).unwrap_or_else(|| path.to_owned());
+    let norm = normalize_module_key(path).unwrap_or_else(|| path.to_owned());
     let parsed = parse_file_with_frontends(&norm, source, &[]);
     extract_document_summary(&norm, &parsed.program.root)
 }
 
 /// Extract a lightweight [`DocumentSummary`] from an already-parsed [`Module`].
 pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSummary {
+    extract_document_summary_with_context(norm_path, module, &PackageImportContext::default())
+}
+
+/// Extract a lightweight [`DocumentSummary`] from an already-parsed [`Module`]
+/// using `import_context` for package-aware import target resolution.
+pub fn extract_document_summary_with_context(
+    norm_path: &str,
+    module: &Module,
+    import_context: &PackageImportContext,
+) -> DocumentSummary {
     let is_doc = !norm_path.ends_with(".not");
     let mut imports = Vec::new();
     let mut outline = Vec::new();
@@ -180,7 +193,7 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
     for decl in &module.declarations {
         match decl {
             Decl::Import(import) => {
-                if let Ok(target) = resolve_import_path(norm_path, &import.path) {
+                if let Ok(target) = import_context.resolve_import(norm_path, &import.path) {
                     imports.push(target);
                 }
             }
@@ -490,14 +503,24 @@ impl WorkspaceAnalysis {
         files: &[(&str, &str)],
         frontends: &[&dyn crate::frontend::DocumentFrontend],
     ) -> Self {
+        Self::analyze_with_context(files, frontends, &PackageImportContext::default())
+    }
+
+    /// Analyze an explicit in-memory set of `(path, source)` files with pluggable
+    /// [`DocumentFrontend`](crate::DocumentFrontend)s and [`PackageImportContext`].
+    pub fn analyze_with_context(
+        files: &[(&str, &str)],
+        frontends: &[&dyn crate::frontend::DocumentFrontend],
+        import_context: &PackageImportContext,
+    ) -> Self {
         let mut diagnostics: Vec<IdeDiagnostic> = Vec::new();
-        let mut module_paths: Vec<String> = Vec::with_capacity(files.len());
-        let mut sources: Vec<String> = Vec::with_capacity(files.len());
-        let mut parsed_modules: Vec<Module> = Vec::with_capacity(files.len());
-        let mut module_indices: HashMap<String, usize> = HashMap::with_capacity(files.len());
+        let mut module_paths: Vec<String> = Vec::with_capacity(files.len() + 2);
+        let mut sources: Vec<String> = Vec::with_capacity(files.len() + 2);
+        let mut parsed_modules: Vec<Module> = Vec::with_capacity(files.len() + 2);
+        let mut module_indices: HashMap<String, usize> = HashMap::with_capacity(files.len() + 2);
 
         for &(raw_path, source) in files {
-            let path = normalize_path(raw_path).unwrap_or_else(|| raw_path.to_owned());
+            let path = normalize_module_key(raw_path).unwrap_or_else(|| raw_path.to_owned());
             if module_indices.contains_key(&path) {
                 diagnostics.push(ProjectDiagnostic {
                     module: path.clone(),
@@ -523,7 +546,20 @@ impl WorkspaceAnalysis {
             parsed_modules.push(parsed.program.root);
         }
 
-        let count = parsed_modules.len();
+        let mut module_refs: Vec<&Module> = Vec::with_capacity(files.len() + 2);
+        module_refs.extend(parsed_modules.iter());
+        for (path, source, module) in parsed_builtin_modules() {
+            if module_indices.contains_key(path) {
+                continue;
+            }
+            let idx = module_paths.len();
+            module_indices.insert(path.clone(), idx);
+            module_paths.push(path.clone());
+            sources.push((*source).to_owned());
+            module_refs.push(module);
+        }
+
+        let count = module_refs.len();
 
         // Layer 1 (shared with `module::check_parsed_modules`): interface extraction,
         // import resolution, resilient topological ordering, and scope construction.
@@ -531,8 +567,7 @@ impl WorkspaceAnalysis {
             .iter()
             .map(|(path, &idx)| (path.clone(), ModuleId(idx)))
             .collect();
-        let module_refs: Vec<&Module> = parsed_modules.iter().collect();
-        let graph = resolve_module_graph(module_paths, module_ids, &module_refs);
+        let graph = resolve_module_graph(module_paths, module_ids, &module_refs, import_context);
         let module_paths = graph.module_paths;
         let exports = graph.exports;
         let signatures = graph.signatures;
@@ -548,7 +583,7 @@ impl WorkspaceAnalysis {
         let mut module_symbols: Vec<Vec<DocumentSymbol>> = Vec::with_capacity(count);
 
         for idx in 0..count {
-            let module = &parsed_modules[idx];
+            let module = module_refs[idx];
             let path = &module_paths[idx];
             let is_doc = !path.ends_with(".not");
 
@@ -580,7 +615,7 @@ impl WorkspaceAnalysis {
             let (decls, mod_structs, body_diags, sink) = check_module_bodies_with_sink(
                 &module_paths[idx],
                 &sources[idx],
-                &parsed_modules[idx],
+                module_refs[idx],
                 scope,
                 &view,
             );
@@ -659,7 +694,7 @@ impl WorkspaceAnalysis {
                 &module_paths[idx],
                 sources[idx].clone(),
                 !module_paths[idx].ends_with(".not"),
-                &parsed_modules[idx],
+                module_refs[idx],
                 &resolved_imports[idx],
                 std::mem::take(&mut module_symbols[idx]),
                 scope,
@@ -691,7 +726,7 @@ impl WorkspaceAnalysis {
     }
 
     pub fn diagnostics_for(&self, path: &str) -> Vec<&IdeDiagnostic> {
-        let key = normalize_path(path).unwrap_or_else(|| path.to_owned());
+        let key = normalize_module_key(path).unwrap_or_else(|| path.to_owned());
         self.diagnostics
             .iter()
             .filter(|d| d.module == key)
@@ -790,7 +825,7 @@ impl WorkspaceAnalysis {
     }
 
     fn find_module(&self, path: &str) -> Option<usize> {
-        let key = normalize_path(path).unwrap_or_else(|| path.to_owned());
+        let key = normalize_module_key(path).unwrap_or_else(|| path.to_owned());
         self.module_indices.get(&key).copied()
     }
 }
@@ -818,6 +853,7 @@ pub struct SharedIdeModules {
     decl_locations: Vec<Vec<DeclLocation>>,
     struct_locations: Vec<Vec<DeclLocation>>,
     shared_lowered: Option<SharedLowered>,
+    import_context: Arc<PackageImportContext>,
 }
 
 /// Per-document error-tolerant IDE analysis produced against a [`SharedIdeModules`].
@@ -906,11 +942,19 @@ impl SharedIdeModules {
     /// Analyze a set of shared `.not` modules tolerantly using the shared
     /// [`crate::module::analyze_shared_modules`] pipeline.
     pub fn analyze(files: &[(&str, &str)]) -> Self {
+        Self::analyze_with_context(files, Arc::new(PackageImportContext::default()))
+    }
+
+    /// Same as [`Self::analyze`], resolving package imports via `import_context`.
+    pub fn analyze_with_context(
+        files: &[(&str, &str)],
+        import_context: Arc<PackageImportContext>,
+    ) -> Self {
         let mut diagnostics = Vec::new();
         let mut parsed_files: Vec<(String, &str, Module)> = Vec::with_capacity(files.len());
 
         for &(raw_path, source) in files {
-            let path = normalize_path(raw_path).unwrap_or_else(|| raw_path.to_owned());
+            let path = normalize_module_key(raw_path).unwrap_or_else(|| raw_path.to_owned());
             let parsed = parse_file_with_frontends(&path, source, &[]);
             for diag in parsed.diagnostics {
                 diagnostics.push(ProjectDiagnostic {
@@ -925,7 +969,7 @@ impl SharedIdeModules {
             .iter()
             .map(|(p, s, m)| (p.as_str(), *s, m))
             .collect();
-        let analyzed = analyze_shared_modules(&inputs, true);
+        let analyzed = analyze_shared_modules_with_context(&inputs, true, &import_context);
         diagnostics.extend(analyzed.diagnostics);
 
         let count = analyzed.module_paths.len();
@@ -933,14 +977,15 @@ impl SharedIdeModules {
         let mut struct_locations = Vec::with_capacity(count);
         let mut module_symbols = Vec::with_capacity(count);
         let mut module_indices = HashMap::with_capacity(count);
-        for (idx, &orig_idx) in analyzed.kept_indices.iter().enumerate() {
+        for (idx, &module) in analyzed.kept_modules.iter().enumerate() {
             let path = &analyzed.module_paths[idx];
-            let module = &parsed_files[orig_idx].2;
             module_indices.insert(path.clone(), idx);
             let (locs, slocs) = extract_decl_locations(path, module);
             decl_locations.push(locs);
             struct_locations.push(slocs);
-            module_symbols.push(extract_document_summary(path, module).outline);
+            module_symbols.push(
+                extract_document_summary_with_context(path, module, &import_context).outline,
+            );
         }
 
         let view = InterfaceView {
@@ -959,12 +1004,11 @@ impl SharedIdeModules {
             .zip(analyzed.scopes.into_iter())
             .enumerate()
         {
-            let orig_idx = analyzed.kept_indices[idx];
             modules.push(build_module_semantic_index(
                 &analyzed.module_paths[idx],
-                parsed_files[orig_idx].1.to_owned(),
+                analyzed.kept_sources[idx].to_owned(),
                 false,
-                &parsed_files[orig_idx].2,
+                analyzed.kept_modules[idx],
                 &analyzed.resolved_imports[idx],
                 std::mem::take(&mut module_symbols[idx]),
                 scope,
@@ -993,6 +1037,7 @@ impl SharedIdeModules {
             decl_locations,
             struct_locations,
             shared_lowered: analyzed.shared_lowered,
+            import_context,
         }
     }
 
@@ -1001,7 +1046,7 @@ impl SharedIdeModules {
     }
 
     pub fn diagnostics_for(&self, path: &str) -> Vec<&IdeDiagnostic> {
-        let key = normalize_path(path).unwrap_or_else(|| path.to_owned());
+        let key = normalize_module_key(path).unwrap_or_else(|| path.to_owned());
         self.diagnostics
             .iter()
             .filter(|d| d.module == key)
@@ -1110,7 +1155,7 @@ impl SharedIdeModules {
         source: &str,
         resolve_link_target: impl Fn(&str, Option<&str>) -> Option<(String, Span)>,
     ) -> SingleDocAnalysis {
-        let doc_path_norm = normalize_path(doc_path).unwrap_or_else(|| doc_path.to_owned());
+        let doc_path_norm = normalize_module_key(doc_path).unwrap_or_else(|| doc_path.to_owned());
         let parsed = parse_file_with_frontends(&doc_path_norm, source, &[]);
         let mut diagnostics: Vec<IdeDiagnostic> = parsed
             .diagnostics
@@ -1122,7 +1167,8 @@ impl SharedIdeModules {
             .collect();
 
         let doc_module = &parsed.program.root;
-        let summary = extract_document_summary(&doc_path_norm, doc_module);
+        let summary =
+            extract_document_summary_with_context(&doc_path_norm, doc_module, &self.import_context);
         let (extra_decl_locations, extra_struct_locations) =
             extract_decl_locations(&doc_path_norm, doc_module);
 
@@ -1136,6 +1182,7 @@ impl SharedIdeModules {
             &self.exports,
             &self.structs,
             &self.local_methods,
+            &self.import_context,
         );
         let bind_clean = bound.diagnostics.is_empty();
         diagnostics.extend(bound.diagnostics);
@@ -1239,7 +1286,7 @@ impl SharedIdeModules {
     }
 
     fn find_module(&self, path: &str) -> Option<usize> {
-        let key = normalize_path(path).unwrap_or_else(|| path.to_owned());
+        let key = normalize_module_key(path).unwrap_or_else(|| path.to_owned());
         self.module_indices.get(&key).copied()
     }
 }

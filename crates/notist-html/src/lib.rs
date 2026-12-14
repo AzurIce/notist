@@ -48,6 +48,18 @@ pub fn sanitize_tag_part(raw: &str) -> String {
     }
 }
 
+/// Compute the deterministic `<pkg-slug>` (`<sanitized-name>-<8-hex>`) from
+/// a canonical [`notist_core::PackageId`] and package name.
+pub fn package_slug(pkg_id: &notist_core::PackageId, pkg_name: &str) -> String {
+    notist_core::package_slug(pkg_id, pkg_name)
+}
+
+/// Compute the deterministic Custom Element tag (`notist-<pkg-slug>-<kebab-name>`)
+/// for a package Web Component.
+pub fn package_component_tag(pkg_slug: &str, name: &str) -> String {
+    format!("notist-{pkg_slug}-{}", sanitize_tag_part(name))
+}
+
 /// Compute the canonical custom element tag (`notist-<module-dir>-<name>`) for
 /// an external Web Component declared in `module_rel`.
 pub fn web_component_tag(module_rel: &str, name: &str) -> String {

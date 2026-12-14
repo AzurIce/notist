@@ -1,0 +1,5 @@
+struct Page {
+    title: String = "",
+    template: String = "",
+    draft: Bool = false,
+}

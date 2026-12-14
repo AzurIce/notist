@@ -459,6 +459,7 @@ pub enum TypeError {
     InvalidImportPath(String),
     InvalidImportAlias(String),
     MissingModule(String),
+    PackageResolve(String),
     ImportCycle(Vec<String>),
     UnknownExport { module: String, name: String },
     AmbiguousMethod { receiver: Type, method: String },
@@ -2713,6 +2714,7 @@ pub fn format_type_error(error: &TypeError) -> String {
             format!("cannot derive valid module alias from `{alias}`")
         }
         TypeError::MissingModule(path) => format!("missing imported module `{path}`"),
+        TypeError::PackageResolve(msg) => msg.clone(),
         TypeError::ImportCycle(cycle) => format!("import cycle: {}", cycle.join(" -> ")),
         TypeError::UnknownExport { module, name } => {
             format!("module `{module}` does not export `{name}`")

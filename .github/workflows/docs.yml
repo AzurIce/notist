@@ -34,35 +34,20 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-            modules/grammar/target
           key: docs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             docs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock') }}-
 
-      - name: Read wasm-bindgen version
-        id: wasm-bindgen
-        run: |
-          version=$(nix develop -c cargo metadata --locked --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.name == "notist-grammar") | .dependencies[] | select(.name == "wasm-bindgen") | .req | ltrimstr("=")')
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Cache wasm-bindgen CLI
-        id: wasm-bindgen-cache
+      - name: Cache Notist packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/wasm-bindgen
-          key: wasm-bindgen-${{ runner.os }}-${{ runner.arch }}-${{ steps.wasm-bindgen.outputs.version }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          path: ~/.cache/notist/git
+          key: notist-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Notist.lock') }}
+          restore-keys: |
+            notist-pkgs-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install matching wasm-bindgen CLI
-        if: steps.wasm-bindgen-cache.outputs.cache-hit != 'true'
-        env:
-          WASM_BINDGEN_VERSION: ${{ steps.wasm-bindgen.outputs.version }}
-        run: nix develop -c cargo install wasm-bindgen-cli --locked --version "$WASM_BINDGEN_VERSION" --root "$RUNNER_TEMP/wasm-bindgen"
-
-      - name: Build Grammar WASM
-        env:
-          NOTIST_WASM_BINDGEN: ${{ runner.temp }}/wasm-bindgen/bin/wasm-bindgen
-        run: nix develop -c just --justfile modules/grammar/justfile build
+      - name: Fetch Notist packages
+        run: nix develop -c cargo run --locked --release -p notist-cli -- fetch
 
       - name: Build book
         run: nix develop -c cargo run --locked --release -p notist-cli -- build

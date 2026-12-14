@@ -1,4 +1,4 @@
-#import "../modules/pele/lib.not" as pele
+#import "pele" as pele
 
 # 内部 Content 树结构（Content IR）
 

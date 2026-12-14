@@ -1,4 +1,4 @@
-#import "../modules/grammar/lib.not" as grammar
+#import "grammar" as grammar
 
 # `.not` 语言语法与类型系统
 

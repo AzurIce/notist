@@ -13,7 +13,6 @@ members = [
     "crates/notist-html",
     "crates/notist-ssg",
     "crates/notist-cli",
-    "modules/grammar",
 ]
 
 [features]

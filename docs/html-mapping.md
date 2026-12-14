@@ -1,4 +1,4 @@
-#import "../modules/pele/lib.not" as pele
+#import "pele" as pele
 
 # `notist-html`：Content 树到 HTML 的映射规范
 

@@ -1,4 +1,4 @@
-#import "../modules/pele/lib.not" as pele
+#import "pele" as pele
 
 # 包与组件系统设计（Packages & Components）
 
@@ -333,4 +333,4 @@ V1 刻意将 `[[component]]` 限制为**仅 `name` 与 `path` 两个字段**（�
 | **Phase 2：统一 `notist` 内置包、子模块解析与 `path` 依赖** | 在 `notist-core` 提供统一 `"notist"` 虚拟子模块挂载与全包通用 `<pkg>/<subpath>`（`.not` / `/lib.not` 歧义检测）解析；由 `notist-ssg` 拥有并挂载 `notist/ssg` 与 `notist/ssg/book`；支持 `[dependencies]` `path` 解析（含 Nix 只读路径）；将 `Data::Struct` `TypeId` 与 `CustomNode` 锚定到规范 `PackageId` | `notist-core` 零 SSG/Book 硬编码；跨别名/重命名导入同一包产出一致 `TypeId` 与 `CustomNode`；`path` 依赖修改即时生效 |
 | **Phase 3：`git` 依赖、`Notist.lock` 与离线控制** | 实现系统 `git` 拉取、Cargo 风格 Workspace 成员发现、`subdir` 回退、`$XDG_CACHE_HOME/notist/git/<url-hash>/` 全局缓存；实现 Workspace 共享 `Notist.lock`、传递依赖别名隔离与环检测；新增 `notist fetch` / `notist update` / `--offline` | 离线模式与 `notist lsp` 零网络请求；缓存缺失产出清晰诊断；重复依赖共享单份缓存 |
 | **Phase 4：Web Component 自动发现与统一挂载** | 实现 `components/<name>.js` & `components/<name>/index.js` 自动发现、歧义报错与 `[[component]]` 极简覆写；在 `notist-ssg` 与 `notist-cli lsp` 统一挂载 `/_notist/pkgs/<pkg-slug>/...` 并启用 `PackageId + name` 确定性标签名 | SSG 静态站与 LSP 实时预览加载同一套 ESM 路径；`tests/`/`README.md`/`src/` 零泄漏；同名跨包组件零冲突 |
-| **Phase 5：官方组件包迁移与生态收尾** | 将仓库内 `modules/pele`、`modules/mermaid`、`modules/shader`、`modules/katex`、`modules/grammar` 迁移为标准 `Notist.toml` + `components/` 包结构并纳入根 `[workspace]`；更新示例与文档 | 全仓库 `cargo test` 与文档站构建通过，文档内 `#import "pele"` / `#import "notist/ssg/book"` 端到端可用 |
+| **Phase 5：官方组件包迁移与生态收尾** | 将官方组件包（`pele`、`mermaid`、`shader`、`katex`、`grammar`、`typst`）迁移为标准 `Notist.toml` + `components/` 包结构并独立发布至 `AzurIce/notist-components`，主仓库通过 `[dependencies]` 与 `Notist.lock` 消费并移除旧 `modules/`；更新示例与文档 | 全仓库 `cargo test` 与文档站构建通过，文档内 `#import "pele"` / `#import "grammar"` / `#import "notist/ssg/book"` 端到端可用 |

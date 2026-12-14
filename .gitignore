@@ -3,8 +3,6 @@
 
 AGENTS.local.md
 /web/pkg
-/modules/grammar/graph/wasm
-/modules/grammar/target
 
 test.typ
 test.pdf

@@ -1,4 +1,4 @@
-#import "../modules/pele/lib.not" as pele
+#import "pele" as pele
 
 # Notist 架构与调用路径
 

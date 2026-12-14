@@ -5,3 +5,4 @@
 - [`.not` 语言语法与类型系统](not-syntax.md)
 - [内部 Content 树结构](content-ir.md)
 - [`notist-html` 渲染与 Slot ABI](html-mapping.md)
+- [包与组件系统设计](packages.md)

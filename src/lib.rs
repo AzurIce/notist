@@ -40,9 +40,9 @@ pub use notist_core::ide::{
     resolve_local_link_target, summarize_source,
 };
 pub use session::{
-    CodeActionSuggestion, DiagnosticSeverity, DocumentWidgets, EvaluatedWidget, PrepareRenameInfo,
-    ReferenceLocation, TextReplacement, WorkspaceDiagnostic, WorkspaceDiagnosticKind,
-    WorkspaceSession, WorkspaceSymbolItem,
+    CodeActionSuggestion, DiagnosticSeverity, DocumentWidgets, EvaluatedDocument, EvaluatedWidget,
+    PrepareRenameInfo, ReferenceLocation, TextReplacement, WorkspaceDiagnostic,
+    WorkspaceDiagnosticKind, WorkspaceSession, WorkspaceSymbolItem,
 };
 pub use notist_core::{
     AttrValue, Attrs, Block, BlockKind, BlockNode, CoreDiagnostic, CustomNode, CustomValue,

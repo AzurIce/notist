@@ -5,18 +5,19 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use notist::{
-    Attrs, Block, BlockKind, CustomNode, DiagnosticSeverity as CoreSeverity, DiscoverOptions,
-    EditorDocument, Inline, LineIndex, ReplacementSpec, Span, Utf16OffsetMap, Utf16Position,
-    Utf16Range, WidgetSlotKind, WidgetValue, WorkspaceSession, discover_workspace_sources,
+    AttrValue, Attrs, Block, BlockKind, CustomNode, DiagnosticSeverity as CoreSeverity,
+    DiscoverOptions, EditorDocument, Inline, LineIndex, ReplacementSpec, Span, Utf16OffsetMap,
+    Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue, WorkspaceSession,
+    discover_workspace_sources,
 };
 use notist_core::ide::{
     CompletionKind, DocumentSymbol as NotcSymbol, SymbolKind as NotcSymbolKind,
     resolve_local_link_target,
 };
 use notist_html::{
-    DefaultRenderHooks, RenderHooks, collect_custom_nodes, escape_attribute, escape_text,
-    is_safe_url, render_block_to, render_inline_to, web_component_script_candidates,
-    web_component_tag, write_common_attrs,
+    DefaultRenderHooks, RenderHooks, collect_custom_nodes, collect_document_headings,
+    escape_attribute, escape_text, is_safe_url, render_block_to, render_inline_to,
+    web_component_script_candidates, web_component_tag, write_common_attrs,
 };
 use serde::{Deserialize, Serialize};
 use tower_lsp::jsonrpc::{Error as RpcError, Result};
@@ -54,6 +55,7 @@ pub async fn serve(config_path: Option<PathBuf>) {
     let (service, socket) = LspService::build(move |client| Backend::new(client, config_path.clone()))
         .custom_method("notist/editorDecor", Backend::editor_decor)
         .custom_method("notist/evalWidgets", Backend::eval_widgets)
+        .custom_method("notist/renderDocument", Backend::render_document)
         .finish();
     Server::new(stdin, stdout, socket).serve(service).await;
 }
@@ -456,7 +458,11 @@ impl LspState {
 }
 
 fn is_source_path(path: &str) -> bool {
-    path.ends_with(".not") || path.ends_with(".md") || path.ends_with(".markdown")
+    path.ends_with(".not")
+        || path.ends_with(".md")
+        || path.ends_with(".markdown")
+        || path.ends_with(".nmd")
+        || path.ends_with(".notmd")
 }
 
 #[derive(Debug, Deserialize)]
@@ -530,6 +536,41 @@ struct EvalWidgetsResponse {
     components: Vec<RequiredComponent>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderDocumentParams {
+    uri: Url,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    render: WidgetRenderOptions,
+    #[serde(default)]
+    source_map: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderedHeading {
+    level: u8,
+    id: String,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderDocumentResponse {
+    version: Option<i32>,
+    html: Option<String>,
+    title: Option<String>,
+    headings: Vec<RenderedHeading>,
+    components: Vec<RequiredComponent>,
+    error: Option<String>,
+    missing_imports: Vec<String>,
+    missing_data: Vec<String>,
+}
+
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
@@ -597,6 +638,7 @@ impl LanguageServer for Backend {
                         "protocolVersion": 1,
                         "editorDecor": true,
                         "evalWidgets": true,
+                        "renderDocument": true,
                     }
                 })),
                 ..Default::default()
@@ -1358,30 +1400,16 @@ impl Backend {
             }
         }
 
-        let mut tags: BTreeMap<(String, String), String> = BTreeMap::new();
-        let mut components: Vec<RequiredComponent> = Vec::with_capacity(custom_nodes.len());
-        for (module_path, name) in custom_nodes {
-            let tag = web_component_tag(&module_path, &name);
-            let script_candidates = web_component_script_candidates(&module_path, &name);
-            let entry_path = script_candidates
-                .iter()
-                .find(|cand| is_safe_rel_path(cand) && vroot.join(cand).is_file())
-                .cloned();
-            tags.insert((module_path.clone(), name.clone()), tag.clone());
-            components.push(RequiredComponent {
-                tag,
-                module_path,
-                name,
-                entry_path,
-                script_candidates,
-            });
-        }
+        let (tags, components) = collect_required_components(custom_nodes, &vroot);
 
         let mut hooks = LspRenderHooks {
             doc_path: rel,
             tags,
             asset_base_url: params.render.asset_base_url,
             math_mode: params.render.math_mode,
+            heading_ids: Vec::new(),
+            heading_cursor: 0,
+            source_map: None,
         };
 
         let mut widgets = Vec::with_capacity(doc_widgets.widgets.len());
@@ -1431,6 +1459,185 @@ impl Backend {
             version,
             widgets,
             components,
+        }))
+    }
+
+    /// Custom LSP request `notist/renderDocument` (full-document preview rendering).
+    async fn render_document(
+        &self,
+        params: RenderDocumentParams,
+    ) -> Result<Option<RenderDocumentResponse>> {
+        let open_version = self
+            .documents
+            .lock()
+            .await
+            .get(&params.uri)
+            .map(|doc| doc.version);
+
+        let (rel, vroot, evaluated, source_text, line_index, utf16_map) = {
+            let mut state = self.state.lock().await;
+            let fs_path = params.uri.to_file_path().ok();
+            if let Some(p) = &fs_path
+                && state.vroot == Path::new(".")
+                && let Some(parent) = p.parent()
+            {
+                state.vroot = parent.to_path_buf();
+            }
+            let Some(rel) = state.register_uri(&params.uri, fs_path.clone()) else {
+                return Ok(None);
+            };
+            if rel.ends_with(".not") {
+                return Ok(None);
+            }
+
+            if let Some(inline_text) = params.text {
+                state.session.set_file(&rel, inline_text);
+                state.load_reachable_disk_deps(&rel);
+                if state.manifest_uri.is_none()
+                    && let Some(p) = fs_path.as_deref()
+                {
+                    state.sync_replacements(p, self.config_path.as_deref());
+                }
+            } else if !state.session.has_file(&rel) {
+                let Some(path) = fs_path.as_deref() else {
+                    return Ok(None);
+                };
+                let Ok(disk_text) = std::fs::read_to_string(path) else {
+                    return Ok(None);
+                };
+                state.session.set_file(&rel, disk_text);
+                state.load_reachable_disk_deps(&rel);
+                if state.manifest_uri.is_none() {
+                    state.sync_replacements(path, self.config_path.as_deref());
+                }
+            }
+
+            let vroot = state.vroot.clone();
+            let LspState {
+                session,
+                data_files,
+                ..
+            } = &mut *state;
+            refresh_tracked_data_files(session, data_files);
+
+            let Some(mut evaluated) = session.eval_document(&rel) else {
+                return Ok(None);
+            };
+            for _ in 0..8 {
+                if evaluated.missing_data.is_empty() {
+                    break;
+                }
+                let mut loaded_any = false;
+                for data_rel in &evaluated.missing_data {
+                    if load_data_file_from_disk(session, data_files, &vroot, data_rel) {
+                        loaded_any = true;
+                    }
+                }
+                if !loaded_any {
+                    break;
+                }
+                let Some(next) = session.eval_document(&rel) else {
+                    return Ok(None);
+                };
+                evaluated = next;
+            }
+
+            let source_text = session.get_file(&rel);
+            let line_index = session.line_index(&rel);
+            let utf16_map = if params.source_map {
+                session.utf16_map(&rel)
+            } else {
+                None
+            };
+            (rel, vroot, evaluated, source_text, line_index, utf16_map)
+        };
+
+        let missing_imports = evaluated.missing_imports;
+        let missing_data = evaluated.missing_data;
+        let block = match evaluated.value {
+            Ok(block) => block,
+            Err(error) => {
+                return Ok(Some(RenderDocumentResponse {
+                    version: open_version,
+                    html: None,
+                    title: None,
+                    headings: Vec::new(),
+                    components: Vec::new(),
+                    error: Some(error),
+                    missing_imports,
+                    missing_data,
+                }));
+            }
+        };
+
+        let explicit_title = match block.node().attrs.get("title") {
+            Some(AttrValue::String(t)) => Some(t.to_string()),
+            _ => None,
+        };
+        let sectioned = block.sectionize();
+        let doc_headings = collect_document_headings(&sectioned);
+        let title = explicit_title.or_else(|| {
+            doc_headings
+                .iter()
+                .find(|h| h.level == 1)
+                .map(|h| h.text.clone())
+        });
+        let heading_ids: Vec<String> = doc_headings.iter().map(|h| h.id.clone()).collect();
+        let headings: Vec<RenderedHeading> = doc_headings
+            .into_iter()
+            .map(|h| {
+                let line = if !h.span.is_empty()
+                    && let (Some(src), Some(idx)) = (source_text.as_deref(), line_index.as_deref())
+                {
+                    Some(idx.position(src, h.span.start as usize).line)
+                } else {
+                    None
+                };
+                RenderedHeading {
+                    level: h.level,
+                    id: h.id,
+                    text: h.text,
+                    line,
+                }
+            })
+            .collect();
+
+        let custom_nodes = collect_custom_nodes(&sectioned);
+        let (tags, components) = collect_required_components(custom_nodes, &vroot);
+        let source_map = if params.source_map
+            && let (Some(source), Some(line_index), Some(utf16_map)) =
+                (source_text, line_index, utf16_map)
+        {
+            Some(LspSourceMap {
+                source,
+                line_index,
+                utf16_map,
+            })
+        } else {
+            None
+        };
+
+        let mut hooks = LspRenderHooks {
+            doc_path: rel,
+            tags,
+            asset_base_url: params.render.asset_base_url,
+            math_mode: params.render.math_mode,
+            heading_ids,
+            heading_cursor: 0,
+            source_map,
+        };
+        let mut html = String::new();
+        render_block_to(&sectioned, &mut hooks, &mut html);
+
+        Ok(Some(RenderDocumentResponse {
+            version: open_version,
+            html: Some(html),
+            title,
+            headings,
+            components,
+            error: None,
+            missing_imports,
+            missing_data,
         }))
     }
 }
@@ -1702,18 +1909,81 @@ fn refresh_tracked_data_files(
     }
 }
 
+fn collect_required_components(
+    custom_nodes: BTreeSet<(String, String)>,
+    vroot: &Path,
+) -> (BTreeMap<(String, String), String>, Vec<RequiredComponent>) {
+    let mut tags: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut components: Vec<RequiredComponent> = Vec::with_capacity(custom_nodes.len());
+    for (module_path, name) in custom_nodes {
+        let tag = web_component_tag(&module_path, &name);
+        let script_candidates = web_component_script_candidates(&module_path, &name);
+        let entry_path = script_candidates
+            .iter()
+            .find(|cand| is_safe_rel_path(cand) && vroot.join(cand).is_file())
+            .cloned();
+        tags.insert((module_path.clone(), name.clone()), tag.clone());
+        components.push(RequiredComponent {
+            tag,
+            module_path,
+            name,
+            entry_path,
+            script_candidates,
+        });
+    }
+    (tags, components)
+}
+
+struct LspSourceMap {
+    source: Arc<str>,
+    line_index: Arc<LineIndex>,
+    utf16_map: Arc<Utf16OffsetMap>,
+}
+
+impl LspSourceMap {
+    fn write_attrs(&self, span: Span, out: &mut String) {
+        if span.is_empty() {
+            return;
+        }
+        let start_line = self.line_index.position(&self.source, span.start as usize).line;
+        let end_byte = span.end.saturating_sub(1).max(span.start) as usize;
+        let end_line = self.line_index.position(&self.source, end_byte).line;
+        let utf16_start = self.utf16_map.byte_to_utf16(span.start);
+        let utf16_end = self.utf16_map.byte_to_utf16(span.end);
+        let _ = write!(
+            out,
+            " data-notist-line=\"{start_line}\" data-notist-line-end=\"{end_line}\" data-notist-start=\"{utf16_start}\" data-notist-end=\"{utf16_end}\""
+        );
+    }
+}
+
 struct LspRenderHooks {
     doc_path: String,
     tags: BTreeMap<(String, String), String>,
     asset_base_url: Option<String>,
     math_mode: MathRenderMode,
+    heading_ids: Vec<String>,
+    heading_cursor: usize,
+    source_map: Option<LspSourceMap>,
 }
 
 impl RenderHooks for LspRenderHooks {
+    fn next_heading_id(&mut self) -> Option<&str> {
+        let id = self.heading_ids.get(self.heading_cursor).map(String::as_str);
+        self.heading_cursor += 1;
+        id
+    }
+
     fn web_component_tag(&self, custom: &CustomNode) -> Option<&str> {
         self.tags
             .get(&(custom.module.to_string(), custom.name.to_string()))
             .map(String::as_str)
+    }
+
+    fn write_block_span_attrs(&self, span: Span, out: &mut String) {
+        if let Some(map) = &self.source_map {
+            map.write_attrs(span, out);
+        }
     }
 
     fn render_link(&mut self, target: &str, label: &Inline, attrs: &Attrs, out: &mut String)
@@ -1764,6 +2034,23 @@ impl RenderHooks for LspRenderHooks {
     }
 
     fn render_math(&mut self, expr: &str, is_block: bool, attrs: &Attrs, out: &mut String) {
+        self.render_math_inner(expr, is_block, attrs, Span::DUMMY, out);
+    }
+
+    fn render_block_math(&mut self, expr: &str, attrs: &Attrs, span: Span, out: &mut String) {
+        self.render_math_inner(expr, true, attrs, span, out);
+    }
+}
+
+impl LspRenderHooks {
+    fn render_math_inner(
+        &mut self,
+        expr: &str,
+        is_block: bool,
+        attrs: &Attrs,
+        span: Span,
+        out: &mut String,
+    ) {
         match self.math_mode {
             MathRenderMode::Raw => {
                 let tag = if is_block { "div" } else { "span" };
@@ -1773,12 +2060,24 @@ impl RenderHooks for LspRenderHooks {
                     if is_block { "true" } else { "false" }
                 );
                 write_common_attrs(attrs, false, out);
+                if is_block {
+                    self.write_block_span_attrs(span, out);
+                }
                 out.push('>');
                 out.push_str(&escape_text(expr));
                 let _ = write!(out, "</{tag}>");
             }
             MathRenderMode::Html => {
-                DefaultRenderHooks.render_math(expr, is_block, attrs, out);
+                if is_block && self.source_map.is_some() && !span.is_empty() {
+                    out.push_str("<div class=\"notist-math\"");
+                    write_common_attrs(attrs, false, out);
+                    self.write_block_span_attrs(span, out);
+                    out.push('>');
+                    out.push_str(&escape_text(expr));
+                    out.push_str("</div>");
+                } else {
+                    DefaultRenderHooks.render_math(expr, is_block, attrs, out);
+                }
             }
         }
     }

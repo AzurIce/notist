@@ -80,7 +80,8 @@ impl Lsp {
             json!({
                 "protocolVersion": 1,
                 "editorDecor": true,
-                "evalWidgets": true
+                "evalWidgets": true,
+                "renderDocument": true
             })
         );
         server.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
@@ -1410,4 +1411,129 @@ to = "bad.math"
             && d["message"].as_str().unwrap().contains("missing_rep.not")),
         "expected replacement error on Notist.toml, got: {manifest_diags:?}"
     );
+}
+
+#[test]
+fn lsp_render_document_supports_live_edits_source_map_assets_components_and_inline_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::fs::create_dir_all(root.join("data")).unwrap();
+
+    std::fs::write(root.join("data/version.txt"), "v1.0").unwrap();
+    std::fs::write(root.join("lib/card.js"), "export default class Card extends HTMLElement {}").unwrap();
+    std::fs::write(
+        root.join("lib/ui.not"),
+        r#"
+fn card(title: String) -> Block;
+
+fn banner() -> Block {
+    let v = read_text("../data/version.txt");
+    callout("tip", para(text("Version " + v)))
+}
+"#,
+    )
+    .unwrap();
+
+    let doc_path = root.join("notes/doc.md");
+    let doc_src = r#"#import "../lib/ui.not" as ui
+
+# 中文标题
+
+第一段文本。
+
+#ui.banner()
+
+#ui.card("Hello")
+
+![图](../assets/demo.png)
+"#;
+    std::fs::write(&doc_path, doc_src).unwrap();
+
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let ui_uri = url::Url::from_file_path(root.join("lib/ui.not"))
+        .unwrap()
+        .to_string();
+
+    let mut server = Lsp::initialized(root);
+    server.open(&doc_uri, 1, doc_src);
+
+    let res = server.request(
+        10,
+        "notist/renderDocument",
+        json!({
+            "uri": doc_uri,
+            "sourceMap": true,
+            "render": {
+                "assetBaseUrl": "https://webview.local/root",
+                "mathMode": "raw"
+            }
+        }),
+    );
+    let result = &res["result"];
+    assert_eq!(result["version"], 1);
+    assert_eq!(result["title"], "中文标题");
+    assert!(result["error"].is_null());
+    let html = result["html"].as_str().expect("rendered html");
+    assert!(html.contains("<h1"), "expected heading in {html}");
+    assert!(html.contains("Version v1.0"), "expected data-driven banner in {html}");
+    assert!(html.contains("data-notist-line=\"2\""), "expected 0-based heading line in {html}");
+    assert!(html.contains("data-notist-start="), "expected UTF-16 start offset in {html}");
+    assert!(
+        html.contains("src=\"https://webview.local/root/assets/demo.png\""),
+        "expected rewritten asset URL in {html}"
+    );
+    assert!(
+        html.contains("notist-lib-card"),
+        "expected custom web component tag in {html}"
+    );
+
+    let headings = result["headings"].as_array().unwrap();
+    assert_eq!(headings.len(), 1);
+    assert_eq!(headings[0]["level"], 1);
+    assert_eq!(headings[0]["text"], "中文标题");
+    assert_eq!(headings[0]["line"], 2);
+
+    let components = result["components"].as_array().unwrap();
+    assert_eq!(components.len(), 1);
+    assert_eq!(components[0]["tag"], "notist-lib-card");
+    assert_eq!(components[0]["entryPath"], "lib/card.js");
+
+    // Live-editing the imported `.not` module updates `doc.md` preview immediately without saving!
+    let ui_updated = r#"
+fn card(title: String) -> Block;
+
+fn banner() -> Block {
+    callout("note", para(text("Live updated banner!")))
+}
+"#;
+    server.open(&ui_uri, 1, ui_updated);
+    let res2 = server.request(
+        11,
+        "notist/renderDocument",
+        json!({
+            "uri": doc_uri,
+            "sourceMap": true
+        }),
+    );
+    let html2 = res2["result"]["html"].as_str().expect("updated html");
+    assert!(html2.contains("Live updated banner!"), "expected live .not edit in {html2}");
+
+    // Inline `text` payload works even for an unopened `.nmd` document.
+    let nmd_uri = url::Url::from_file_path(root.join("notes/scratch.nmd"))
+        .unwrap()
+        .to_string();
+    let res3 = server.request(
+        12,
+        "notist/renderDocument",
+        json!({
+            "uri": nmd_uri,
+            "text": "# Scratch\n\nInline *preview*.",
+            "sourceMap": true
+        }),
+    );
+    let html3 = res3["result"]["html"].as_str().expect("nmd html");
+    assert!(html3.contains("<em>preview</em>"), "expected markdown html in {html3}");
+    assert_eq!(res3["result"]["title"], "Scratch");
 }

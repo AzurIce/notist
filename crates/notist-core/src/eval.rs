@@ -667,10 +667,15 @@ fn evaluate(
                 };
                 inlines.push(inline);
             }
+            let node_span = if !call_span.is_empty() {
+                call_span
+            } else {
+                *span
+            };
             Ok(Value::Inline(Inline::fragment(
                 inlines,
                 attrs.clone(),
-                *span,
+                node_span,
             )))
         }
         C::BlockFragment(items, attrs, span) => {
@@ -681,7 +686,16 @@ fn evaluate(
                 };
                 blocks.push(block);
             }
-            Ok(Value::Block(Block::fragment(blocks, attrs.clone(), *span)))
+            let node_span = if !call_span.is_empty() {
+                call_span
+            } else {
+                *span
+            };
+            Ok(Value::Block(Block::fragment(
+                blocks,
+                attrs.clone(),
+                node_span,
+            )))
         }
         C::BlockTable {
             headers,
@@ -708,6 +722,11 @@ fn evaluate(
                 }
                 eval_rows.push(Arc::from(eval_row));
             }
+            let node_span = if !call_span.is_empty() {
+                call_span
+            } else {
+                *span
+            };
             Ok(Value::Block(Block::new(
                 BlockKind::Table {
                     headers: Arc::from(eval_headers),
@@ -715,7 +734,7 @@ fn evaluate(
                     rows: Arc::from(eval_rows),
                 },
                 attrs.clone(),
-                *span,
+                node_span,
             )))
         }
         C::List(items) => {
@@ -856,7 +875,7 @@ fn evaluate(
                 Some(s) => Some(evaluate(ctx, s, stack, base, depth, call_span)?),
                 None => None,
             };
-            let effective_span = if !span.is_empty() { *span } else { call_span };
+            let effective_span = if !call_span.is_empty() { call_span } else { *span };
             call_value(
                 ctx,
                 callee_value,

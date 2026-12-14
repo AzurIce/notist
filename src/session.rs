@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex};
 
 use comemo::{Track, Tracked, memoize, track};
 use notist_core::{
-    CheckedProject, CoreDiagnostic, DataHost, Decl, DiagnosticPhase, DocumentError, EditorDocument,
-    EvalLimits, Import, JsonValue, LineIndex, ProjectDiagnosticKind, ReplacementErrorKind,
-    ReplacementSpec, Span, TypeError, Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue,
-    check_project, format_replacement_error,
+    Block, CheckedProject, CoreDiagnostic, DataHost, Decl, DiagnosticPhase, DocumentError,
+    EditorDocument, EvalLimits, Import, JsonValue, LineIndex, ParseResult, ProjectDiagnosticKind,
+    ReplacementErrorKind, ReplacementSpec, Span, TypeError, Utf16OffsetMap, Utf16Range,
+    WidgetSlotKind, WidgetValue, check_project, format_replacement_error,
     ide::{
         CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
         HoverInfo, LinkWarning, SemanticToken, SharedIdeModules, SignatureHelpInfo,
@@ -29,7 +29,7 @@ use notist_core::{
         check_document_links, extract_document_summary, is_valid_anchor_id, is_valid_ident,
         relative_posix_path, resolve_local_link_target,
     },
-    normalize_path, parse_file, parse_markdown_editor_decor, resolve_import_path,
+    normalize_path, parse_document, parse_file, parse_markdown_editor_decor, resolve_import_path,
 };
 
 static NEXT_FILE_REV: AtomicU64 = AtomicU64::new(1);
@@ -130,7 +130,19 @@ impl WorkspaceWorld {
 }
 
 fn is_source_path(path: &str) -> bool {
-    path.ends_with(".not") || path.ends_with(".md") || path.ends_with(".markdown")
+    path.ends_with(".not")
+        || path.ends_with(".md")
+        || path.ends_with(".markdown")
+        || path.ends_with(".nmd")
+        || path.ends_with(".notmd")
+}
+
+fn parse_source_file(path: &str, source: &str) -> ParseResult {
+    if path.ends_with(".not") {
+        parse_file(path, source)
+    } else {
+        parse_document(source)
+    }
 }
 
 /// Result of evaluating a single live-preview widget slot in a document.
@@ -148,6 +160,18 @@ pub struct EvaluatedWidget {
 #[derive(Debug, Clone, Default)]
 pub struct DocumentWidgets {
     pub widgets: Vec<EvaluatedWidget>,
+    /// Normalized relative `.not` import paths referenced by the document (or
+    /// its transitive imports) that are not yet present in the session.
+    pub missing_imports: Vec<String>,
+    /// Normalized relative data paths requested by `read_json`/`read_text`
+    /// that are not yet present in the session.
+    pub missing_data: Vec<String>,
+}
+
+/// Complete full-document evaluation result for preview rendering.
+#[derive(Debug, Clone)]
+pub struct EvaluatedDocument {
+    pub value: Result<Block, String>,
     /// Normalized relative `.not` import paths referenced by the document (or
     /// its transitive imports) that are not yet present in the session.
     pub missing_imports: Vec<String>,
@@ -1473,6 +1497,28 @@ impl WorkspaceSession {
         })
     }
 
+    /// Evaluate a full Notist Markdown document to its root [`Block`] IR with
+    /// `comemo` memoization, `Notist.toml` replacement support, and transitive
+    /// `.not` & `DataHost` dependency tracking.
+    ///
+    /// Returns `None` if `path` is not present in the session or is a `.not`
+    /// code module rather than a Markdown document.
+    pub fn eval_document(&self, path: &str) -> Option<EvaluatedDocument> {
+        let norm = normalize_virtual_path(path);
+        if norm.ends_with(".not") {
+            return None;
+        }
+        self.world.files.get(&norm)?;
+        let tracked = self.world.track();
+        let (_, missing_imports) = collect_not_closure(tracked, &norm);
+        let outcome = memo_eval_document(tracked, &norm, self.widget_limits)?;
+        Some(EvaluatedDocument {
+            value: outcome.value.clone(),
+            missing_imports,
+            missing_data: outcome.missing_data.iter().cloned().collect(),
+        })
+    }
+
     /// Analyze a single document together with its transitive `.not` imports
     /// (legacy combined `WorkspaceAnalysis` view for single-tab callers).
     pub fn analyze_doc(&self, path: &str) -> Arc<WorkspaceAnalysis> {
@@ -1707,7 +1753,7 @@ fn memo_document_summary(
     path: &str,
 ) -> Option<Arc<DocumentSummary>> {
     let file = world.file(path)?;
-    let parsed = parse_file(path, &file.text);
+    let parsed = parse_source_file(path, &file.text);
     Some(Arc::new(extract_document_summary(
         path,
         &parsed.program.root,
@@ -1736,7 +1782,7 @@ fn memo_file_imports(world: Tracked<WorkspaceWorld>, path: &str) -> Arc<[Import]
     let Some(file) = world.file(path) else {
         return Arc::from([]);
     };
-    let parsed = parse_file(path, &file.text);
+    let parsed = parse_source_file(path, &file.text);
     let imports: Vec<Import> = parsed
         .program
         .root
@@ -2049,6 +2095,73 @@ impl DataHost for TrackedDataHost<'_> {
             }
         }
     }
+}
+
+#[derive(Clone)]
+struct DocumentEvalOutcome {
+    value: Result<Block, String>,
+    missing_data: Arc<[String]>,
+}
+
+#[memoize]
+fn memo_eval_document(
+    world: Tracked<WorkspaceWorld>,
+    doc_path: &str,
+    limits: EvalLimits,
+) -> Option<Arc<DocumentEvalOutcome>> {
+    let file = world.file(doc_path)?;
+    let parsed = parse_source_file(doc_path, &file.text);
+    if !parsed.diagnostics.is_empty() {
+        let message = parsed
+            .diagnostics
+            .into_iter()
+            .map(|d| d.message)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(Arc::new(DocumentEvalOutcome {
+            value: Err(message),
+            missing_data: Arc::from([]),
+        }));
+    }
+
+    let (present, _) = collect_not_closure(world, doc_path);
+    let not_paths: Arc<[String]> = Arc::from(present);
+    let shared = memo_shared_project(world, not_paths);
+    let checked = match shared
+        .project
+        .check_standalone_document(doc_path, &parsed.program.root)
+    {
+        Ok(doc) => doc,
+        Err(diags) => {
+            let message = diags
+                .into_iter()
+                .map(|d| d.message())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Some(Arc::new(DocumentEvalOutcome {
+                value: Err(message),
+                missing_data: Arc::from([]),
+            }));
+        }
+    };
+
+    let host = TrackedDataHost::new(world);
+    let value = shared
+        .project
+        .eval_checked_document_with_limits(&checked, &host, limits)
+        .map_err(|err| err.to_string());
+    let missing_data: Arc<[String]> = Arc::from(
+        host.missing
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    );
+
+    Some(Arc::new(DocumentEvalOutcome {
+        value,
+        missing_data,
+    }))
 }
 
 #[derive(Clone)]

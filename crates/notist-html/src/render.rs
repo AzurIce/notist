@@ -6,7 +6,8 @@ use std::{
 };
 
 use notist_core::{
-    AttrValue, Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind, TableAlign,
+    AttrValue, Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind, Span,
+    TableAlign,
 };
 
 use crate::{code_language, escape_attribute, escape_text, is_safe_url};
@@ -65,6 +66,17 @@ pub trait RenderHooks {
         out.push_str(&escape_text(expr));
         let _ = write!(out, "</{tag}>");
     }
+
+    /// Render a `BlockKind::Math` node with its source [`Span`].
+    /// Defaults to forwarding to [`Self::render_math`].
+    fn render_block_math(&mut self, expr: &str, attrs: &Attrs, span: Span, out: &mut String) {
+        let _ = span;
+        self.render_math(expr, true, attrs, out);
+    }
+
+    /// Optional extra HTML attributes emitted on block elements for their source [`Span`]
+    /// (e.g. `data-notist-line` / `data-notist-start` for editor preview synchronization).
+    fn write_block_span_attrs(&self, _span: Span, _out: &mut String) {}
 
     /// Highlight a fenced code block for `lang`. Defaults to `notist_html::highlight::highlight_str`
     /// when the `highlight` feature is enabled, or `None` otherwise.
@@ -209,20 +221,35 @@ fn heading_slug(text: &str) -> String {
     }
 }
 
-fn collect_heading_ids(block: &Block, used: &mut BTreeSet<String>, out: &mut Vec<String>) {
+/// A heading collected from an evaluated document block in pre-order with its
+/// resolved HTML `id`, plain text, and source [`Span`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentHeading {
+    pub level: u8,
+    pub id: String,
+    pub text: String,
+    pub span: Span,
+}
+
+fn collect_headings_inner(
+    block: &Block,
+    used: &mut BTreeSet<String>,
+    out: &mut Vec<DocumentHeading>,
+) {
     match &block.node().kind {
         BlockKind::Fragment(children) | BlockKind::List { items: children, .. } => {
             for child in children.iter() {
-                collect_heading_ids(child, used, out);
+                collect_headings_inner(child, used, out);
             }
         }
-        BlockKind::Heading { title, .. } => {
+        BlockKind::Heading { level, title } => {
+            let text = title.plain_text();
             let explicit = match block.node().attrs.get("id") {
                 Some(AttrValue::String(id)) => Some(id.to_string()),
                 _ => None,
             };
             let id = explicit.unwrap_or_else(|| {
-                let base = heading_slug(&title.plain_text());
+                let base = heading_slug(&text);
                 let mut candidate = base.clone();
                 let mut n = 2;
                 while !used.insert(candidate.clone()) {
@@ -232,10 +259,16 @@ fn collect_heading_ids(block: &Block, used: &mut BTreeSet<String>, out: &mut Vec
                 candidate
             });
             used.insert(id.clone());
-            out.push(id);
+            out.push(DocumentHeading {
+                level: *level,
+                id,
+                text,
+                span: block.node().span,
+            });
         }
         BlockKind::Section { heading, body } => {
-            if let BlockKind::Heading { title, .. } = &heading.node().kind {
+            if let BlockKind::Heading { level, title } = &heading.node().kind {
+                let text = title.plain_text();
                 let explicit = match block
                     .node()
                     .attrs
@@ -246,7 +279,7 @@ fn collect_heading_ids(block: &Block, used: &mut BTreeSet<String>, out: &mut Vec
                     _ => None,
                 };
                 let id = explicit.unwrap_or_else(|| {
-                    let base = heading_slug(&title.plain_text());
+                    let base = heading_slug(&text);
                     let mut candidate = base.clone();
                     let mut n = 2;
                     while !used.insert(candidate.clone()) {
@@ -256,20 +289,29 @@ fn collect_heading_ids(block: &Block, used: &mut BTreeSet<String>, out: &mut Vec
                     candidate
                 });
                 used.insert(id.clone());
-                out.push(id);
+                out.push(DocumentHeading {
+                    level: *level,
+                    id,
+                    text,
+                    span: heading.node().span,
+                });
             } else {
-                collect_heading_ids(heading, used, out);
+                collect_headings_inner(heading, used, out);
             }
-            collect_heading_ids(body, used, out);
+            collect_headings_inner(body, used, out);
         }
         BlockKind::Callout { body, .. }
         | BlockKind::Quote(body)
         | BlockKind::Div(body)
-        | BlockKind::SectionBox(body) => collect_heading_ids(body, used, out),
+        | BlockKind::SectionBox(body) => collect_headings_inner(body, used, out),
         BlockKind::Custom(custom) => {
-            fn walk_val(val: &CustomValue, used: &mut BTreeSet<String>, out: &mut Vec<String>) {
+            fn walk_val(
+                val: &CustomValue,
+                used: &mut BTreeSet<String>,
+                out: &mut Vec<DocumentHeading>,
+            ) {
                 match val {
-                    CustomValue::Block(b) => collect_heading_ids(b, used, out),
+                    CustomValue::Block(b) => collect_headings_inner(b, used, out),
                     CustomValue::List(items) => {
                         for item in items.iter() {
                             walk_val(item, used, out);
@@ -291,6 +333,15 @@ fn collect_heading_ids(block: &Block, used: &mut BTreeSet<String>, out: &mut Vec
         | BlockKind::Math(_)
         | BlockKind::Divider => {}
     }
+}
+
+/// Collect every heading in `block` in pre-order with deterministic, deduplicated
+/// HTML anchor IDs matching [`render_document`].
+pub fn collect_document_headings(block: &Block) -> Vec<DocumentHeading> {
+    let mut used: BTreeSet<String> = block.ids().into_iter().map(|(id, _)| id.to_string()).collect();
+    let mut headings = Vec::new();
+    collect_headings_inner(block, &mut used, &mut headings);
+    headings
 }
 
 struct DocumentRenderHooks<'a> {
@@ -326,13 +377,10 @@ pub fn render_document_with_components(
     web_components: &BTreeMap<(String, String), String>,
 ) -> String {
     let sectioned = block.sectionize();
-    let mut used: BTreeSet<String> = sectioned
-        .ids()
+    let heading_ids: Vec<String> = collect_document_headings(&sectioned)
         .into_iter()
-        .map(|(id, _)| id.to_string())
+        .map(|h| h.id)
         .collect();
-    let mut heading_ids = Vec::new();
-    collect_heading_ids(&sectioned, &mut used, &mut heading_ids);
 
     let mut hooks = DocumentRenderHooks {
         heading_ids: &heading_ids,
@@ -399,10 +447,12 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
                 let _ = write!(out, " id=\"{}\"", escape_attribute(&id));
             }
             write_common_attrs(&node.attrs, true, out);
+            hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             if let BlockKind::Heading { level, title } = &heading.node().kind {
                 let _ = write!(out, "<h{level}");
                 write_common_attrs(&heading.node().attrs, true, out);
+                hooks.write_block_span_attrs(heading.node().span, out);
                 out.push('>');
                 render_inline_to(title, hooks, out);
                 let _ = write!(out, "</h{level}>");
@@ -419,6 +469,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
                 let _ = write!(out, " id=\"{}\"", escape_attribute(&id));
             }
             write_common_attrs(&node.attrs, !id.is_empty(), out);
+            hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             render_inline_to(title, hooks, out);
             let _ = write!(out, "</h{level}>");
@@ -426,6 +477,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         BlockKind::Paragraph(inline) => {
             out.push_str("<p");
             write_common_attrs(&node.attrs, false, out);
+            hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             render_inline_to(inline, hooks, out);
             out.push_str("</p>");
@@ -441,9 +493,12 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
                 let _ = write!(out, " start=\"{start}\"");
             }
             write_common_attrs(&node.attrs, false, out);
+            hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             for item in items.iter() {
-                out.push_str("<li>");
+                out.push_str("<li");
+                hooks.write_block_span_attrs(item.node().span, out);
+                out.push('>');
                 if let BlockKind::Paragraph(inline) = &item.node().kind {
                     render_inline_to(inline, hooks, out);
                 } else {
@@ -456,6 +511,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         BlockKind::Quote(body) => {
             out.push_str("<blockquote");
             write_common_attrs(&node.attrs, false, out);
+            hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             render_block_to(body, hooks, out);
             out.push_str("</blockquote>");
@@ -463,6 +519,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         BlockKind::Div(body) => {
             out.push_str("<div");
             write_common_attrs(&node.attrs, false, out);
+            hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             render_block_to(body, hooks, out);
             out.push_str("</div>");
@@ -470,12 +527,15 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         BlockKind::SectionBox(body) => {
             out.push_str("<section");
             write_common_attrs(&node.attrs, false, out);
+            hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             render_block_to(body, hooks, out);
             out.push_str("</section>");
         }
         BlockKind::Divider => {
-            out.push_str("<hr>");
+            out.push_str("<hr");
+            hooks.write_block_span_attrs(node.span, out);
+            out.push('>');
         }
         BlockKind::Table {
             headers,
@@ -484,6 +544,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         } => {
             out.push_str("<table");
             write_common_attrs(&node.attrs, false, out);
+            hooks.write_block_span_attrs(node.span, out);
             out.push_str("><thead><tr>");
             for (idx, cell) in headers.iter().enumerate() {
                 let align = alignments.get(idx).copied().unwrap_or(TableAlign::None);
@@ -501,10 +562,10 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
             out.push_str("</tbody></table>");
         }
         BlockKind::Math(expr) => {
-            hooks.render_math(expr, true, &node.attrs, out);
+            hooks.render_block_math(expr, &node.attrs, node.span, out);
         }
         BlockKind::Custom(custom) => {
-            render_custom_node(custom, true, &node.attrs, hooks, out);
+            render_custom_node(custom, true, &node.attrs, node.span, hooks, out);
         }
         BlockKind::Callout { kind, body } => {
             let escaped_kind = escape_attribute(kind);
@@ -512,13 +573,16 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
             if let Some(AttrValue::String(id)) = node.attrs.get("id") {
                 let _ = write!(out, " id=\"{}\"", escape_attribute(id));
             }
+            hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             render_block_to(body, hooks, out);
             out.push_str("</aside>");
         }
         BlockKind::CodeBlock { lang, text } => {
             let language = code_language(lang);
-            out.push_str("<pre><code");
+            out.push_str("<pre");
+            hooks.write_block_span_attrs(node.span, out);
+            out.push_str("><code");
             if let Some(l) = language {
                 let _ = write!(out, " class=\"language-{}\"", escape_attribute(l));
             }
@@ -608,7 +672,7 @@ pub fn render_inline_to<H: RenderHooks>(inline: &Inline, hooks: &mut H, out: &mu
             hooks.render_image(target, alt, &node.attrs, out);
         }
         InlineKind::Custom(custom) => {
-            render_custom_node(custom, false, &node.attrs, hooks, out);
+            render_custom_node(custom, false, &node.attrs, node.span, hooks, out);
         }
     }
 }
@@ -767,6 +831,7 @@ fn render_custom_node<H: RenderHooks>(
     custom: &CustomNode,
     is_block: bool,
     attrs: &Attrs,
+    span: Span,
     hooks: &mut H,
     out: &mut String,
 ) {
@@ -776,6 +841,9 @@ fn render_custom_node<H: RenderHooks>(
         let _ = write!(out, "<{tag} notist-content=\"{content_mode}\"");
         write_custom_prop_attrs(custom, out);
         write_common_attrs(attrs, false, out);
+        if is_block {
+            hooks.write_block_span_attrs(span, out);
+        }
         out.push('>');
         render_custom_slots(custom, hooks, out);
         let _ = write!(out, "</{tag}>");
@@ -790,6 +858,9 @@ fn render_custom_node<H: RenderHooks>(
         );
         write_custom_prop_attrs(custom, out);
         write_common_attrs(attrs, false, out);
+        if is_block {
+            hooks.write_block_span_attrs(span, out);
+        }
         out.push('>');
         render_custom_slots(custom, hooks, out);
         let _ = write!(out, "</{fallback_tag}>");

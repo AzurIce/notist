@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use notist::{
-    AttrValue, Attrs, Block, BlockKind, CustomNode, DiagnosticSeverity as CoreSeverity,
+    Attrs, Block, BlockKind, CustomNode, Data, DiagnosticSeverity as CoreSeverity,
     DiscoverOptions, EditorDocument, Inline, LineIndex, ReplacementSpec, Span, Utf16OffsetMap,
     Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue, WorkspaceSession,
     discover_workspace_sources,
@@ -630,7 +630,12 @@ impl LanguageServer for Backend {
                     ),
                 ),
                 completion_provider: Some(CompletionOptions {
-                    trigger_characters: Some(vec!["#".into(), ".".into(), "/".into()]),
+                    trigger_characters: Some(vec![
+                        "#".into(),
+                        "@".into(),
+                        ".".into(),
+                        "/".into(),
+                    ]),
                     ..Default::default()
                 }),
                 experimental: Some(serde_json::json!({
@@ -1098,6 +1103,7 @@ impl LanguageServer for Backend {
                 kind: match item.kind {
                     NotcSymbolKind::Function => SymbolKind::FUNCTION,
                     NotcSymbolKind::Method => SymbolKind::METHOD,
+                    NotcSymbolKind::Struct => SymbolKind::STRUCT,
                     NotcSymbolKind::Heading => SymbolKind::STRING,
                 },
                 tags: None,
@@ -1571,7 +1577,7 @@ impl Backend {
         };
 
         let explicit_title = match block.node().attrs.get("title") {
-            Some(AttrValue::String(t)) => Some(t.to_string()),
+            Some(Data::String(t)) => Some(t.to_string()),
             _ => None,
         };
         let sectioned = block.sectionize();
@@ -2305,6 +2311,7 @@ fn to_lsp_symbol(sym: &NotcSymbol, source: &str, lines: &LineIndex) -> DocumentS
         kind: match sym.kind {
             NotcSymbolKind::Function => SymbolKind::FUNCTION,
             NotcSymbolKind::Method => SymbolKind::METHOD,
+            NotcSymbolKind::Struct => SymbolKind::STRUCT,
             NotcSymbolKind::Heading => SymbolKind::STRING,
         },
         tags: None,

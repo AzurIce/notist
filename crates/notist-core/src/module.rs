@@ -10,12 +10,13 @@
 use crate::ast::{BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Import, ImportKind, InlinePiece, Module, Span, Type};
 use crate::builtin::notist_builtins;
 use crate::check::{
-    Binding, CheckedDecl, CheckedExpr, CheckedFunction, CheckedProgram, DeclId, FunctionSig,
-    InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleInterface, ModuleScope, SemanticSink,
-    SharedLowered, SignatureMismatch, TypeError, check_module_bodies,
+    Binding, CheckedDecl, CheckedExpr, CheckedFunction, CheckedProgram, CheckedStruct, DeclId,
+    FunctionSig, InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleInterface, ModuleScope,
+    SemanticSink, SharedLowered, SignatureMismatch, StructSig, TypeError, check_module_bodies,
     check_module_bodies_with_sink, check_standalone_expr, check_standalone_expr_expected,
-    collect_module_interface, format_type_error, specialize_document_against_shared,
-    specialize_roots, specialize_shared_modules, validate_replacement_signatures,
+    collect_local_decls, format_type_error, resolve_module_interface,
+    specialize_document_against_shared, specialize_roots, specialize_shared_modules,
+    validate_replacement_signatures,
 };
 use crate::content::{Block, Inline};
 use crate::editor::WidgetSlotKind;
@@ -247,9 +248,11 @@ struct CheckedProjectInner {
     module_ids: HashMap<String, ModuleId>,
     exports: Vec<HashMap<String, Binding>>,
     signatures: Vec<Vec<FunctionSig>>,
+    structs: Vec<Vec<StructSig>>,
     local_methods: Vec<HashMap<(Type, String), MethodSig>>,
     scopes: Vec<ModuleScope>,
     decls: Vec<Vec<CheckedDecl>>,
+    checked_structs: Vec<Vec<CheckedStruct>>,
 }
 
 /// Checked multi-module semantic result. All modules and declarations have been
@@ -331,10 +334,12 @@ fn resolve_replacement_endpoint<'a>(
                 &builtins.signatures[id.index],
                 format!("notist.{name}"),
             )),
-            Some(Binding::Namespace(_)) => Err(ReplacementErrorKind::NotFunction {
-                module: "notist".into(),
-                name: name.to_owned(),
-            }),
+            Some(Binding::Namespace(_) | Binding::Struct(_)) => {
+                Err(ReplacementErrorKind::NotFunction {
+                    module: "notist".into(),
+                    name: name.to_owned(),
+                })
+            }
             None => Err(ReplacementErrorKind::UnknownExport {
                 module: "notist".into(),
                 name: name.to_owned(),
@@ -355,10 +360,12 @@ fn resolve_replacement_endpoint<'a>(
             };
             Ok((id, sig, format!("{mod_path}::{name}")))
         }
-        Some(Binding::Namespace(_)) => Err(ReplacementErrorKind::NotFunction {
-            module: mod_path,
-            name: name.to_owned(),
-        }),
+        Some(Binding::Namespace(_) | Binding::Struct(_)) => {
+            Err(ReplacementErrorKind::NotFunction {
+                module: mod_path,
+                name: name.to_owned(),
+            })
+        }
         None => Err(ReplacementErrorKind::UnknownExport {
             module: mod_path,
             name: name.to_owned(),
@@ -461,8 +468,13 @@ impl CheckedProject {
         }
 
         let roots = build_shared_roots(&inner.decls, &effective);
-        let shared_lowered =
-            specialize_shared_modules(&inner.decls, &roots, &effective).map_err(|spec_errs| {
+        let shared_lowered = specialize_shared_modules(
+            &inner.decls,
+            &inner.checked_structs,
+            &roots,
+            &effective,
+        )
+        .map_err(|spec_errs| {
                 let last_index = specs.len().saturating_sub(1);
                 spec_errs
                     .into_iter()
@@ -523,8 +535,13 @@ impl CheckedProject {
                 type_args: Vec::new(),
             },
         )];
-        specialize_roots(&inner.decls, &roots, &self.replacements)
-            .map_err(|_| ExecutionError::UnknownEntry(entry.into()))
+        specialize_roots(
+            &inner.decls,
+            &inner.checked_structs,
+            &roots,
+            &self.replacements,
+        )
+        .map_err(|_| ExecutionError::UnknownEntry(entry.into()))
     }
 
     /// Lower the reachable subgraph for `(module_path, entry)` and execute it.
@@ -636,6 +653,7 @@ impl CheckedProject {
             &inner.module_paths,
             &inner.module_ids,
             &inner.exports,
+            &inner.structs,
             &inner.local_methods,
         );
         let mut diagnostics = bound.diagnostics;
@@ -650,8 +668,10 @@ impl CheckedProject {
             exports: &inner.exports,
             signatures: &inner.signatures,
             extra_signatures: Some(&interface.signatures),
+            structs: &inner.structs,
+            extra_structs: Some(&interface.structs),
         };
-        let (doc_decls, body_diags) =
+        let (doc_decls, doc_structs, body_diags) =
             check_module_bodies(&doc_path_norm, doc_module, &scope, &view);
         if !body_diags.is_empty() {
             for diag in body_diags {
@@ -684,8 +704,10 @@ impl CheckedProject {
         };
         let lowered = specialize_document_against_shared(
             &inner.decls,
+            &inner.checked_structs,
             &self.shared_lowered,
             &doc_decls,
+            &doc_structs,
             root_key,
             &self.replacements,
         )
@@ -794,6 +816,8 @@ impl CheckedProject {
             exports: &inner.exports,
             signatures: &inner.signatures,
             extra_signatures: None,
+            structs: &inner.structs,
+            extra_structs: None,
         };
         let (checked_expr, ret_ty) =
             check_standalone_expr(&doc_path, &parsed_expr, scope, &view).map_err(|diag| {
@@ -823,8 +847,10 @@ impl CheckedProject {
         let doc_decls = [synth_decl];
         let lowered = specialize_document_against_shared(
             &inner.decls,
+            &inner.checked_structs,
             &self.shared_lowered,
             &doc_decls,
+            &[],
             InstanceKey {
                 decl: DeclId {
                     module: doc_id,
@@ -1024,6 +1050,8 @@ impl CheckedProject {
             exports: &inner.exports,
             signatures: &inner.signatures,
             extra_signatures: None,
+            structs: &inner.structs,
+            extra_structs: None,
         };
         let checked_expr =
             check_standalone_expr_expected(&doc_path_norm, expr, &expected, &scope, &view)
@@ -1054,8 +1082,10 @@ impl CheckedProject {
         let doc_decls = [synth_decl];
         let lowered = specialize_document_against_shared(
             &inner.decls,
+            &inner.checked_structs,
             &self.shared_lowered,
             &doc_decls,
+            &[],
             InstanceKey {
                 decl: DeclId {
                     module: doc_id,
@@ -1113,7 +1143,10 @@ fn extract_doc_body_expr(module: Module) -> Option<Expr> {
         if let Decl::Function(f) = decl
             && f.name == DOC_ENTRY
         {
-            return f.body;
+            return f.body.map(|expr| match expr.kind {
+                ExprKind::Document { body, .. } => *body,
+                _ => expr,
+            });
         }
     }
     None
@@ -1125,7 +1158,8 @@ fn extract_wrapped_inline_pieces(module: Module, prefix: &str, suffix: &str) -> 
     };
     let blocks = match body.kind {
         ExprKind::BlockLiteral(b) => b,
-        ExprKind::AttachAttrs(_, inner) => match inner.kind {
+        ExprKind::Document { body: inner, .. } | ExprKind::AttachAttrs(_, inner) => match inner.kind
+        {
             ExprKind::BlockLiteral(b) => b,
             _ => return Vec::new(),
         },
@@ -1210,6 +1244,7 @@ pub(crate) struct ResolvedModuleGraph<'a> {
     pub(crate) module_ids: HashMap<String, ModuleId>,
     pub(crate) exports: Vec<HashMap<String, Binding>>,
     pub(crate) signatures: Vec<Vec<FunctionSig>>,
+    pub(crate) structs: Vec<Vec<StructSig>>,
     pub(crate) local_methods: Vec<HashMap<(Type, String), MethodSig>>,
     pub(crate) scopes: Vec<ModuleScope>,
     pub(crate) resolved_imports: Vec<Vec<(&'a Import, ModuleId)>>,
@@ -1225,15 +1260,15 @@ pub(crate) fn resolve_module_graph<'a>(
 ) -> ResolvedModuleGraph<'a> {
     let count = modules.len();
     let mut diagnostics = Vec::new();
-    let mut signatures: Vec<Vec<FunctionSig>> = Vec::with_capacity(count);
     let mut local_bindings: Vec<HashMap<String, Binding>> = Vec::with_capacity(count);
-    let mut local_methods: Vec<HashMap<(Type, String), MethodSig>> = Vec::with_capacity(count);
+    let mut local_struct_type_ids: Vec<Vec<crate::data::TypeId>> = Vec::with_capacity(count);
     let mut resolved_imports: Vec<Vec<(&'a Import, ModuleId)>> = Vec::with_capacity(count);
 
+    // Pass 1a: collect local struct/fn names and resolve import graph edges.
     for (index, &module) in modules.iter().enumerate() {
         let module_id = ModuleId(index);
-        let interface = collect_module_interface(module_id, module, true);
-        for diag in interface.diagnostics {
+        let local = collect_local_decls(module_id, &module_paths[index], module, true);
+        for diag in local.diagnostics {
             diagnostics.push(ProjectDiagnostic {
                 module: module_paths[index].clone(),
                 kind: ProjectDiagnosticKind::Type {
@@ -1243,9 +1278,8 @@ pub(crate) fn resolve_module_graph<'a>(
                 },
             });
         }
-        signatures.push(interface.signatures);
-        local_bindings.push(interface.bindings);
-        local_methods.push(interface.methods);
+        local_bindings.push(local.bindings);
+        local_struct_type_ids.push(local.struct_type_ids);
 
         let mut edges = Vec::new();
         for decl in &module.declarations {
@@ -1280,22 +1314,56 @@ pub(crate) fn resolve_module_graph<'a>(
         resilient_topological_order(&module_paths, &resolved_imports, &mut diagnostics);
 
     let mut exports: Vec<HashMap<String, Binding>> = vec![HashMap::new(); count];
+    let mut signatures: Vec<Vec<FunctionSig>> = vec![Vec::new(); count];
+    let mut structs: Vec<Vec<StructSig>> = vec![Vec::new(); count];
+    let mut local_methods: Vec<HashMap<(Type, String), MethodSig>> = vec![HashMap::new(); count];
     let mut scopes: Vec<Option<ModuleScope>> = (0..count).map(|_| None).collect();
 
+    // Pass 1b (topological order): bind imported bindings first, then resolve
+    // all struct fields / fn signatures / method signatures (with canonical
+    // `Type::Struct(TypeId)`), then merge imported methods.
     for module_id in topo_order {
         let idx = module_id.0;
-        let scope = bind_module_imports(
+        let bindings = bind_import_bindings(
             &module_paths[idx],
             std::mem::take(&mut local_bindings[idx]),
-            &local_methods[idx],
             &resolved_imports[idx],
             &module_paths,
             &exports,
+            &mut diagnostics,
+        );
+        let interface = resolve_module_interface(
+            module_id,
+            &module_paths[idx],
+            modules[idx],
+            &bindings,
+            &local_struct_type_ids[idx],
+            &module_paths,
+            &exports,
+            &structs,
+        );
+        for diag in interface.diagnostics {
+            diagnostics.push(ProjectDiagnostic {
+                module: module_paths[idx].clone(),
+                kind: ProjectDiagnosticKind::Type {
+                    declaration: diag.declaration,
+                    span: diag.span,
+                    error: diag.error,
+                },
+            });
+        }
+        let methods = bind_import_methods(
+            &module_paths[idx],
+            &interface.methods,
+            &resolved_imports[idx],
             &local_methods,
             &mut diagnostics,
         );
-        exports[idx] = scope.bindings.clone();
-        scopes[idx] = Some(scope);
+        exports[idx] = bindings.clone();
+        signatures[idx] = interface.signatures;
+        structs[idx] = interface.structs;
+        local_methods[idx] = interface.methods;
+        scopes[idx] = Some(ModuleScope { bindings, methods });
     }
 
     let scopes = scopes
@@ -1308,6 +1376,7 @@ pub(crate) fn resolve_module_graph<'a>(
         module_ids,
         exports,
         signatures,
+        structs,
         local_methods,
         scopes,
         resolved_imports,
@@ -1335,11 +1404,12 @@ pub(crate) fn bind_standalone_document<'a>(
     shared_paths: &[String],
     shared_ids: &HashMap<String, ModuleId>,
     shared_exports: &[HashMap<String, Binding>],
+    shared_structs: &[Vec<StructSig>],
     shared_local_methods: &[HashMap<(Type, String), MethodSig>],
 ) -> StandaloneBinding<'a> {
     let mut diagnostics = Vec::new();
-    let mut interface = collect_module_interface(doc_id, doc_module, true);
-    for diag in std::mem::take(&mut interface.diagnostics) {
+    let local = collect_local_decls(doc_id, doc_path_norm, doc_module, true);
+    for diag in local.diagnostics {
         diagnostics.push(ProjectDiagnostic {
             module: doc_path_norm.to_owned(),
             kind: ProjectDiagnosticKind::Type {
@@ -1378,14 +1448,38 @@ pub(crate) fn bind_standalone_document<'a>(
         }
     }
 
-    let bindings = std::mem::take(&mut interface.bindings);
-    let scope = bind_module_imports(
+    let bindings = bind_import_bindings(
         doc_path_norm,
-        bindings,
-        &interface.methods,
+        local.bindings,
         &resolved_edges,
         shared_paths,
         shared_exports,
+        &mut diagnostics,
+    );
+    let mut interface = resolve_module_interface(
+        doc_id,
+        doc_path_norm,
+        doc_module,
+        &bindings,
+        &local.struct_type_ids,
+        shared_paths,
+        shared_exports,
+        shared_structs,
+    );
+    for diag in std::mem::take(&mut interface.diagnostics) {
+        diagnostics.push(ProjectDiagnostic {
+            module: doc_path_norm.to_owned(),
+            kind: ProjectDiagnosticKind::Type {
+                declaration: diag.declaration,
+                span: diag.span,
+                error: diag.error,
+            },
+        });
+    }
+    let methods = bind_import_methods(
+        doc_path_norm,
+        &interface.methods,
+        &resolved_edges,
         shared_local_methods,
         &mut diagnostics,
     );
@@ -1393,7 +1487,7 @@ pub(crate) fn bind_standalone_document<'a>(
     StandaloneBinding {
         interface,
         resolved_edges,
-        scope,
+        scope: ModuleScope { bindings, methods },
         diagnostics,
     }
 }
@@ -1409,10 +1503,12 @@ pub(crate) struct AnalyzedShared<'a> {
     pub(crate) module_ids: HashMap<String, ModuleId>,
     pub(crate) exports: Vec<HashMap<String, Binding>>,
     pub(crate) signatures: Vec<Vec<FunctionSig>>,
+    pub(crate) structs: Vec<Vec<StructSig>>,
     pub(crate) local_methods: Vec<HashMap<(Type, String), MethodSig>>,
     pub(crate) scopes: Vec<ModuleScope>,
     pub(crate) resolved_imports: Vec<Vec<(&'a Import, ModuleId)>>,
     pub(crate) decls: Vec<Vec<CheckedDecl>>,
+    pub(crate) checked_structs: Vec<Vec<CheckedStruct>>,
     pub(crate) sinks: Vec<SemanticSink>,
     pub(crate) diagnostics: Vec<ProjectDiagnostic>,
     pub(crate) shared_lowered: Option<SharedLowered>,
@@ -1458,20 +1554,23 @@ pub(crate) fn analyze_shared_modules<'a>(
     let graph_clean = graph.diagnostics.is_empty();
     diagnostics.extend(graph.diagnostics);
 
-    // Layer 2: check every module's function/method bodies independently.
+    // Layer 2: check every module's struct defaults, function, and method bodies independently.
     let view = InterfaceView {
         module_paths: &graph.module_paths,
         exports: &graph.exports,
         signatures: &graph.signatures,
         extra_signatures: None,
+        structs: &graph.structs,
+        extra_structs: None,
     };
     let mut decls = Vec::with_capacity(module_refs.len());
+    let mut checked_structs = Vec::with_capacity(module_refs.len());
     let mut sinks = Vec::with_capacity(if collect_sinks { module_refs.len() } else { 0 });
     let mut all_bodies_clean = true;
 
     for (index, &module) in module_refs.iter().enumerate() {
-        let (checked_decls, body_diags) = if collect_sinks {
-            let (d, diags, sink) = check_module_bodies_with_sink(
+        let (checked_decls, mod_structs, body_diags) = if collect_sinks {
+            let (d, s, diags, sink) = check_module_bodies_with_sink(
                 &graph.module_paths[index],
                 kept_sources[index],
                 module,
@@ -1479,7 +1578,7 @@ pub(crate) fn analyze_shared_modules<'a>(
                 &view,
             );
             sinks.push(sink);
-            (d, diags)
+            (d, s, diags)
         } else {
             check_module_bodies(
                 &graph.module_paths[index],
@@ -1502,6 +1601,7 @@ pub(crate) fn analyze_shared_modules<'a>(
             });
         }
         decls.push(checked_decls);
+        checked_structs.push(mod_structs);
     }
 
     // Pre-lower concrete monomorphic shared declarations once when the shared
@@ -1509,7 +1609,7 @@ pub(crate) fn analyze_shared_modules<'a>(
     let shared_lowered = if dup_clean && graph_clean && all_bodies_clean {
         let empty_replacements = HashMap::new();
         let mono_roots = build_shared_roots(&decls, &empty_replacements);
-        match specialize_shared_modules(&decls, &mono_roots, &empty_replacements) {
+        match specialize_shared_modules(&decls, &checked_structs, &mono_roots, &empty_replacements) {
             Ok(lowered) => Some(lowered),
             Err(spec_errors) => {
                 for (module_id, diag) in spec_errors {
@@ -1534,10 +1634,12 @@ pub(crate) fn analyze_shared_modules<'a>(
         module_ids: graph.module_ids,
         exports: graph.exports,
         signatures: graph.signatures,
+        structs: graph.structs,
         local_methods: graph.local_methods,
         scopes: graph.scopes,
         resolved_imports: graph.resolved_imports,
         decls,
+        checked_structs,
         sinks,
         diagnostics,
         shared_lowered,
@@ -1565,29 +1667,25 @@ pub fn check_parsed_modules(
             module_ids: analyzed.module_ids,
             exports: analyzed.exports,
             signatures: analyzed.signatures,
+            structs: analyzed.structs,
             local_methods: analyzed.local_methods,
             scopes: analyzed.scopes,
             decls: analyzed.decls,
+            checked_structs: analyzed.checked_structs,
         }),
         replacements: HashMap::new(),
         shared_lowered,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bind_module_imports(
+fn bind_import_bindings(
     module_path: &str,
     mut bindings: HashMap<String, Binding>,
-    local_methods: &HashMap<(Type, String), MethodSig>,
     resolved_imports: &[(&Import, ModuleId)],
     all_module_paths: &[String],
     all_exports: &[HashMap<String, Binding>],
-    all_local_methods: &[HashMap<(Type, String), MethodSig>],
     diagnostics: &mut Vec<ProjectDiagnostic>,
-) -> ModuleScope {
-    let mut methods = local_methods.clone();
-    let mut imported_method_sources: HashMap<(Type, String), ModuleId> = HashMap::new();
-
+) -> HashMap<String, Binding> {
     for &(import, target_id) in resolved_imports {
         let target_exports = &all_exports[target_id.0];
         match &import.kind {
@@ -1664,7 +1762,21 @@ fn bind_module_imports(
                 }
             }
         }
+    }
+    bindings
+}
 
+fn bind_import_methods(
+    module_path: &str,
+    local_methods: &HashMap<(Type, String), MethodSig>,
+    resolved_imports: &[(&Import, ModuleId)],
+    all_local_methods: &[HashMap<(Type, String), MethodSig>],
+    diagnostics: &mut Vec<ProjectDiagnostic>,
+) -> HashMap<(Type, String), MethodSig> {
+    let mut methods = local_methods.clone();
+    let mut imported_method_sources: HashMap<(Type, String), ModuleId> = HashMap::new();
+
+    for &(import, target_id) in resolved_imports {
         let mut target_methods: Vec<(&(Type, String), &MethodSig)> =
             all_local_methods[target_id.0].iter().collect();
         target_methods.sort_by(|((_, a), _), ((_, b), _)| a.cmp(b));
@@ -1693,6 +1805,35 @@ fn bind_module_imports(
         }
     }
 
+    methods
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_module_imports(
+    module_path: &str,
+    bindings: HashMap<String, Binding>,
+    local_methods: &HashMap<(Type, String), MethodSig>,
+    resolved_imports: &[(&Import, ModuleId)],
+    all_module_paths: &[String],
+    all_exports: &[HashMap<String, Binding>],
+    all_local_methods: &[HashMap<(Type, String), MethodSig>],
+    diagnostics: &mut Vec<ProjectDiagnostic>,
+) -> ModuleScope {
+    let bindings = bind_import_bindings(
+        module_path,
+        bindings,
+        resolved_imports,
+        all_module_paths,
+        all_exports,
+        diagnostics,
+    );
+    let methods = bind_import_methods(
+        module_path,
+        local_methods,
+        resolved_imports,
+        all_local_methods,
+        diagnostics,
+    );
     ModuleScope { bindings, methods }
 }
 
@@ -1873,6 +2014,18 @@ fn is_valid_binding_ident(name: &str) -> bool {
     }
     !matches!(
         name,
-        "import" | "as" | "fn" | "where" | "match" | "let" | "if" | "else" | "true" | "false"
+        "import"
+            | "as"
+            | "struct"
+            | "fn"
+            | "where"
+            | "match"
+            | "let"
+            | "for"
+            | "in"
+            | "if"
+            | "else"
+            | "true"
+            | "false"
     )
 }

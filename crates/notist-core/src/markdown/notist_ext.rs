@@ -67,73 +67,105 @@ impl BlockParser for NotistBlockParser {
         let bytes = trimmed.as_bytes();
         let start = segment.start() + offset;
 
-        // 1. Document attribute line: `@!(...)`
-        if self.allow_top_level_directives && bytes.starts_with(b"@!(") {
-            let close = find_balanced_delim(bytes, 2, b'(', b')')?;
-            if !trimmed[close + 1..].trim().is_empty() {
-                return None;
-            }
-            reader.advance_to_eol();
-            return Some((
-                make_block(arena, NotistBlockKind::DocAttr, trimmed, start, true),
-                State::NO_CHILDREN,
-            ));
-        }
-
-        // 2. Block attribute line: `@(...)` or `@(...)#call[...]`
-        if bytes.starts_with(b"@(") {
-            let close = find_balanced_delim(bytes, 1, b'(', b')')?;
-            let after = trimmed[close + 1..].trim_start();
-            if after.is_empty() {
-                reader.advance_to_eol();
-                return Some((
-                    make_block(arena, NotistBlockKind::BlockAttr, trimmed, start, true),
-                    State::NO_CHILDREN,
-                ));
-            }
-            let hash_rel = close + 1 + (trimmed[close + 1..].len() - after.len());
-            if bytes.get(hash_rel) == Some(&b'#')
-                && is_hash_invocation(bytes, hash_rel, self.allow_bare_ident)
-            {
-                match scan_call_end(bytes, hash_rel, self.allow_bare_ident) {
-                    CallScan::Complete(end) if trimmed[end..].trim().is_empty() => {
-                        reader.advance_to_eol();
-                        return Some((
-                            make_block(
-                                arena,
-                                NotistBlockKind::AttributedCall,
-                                trimmed,
-                                start,
-                                true,
-                            ),
-                            State::NO_CHILDREN,
-                        ));
-                    }
-                    CallScan::Incomplete => {
-                        let closes_later = matches!(
-                            scan_call_end(
-                                &self.source.as_bytes()[start..],
-                                hash_rel,
-                                self.allow_bare_ident,
-                            ),
-                            CallScan::Complete(_)
-                        );
-                        reader.advance_to_eol();
-                        return Some((
-                            make_block(
-                                arena,
-                                NotistBlockKind::AttributedCall,
-                                if closes_later { raw } else { trimmed },
-                                start,
-                                !closes_later,
-                            ),
-                            State::NO_CHILDREN,
-                        ));
-                    }
-                    _ => return None,
+        // 1. Document attribute line(s): `@!{ ... }`, `@!Data { ... }`, `@!Agent { ... }`, `@!Tag(...)`, `@!Wide`
+        if self.allow_top_level_directives && bytes.starts_with(b"@!") {
+            match scan_attr_end(bytes, 0, true, true) {
+                AttrScan::Complete(end) if trimmed[end..].trim().is_empty() => {
+                    reader.advance_to_eol();
+                    return Some((
+                        make_block(arena, NotistBlockKind::DocAttr, trimmed, start, true),
+                        State::NO_CHILDREN,
+                    ));
                 }
+                AttrScan::Incomplete => {
+                    if let AttrScan::Complete(full_end) =
+                        scan_attr_end(&self.source.as_bytes()[start..], 0, true, true)
+                        && rest_of_line_is_blank(&self.source.as_bytes()[start..], full_end)
+                    {
+                        reader.advance_to_eol();
+                        return Some((
+                            make_block(arena, NotistBlockKind::DocAttr, raw, start, false),
+                            State::NO_CHILDREN,
+                        ));
+                    }
+                }
+                _ => {}
             }
             return None;
+        }
+
+        // 2. Block attribute line(s): `@{ ... }`, `@Data { ... }`, `@Agent { ... }`, `@Tag(...)`, `@Wide`,
+        //    or attributed block call: `@... #call[...]`
+        if bytes.first() == Some(&b'@') && bytes.get(1) != Some(&b'!') {
+            match scan_attr_end(bytes, 0, false, true) {
+                AttrScan::Complete(attr_end) => {
+                    let after = trimmed[attr_end..].trim_start();
+                    if after.is_empty() {
+                        reader.advance_to_eol();
+                        return Some((
+                            make_block(arena, NotistBlockKind::BlockAttr, trimmed, start, true),
+                            State::NO_CHILDREN,
+                        ));
+                    }
+                    let hash_rel = attr_end + (trimmed[attr_end..].len() - after.len());
+                    if bytes.get(hash_rel) == Some(&b'#')
+                        && is_hash_invocation(bytes, hash_rel, self.allow_bare_ident)
+                    {
+                        match scan_call_end(bytes, hash_rel, self.allow_bare_ident) {
+                            CallScan::Complete(end) if trimmed[end..].trim().is_empty() => {
+                                reader.advance_to_eol();
+                                return Some((
+                                    make_block(
+                                        arena,
+                                        NotistBlockKind::AttributedCall,
+                                        trimmed,
+                                        start,
+                                        true,
+                                    ),
+                                    State::NO_CHILDREN,
+                                ));
+                            }
+                            CallScan::Incomplete => {
+                                let closes_later = matches!(
+                                    scan_call_end(
+                                        &self.source.as_bytes()[start..],
+                                        hash_rel,
+                                        self.allow_bare_ident,
+                                    ),
+                                    CallScan::Complete(_)
+                                );
+                                reader.advance_to_eol();
+                                return Some((
+                                    make_block(
+                                        arena,
+                                        NotistBlockKind::AttributedCall,
+                                        if closes_later { raw } else { trimmed },
+                                        start,
+                                        !closes_later,
+                                    ),
+                                    State::NO_CHILDREN,
+                                ));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    return None;
+                }
+                AttrScan::Incomplete => {
+                    if let AttrScan::Complete(full_end) =
+                        scan_attr_end(&self.source.as_bytes()[start..], 0, false, true)
+                        && rest_of_line_is_blank(&self.source.as_bytes()[start..], full_end)
+                    {
+                        reader.advance_to_eol();
+                        return Some((
+                            make_block(arena, NotistBlockKind::BlockAttr, raw, start, false),
+                            State::NO_CHILDREN,
+                        ));
+                    }
+                    return None;
+                }
+                AttrScan::Invalid => return None,
+            }
         }
 
         // 3. Top-level `#import ...` directive
@@ -207,21 +239,44 @@ impl BlockParser for NotistBlockParser {
         reader.advance_to_eol();
 
         let bytes = text.as_bytes();
-        let hash_pos = if block.kind == NotistBlockKind::AttributedCall {
-            let close = find_balanced_delim(bytes, 1, b'(', b')').unwrap_or(0);
-            let mut pos = close + 1;
-            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
-                pos += 1;
+        match block.kind {
+            NotistBlockKind::DocAttr => {
+                if matches!(scan_attr_end(bytes, 0, true, true), AttrScan::Complete(_)) {
+                    *block.complete.borrow_mut() = true;
+                }
             }
-            pos
-        } else {
-            0
-        };
-        if matches!(
-            scan_call_end(bytes, hash_pos, self.allow_bare_ident),
-            CallScan::Complete(_)
-        ) {
-            *block.complete.borrow_mut() = true;
+            NotistBlockKind::BlockAttr => {
+                if matches!(scan_attr_end(bytes, 0, false, true), AttrScan::Complete(_)) {
+                    *block.complete.borrow_mut() = true;
+                }
+            }
+            NotistBlockKind::AttributedCall => {
+                let attr_end = match scan_attr_end(bytes, 0, false, true) {
+                    AttrScan::Complete(end) => end,
+                    _ => 0,
+                };
+                let mut pos = attr_end;
+                while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                    pos += 1;
+                }
+                if matches!(
+                    scan_call_end(bytes, pos, self.allow_bare_ident),
+                    CallScan::Complete(_)
+                ) {
+                    *block.complete.borrow_mut() = true;
+                }
+            }
+            NotistBlockKind::Call => {
+                if matches!(
+                    scan_call_end(bytes, 0, self.allow_bare_ident),
+                    CallScan::Complete(_)
+                ) {
+                    *block.complete.borrow_mut() = true;
+                }
+            }
+            NotistBlockKind::Import => {
+                *block.complete.borrow_mut() = true;
+            }
         }
         Some(State::NO_CHILDREN)
     }
@@ -229,6 +284,17 @@ impl BlockParser for NotistBlockParser {
     fn can_interrupt_paragraph(&self) -> bool {
         true
     }
+}
+
+fn rest_of_line_is_blank(bytes: &[u8], mut pos: usize) -> bool {
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b' ' | b'\t' | b'\r' => pos += 1,
+            b'\n' => return true,
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn make_block(
@@ -248,7 +314,8 @@ fn make_block(
     })))
 }
 
-/// Inline Notist attribute annotation `@(...)` or `#call(...)` / `#(expr)` / `#ident` interpolation.
+/// Inline Notist attribute annotation (`@{ ... }`, `@Type { ... }`, `@Tag(...)`,
+/// `@Wide**...**`) or `#call(...)` / `#(expr)` / `#ident` interpolation.
 #[derive(Debug)]
 pub(crate) enum NotistInline {
     Attr {
@@ -291,7 +358,7 @@ impl InlineParser for NotistInlineParser {
     fn parse(
         &self,
         arena: &mut Arena,
-        _: NodeRef,
+        parent: NodeRef,
         reader: &mut BlockReader,
         _: &mut Context,
     ) -> Option<NodeRef> {
@@ -299,15 +366,43 @@ impl InlineParser for NotistInlineParser {
         let bytes = line.as_bytes();
         let start = segment.start();
 
-        // Inline attribute annotation: `@(key: value, ...)`
-        if bytes.starts_with(b"@(") {
-            let close = find_balanced_delim(bytes, 1, b'(', b')')?;
-            let consumed = close + 1;
-            let raw = line[..consumed].to_owned();
-            reader.advance(consumed);
-            return Some(arena.new_node(KindData::Extension(Box::new(
-                NotistInline::Attr { text: raw, start },
-            ))));
+        // Inline attribute annotation:
+        // - Always supports `@{ ... }`, `@Type { ... }`, `@Type(...)` (no preceding alnum/`_`,
+        //   unless immediately chained after another `NotistInline::Attr`).
+        // - Bare `@Wide` / `@mod.Wide` is ONLY recognized when immediately attached to a
+        //   non-text inline delimiter (`*`, `~`, `` ` ``, `[`, `$`, `#`) or another inline
+        //   annotation `@...`, keeping prose mentions (`contact @Alice`, `contact @Alice (lead)`)
+        //   and emails (`foo@bar.com`) safe.
+        if bytes.first() == Some(&b'@') && bytes.get(1) != Some(&b'!') {
+            let preceded_by_attr = arena[parent].last_child().is_some_and(|last| {
+                matches!(
+                    arena[last].kind_data(),
+                    KindData::Extension(ext) if ext.as_any().downcast_ref::<NotistInline>().is_some_and(|n| matches!(n, NotistInline::Attr { .. }))
+                )
+            });
+            if !preceded_by_attr && start > 0 {
+                let prev = self.source.as_bytes()[start - 1];
+                if prev.is_ascii_alphanumeric() || prev == b'_' {
+                    return None;
+                }
+            }
+            if let AttrScan::Complete(consumed) = scan_attr_end(bytes, 0, false, false) {
+                let raw = line[..consumed].to_owned();
+                reader.advance(consumed);
+                return Some(arena.new_node(KindData::Extension(Box::new(
+                    NotistInline::Attr { text: raw, start },
+                ))));
+            }
+            if let AttrScan::Complete(consumed) = scan_attr_end(bytes, 0, false, true)
+                && inline_bare_unit_followed_by_target(bytes, consumed)
+            {
+                let raw = line[..consumed].to_owned();
+                reader.advance(consumed);
+                return Some(arena.new_node(KindData::Extension(Box::new(
+                    NotistInline::Attr { text: raw, start },
+                ))));
+            }
+            return None;
         }
 
         // Inline `#call(...)` / `#ns.call[...]` / `#(expr)` (or `#ident` in code literals)
@@ -339,17 +434,126 @@ impl InlineParser for NotistInlineParser {
     }
 }
 
+fn inline_bare_unit_followed_by_target(bytes: &[u8], pos: usize) -> bool {
+    let mut cur = pos;
+    while cur < bytes.len() {
+        match bytes[cur] {
+            b'*' | b'~' | b'`' | b'[' | b'$' | b'#' => return true,
+            b'@' => {
+                if let AttrScan::Complete(next) = scan_attr_end(bytes, cur, false, false) {
+                    return next > cur;
+                }
+                if let AttrScan::Complete(next) = scan_attr_end(bytes, cur, false, true)
+                    && next > cur
+                {
+                    cur = next;
+                    continue;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub(crate) enum AttrScan {
+    Complete(usize),
+    Incomplete,
+    Invalid,
+}
+
+/// Scan an `@...` or `@!...` annotation starting at `at_pos`:
+/// - `@{ ... }` / `@!{ ... }`
+/// - `@Path { ... }` / `@!Path { ... }` (optional horizontal space before `{`)
+/// - `@Path(...)` / `@!Path(...)` (immediately adjacent `(`)
+/// - `@Path` / `@!Path` when `allow_bare_unit` is `true`
+pub(crate) fn scan_attr_end(
+    bytes: &[u8],
+    at_pos: usize,
+    is_doc: bool,
+    allow_bare_unit: bool,
+) -> AttrScan {
+    let len = bytes.len();
+    if bytes.get(at_pos) != Some(&b'@') {
+        return AttrScan::Invalid;
+    }
+    let mut i = if is_doc {
+        if bytes.get(at_pos + 1) != Some(&b'!') {
+            return AttrScan::Invalid;
+        }
+        at_pos + 2
+    } else {
+        if bytes.get(at_pos + 1) == Some(&b'!') {
+            return AttrScan::Invalid;
+        }
+        at_pos + 1
+    };
+    if i >= len {
+        return AttrScan::Invalid;
+    }
+
+    // Sugar `@{ ... }` / `@!{ ... }`
+    if bytes[i] == b'{' {
+        return match find_balanced_delim(bytes, i, b'{', b'}') {
+            Some(close) => AttrScan::Complete(close + 1),
+            None => AttrScan::Incomplete,
+        };
+    }
+
+    // Path: `Ident ('.' Ident)*`
+    if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        return AttrScan::Invalid;
+    }
+    i += 1;
+    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    while i < len && bytes[i] == b'.' {
+        let next = i + 1;
+        if next >= len || !(bytes[next].is_ascii_alphabetic() || bytes[next] == b'_') {
+            break;
+        }
+        i = next + 1;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    let path_end = i;
+
+    // Immediately adjacent tuple struct constructor `@Tag(...)`
+    if bytes.get(path_end) == Some(&b'(') {
+        return match find_balanced_delim(bytes, path_end, b'(', b')') {
+            Some(close) => AttrScan::Complete(close + 1),
+            None => AttrScan::Incomplete,
+        };
+    }
+
+    // Optional horizontal spaces before named struct / Data literal `@Agent { ... }`
+    let mut ws = path_end;
+    while ws < len && matches!(bytes[ws], b' ' | b'\t') {
+        ws += 1;
+    }
+    if bytes.get(ws) == Some(&b'{') {
+        return match find_balanced_delim(bytes, ws, b'{', b'}') {
+            Some(close) => AttrScan::Complete(close + 1),
+            None => AttrScan::Incomplete,
+        };
+    }
+
+    if allow_bare_unit {
+        AttrScan::Complete(path_end)
+    } else {
+        AttrScan::Invalid
+    }
+}
+
 pub(crate) fn is_url_or_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(b, b'/' | b'_' | b'-' | b'.' | b':' | b'?' | b'&' | b'=')
 }
 
 /// Determine whether `#...` at `hash_pos` begins a Notist interpolation/invocation.
-/// - `#(expr)` and `#[...]` are always accepted.
-/// - When `allow_bare_ident` is `true` (inside `.not` `[...]` content literals),
-///   any `#ident...` is accepted (including bare `#x` or `#a.b`).
-/// - When `allow_bare_ident` is `false` (top-level `.md` documents), `#ident(.ident)*`
-///   must be followed immediately by `(`, `[`, or `<...>` + `(`/`[` so prose `#tags` stay text.
 pub(crate) fn is_hash_invocation(bytes: &[u8], hash_pos: usize, allow_bare_ident: bool) -> bool {
     let len = bytes.len();
     let mut j = hash_pos + 1;
@@ -392,7 +596,7 @@ pub(crate) enum CallScan {
 }
 
 /// Scan a `#(expr)` or `#ident(.ident)*` postfix chain (including chained `(...)`,
-/// `[...]`, `<...>`, and `.method(...)`) to determine whether delimiters are complete.
+/// `[...]`, `<...>`, `.0`, and `.method(...)`) to determine whether delimiters are complete.
 pub(crate) fn scan_call_end(bytes: &[u8], hash_pos: usize, allow_bare_ident: bool) -> CallScan {
     let len = bytes.len();
     let mut i = hash_pos + 1;
@@ -428,6 +632,13 @@ pub(crate) fn scan_call_end(bytes: &[u8], hash_pos: usize, allow_bare_ident: boo
             if next < len && (bytes[next].is_ascii_alphabetic() || bytes[next] == b'_') {
                 i = next + 1;
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                continue;
+            }
+            if next < len && bytes[next].is_ascii_digit() {
+                i = next + 1;
+                while i < len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
                 continue;
@@ -492,7 +703,7 @@ pub(crate) fn find_balanced_delim(bytes: &[u8], start: usize, open: u8, close: u
             b'\\' if open == b'[' && i + 1 < bytes.len() => {
                 i += 2;
             }
-            b'"' if open == b'(' => {
+            b'"' if open == b'(' || open == b'{' => {
                 in_string = true;
                 i += 1;
             }

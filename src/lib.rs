@@ -45,10 +45,11 @@ pub use session::{
     WorkspaceDiagnosticKind, WorkspaceSession, WorkspaceSymbolItem,
 };
 pub use notist_core::{
-    AttrValue, Attrs, Block, BlockKind, BlockNode, CoreDiagnostic, CustomNode, CustomValue,
-    DataHost, DiagnosticPhase, DocumentFrontend, EditorDecor, EditorDecorKind, EditorDocument,
+    Attrs, Block, BlockKind, BlockNode, CoreDiagnostic, CustomNode, CustomValue, Data, DataHost,
+    DiagnosticPhase, DocumentFrontend, EditorDecor, EditorDecorKind, EditorDocument,
     EditorFrontend, EvalLimits, FromValue, Inline, InlineKind, InlineNode, IntoArgs, JsonValue,
-    LineIndex, NoDataHost, ReplacementError, ReplacementSpec, Span, TaskCheckbox, Utf16OffsetMap,
-    Utf16Position, Utf16Range, Value, WidgetSlot, WidgetSlotKind, WidgetValue, heading_slug,
+    LineIndex, NoDataHost, ReplacementError, ReplacementSpec, Span, StructFields, StructValue,
+    TaskCheckbox, TypeId, Utf16OffsetMap, Utf16Position, Utf16Range, Value, WidgetSlot,
+    WidgetSlotKind, WidgetValue, heading_slug,
 };
 pub use resources::{FsResources, MemoryResources, OverlayResources, ResourceError, Resources};

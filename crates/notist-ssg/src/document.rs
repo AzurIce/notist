@@ -1,5 +1,5 @@
 use crate::{Diagnostic, Error, Route, SourceDiagnostic};
-use notist_core::{AttrValue, Block, BlockKind};
+use notist_core::{Block, BlockKind, Data, StructFields};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -39,15 +39,50 @@ pub(crate) fn diagnostic(path: &Path, source: &str, d: Diagnostic) -> SourceDiag
     SourceDiagnostic::locate(path, source, d)
 }
 
-fn attr_to_json(value: &AttrValue) -> serde_json::Value {
+fn data_to_json(value: &Data) -> serde_json::Value {
     match value {
-        AttrValue::Bool(b) => serde_json::Value::Bool(*b),
-        AttrValue::Int(n) => serde_json::Value::Number((*n).into()),
-        AttrValue::Float(f) => serde_json::Number::from_f64(*f)
+        Data::Unit => serde_json::Value::Null,
+        Data::Bool(b) => serde_json::Value::Bool(*b),
+        Data::Int(n) => serde_json::Value::Number((*n).into()),
+        Data::Float(f) => serde_json::Number::from_f64(*f)
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
-        AttrValue::String(s) => serde_json::Value::String(s.to_string()),
-        AttrValue::List(items) => {
-            serde_json::Value::Array(items.iter().map(attr_to_json).collect())
+        Data::String(s) => serde_json::Value::String(s.to_string()),
+        Data::List(items) => serde_json::Value::Array(items.iter().map(data_to_json).collect()),
+        Data::Dict(entries) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in entries.iter() {
+                map.insert(k.to_string(), data_to_json(v));
+            }
+            serde_json::Value::Object(map)
+        }
+        Data::Struct(type_id, fields) => {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "$type".to_owned(),
+                serde_json::Value::String(type_id.canonical()),
+            );
+            match fields {
+                StructFields::Unit => {
+                    map.insert("kind".to_owned(), serde_json::Value::String("unit".into()));
+                    map.insert("fields".to_owned(), serde_json::Value::Null);
+                }
+                StructFields::Tuple(items) => {
+                    map.insert("kind".to_owned(), serde_json::Value::String("tuple".into()));
+                    map.insert(
+                        "fields".to_owned(),
+                        serde_json::Value::Array(items.iter().map(data_to_json).collect()),
+                    );
+                }
+                StructFields::Named(entries) => {
+                    map.insert("kind".to_owned(), serde_json::Value::String("named".into()));
+                    let mut f = serde_json::Map::new();
+                    for (k, v) in entries.iter() {
+                        f.insert(k.to_string(), data_to_json(v));
+                    }
+                    map.insert("fields".to_owned(), serde_json::Value::Object(f));
+                }
+            }
+            serde_json::Value::Object(map)
         }
     }
 }
@@ -59,6 +94,9 @@ fn collect_headings(
     out: &mut Vec<Heading>,
 ) {
     match &block.node().kind {
+        BlockKind::Document(body) => {
+            collect_headings(body, ids, heading_ids, out);
+        }
         BlockKind::Fragment(children) => {
             for child in children.iter() {
                 collect_headings(child, ids, heading_ids, out);
@@ -67,7 +105,7 @@ fn collect_headings(
         BlockKind::Heading { level, title } => {
             let title_text = title.plain_text();
             let explicit = match block.node().attrs.get("id") {
-                Some(AttrValue::String(id)) => Some(id.to_string()),
+                Some(Data::String(id)) => Some(id.to_string()),
                 _ => None,
             };
             let id = explicit.unwrap_or_else(|| {
@@ -98,7 +136,7 @@ fn collect_headings(
                     .get("id")
                     .or_else(|| heading.node().attrs.get("id"))
                 {
-                    Some(AttrValue::String(id)) => Some(id.to_string()),
+                    Some(Data::String(id)) => Some(id.to_string()),
                     _ => None,
                 };
                 let id = explicit.unwrap_or_else(|| {
@@ -178,12 +216,15 @@ impl Document {
         let root = block.sectionize();
 
         let attrs: BTreeMap<String, serde_json::Value> = root
-            .node()
-            .attrs
-            .entries()
-            .iter()
-            .map(|(k, v)| (k.to_string(), attr_to_json(v)))
-            .collect();
+            .doc_attrs()
+            .map(|doc_attrs| {
+                doc_attrs
+                    .dict_entries()
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), data_to_json(&v)))
+                    .collect()
+            })
+            .unwrap_or_default();
         for key in ["title", "template"] {
             if attrs.get(key).is_some_and(|v| !v.is_string()) {
                 return Err(Error::Message(format!(
@@ -264,9 +305,9 @@ mod tests {
     #[test]
     fn extracts_explicit_and_generated_heading_ids() {
         let doc = r#"
-@!(title: "Doc Title")
+@!{ title: "Doc Title" }
 
-@(id: "custom")
+@{ id: "custom" }
 # Same title
 
 ## Same title

@@ -70,7 +70,7 @@ fn download(directory: String, name: String) -> Inline {
     forward(directory + "/" + name + ".glb")
 }"#,
         ),
-        ("content/guide.md", "@(id: \"intro\")\n# Guide"),
+        ("content/guide.md", "@{ id: \"intro\" }\n# Guide"),
         ("content/assets/a?b#c%.glb", "model"),
     ]);
     let site = Builder::default()
@@ -151,7 +151,7 @@ fn templates_consume_the_directory_tree_data_and_override_the_theme() {
     let mut vault = vault(&[
         (
             "content/index.md",
-            "@!(title: \"Home & more\", template: \"home\")\n# Body",
+            "@!{ title: \"Home & more\", template: \"home\" }\n# Body",
         ),
         ("content/folder/a.md", "# A"),
         ("content/empty/asset.txt", "asset"),
@@ -238,9 +238,9 @@ fn relative_base_url_rejects_external_urls_from_page_relative_rewrites() {
 fn shared_template_context_keeps_page_directory_and_root_lookups_isolated() {
     let mut vault = vault(&[
         ("content/index.md", "# Home"),
-        ("content/items/a.md", "@!(id: \"a\")\n# A"),
-        ("content/items/b.md", "@!(id: \"b\")\n# B"),
-        ("content/other/c.md", "@!(id: \"c\")\n# C"),
+        ("content/items/a.md", "@!{ id: \"a\" }\n# A"),
+        ("content/items/b.md", "@!{ id: \"b\" }\n# B"),
+        ("content/other/c.md", "@!{ id: \"c\" }\n# C"),
         (
             "data/items.json",
             r#"{"a":"Apple & pear","b":"Berry","c":"Cherry"}"#,
@@ -306,7 +306,7 @@ fn shared_context_preserves_page_bodies_directory_indexes_and_nested_data() {
 #[test]
 fn tera_inheritance_and_native_expressions_keep_html_escaped() {
     let mut vault = vault(&[
-        ("content/index.md", "@!(title: \"<Home> & title\")\n# Body"),
+        ("content/index.md", "@!{ title: \"<Home> & title\" }\n# Body"),
         (
             "templates/page.tera",
             "{% extends 'layouts/base' %}{% block body %}{% if page.title == '<Home> & title' and page.title is starting_with(pat='<') %}{{page.title ~ '!'}}{% endif %}|{{page.html}}|{{url(path='next.html?a=1&b=2')}}|{{page.html | safe}}{% endblock body %}",
@@ -420,7 +420,7 @@ fn broken_links_warn_but_missing_embeds_and_invalid_templates_fail() {
     assert!(
         Builder::default()
             .build(
-                &mut vault(&[("content/index.md", "@!(template: \"missing\")\n# Home")]),
+                &mut vault(&[("content/index.md", "@!{ template: \"missing\" }\n# Home")]),
                 &SiteConfig::default()
             )
             .is_err()
@@ -430,7 +430,7 @@ fn broken_links_warn_but_missing_embeds_and_invalid_templates_fail() {
             .build(
                 &mut vault(&[(
                     "content/index.md",
-                    "@(id: \"x\")\n# One\n\n@(id: \"x\")\n## Two"
+                    "@{ id: \"x\" }\n# One\n\n@{ id: \"x\" }\n## Two"
                 )]),
                 &SiteConfig::default()
             )
@@ -475,7 +475,7 @@ fn evaluated_heading_ids_and_code_highlighting_are_rendered_from_content() {
     let mut vault = vault(&[
         (
             "content/index.md",
-            "@(id: \"explicit\")\n# One\n\n## One\n\n## One\n\n```rust\nlet x = 1 < 2;\n```",
+            "@{ id: \"explicit\" }\n# One\n\n## One\n\n## One\n\n```rust\nlet x = 1 < 2;\n```",
         ),
         (
             "templates/page.tera",

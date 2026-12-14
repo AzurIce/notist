@@ -57,7 +57,7 @@ fn branch_open(output: &str, title: &str) -> bool {
 fn markdown_summary_discovers_directories_and_supports_collapsed_branches() {
     for marker in ["-", "*", "+"] {
         let summary = format!(
-            "# Summary\n\n[Home](README.md)\n\n# Archive\n\n{marker} @(collapsed: true)[History](_logs/)\n{marker} [Pinned](_logs/entry10.md)\n"
+            "# Summary\n\n[Home](README.md)\n\n# Archive\n\n{marker} @{{ collapsed: true }}[History](_logs/)\n{marker} [Pinned](_logs/entry10.md)\n"
         );
         let site = render(&[
             ("README.md", "# Home"),
@@ -150,7 +150,7 @@ fn collapsed_branches_open_only_for_current_descendants_and_other_branches_defau
         ("_logs/2026/new.md", "# New"),
         (
             "SUMMARY.md",
-            "- [Home](README.md)\n- [Guide](guide/)\n- @(collapsed: true)[History](_logs/)\n  - @(collapsed: true)[Year](_logs/2026/)",
+            "- [Home](README.md)\n- [Guide](guide/)\n- @{ collapsed: true }[History](_logs/)\n  - @{ collapsed: true }[Year](_logs/2026/)",
         ),
     ]);
     let home = html(&site, "index.html");
@@ -180,7 +180,7 @@ fn collapsing_applies_to_explicit_pages_unlinked_chapters_and_drafts_without_cha
         ("e.md", "# E"),
         (
             "SUMMARY.md",
-            "- [Home](README.md)\n- @(collapsed: true)[A](a.md)\n  - [B](b.md)\n- @(collapsed: true)\n  Group\n  - [C](c.md)\n- @(collapsed: true)[Draft]()\n  - [D](d.md)\n- @(collapsed: false)[Open group]()\n  - [E](e.md)",
+            "- [Home](README.md)\n- @{ collapsed: true }[A](a.md)\n  - [B](b.md)\n- @{ collapsed: true }\n  Group\n  - [C](c.md)\n- @{ collapsed: true }[Draft]()\n  - [D](d.md)\n- @{ collapsed: false }[Open group]()\n  - [E](e.md)",
         ),
     ];
     let site = render(&files);
@@ -209,8 +209,8 @@ fn collapsing_applies_to_explicit_pages_unlinked_chapters_and_drafts_without_cha
 #[test]
 fn collapsed_annotations_require_booleans() {
     for label in [
-        "@(collapsed: \"true\")[History](_logs/)",
-        "@(collapsed: 1)\n  Group",
+        "@{ collapsed: \"true\" }[History](_logs/)",
+        "@{ collapsed: 1 }\n  Group",
     ] {
         let source = format!("- [Home](README.md)\n- {label}\n  - [A](_logs/a.md)");
         let error = fail(&[
@@ -275,7 +275,7 @@ fn declared_structure_orders_pages_and_chapters_without_pages() {
 
 #[test]
 fn plain_list_entries_keep_labels_and_hierarchy_in_both_summary_formats() {
-    let native = "# 目录\n\n- [架构](architecture.md)\n- 玩法设计\n  - [Demo 策划案](gameplay/demo.md)\n  - [多层地形与物流规则](gameplay/rules.md)\n- 资产与表现\n  - 模型\n    - [建筑模型管线](assets/models.md)\n- 测试与发布\n  - [综合工厂验收](testing/check.md)\n\n---\n\n# 附录\n\n- @(collapsed: true)Notist 组件\n  - [组件](components/widget.md)\n- 空章节\n- [草稿]()";
+    let native = "# 目录\n\n- [架构](architecture.md)\n- 玩法设计\n  - [Demo 策划案](gameplay/demo.md)\n  - [多层地形与物流规则](gameplay/rules.md)\n- 资产与表现\n  - 模型\n    - [建筑模型管线](assets/models.md)\n- 测试与发布\n  - [综合工厂验收](testing/check.md)\n\n---\n\n# 附录\n\n- @{ collapsed: true }Notist 组件\n  - [组件](components/widget.md)\n- 空章节\n- [草稿]()";
     let markdown = native
         .replace("# 目录", "# 目录")
         .replace("# 附录", "# 附录");
@@ -320,12 +320,12 @@ fn plain_list_entries_keep_labels_and_hierarchy_in_both_summary_formats() {
 fn root_page_keeps_its_declared_peers_children_and_position() {
     for (summary, navigation, titles) in [
         (
-            "- @(collapsed: true)[Home](README.md)\n  - [Intro](intro.md)\n- Guide\n  - [Start](guide/start.md)\n- [Last](last.md)",
+            "- @{ collapsed: true }[Home](README.md)\n  - [Intro](intro.md)\n- Guide\n  - [Start](guide/start.md)\n- [Last](last.md)",
             "[Home:(Intro)][Guide:(Start)][Last:]",
             vec!["Home body", "Intro body", "Start body", "Last body"],
         ),
         (
-            "- Guide\n  - [Start](guide/start.md)\n- @(collapsed: true)[Home](README.md)\n  - [Intro](intro.md)\n- [Last](last.md)",
+            "- Guide\n  - [Start](guide/start.md)\n- @{ collapsed: true }[Home](README.md)\n  - [Intro](intro.md)\n- [Last](last.md)",
             "[Guide:(Start)][Home:(Intro)][Last:]",
             vec!["Start body", "Home body", "Intro body", "Last body"],
         ),

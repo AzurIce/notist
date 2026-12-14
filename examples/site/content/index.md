@@ -1,4 +1,4 @@
-@!(title: "Notist Site")
+@!{ title: "Notist Site" }
 # Notist Site
 
 This site follows its source directory structure.

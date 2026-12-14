@@ -973,7 +973,8 @@ fn collect_local_images(block: &notist_core::Block, out: &mut std::collections::
         notist_core::BlockKind::Paragraph(inl) | notist_core::BlockKind::Heading { title: inl, .. } => {
             walk_inline(inl, out);
         }
-        notist_core::BlockKind::Callout { body, .. }
+        notist_core::BlockKind::Document(body)
+        | notist_core::BlockKind::Callout { body, .. }
         | notist_core::BlockKind::Quote(body)
         | notist_core::BlockKind::Div(body)
         | notist_core::BlockKind::SectionBox(body) => collect_local_images(body, out),

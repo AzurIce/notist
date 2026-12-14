@@ -6,8 +6,7 @@ use std::{
 };
 
 use notist_core::{
-    AttrValue, Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind, Span,
-    TableAlign,
+    Attrs, Block, BlockKind, CustomNode, CustomValue, Data, Inline, InlineKind, Span, TableAlign,
 };
 
 use crate::{code_language, escape_attribute, escape_text, is_safe_url};
@@ -172,7 +171,8 @@ pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
                 walk_block(heading, out);
                 walk_block(body, out);
             }
-            BlockKind::Callout { body, .. }
+            BlockKind::Document(body)
+            | BlockKind::Callout { body, .. }
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => walk_block(body, out),
@@ -245,7 +245,7 @@ fn collect_headings_inner(
         BlockKind::Heading { level, title } => {
             let text = title.plain_text();
             let explicit = match block.node().attrs.get("id") {
-                Some(AttrValue::String(id)) => Some(id.to_string()),
+                Some(Data::String(id)) => Some(id.to_string()),
                 _ => None,
             };
             let id = explicit.unwrap_or_else(|| {
@@ -275,7 +275,7 @@ fn collect_headings_inner(
                     .get("id")
                     .or_else(|| heading.node().attrs.get("id"))
                 {
-                    Some(AttrValue::String(id)) => Some(id.to_string()),
+                    Some(Data::String(id)) => Some(id.to_string()),
                     _ => None,
                 };
                 let id = explicit.unwrap_or_else(|| {
@@ -300,7 +300,8 @@ fn collect_headings_inner(
             }
             collect_headings_inner(body, used, out);
         }
-        BlockKind::Callout { body, .. }
+        BlockKind::Document(body)
+        | BlockKind::Callout { body, .. }
         | BlockKind::Quote(body)
         | BlockKind::Div(body)
         | BlockKind::SectionBox(body) => collect_headings_inner(body, used, out),
@@ -392,10 +393,11 @@ pub fn render_document_with_components(
     out
 }
 
-/// Returns true if `attrs` contains any HTML-renderable wrapper attribute (`id`, `class`, `aria-*`, `data-*`).
+/// Returns true if `attrs` contains any HTML-renderable wrapper attribute (`id`, `class`, `aria-*`, `data-*`)
+/// in anonymous `Data::Dict` annotations. Typed `Data::Struct` annotations are never auto-projected.
 pub fn has_html_wrapper_attrs(attrs: &Attrs) -> bool {
-    attrs.entries().iter().any(|(k, v)| {
-        matches!(v, AttrValue::String(_))
+    attrs.dict_entries().iter().any(|(k, v)| {
+        matches!(v, Data::String(_))
             && (k.as_ref() == "id"
                 || k.as_ref() == "class"
                 || k.starts_with("aria-")
@@ -403,21 +405,22 @@ pub fn has_html_wrapper_attrs(attrs: &Attrs) -> bool {
     })
 }
 
-/// Append common HTML attributes (`id`, `class`, `aria-*`, `data-*`) from `attrs` into `out`.
+/// Append common HTML attributes (`id`, `class`, `aria-*`, `data-*`) from anonymous dict
+/// annotations in `attrs` into `out`. Typed `Data::Struct` annotations are never emitted.
 pub fn write_common_attrs(attrs: &Attrs, skip_id: bool, out: &mut String) {
     if !skip_id
-        && let Some(AttrValue::String(id)) = attrs.get("id")
+        && let Some(Data::String(id)) = attrs.get("id")
     {
         let _ = write!(out, " id=\"{}\"", escape_attribute(id));
     }
-    if let Some(AttrValue::String(class)) = attrs.get("class") {
+    if let Some(Data::String(class)) = attrs.get("class") {
         let _ = write!(out, " class=\"{}\"", escape_attribute(class));
     }
-    for (k, v) in attrs.entries() {
+    for (k, v) in attrs.dict_entries() {
         if (k.starts_with("aria-") || k.starts_with("data-"))
-            && let AttrValue::String(s) = v
+            && let Data::String(s) = v
         {
-            let _ = write!(out, " {k}=\"{}\"", escape_attribute(s));
+            let _ = write!(out, " {k}=\"{}\"", escape_attribute(&s));
         }
     }
 }
@@ -426,6 +429,10 @@ pub fn write_common_attrs(attrs: &Attrs, skip_id: bool, out: &mut String) {
 pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut String) {
     let node = block.node();
     match &node.kind {
+        BlockKind::Document(body) => {
+            // Document-level attributes are page metadata, never HTML wrapper attributes.
+            render_block_to(body, hooks, out);
+        }
         BlockKind::Fragment(children) => {
             let has_wrapper_attr = has_html_wrapper_attrs(&node.attrs);
             if has_wrapper_attr {
@@ -570,7 +577,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         BlockKind::Callout { kind, body } => {
             let escaped_kind = escape_attribute(kind);
             let _ = write!(out, "<aside class=\"callout callout-{escaped_kind}\"");
-            if let Some(AttrValue::String(id)) = node.attrs.get("id") {
+            if let Some(Data::String(id)) = node.attrs.get("id") {
                 let _ = write!(out, " id=\"{}\"", escape_attribute(id));
             }
             hooks.write_block_span_attrs(node.span, out);
@@ -721,6 +728,7 @@ fn custom_value_to_scalar_json(val: &CustomValue) -> Option<serde_json::Value> {
         CustomValue::Int(n) => Some(serde_json::Value::Number((*n).into())),
         CustomValue::Float(f) => serde_json::Number::from_f64(*f).map(serde_json::Value::Number),
         CustomValue::String(s) => Some(serde_json::Value::String(s.to_string())),
+        CustomValue::Data(d) => serde_json::from_str(&d.to_json_string()).ok(),
         CustomValue::List(items) => {
             let arr: Option<Vec<_>> = items.iter().map(custom_value_to_scalar_json).collect();
             arr.map(serde_json::Value::Array)
@@ -804,6 +812,10 @@ fn write_custom_prop_attrs(custom: &CustomNode, out: &mut String) {
             }
             CustomValue::String(s) => {
                 let _ = write!(out, " {attr_name}=\"{}\"", escape_attribute(s));
+            }
+            CustomValue::Data(d) => {
+                let encoded = d.to_json_string();
+                let _ = write!(out, " {attr_name}=\"{}\"", escape_attribute(&encoded));
             }
             CustomValue::List(_) => {
                 if let Some(json_val) = custom_value_to_scalar_json(v)

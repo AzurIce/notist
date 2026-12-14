@@ -11,10 +11,10 @@ from pathlib import Path
 
 
 def annotation(**values):
-    return "@!(" + ", ".join(
+    return "@!{" + ", ".join(
         f"{key}: {json.dumps(value, ensure_ascii=False)}"
         for key, value in values.items()
-    ) + ")\n\n"
+    ) + "}\n\n"
 
 
 def generate(request, manifest_path):

@@ -10,7 +10,7 @@ fn repeated_links_report_only_missing_anchors() {
     ] {
         let mut files = MemoryResources::new("/site");
         files.insert("content/index.md", references);
-        files.insert("content/target.md", "@(id: \"present\")\n# Target");
+        files.insert("content/target.md", "@{ id: \"present\" }\n# Target");
         let site = Builder::default()
             .build(&mut Vault::new(files), &SiteConfig::default())
             .unwrap();

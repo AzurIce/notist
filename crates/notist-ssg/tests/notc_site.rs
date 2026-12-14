@@ -33,10 +33,10 @@ fn Block.banner(self) -> Block {
 }
 "#;
     let index_doc = r#"
-@!(title: "Notist Home")
+@!{ title: "Notist Home" }
 #import "../lib/ui.not" as ui
 
-@(id: "welcome")
+@{ id: "welcome" }
 # Welcome to #ui.decorate[Notist]
 
 Read [the architecture guide](./guide.md#arch) or view ![logo](./logo.svg).
@@ -54,7 +54,7 @@ fn id<T: Type>(x: T) -> T { x }
 
 # Guide
 
-@(id: "arch")
+@{ id: "arch" }
 ## Architecture
 
 - Single-node immutable content trees
@@ -203,11 +203,11 @@ fn ssg_routes_math_nodes_via_notc_replacement_and_supports_collapsed_plain_summa
         ("modules/katex/math/helper.js", "export const ok = true;"),
         (
             "content/SUMMARY.md",
-            "# Book\n\n- @(collapsed: true)Section Group\n  - [Intro](./intro.md)\n",
+            "# Book\n\n- @{ collapsed: true }Section Group\n  - [Intro](./intro.md)\n",
         ),
         (
             "content/intro.md",
-            "@!(title: \"Math Intro\")\n\n# Math Intro\n\nInline $x + 1$ and block:\n\n$$\ny = x^2\n$$\n",
+            "@!{ title: \"Math Intro\" }\n\n# Math Intro\n\nInline $x + 1$ and block:\n\n$$\ny = x^2\n$$\n",
         ),
     ]);
 
@@ -252,9 +252,9 @@ fn item_page(source: String, idx: Int) -> Block {
     let id = rec.at(0).as_string("");
     let name = rec.at(1).as_string("");
     [
-        @(id: "item-detail")#section[
+        @{ id: "item-detail" }#section[
             #heading(1, text(name))
-            @(id: "meta", class: "item-meta")#div[
+            @{ id: "meta", class: "item-meta" }#div[
                 #para(strong[ID] + text(" " + id))
             ]
         ]
@@ -277,11 +277,11 @@ fn catalog_page(source: String) -> Block {
 
         #para(text(count.to_string() + " total"))
 
-        @(class: "table-scroll")#div[
+        @{ class: "table-scroll" }#div[
             #table((text("ID"), text("Name")), rows)
         ]
 
-        @(class: "pagination", aria-label: "Catalog Pages")
+        @{ class: "pagination", aria-label: "Catalog Pages" }
         Page 1
     ]
 }
@@ -399,4 +399,66 @@ Some ~~struck~~ text.
     assert!(html.contains("<th style=\"text-align:right\">R</th>"), "html: {html}");
     assert!(html.contains("<td style=\"text-align:right\">c</td>"), "html: {html}");
     assert!(html.contains("<u>Hidden text payload</u>"), "html: {html}");
+}
+
+#[test]
+fn single_block_document_attrs_do_not_leak_into_page_title_or_html() {
+    let meta = r#"
+struct Wide;
+struct Agent { human: Bool = false }
+"#;
+    let mut v = vault(&[
+        ("modules/meta.not", meta),
+        (
+            "templates/page.html",
+            "TITLE={{ page.title }}|DOC_ATTRS={{ page.attrs | json_encode() }}|HTML={{ page.html | safe }}",
+        ),
+        (
+            "content/only_block.md",
+            "@{ title: \"fig-title\", class: \"fig\" }\nSingle paragraph.\n",
+        ),
+        (
+            "content/both.md",
+            "@!{ title: \"Real Doc\" }\n@!meta.Wide\n#import \"../modules/meta.not\" as meta\n\n@meta.Agent { human: true }\n@{ title: \"fig-title\", class: \"fig\" }\nSingle paragraph.\n",
+        ),
+    ]);
+
+    let out = Builder::default()
+        .build(&mut v, &SiteConfig::default())
+        .expect("site builds cleanly");
+
+    // 1. Single-block doc WITHOUT `@!` must NOT read block's `title: "fig-title"` as `page.title`
+    let only_block_html =
+        String::from_utf8(out.files[Path::new("only_block.html")].clone()).unwrap();
+    assert!(
+        only_block_html.contains("<title>only_block"),
+        "expected file-stem title `only_block`, got: {only_block_html}"
+    );
+    assert!(
+        !only_block_html.contains("fig-title"),
+        "single-block attr leaked into page metadata or HTML: {only_block_html}"
+    );
+    assert!(
+        only_block_html.contains(r#"<p class="fig">Single paragraph.</p>"#),
+        "block html: {only_block_html}"
+    );
+
+    // 2. Single-block doc WITH `@!{ title: "Real Doc" }` and `@{ title: "fig-title" }`
+    let both_html = String::from_utf8(out.files[Path::new("both.html")].clone()).unwrap();
+    assert!(
+        both_html.contains("<title>Real Doc"),
+        "expected Real Doc title: {both_html}"
+    );
+    assert!(
+        !both_html.contains("fig-title"),
+        "block title must not overwrite doc title or leak into HTML: {both_html}"
+    );
+    assert!(
+        !both_html.contains("human"),
+        "typed struct attr must not leak into HTML: {both_html}"
+    );
+    assert!(
+        both_html.contains(r#"<p class="fig">Single paragraph.</p>"#),
+        "block html: {both_html}"
+    );
 }

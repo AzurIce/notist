@@ -35,6 +35,7 @@ pub enum BuiltinFn {
     ReadJson,
     ReadText,
     Panic,
+    ToData,
     // Scalar methods
     IntToString,
     FloatToString,
@@ -47,15 +48,15 @@ pub enum BuiltinFn {
     StringTrim,
     // List methods
     ListLen,
-    // Json methods
-    JsonGet,
-    JsonAt,
-    JsonAsString,
-    JsonAsInt,
-    JsonAsBool,
-    JsonAsList,
-    JsonLen,
-    JsonIsNull,
+    // Data (and Json alias) methods
+    DataGet,
+    DataAt,
+    DataAsString,
+    DataAsInt,
+    DataAsBool,
+    DataAsList,
+    DataLen,
+    DataIsNull,
     // Inline methods
     InlinePlainText,
     InlineWithAttr,
@@ -100,6 +101,7 @@ impl DeclId {
     pub(crate) const NOTIST_READ_JSON: Self = Self { module: ModuleId::NOTIST, index: 22 };
     pub(crate) const NOTIST_READ_TEXT: Self = Self { module: ModuleId::NOTIST, index: 23 };
     pub(crate) const NOTIST_PANIC: Self = Self { module: ModuleId::NOTIST, index: 24 };
+    pub(crate) const NOTIST_DATA: Self = Self { module: ModuleId::NOTIST, index: 25 };
 }
 
 pub(crate) struct NotistBuiltins {
@@ -149,6 +151,7 @@ pub(crate) fn notist_direct_builtin(index: usize, type_args: &[Type]) -> Option<
         22 => BuiltinFn::ReadJson,
         23 => BuiltinFn::ReadText,
         24 => BuiltinFn::Panic,
+        25 => return None,
         _ => return None,
     })
 }
@@ -489,12 +492,12 @@ fn build_notist_builtins() -> NotistBuiltins {
         Spec {
             id: DeclId::NOTIST_READ_JSON,
             name: "read_json",
-            display_sig: "fn read_json(path: String) -> Json",
+            display_sig: "fn read_json(path: String) -> Data",
             type_params: vec![],
             type_param_defaults: vec![],
             params: vec![String],
             default_slot: None,
-            returns: Json,
+            returns: Data,
             where_clause: None,
             body: mono_body(BuiltinFn::ReadJson, 1),
         },
@@ -521,6 +524,22 @@ fn build_notist_builtins() -> NotistBuiltins {
             returns: Never,
             where_clause: None,
             body: mono_body(BuiltinFn::Panic, 1),
+        },
+        Spec {
+            id: DeclId::NOTIST_DATA,
+            name: "data",
+            display_sig: "fn data<T: Type>(value: T) -> Data",
+            type_params: vec!["T".into()],
+            type_param_defaults: vec![None],
+            params: vec![Param("T".into())],
+            default_slot: None,
+            returns: Data,
+            where_clause: None,
+            body: ModuleExpr::ToData(
+                Box::new(ModuleExpr::Local(0)),
+                Param("T".into()),
+                Span::DUMMY,
+            ),
         },
     ];
 
@@ -587,14 +606,14 @@ pub(crate) fn lookup_builtin_method(
         (String, "replace") => Some((BuiltinFn::StringReplace, vec![String, String], String)),
         (String, "trim") => Some((BuiltinFn::StringTrim, vec![], String)),
         (List(_), "len") => Some((BuiltinFn::ListLen, vec![], Int)),
-        (Json, "get") => Some((BuiltinFn::JsonGet, vec![String], Json)),
-        (Json, "at") => Some((BuiltinFn::JsonAt, vec![Int], Json)),
-        (Json, "as_string") => Some((BuiltinFn::JsonAsString, vec![String], String)),
-        (Json, "as_int") => Some((BuiltinFn::JsonAsInt, vec![Int], Int)),
-        (Json, "as_bool") => Some((BuiltinFn::JsonAsBool, vec![Bool], Bool)),
-        (Json, "as_list") => Some((BuiltinFn::JsonAsList, vec![], List(Box::new(Json)))),
-        (Json, "len") => Some((BuiltinFn::JsonLen, vec![], Int)),
-        (Json, "is_null") => Some((BuiltinFn::JsonIsNull, vec![], Bool)),
+        (Data, "get") => Some((BuiltinFn::DataGet, vec![String], Data)),
+        (Data, "at") => Some((BuiltinFn::DataAt, vec![Int], Data)),
+        (Data, "as_string") => Some((BuiltinFn::DataAsString, vec![String], String)),
+        (Data, "as_int") => Some((BuiltinFn::DataAsInt, vec![Int], Int)),
+        (Data, "as_bool") => Some((BuiltinFn::DataAsBool, vec![Bool], Bool)),
+        (Data, "as_list") => Some((BuiltinFn::DataAsList, vec![], List(Box::new(Data)))),
+        (Data, "len") => Some((BuiltinFn::DataLen, vec![], Int)),
+        (Data, "is_null") => Some((BuiltinFn::DataIsNull, vec![], Bool)),
         (Inline, "plain_text") => Some((BuiltinFn::InlinePlainText, vec![], String)),
         (Inline, "with_attr") => Some((BuiltinFn::InlineWithAttr, vec![String, String], Inline)),
         (Inline, "attr_or") => Some((BuiltinFn::InlineAttrOr, vec![String, String], String)),
@@ -638,7 +657,7 @@ pub(crate) fn builtin_methods_for_type(
             "trim",
         ],
         Type::List(_) => &["len"],
-        Type::Json => &[
+        Type::Data => &[
             "get",
             "at",
             "as_string",

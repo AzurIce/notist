@@ -20,7 +20,9 @@ use crate::editor::{
     EditorDecor, EditorDecorKind, EditorDocument, TaskCheckbox, WidgetSlot, WidgetSlotKind,
 };
 use crate::markdown::math::{MathBlock, MathInline};
-use crate::markdown::notist_ext::{NotistBlock, NotistBlockKind, NotistInline, find_balanced_delim};
+use crate::markdown::notist_ext::{
+    AttrScan, NotistBlock, NotistBlockKind, NotistInline, scan_attr_end,
+};
 use crate::markdown::wikilink::WikiLink;
 use crate::markdown::{decode_md_text, parse_with_rushdown};
 
@@ -138,17 +140,17 @@ impl<'a> EditorExtractor<'a> {
                         NotistBlockKind::AttributedCall => {
                             let raw = &self.src[start..end];
                             let bytes = raw.as_bytes();
-                            if bytes.starts_with(b"@(")
-                                && let Some(close) = find_balanced_delim(bytes, 1, b'(', b')')
+                            if let AttrScan::Complete(attr_end) =
+                                scan_attr_end(bytes, 0, false, true)
                             {
-                                let attr_span = mk_span(start, start + close + 1);
+                                let attr_span = mk_span(start, start + attr_end);
                                 self.decors.push(EditorDecor {
                                     kind: EditorDecorKind::NotistAttr { is_doc: false },
                                     span: attr_span,
                                     markers: vec![attr_span],
                                     content: None,
                                 });
-                                let mut pos = close + 1;
+                                let mut pos = attr_end;
                                 while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
                                     pos += 1;
                                 }

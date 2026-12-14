@@ -1,5 +1,5 @@
 use notist_core::{
-    AttrValue, BlockKind, DataHost, JsonValue, ProjectDiagnosticKind, TypeError, Value,
+    BlockKind, Data, DataHost, JsonValue, ProjectDiagnosticKind, TypeError, Value,
     check_project,
 };
 use std::collections::HashMap;
@@ -113,13 +113,13 @@ fn catalog(source: String) -> Block {
 
         #para(text(count_text))
 
-        @(id: "catalog")#div[
-            @(class: "table-scroll")#div[
+        @{ id: "catalog" }#div[
+            @{ class: "table-scroll" }#div[
                 #table((text("ID"), text("Name"), text("Category")), rows)
             ]
         ]
 
-        @(id: "notes")#section[
+        @{ id: "notes" }#section[
             ## Notes
 
             #blocks(for r in records { para(text(r.at(1).as_string(""))) })
@@ -150,7 +150,7 @@ fn catalog(source: String) -> Block {
 
     // Verify sectionize preserves explicit Div and SectionBox shells
     let sectioned = block.sectionize();
-    let BlockKind::Section { body, .. } = &sectioned.node().kind else {
+    let BlockKind::Section { body, .. } = &sectioned.doc_body().node().kind else {
         panic!("expected top-level section around h1, got {sectioned}");
     };
     let BlockKind::Fragment(children) = &body.node().kind else {
@@ -159,12 +159,12 @@ fn catalog(source: String) -> Block {
     assert!(matches!(children[1].node().kind, BlockKind::Div(_)));
     assert_eq!(
         children[1].node().attrs.get("id"),
-        Some(&AttrValue::String("catalog".into()))
+        Some(&Data::String("catalog".into()))
     );
     assert!(matches!(children[2].node().kind, BlockKind::SectionBox(_)));
     assert_eq!(
         children[2].node().attrs.get("id"),
-        Some(&AttrValue::String("notes".into()))
+        Some(&Data::String("notes".into()))
     );
 }
 

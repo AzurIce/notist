@@ -3,23 +3,16 @@
 //! `sectionize`, and immutable tree rewriting.
 
 use crate::ast::{Span, TableAlign};
+use crate::data::{Data, StructValue, TypeId};
 use std::fmt;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum AttrValue {
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    String(Arc<str>),
-    List(Arc<[AttrValue]>),
-}
-
-/// Immutable ordered key-value attributes attached to a content node.
+/// Immutable ordered list of annotations (`Data::Dict` or `Data::Struct`)
+/// attached to a content node. Duplicate annotations of the same struct type
+/// are preserved in attachment order.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Attrs(Arc<[(Arc<str>, AttrValue)]>);
+pub struct Attrs(Arc<[Data]>);
 
 impl Attrs {
     pub fn empty() -> Self {
@@ -30,34 +23,161 @@ impl Attrs {
         self.0.is_empty()
     }
 
-    pub fn entries(&self) -> &[(Arc<str>, AttrValue)] {
+    /// All annotations in attachment order (both anonymous `Data::Dict` and
+    /// typed `Data::Struct` values).
+    pub fn items(&self) -> &[Data] {
         &self.0
     }
 
-    pub fn from_entries(entries: Vec<(Arc<str>, AttrValue)>) -> Self {
-        let mut dedup: Vec<(Arc<str>, AttrValue)> = Vec::with_capacity(entries.len());
-        for (k, v) in entries {
-            if let Some(existing) = dedup.iter_mut().find(|(ek, _)| *ek == k) {
-                existing.1 = v;
-            } else {
-                dedup.push((k, v));
+    pub fn from_items(items: Vec<Data>) -> Self {
+        Self(Arc::from(items))
+    }
+
+    /// Construct an `Attrs` carrying a single anonymous `Data::Dict` annotation.
+    pub fn from_entries(entries: Vec<(Arc<str>, Data)>) -> Self {
+        if entries.is_empty() {
+            return Self::empty();
+        }
+        Self(Arc::from([Data::dict(entries)]))
+    }
+
+    /// Merged anonymous dictionary entries across all `Data::Dict` annotations
+    /// in order (last write wins per key). Typed `Data::Struct` annotations are
+    /// never flattened into this map.
+    pub fn dict_entries(&self) -> Vec<(Arc<str>, Data)> {
+        let mut out: Vec<(Arc<str>, Data)> = Vec::new();
+        for item in self.0.iter() {
+            if let Data::Dict(entries) = item {
+                for (k, v) in entries.iter() {
+                    if let Some(existing) = out.iter_mut().find(|(ek, _)| ek == k) {
+                        existing.1 = v.clone();
+                    } else {
+                        out.push((Arc::clone(k), v.clone()));
+                    }
+                }
             }
         }
-        Self(Arc::from(dedup))
+        out
     }
 
-    pub fn get(&self, key: &str) -> Option<&AttrValue> {
-        self.0.iter().find(|(k, _)| k.as_ref() == key).map(|(_, v)| v)
-    }
-
-    pub fn with(&self, key: Arc<str>, value: AttrValue) -> Self {
-        let mut entries: Vec<(Arc<str>, AttrValue)> = self.0.iter().cloned().collect();
-        if let Some(existing) = entries.iter_mut().find(|(k, _)| *k == key) {
-            existing.1 = value;
-        } else {
-            entries.push((key, value));
+    /// Look up `key` across anonymous `Data::Dict` annotations (last wins).
+    /// Never matches fields of typed `Data::Struct` annotations.
+    pub fn get(&self, key: &str) -> Option<&Data> {
+        for item in self.0.iter().rev() {
+            if let Data::Dict(entries) = item {
+                for (k, v) in entries.iter().rev() {
+                    if k.as_ref() == key {
+                        return Some(v);
+                    }
+                }
+            }
         }
-        Self(Arc::from(entries))
+        None
+    }
+
+    /// Return a new `Attrs` with anonymous key `key = value` set (updating the
+    /// last `Data::Dict` entry if present, or appending a new `Data::Dict`).
+    pub fn with(&self, key: Arc<str>, value: Data) -> Self {
+        let mut items: Vec<Data> = self.0.iter().cloned().collect();
+        if let Some(Data::Dict(entries)) = items.last_mut() {
+            let mut next: Vec<(Arc<str>, Data)> = entries.iter().cloned().collect();
+            if let Some(existing) = next.iter_mut().find(|(k, _)| *k == key) {
+                existing.1 = value;
+            } else {
+                next.push((key, value));
+            }
+            *entries = Arc::from(next);
+        } else {
+            items.push(Data::Dict(Arc::from([(key, value)])));
+        }
+        Self(Arc::from(items))
+    }
+
+    /// Append another `Attrs` list in order, preserving all typed duplicates
+    /// and dict annotations.
+    pub fn extend_with(&self, other: &Self) -> Self {
+        if other.is_empty() {
+            return self.clone();
+        }
+        if self.is_empty() {
+            return other.clone();
+        }
+        let mut items = Vec::with_capacity(self.0.len() + other.0.len());
+        items.extend(self.0.iter().cloned());
+        items.extend(other.0.iter().cloned());
+        Self(Arc::from(items))
+    }
+
+    /// Return all typed struct annotations matching `type_id` in order.
+    pub fn typed(&self, type_id: &TypeId) -> Vec<StructValue> {
+        self.0
+            .iter()
+            .filter_map(|item| match item {
+                Data::Struct(id, fields) if id == type_id => Some(StructValue {
+                    type_id: id.clone(),
+                    fields: fields.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Return the last typed struct annotation matching `type_id`, if any.
+    pub fn last_typed(&self, type_id: &TypeId) -> Option<StructValue> {
+        self.0.iter().rev().find_map(|item| match item {
+            Data::Struct(id, fields) if id == type_id => Some(StructValue {
+                type_id: id.clone(),
+                fields: fields.clone(),
+            }),
+            _ => None,
+        })
+    }
+
+    /// Return `true` if any typed struct annotation matches `type_id`.
+    pub fn has_typed(&self, type_id: &TypeId) -> bool {
+        self.0
+            .iter()
+            .any(|item| matches!(item, Data::Struct(id, _) if id == type_id))
+    }
+
+    /// Split heading annotations during `sectionize()`: lift ONLY explicitly
+    /// section-scoped anchor attributes (`id` from anonymous `Data::Dict`) to
+    /// the outer `Section`, while keeping all other dict entries and all typed
+    /// `Data::Struct` annotations on the `Heading`.
+    pub fn split_section_anchor(&self) -> (Attrs, Attrs) {
+        if self.is_empty() {
+            return (Attrs::empty(), Attrs::empty());
+        }
+        let mut section_id: Option<Data> = None;
+        let mut heading_items: Vec<Data> = Vec::with_capacity(self.0.len());
+        for item in self.0.iter() {
+            match item {
+                Data::Dict(entries) => {
+                    let mut remaining: Vec<(Arc<str>, Data)> = Vec::with_capacity(entries.len());
+                    for (k, v) in entries.iter() {
+                        if k.as_ref() == "id" {
+                            section_id = Some(v.clone());
+                        } else {
+                            remaining.push((Arc::clone(k), v.clone()));
+                        }
+                    }
+                    if !remaining.is_empty() {
+                        heading_items.push(Data::Dict(Arc::from(remaining)));
+                    }
+                }
+                other => heading_items.push(other.clone()),
+            }
+        }
+        let section_attrs = match section_id {
+            Some(id) => Attrs::from_entries(vec![(Arc::from("id"), id)]),
+            None => Attrs::empty(),
+        };
+        let heading_attrs = if heading_items.is_empty() {
+            Attrs::empty()
+        } else {
+            Attrs::from_items(heading_items)
+        };
+        (section_attrs, heading_attrs)
     }
 }
 
@@ -70,6 +190,7 @@ pub enum CustomValue {
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Data(Data),
     Inline(Inline),
     Block(Block),
     List(Arc<[CustomValue]>),
@@ -306,7 +427,7 @@ impl Inline {
         Self::fragment(vec![left, right], Attrs::empty(), span)
     }
 
-    pub fn with_attr(&self, key: Arc<str>, value: AttrValue) -> Self {
+    pub fn with_attr(&self, key: Arc<str>, value: Data) -> Self {
         Self(Arc::new(InlineNode {
             kind: self.0.kind.clone(),
             attrs: self.0.attrs.with(key, value),
@@ -318,13 +439,9 @@ impl Inline {
         if attrs.is_empty() {
             return self.clone();
         }
-        let mut merged = self.0.attrs.clone();
-        for (k, v) in attrs.entries() {
-            merged = merged.with(Arc::clone(k), v.clone());
-        }
         Self(Arc::new(InlineNode {
             kind: self.0.kind.clone(),
-            attrs: merged,
+            attrs: self.0.attrs.extend_with(&attrs),
             span: self.0.span,
         }))
     }
@@ -418,7 +535,7 @@ impl Inline {
     }
 
     pub(crate) fn collect_ids(&self, out: &mut Vec<(Arc<str>, Span)>) {
-        if let Some(AttrValue::String(id)) = self.0.attrs.get("id") {
+        if let Some(Data::String(id)) = self.0.attrs.get("id") {
             out.push((Arc::clone(id), self.0.span));
         }
         match &self.0.kind {
@@ -595,6 +712,9 @@ impl PartialEq for BlockNode {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BlockKind {
+    /// Non-unwrapping document root boundary isolating document-level `@!`
+    /// annotations (`BlockNode.attrs`) from body block-level `@` annotations.
+    Document(Block),
     Fragment(Arc<[Block]>),
     Paragraph(Inline),
     Heading { level: u8, title: Inline },
@@ -618,6 +738,28 @@ pub enum BlockKind {
 impl Block {
     pub fn new(kind: BlockKind, attrs: Attrs, span: Span) -> Self {
         Self(Arc::new(BlockNode { kind, attrs, span }))
+    }
+
+    /// Construct a non-unwrapping document root node carrying document-level
+    /// metadata `attrs` completely isolated from `body`'s own block attributes.
+    pub fn document(body: Block, attrs: Attrs, span: Span) -> Self {
+        Self::new(BlockKind::Document(body), attrs, span)
+    }
+
+    /// Document-level annotations if this block is a `BlockKind::Document` root.
+    pub fn doc_attrs(&self) -> Option<&Attrs> {
+        match &self.0.kind {
+            BlockKind::Document(_) => Some(&self.0.attrs),
+            _ => None,
+        }
+    }
+
+    /// Inner body block if this block is a `BlockKind::Document`, or `self` otherwise.
+    pub fn doc_body(&self) -> &Block {
+        match &self.0.kind {
+            BlockKind::Document(body) => body,
+            _ => self,
+        }
     }
 
     pub fn node(&self) -> &BlockNode {
@@ -655,7 +797,7 @@ impl Block {
         Self::fragment(vec![left, right], Attrs::empty(), span)
     }
 
-    pub fn with_attr(&self, key: Arc<str>, value: AttrValue) -> Self {
+    pub fn with_attr(&self, key: Arc<str>, value: Data) -> Self {
         Self(Arc::new(BlockNode {
             kind: self.0.kind.clone(),
             attrs: self.0.attrs.with(key, value),
@@ -667,13 +809,9 @@ impl Block {
         if attrs.is_empty() {
             return self.clone();
         }
-        let mut merged = self.0.attrs.clone();
-        for (k, v) in attrs.entries() {
-            merged = merged.with(Arc::clone(k), v.clone());
-        }
         Self(Arc::new(BlockNode {
             kind: self.0.kind.clone(),
-            attrs: merged,
+            attrs: self.0.attrs.extend_with(&attrs),
             span: self.0.span,
         }))
     }
@@ -694,7 +832,8 @@ impl Block {
             BlockKind::Paragraph(inline) | BlockKind::Heading { title: inline, .. } => {
                 out.push(inline.plain_text());
             }
-            BlockKind::Callout { body, .. }
+            BlockKind::Document(body)
+            | BlockKind::Callout { body, .. }
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => {
@@ -748,7 +887,8 @@ impl Block {
                 }
             }
             BlockKind::Heading { level, title } => out.push((*level, title.plain_text())),
-            BlockKind::Callout { body, .. }
+            BlockKind::Document(body)
+            | BlockKind::Callout { body, .. }
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => body.collect_headings(out),
@@ -793,7 +933,8 @@ impl Block {
             BlockKind::Paragraph(inline) | BlockKind::Heading { title: inline, .. } => {
                 inline.collect_links(out);
             }
-            BlockKind::Callout { body, .. }
+            BlockKind::Document(body)
+            | BlockKind::Callout { body, .. }
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => body.collect_links(out),
@@ -844,7 +985,8 @@ impl Block {
             BlockKind::Paragraph(inline) | BlockKind::Heading { title: inline, .. } => {
                 inline.collect_images(out);
             }
-            BlockKind::Callout { body, .. }
+            BlockKind::Document(body)
+            | BlockKind::Callout { body, .. }
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => body.collect_images(out),
@@ -886,10 +1028,11 @@ impl Block {
     }
 
     fn collect_ids(&self, out: &mut Vec<(Arc<str>, Span)>) {
-        if let Some(AttrValue::String(id)) = self.0.attrs.get("id") {
+        if let Some(Data::String(id)) = self.0.attrs.get("id") {
             out.push((Arc::clone(id), self.0.span));
         }
         match &self.0.kind {
+            BlockKind::Document(body) => body.collect_ids(out),
             BlockKind::Fragment(children) => {
                 for child in children.iter() {
                     child.collect_ids(out);
@@ -935,7 +1078,20 @@ impl Block {
 
     /// Fold flat headings and subsequent sibling blocks into nested `Section`
     /// nodes by heading level. Pure library operation decoupled from parsing.
+    ///
+    /// Preserves `BlockKind::Document` boundaries (even when document attrs are
+    /// empty) and lifts only explicitly section-scoped anchor attributes (`id`
+    /// in anonymous dict attrs) from `Heading` to `Section`, keeping all other
+    /// heading annotations on the `Heading`.
     pub fn sectionize(&self) -> Block {
+        if let BlockKind::Document(body) = &self.0.kind {
+            let sectioned = body.sectionize();
+            if sectioned.ptr_eq(body) {
+                return self.clone();
+            }
+            return Block::document(sectioned, self.0.attrs.clone(), self.0.span);
+        }
+
         let items: Vec<Block> = match &self.0.kind {
             BlockKind::Fragment(children) => children.iter().cloned().collect(),
             _ => vec![self.clone()],
@@ -953,11 +1109,11 @@ impl Block {
         let close_top = |stack: &mut Vec<OpenSection>, root: &mut Vec<Block>| {
             let section = stack.pop().expect("non-empty section stack");
             let span = section.heading.0.span;
-            let section_attrs = section.heading.0.attrs.clone();
+            let (section_attrs, heading_attrs) = section.heading.0.attrs.split_section_anchor();
             let clean_heading = if section_attrs.is_empty() {
                 section.heading
             } else {
-                Block::new(section.heading.0.kind.clone(), Attrs::empty(), span)
+                Block::new(section.heading.0.kind.clone(), heading_attrs, span)
             };
             let body = Block::fragment(section.body, Attrs::empty(), span);
             let node = Block::new(
@@ -1026,6 +1182,14 @@ impl Block {
         f: &mut impl FnMut(Inline) -> Result<Inline, E>,
     ) -> Result<Block, E> {
         Ok(match &self.0.kind {
+            BlockKind::Document(body) => {
+                let rewritten = body.rewrite_inlines(f)?;
+                if rewritten.ptr_eq(body) {
+                    self.clone()
+                } else {
+                    Block::document(rewritten, self.0.attrs.clone(), self.0.span)
+                }
+            }
             BlockKind::Fragment(children) => {
                 let mut changed = false;
                 let mut next = Vec::with_capacity(children.len());
@@ -1237,6 +1401,14 @@ impl Block {
         f: &mut impl FnMut(Block) -> Result<Block, E>,
     ) -> Result<Block, E> {
         let rebuilt = match &self.0.kind {
+            BlockKind::Document(body) => {
+                let rewritten = body.rewrite_blocks(f)?;
+                if rewritten.ptr_eq(body) {
+                    self.clone()
+                } else {
+                    Block::document(rewritten, self.0.attrs.clone(), self.0.span)
+                }
+            }
             BlockKind::Fragment(children) => {
                 let mut changed = false;
                 let mut next = Vec::with_capacity(children.len());
@@ -1383,18 +1555,28 @@ impl Block {
     }
 }
 
+fn fmt_attrs(attrs: &Attrs, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    for item in attrs.items() {
+        match item {
+            Data::Dict(entries) => {
+                write!(f, "@{{")?;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                write!(f, "}}")?;
+            }
+            other => write!(f, "@{other}")?,
+        }
+    }
+    Ok(())
+}
+
 impl fmt::Display for Inline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.0.attrs.is_empty() {
-            write!(f, "@(")?;
-            for (i, (k, v)) in self.0.attrs.entries().iter().enumerate() {
-                if i > 0 {
-                    write!(f, ", ")?;
-                }
-                write!(f, "{k}: {v}")?;
-            }
-            write!(f, ")")?;
-        }
+        fmt_attrs(&self.0.attrs, f)?;
         match &self.0.kind {
             InlineKind::Fragment(children) => {
                 write!(f, "Fragment[")?;
@@ -1422,17 +1604,9 @@ impl fmt::Display for Inline {
 
 impl fmt::Display for Block {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.0.attrs.is_empty() {
-            write!(f, "@(")?;
-            for (i, (k, v)) in self.0.attrs.entries().iter().enumerate() {
-                if i > 0 {
-                    write!(f, ", ")?;
-                }
-                write!(f, "{k}: {v}")?;
-            }
-            write!(f, ")")?;
-        }
+        fmt_attrs(&self.0.attrs, f)?;
         match &self.0.kind {
+            BlockKind::Document(body) => write!(f, "Document({body})"),
             BlockKind::Fragment(children) => {
                 write!(f, "BlockFragment[")?;
                 for (i, child) in children.iter().enumerate() {
@@ -1467,30 +1641,6 @@ impl fmt::Display for Block {
             BlockKind::Div(body) => write!(f, "Div({body})"),
             BlockKind::SectionBox(body) => write!(f, "SectionBox({body})"),
             BlockKind::Section { heading, body } => write!(f, "Section({heading}, {body})"),
-        }
-    }
-}
-
-impl fmt::Display for AttrValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Bool(b) => write!(f, "{b}"),
-            Self::Int(n) => write!(f, "{n}"),
-            Self::Float(v) => write!(f, "{v}"),
-            Self::String(s) => write!(f, "{s:?}"),
-            Self::List(items) => {
-                write!(f, "(")?;
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{item}")?;
-                }
-                if items.len() == 1 {
-                    write!(f, ",")?;
-                }
-                write!(f, ")")
-            }
         }
     }
 }

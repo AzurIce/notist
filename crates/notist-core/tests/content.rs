@@ -1,4 +1,4 @@
-use notist_core::{AttrValue, BlockKind, InlineKind, Type, TypeError, Value, check, parse};
+use notist_core::{BlockKind, Data, InlineKind, Type, TypeError, Value, check, parse};
 
 fn eval_entry(source: &str, entry: &str) -> Value {
     let parsed = parse(source);
@@ -356,7 +356,7 @@ fn structural_sharing_on_reuse_and_immutable_rewrites() {
                 Untouched paragraph.
             ];
             let b = [
-                Changed @(mark: true)*here*.
+                Changed @{ mark: true }*here*.
             ];
             let doc = a + b;
             let next = doc.rewrite_inlines(promote_tagged);
@@ -396,7 +396,7 @@ fn canonical_fragment_flattening_preserves_annotated_shells() {
     let Value::Block(doc) = eval_entry(source, "main") else {
         panic!("expected Block");
     };
-    let BlockKind::Fragment(children) = &doc.node().kind else {
+    let BlockKind::Fragment(children) = &doc.doc_body().node().kind else {
         panic!("expected fragment, got {doc}");
     };
     // `plain` flattened into 2 paragraphs; `tagged` kept its annotated Fragment shell as item #3.
@@ -406,7 +406,7 @@ fn canonical_fragment_flattening_preserves_annotated_shells() {
     assert!(matches!(children[2].node().kind, BlockKind::Fragment(ref xs) if xs.len() == 2));
     assert_eq!(
         children[2].node().attrs.get("group"),
-        Some(&AttrValue::String("keep".into()))
+        Some(&Data::String("keep".into()))
     );
 }
 
@@ -417,7 +417,7 @@ fn sectionize_folds_flat_headings_into_nested_sections() {
             [
                 Preamble.
 
-                @(id: "ch1")
+                @{ id: "ch1" }
                 # Chapter 1
 
                 Intro.
@@ -469,7 +469,7 @@ fn sectionize_folds_flat_headings_into_nested_sections() {
     };
     assert_eq!(
         top[1].node().attrs.get("id"),
-        Some(&AttrValue::String("ch1".into()))
+        Some(&Data::String("ch1".into()))
     );
     assert!(heading.node().attrs.is_empty());
     let BlockKind::Fragment(ch1_children) = &body.node().kind else {
@@ -495,8 +495,8 @@ fn attributes_equality_escapes_and_first_class_builtins() {
 
         fn attr_check() -> String {
             let p = [
-                @(id: "p1", draft: true)
-                Hello @(note: "a]b")**bold** and #(text("ok]here"))!
+                @{ id: "p1", draft: true }
+                Hello @{ note: "a]b" }**bold** and #(text("ok]here"))!
             ];
             p.attr_or("id", "none") + ":" + p.attr_or("draft", "no") + ":" + p.attr_or("missing", "fb")
         }
@@ -529,16 +529,16 @@ fn attributes_equality_escapes_and_first_class_builtins() {
 #[test]
 fn plain_text_inline_attrs_and_single_line_block_attr_expr() {
     let doc_src = r#"
-- @(collapsed: true)待整理
+- @{ collapsed: true }待整理
   - [Sub](./sub.md)
 
-@(id: "box-1", aria-label: "Info")#callout("info")[
+@{ id: "box-1", aria-label: "Info" }#callout("info")[
     Body text.
 ]
 "#;
     let project = notist_core::check_project(&[("index.md", doc_src)]).expect("checks");
     let doc = project.eval_document("index.md").expect("evaluates");
-    let BlockKind::Fragment(children) = &doc.node().kind else {
+    let BlockKind::Fragment(children) = &doc.doc_body().node().kind else {
         panic!("expected fragment");
     };
     assert_eq!(children.len(), 2);
@@ -553,54 +553,54 @@ fn plain_text_inline_attrs_and_single_line_block_attr_expr() {
     };
     assert_eq!(
         label.node().attrs.get("collapsed"),
-        Some(&AttrValue::Bool(true))
+        Some(&Data::Bool(true))
     );
     assert_eq!(label.plain_text(), "待整理");
     assert_eq!(
         children[1].node().attrs.get("id"),
-        Some(&AttrValue::String("box-1".into()))
+        Some(&Data::String("box-1".into()))
     );
     assert_eq!(
         children[1].node().attrs.get("aria-label"),
-        Some(&AttrValue::String("Info".into()))
+        Some(&Data::String("Info".into()))
     );
 }
 
 #[test]
 fn ast_level_attrs_support_multiline_list_items_soft_breaks_stacking_and_lists() {
     let doc_src = r#"
-@!(tags: ("one", "two"), single: ("only",), empty: ())
+@!{ tags: ("one", "two"), single: ("only",), empty: () }
 
-- @(collapsed: true)
+- @{ collapsed: true }
   Group
   - [Child](./child.md)
 
-@(a: 1)
-@(b: 2)
-@(k: "v")soft
+@{ a: 1 }
+@{ b: 2 }
+@{ k: "v" }soft
 wrapped
 "#;
     let project = notist_core::check_project(&[("index.md", doc_src)]).expect("checks");
     let doc = project.eval_document("index.md").expect("evaluates");
     assert_eq!(
         doc.node().attrs.get("tags"),
-        Some(&AttrValue::List(std::sync::Arc::from([
-            AttrValue::String("one".into()),
-            AttrValue::String("two".into()),
+        Some(&Data::List(std::sync::Arc::from([
+            Data::String("one".into()),
+            Data::String("two".into()),
         ])))
     );
     assert_eq!(
         doc.node().attrs.get("single"),
-        Some(&AttrValue::List(std::sync::Arc::from([
-            AttrValue::String("only".into()),
+        Some(&Data::List(std::sync::Arc::from([
+            Data::String("only".into()),
         ])))
     );
     assert_eq!(
         doc.node().attrs.get("empty"),
-        Some(&AttrValue::List(std::sync::Arc::from([])))
+        Some(&Data::Unit)
     );
 
-    let BlockKind::Fragment(children) = &doc.node().kind else {
+    let BlockKind::Fragment(children) = &doc.doc_body().node().kind else {
         panic!("expected fragment");
     };
     let BlockKind::List { items, .. } = &children[0].node().kind else {
@@ -611,19 +611,19 @@ wrapped
     };
     assert_eq!(
         item_blocks[0].node().attrs.get("collapsed"),
-        Some(&AttrValue::Bool(true))
+        Some(&Data::Bool(true))
     );
     assert_eq!(item_blocks[0].plain_text(), "Group");
 
     // Stacked block attrs + soft-wrapped inline text attr
-    assert_eq!(children[1].node().attrs.get("a"), Some(&AttrValue::Int(1)));
-    assert_eq!(children[1].node().attrs.get("b"), Some(&AttrValue::Int(2)));
+    assert_eq!(children[1].node().attrs.get("a"), Some(&Data::Int(1)));
+    assert_eq!(children[1].node().attrs.get("b"), Some(&Data::Int(2)));
     let BlockKind::Paragraph(inl) = &children[1].node().kind else {
         panic!("expected paragraph");
     };
     assert_eq!(
         inl.node().attrs.get("k"),
-        Some(&AttrValue::String("v".into()))
+        Some(&Data::String("v".into()))
     );
     assert_eq!(inl.plain_text(), "soft wrapped");
 }
@@ -642,7 +642,7 @@ Text with ~~deleted~~ and #strike[also deleted] and #underline[underlined].
 "#;
     let project = notist_core::check_project(&[("index.md", doc_src)]).expect("checks");
     let doc = project.eval_document("index.md").expect("evaluates");
-    let BlockKind::Fragment(children) = &doc.node().kind else {
+    let BlockKind::Fragment(children) = &doc.doc_body().node().kind else {
         panic!("expected fragment, got {doc}");
     };
 

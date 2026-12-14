@@ -10,6 +10,7 @@ pub struct ParseDiagnostic {
 pub(crate) enum TokenKind {
     Import,
     As,
+    Struct,
     Fn,
     Where,
     Match,
@@ -58,6 +59,7 @@ impl TokenKind {
         match self {
             Self::Import => "`import`",
             Self::As => "`as`",
+            Self::Struct => "`struct`",
             Self::Fn => "`fn`",
             Self::Where => "`where`",
             Self::Match => "`match`",
@@ -237,9 +239,11 @@ fn lex_inner(source: &str, mut comments: Option<&mut Vec<Span>>) -> (Vec<Token>,
                 while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                 }
-                // Only treat `.` as a decimal point when immediately followed by a digit,
-                // so `41.inc()` lexes as Int + Dot + Ident.
-                if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                // Only treat `.` as a decimal point when immediately followed by a digit
+                // AND NOT immediately after a `.` token, so `41.inc()` lexes as Int + Dot + Ident
+                // and chained tuple index `a.0.1` lexes as Ident + Dot + Int + Dot + Int.
+                let after_dot = tokens.last().is_some_and(|t| t.kind == TokenKind::Dot);
+                if !after_dot && i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
                     i += 1;
                     while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                         i += 1;
@@ -264,6 +268,7 @@ fn lex_inner(source: &str, mut comments: Option<&mut Vec<Span>>) -> (Vec<Token>,
                 let kind = match &source[start..i] {
                     "import" => TokenKind::Import,
                     "as" => TokenKind::As,
+                    "struct" => TokenKind::Struct,
                     "fn" => TokenKind::Fn,
                     "where" => TokenKind::Where,
                     "match" => TokenKind::Match,
@@ -457,13 +462,14 @@ fn scan_content_literal(
     let mut i = start + 1;
     let mut depth = 1usize;
     let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
 
     while i < len && depth > 0 {
         match bytes[i] {
             b'\\' if i + 1 < len => {
                 i += 2;
             }
-            b'`' if paren_depth == 0 => {
+            b'`' if paren_depth == 0 && brace_depth == 0 => {
                 let tick_start = i;
                 while i < len && bytes[i] == b'`' {
                     i += 1;
@@ -488,8 +494,16 @@ fn scan_content_literal(
                 paren_depth = paren_depth.saturating_sub(1);
                 i += 1;
             }
-            b'"' if paren_depth > 0 => {
-                // Skip string literals inside embedded `#call("]")` / `@(k: "]")`.
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' if paren_depth > 0 || brace_depth > 0 => {
+                // Skip string literals inside embedded `#call("]")`, `@{ k: "]" }`, `@Agent { prompt: "]" }`.
                 i += 1;
                 while i < len {
                     match bytes[i] {

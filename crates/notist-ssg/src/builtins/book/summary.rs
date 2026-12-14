@@ -4,7 +4,7 @@
 //! document title, prefix/suffix links, part headings, chapter lists
 //! and separators follow mdBook's SUMMARY structure. Directory discovery,
 //! unlinked chapters and collapsed branches extend the chapter-list syntax.
-use notist_core::{AttrValue, Block, BlockKind, Inline, InlineKind};
+use notist_core::{Block, BlockKind, Data, Inline, InlineKind};
 use crate::{Diagnostic, Phase, TextRange};
 use notist::{Resources, resources::ResourceKind};
 use std::{
@@ -115,6 +115,7 @@ fn collect_inline_links<'a>(inline: &'a Inline, out: &mut Vec<&'a Inline>, has_i
 /// Transparent containers carry no structure of their own.
 fn flatten<'a>(block: &'a Block, blocks: &mut Vec<&'a Block>) {
     match &block.node().kind {
+        BlockKind::Document(body) => flatten(body, blocks),
         BlockKind::Fragment(children) => {
             for child in children.iter() {
                 flatten(child, blocks);
@@ -241,7 +242,7 @@ fn entry(item: &Block, errors: &mut Vec<Diagnostic>) -> Option<Entry> {
         });
     let collapsed = match collapsed_attr {
         None => false,
-        Some(AttrValue::Bool(value)) => *value,
+        Some(Data::Bool(value)) => *value,
         Some(_) => {
             errors.push(diagnostic(
                 item_span,

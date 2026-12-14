@@ -109,7 +109,7 @@ ${paragraph}
 
 Read the [native document](native.md#中文%20%26%3F%23%2F) or return [home](../README.md).
 `);
-  await writeFile(join(vault, 'notes/native.md'), `@(id: "中文 &?#/")
+  await writeFile(join(vault, 'notes/native.md'), `@{ id: "中文 &?#/" }
 # 原生文档与特殊锚点
 
 这是一个原生 Notist 页面，用来验证中文排版与锚点定位。
@@ -168,7 +168,7 @@ syntax PlainText -> Token;
 
 # Archive
 
-- @(collapsed: true)[History](_logs/)
+- @{ collapsed: true }[History](_logs/)
 - [Empty](empty/)
 `);
   const build = spawnSync(process.env.NOTIST_BIN || join(repository, 'target/debug/notist'), ['build', '--config', join(vault, 'Notist.toml'), '--out-dir', output], { encoding: 'utf8' });

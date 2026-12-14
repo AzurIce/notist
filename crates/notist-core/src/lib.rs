@@ -10,6 +10,7 @@ mod attrs;
 mod builtin;
 mod check;
 pub mod content;
+pub mod data;
 pub mod editor;
 mod eval;
 pub mod frontend;
@@ -22,18 +23,19 @@ mod parser;
 pub mod text;
 
 pub use ast::{
-    AttrEntry, AttrLiteral, BinaryOp, BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Function,
-    Import, ImportKind, ImportMember, InlinePiece, Method, Module, Param, Program, Span,
-    TableAlign, Type, TypeMatchArm, TypeParam, TypePattern, UnaryOp, WhereExpr, WhereExprKind,
+    AttrExpr, BinaryOp, BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Function, Import, ImportKind,
+    ImportMember, InlinePiece, Method, Module, NamedField, Param, Program, Span, StructDecl,
+    StructKind, StructLiteralField, TableAlign, TupleField, Type, TypeMatchArm, TypeParam,
+    TypePattern, UnaryOp, WhereExpr, WhereExprKind,
 };
 pub use builtin::BuiltinFn;
 pub use check::{
     CheckedProgram, Diagnostic, TypeError, check, format_type, format_type_error,
 };
 pub use content::{
-    AttrValue, Attrs, Block, BlockKind, BlockNode, CustomNode, CustomValue, Inline, InlineKind,
-    InlineNode,
+    Attrs, Block, BlockKind, BlockNode, CustomNode, CustomValue, Inline, InlineKind, InlineNode,
 };
+pub use data::{Data, DataHost, JsonValue, NoDataHost, StructFields, StructValue, TypeId};
 pub use editor::{
     EditorDecor, EditorDecorKind, EditorDocument, EditorFrontend, TaskCheckbox, WidgetSlot,
     WidgetSlotKind,
@@ -42,7 +44,6 @@ pub use eval::{EvalLimits, ExecutionError, FromValue, FunctionValue, IntoArgs, V
 pub use frontend::{
     DocumentFrontend, MarkdownFrontend, build_document_module, embedded, parse_markdown_document,
 };
-pub use json::{DataHost, JsonData, JsonValue, NoDataHost};
 pub use lexer::ParseDiagnostic;
 pub use markdown::parse_markdown_editor_decor;
 pub use module::{

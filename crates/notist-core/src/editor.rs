@@ -108,7 +108,7 @@ pub enum EditorDecorKind<S = Span> {
     Divider,
     /// Top-level `#import ...` directive.
     NotistImport,
-    /// Element `@(...)` or document `@!(...)` attribute annotation.
+    /// Element `@...` or document `@!...` attribute annotation.
     NotistAttr {
         is_doc: bool,
     },

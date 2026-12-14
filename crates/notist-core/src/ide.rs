@@ -6,15 +6,18 @@
 //! hovers, go-to-definition targets, and type-aware completions remain queryable.
 
 use crate::ast::{
-    AttrLiteral, BinaryOp, BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Function, Import, ImportKind,
-    InlinePiece, Method, Module, Span, Type, UnaryOp, WhereExpr, WhereExprKind,
+    AttrExpr, BinaryOp, BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Function, Import, ImportKind,
+    InlinePiece, Method, Module, Span, StructDecl, StructKind, Type, UnaryOp, WhereExpr,
+    WhereExprKind,
 };
 use crate::builtin::{builtin_methods_for_type, notist_builtins};
 use crate::check::{
-    Binding, CheckedDecl, DeclId, FunctionSig, InstanceKey, InterfaceView, MethodSig, ModuleId,
-    ModuleScope, SemanticSink, SharedLowered, TypeError, check_module_bodies_with_sink, format_type,
+    Binding, CheckedDecl, CheckedStruct, DeclId, FunctionSig, InstanceKey, InterfaceView,
+    MethodSig, ModuleId, ModuleScope, SemanticSink, SharedLowered, StructId, StructSig,
+    StructSigKind, TypeError, check_module_bodies_with_sink, format_type,
     specialize_document_against_shared, specialize_roots, substitute_type,
 };
+use crate::data::TypeId;
 use crate::lexer::{TokenKind, lex_with_comments};
 use crate::module::{
     ProjectDiagnostic, ProjectDiagnosticKind, analyze_shared_modules, bind_standalone_document,
@@ -33,6 +36,7 @@ pub type IdeDiagnostic = ProjectDiagnostic;
 pub enum SymbolKind {
     Function,
     Method,
+    Struct,
     Heading,
 }
 
@@ -210,6 +214,16 @@ pub fn extract_document_summary(norm_path: &str, module: &Module) -> DocumentSum
                     kind: SymbolKind::Method,
                     span: method.span,
                     selection_span: method.name_span,
+                    children: Vec::new(),
+                });
+            }
+            Decl::Struct(st) => {
+                outline.push(DocumentSymbol {
+                    name: st.name.clone(),
+                    detail: Some(format_struct_signature(st)),
+                    kind: SymbolKind::Struct,
+                    span: st.span,
+                    selection_span: st.name_span,
                     children: Vec::new(),
                 });
             }
@@ -459,7 +473,9 @@ pub struct WorkspaceAnalysis {
     modules: Vec<ModuleIndex>,
     exports: Vec<HashMap<String, Binding>>,
     signatures: Vec<Vec<FunctionSig>>,
+    structs: Vec<Vec<StructSig>>,
     decl_locations: Vec<Vec<DeclLocation>>,
+    struct_locations: Vec<Vec<DeclLocation>>,
 }
 
 impl WorkspaceAnalysis {
@@ -520,12 +536,14 @@ impl WorkspaceAnalysis {
         let module_paths = graph.module_paths;
         let exports = graph.exports;
         let signatures = graph.signatures;
+        let structs = graph.structs;
         let resolved_imports = graph.resolved_imports;
         let mut scopes: Vec<Option<ModuleScope>> = graph.scopes.into_iter().map(Some).collect();
         diagnostics.extend(graph.diagnostics);
 
         // IDE-only pass: extract declaration locations, document outlines, and anchor IDs.
         let mut decl_locations: Vec<Vec<DeclLocation>> = Vec::with_capacity(count);
+        let mut struct_locations: Vec<Vec<DeclLocation>> = Vec::with_capacity(count);
         let mut doc_ids: HashMap<String, BTreeMap<String, Span>> = HashMap::new();
         let mut module_symbols: Vec<Vec<DocumentSymbol>> = Vec::with_capacity(count);
 
@@ -534,12 +552,13 @@ impl WorkspaceAnalysis {
             let path = &module_paths[idx];
             let is_doc = !path.ends_with(".not");
 
-            let locs = extract_decl_locations(path, module);
+            let (locs, slocs) = extract_decl_locations(path, module);
             let summary = extract_document_summary(path, module);
             if is_doc {
                 doc_ids.insert(path.clone(), summary.anchors);
             }
             decl_locations.push(locs);
+            struct_locations.push(slocs);
             module_symbols.push(summary.outline);
         }
 
@@ -549,13 +568,16 @@ impl WorkspaceAnalysis {
             exports: &exports,
             signatures: &signatures,
             extra_signatures: None,
+            structs: &structs,
+            extra_structs: None,
         };
         let mut checked_decls = Vec::with_capacity(count);
+        let mut checked_structs = Vec::with_capacity(count);
         let mut sinks = Vec::with_capacity(count);
         let mut all_bodies_clean = true;
         for idx in 0..count {
             let scope = scopes[idx].as_ref().expect("every module has a scope");
-            let (decls, body_diags, sink) = check_module_bodies_with_sink(
+            let (decls, mod_structs, body_diags, sink) = check_module_bodies_with_sink(
                 &module_paths[idx],
                 &sources[idx],
                 &parsed_modules[idx],
@@ -576,6 +598,7 @@ impl WorkspaceAnalysis {
                 });
             }
             checked_decls.push(decls);
+            checked_structs.push(mod_structs);
             sinks.push(sink);
         }
 
@@ -599,7 +622,7 @@ impl WorkspaceAnalysis {
                 }
             }
             if let Err(spec_errors) =
-                specialize_roots(&checked_decls, &mono_roots, &HashMap::new())
+                specialize_roots(&checked_decls, &checked_structs, &mono_roots, &HashMap::new())
             {
                 for (module_id, diag) in spec_errors {
                     let module = if module_id == ModuleId::NOTIST {
@@ -644,6 +667,8 @@ impl WorkspaceAnalysis {
                 &view,
                 &decl_locations,
                 None,
+                &struct_locations,
+                None,
                 &resolve_link,
             ));
         }
@@ -655,7 +680,9 @@ impl WorkspaceAnalysis {
             modules,
             exports,
             signatures,
+            structs,
             decl_locations,
+            struct_locations,
         }
     }
 
@@ -696,9 +723,13 @@ impl WorkspaceAnalysis {
             module_paths: &self.module_paths,
             exports: &self.exports,
             signatures: &self.signatures,
+            structs: &self.structs,
             decl_locations: &self.decl_locations,
+            struct_locations: &self.struct_locations,
             extra_signatures: None,
+            extra_structs: None,
             extra_decl_locations: None,
+            extra_struct_locations: None,
         };
         compute_completions(&self.modules[idx], offset, &lookup)
     }
@@ -709,9 +740,13 @@ impl WorkspaceAnalysis {
             module_paths: &self.module_paths,
             exports: &self.exports,
             signatures: &self.signatures,
+            structs: &self.structs,
             decl_locations: &self.decl_locations,
+            struct_locations: &self.struct_locations,
             extra_signatures: None,
+            extra_structs: None,
             extra_decl_locations: None,
+            extra_struct_locations: None,
         };
         compute_signature_help(&self.modules[idx], offset, &lookup)
     }
@@ -776,9 +811,12 @@ pub struct SharedIdeModules {
     modules: Vec<ModuleIndex>,
     exports: Vec<HashMap<String, Binding>>,
     signatures: Vec<Vec<FunctionSig>>,
+    structs: Vec<Vec<StructSig>>,
     local_methods: Vec<HashMap<(Type, String), MethodSig>>,
     decls: Vec<Vec<CheckedDecl>>,
+    checked_structs: Vec<Vec<CheckedStruct>>,
     decl_locations: Vec<Vec<DeclLocation>>,
+    struct_locations: Vec<Vec<DeclLocation>>,
     shared_lowered: Option<SharedLowered>,
 }
 
@@ -789,7 +827,9 @@ pub struct SingleDocAnalysis {
     summary: DocumentSummary,
     module: ModuleIndex,
     extra_signatures: Vec<FunctionSig>,
+    extra_structs: Vec<StructSig>,
     extra_decl_locations: Vec<DeclLocation>,
+    extra_struct_locations: Vec<DeclLocation>,
 }
 
 impl SingleDocAnalysis {
@@ -818,9 +858,13 @@ impl SingleDocAnalysis {
             module_paths: &shared.module_paths,
             exports: &shared.exports,
             signatures: &shared.signatures,
+            structs: &shared.structs,
             decl_locations: &shared.decl_locations,
+            struct_locations: &shared.struct_locations,
             extra_signatures: Some(&self.extra_signatures),
+            extra_structs: Some(&self.extra_structs),
             extra_decl_locations: Some(&self.extra_decl_locations),
+            extra_struct_locations: Some(&self.extra_struct_locations),
         };
         compute_completions(&self.module, offset, &lookup)
     }
@@ -834,9 +878,13 @@ impl SingleDocAnalysis {
             module_paths: &shared.module_paths,
             exports: &shared.exports,
             signatures: &shared.signatures,
+            structs: &shared.structs,
             decl_locations: &shared.decl_locations,
+            struct_locations: &shared.struct_locations,
             extra_signatures: Some(&self.extra_signatures),
+            extra_structs: Some(&self.extra_structs),
             extra_decl_locations: Some(&self.extra_decl_locations),
+            extra_struct_locations: Some(&self.extra_struct_locations),
         };
         compute_signature_help(&self.module, offset, &lookup)
     }
@@ -882,13 +930,16 @@ impl SharedIdeModules {
 
         let count = analyzed.module_paths.len();
         let mut decl_locations = Vec::with_capacity(count);
+        let mut struct_locations = Vec::with_capacity(count);
         let mut module_symbols = Vec::with_capacity(count);
         let mut module_indices = HashMap::with_capacity(count);
         for (idx, &orig_idx) in analyzed.kept_indices.iter().enumerate() {
             let path = &analyzed.module_paths[idx];
             let module = &parsed_files[orig_idx].2;
             module_indices.insert(path.clone(), idx);
-            decl_locations.push(extract_decl_locations(path, module));
+            let (locs, slocs) = extract_decl_locations(path, module);
+            decl_locations.push(locs);
+            struct_locations.push(slocs);
             module_symbols.push(extract_document_summary(path, module).outline);
         }
 
@@ -897,6 +948,8 @@ impl SharedIdeModules {
             exports: &analyzed.exports,
             signatures: &analyzed.signatures,
             extra_signatures: None,
+            structs: &analyzed.structs,
+            extra_structs: None,
         };
         let no_doc_link = |_: &str, _: Option<&str>| None;
         let mut modules = Vec::with_capacity(count);
@@ -919,6 +972,8 @@ impl SharedIdeModules {
                 &view,
                 &decl_locations,
                 None,
+                &struct_locations,
+                None,
                 &no_doc_link,
             ));
         }
@@ -931,9 +986,12 @@ impl SharedIdeModules {
             modules,
             exports: analyzed.exports,
             signatures: analyzed.signatures,
+            structs: analyzed.structs,
             local_methods: analyzed.local_methods,
             decls: analyzed.decls,
+            checked_structs: analyzed.checked_structs,
             decl_locations,
+            struct_locations,
             shared_lowered: analyzed.shared_lowered,
         }
     }
@@ -975,9 +1033,13 @@ impl SharedIdeModules {
             module_paths: &self.module_paths,
             exports: &self.exports,
             signatures: &self.signatures,
+            structs: &self.structs,
             decl_locations: &self.decl_locations,
+            struct_locations: &self.struct_locations,
             extra_signatures: None,
+            extra_structs: None,
             extra_decl_locations: None,
+            extra_struct_locations: None,
         };
         compute_completions(&self.modules[idx], offset, &lookup)
     }
@@ -988,9 +1050,13 @@ impl SharedIdeModules {
             module_paths: &self.module_paths,
             exports: &self.exports,
             signatures: &self.signatures,
+            structs: &self.structs,
             decl_locations: &self.decl_locations,
+            struct_locations: &self.struct_locations,
             extra_signatures: None,
+            extra_structs: None,
             extra_decl_locations: None,
+            extra_struct_locations: None,
         };
         compute_signature_help(&self.modules[idx], offset, &lookup)
     }
@@ -1057,7 +1123,8 @@ impl SharedIdeModules {
 
         let doc_module = &parsed.program.root;
         let summary = extract_document_summary(&doc_path_norm, doc_module);
-        let extra_decl_locations = extract_decl_locations(&doc_path_norm, doc_module);
+        let (extra_decl_locations, extra_struct_locations) =
+            extract_decl_locations(&doc_path_norm, doc_module);
 
         let doc_id = ModuleId(self.module_paths.len());
         let bound = bind_standalone_document(
@@ -1067,6 +1134,7 @@ impl SharedIdeModules {
             &self.module_paths,
             &self.module_ids,
             &self.exports,
+            &self.structs,
             &self.local_methods,
         );
         let bind_clean = bound.diagnostics.is_empty();
@@ -1077,8 +1145,10 @@ impl SharedIdeModules {
             exports: &self.exports,
             signatures: &self.signatures,
             extra_signatures: Some(&bound.interface.signatures),
+            structs: &self.structs,
+            extra_structs: Some(&bound.interface.structs),
         };
-        let (doc_decls, body_diags, sink) = check_module_bodies_with_sink(
+        let (doc_decls, doc_structs, body_diags, sink) = check_module_bodies_with_sink(
             &doc_path_norm,
             source,
             doc_module,
@@ -1110,8 +1180,10 @@ impl SharedIdeModules {
             };
             if let Err(spec_errors) = specialize_document_against_shared(
                 &self.decls,
+                &self.checked_structs,
                 shared_lowered,
                 &doc_decls,
+                &doc_structs,
                 root_key,
                 &HashMap::new(),
             ) {
@@ -1150,6 +1222,8 @@ impl SharedIdeModules {
             &view,
             &self.decl_locations,
             Some(&extra_decl_locations),
+            &self.struct_locations,
+            Some(&extra_struct_locations),
             &resolve_link_target,
         );
 
@@ -1158,7 +1232,9 @@ impl SharedIdeModules {
             summary,
             module,
             extra_signatures: bound.interface.signatures,
+            extra_structs: bound.interface.structs,
             extra_decl_locations,
+            extra_struct_locations,
         }
     }
 
@@ -1172,9 +1248,13 @@ struct IdeLookup<'a> {
     module_paths: &'a [String],
     exports: &'a [HashMap<String, Binding>],
     signatures: &'a [Vec<FunctionSig>],
+    structs: &'a [Vec<StructSig>],
     decl_locations: &'a [Vec<DeclLocation>],
+    struct_locations: &'a [Vec<DeclLocation>],
     extra_signatures: Option<&'a [FunctionSig]>,
+    extra_structs: Option<&'a [StructSig]>,
     extra_decl_locations: Option<&'a [DeclLocation]>,
+    extra_struct_locations: Option<&'a [DeclLocation]>,
 }
 
 impl<'a> IdeLookup<'a> {
@@ -1208,6 +1288,34 @@ impl<'a> IdeLookup<'a> {
         } else {
             &self.decl_locations[id.module.0][id.index].signature
         }
+    }
+
+    fn struct_display_signature_for(&self, id: StructId) -> &str {
+        if id.module.0 == self.struct_locations.len()
+            && let Some(extra) = self.extra_struct_locations
+        {
+            &extra[id.index].signature
+        } else {
+            &self.struct_locations[id.module.0][id.index].signature
+        }
+    }
+
+    fn struct_sig_by_type_id(&self, type_id: &TypeId) -> Option<&StructSig> {
+        for mod_structs in self.structs {
+            for sig in mod_structs {
+                if sig.type_id == *type_id {
+                    return Some(sig);
+                }
+            }
+        }
+        if let Some(extra) = self.extra_structs {
+            for sig in extra {
+                if sig.type_id == *type_id {
+                    return Some(sig);
+                }
+            }
+        }
+        None
     }
 
     fn module_path_for(&self, module: ModuleId) -> &str {
@@ -1507,10 +1615,19 @@ fn resolve_callee_display_signature(
 ) -> Option<(String, bool)> {
     if let Some((receiver, member)) = call.callee_text.rsplit_once('.') {
         let member = member.trim();
-        if let Some(target_mod) = lookup.resolve_namespace_chain(module, receiver)
-            && let Some(&Binding::Function(decl_id)) = lookup.exports_for(target_mod).get(member)
-        {
-            return Some((lookup.display_signature_for(decl_id).to_owned(), false));
+        if let Some(target_mod) = lookup.resolve_namespace_chain(module, receiver) {
+            match lookup.exports_for(target_mod).get(member) {
+                Some(&Binding::Function(decl_id)) => {
+                    return Some((lookup.display_signature_for(decl_id).to_owned(), false));
+                }
+                Some(&Binding::Struct(struct_id)) => {
+                    return Some((
+                        lookup.struct_display_signature_for(struct_id).to_owned(),
+                        false,
+                    ));
+                }
+                _ => {}
+            }
         }
 
         let dot_offset = call
@@ -1544,15 +1661,21 @@ fn resolve_callee_display_signature(
     }
 
     let name = call.callee_text.as_str();
-    let decl_id = match module.scope.bindings.get(name) {
-        Some(&Binding::Function(id)) => Some(id),
-        Some(_) => None,
+    match module.scope.bindings.get(name) {
+        Some(&Binding::Function(id)) => {
+            return Some((lookup.display_signature_for(id).to_owned(), false));
+        }
+        Some(&Binding::Struct(id)) => {
+            return Some((lookup.struct_display_signature_for(id).to_owned(), false));
+        }
+        Some(Binding::Namespace(_)) => return None,
         None => match notist_builtins().exports.get(name) {
-            Some(&Binding::Function(id)) => Some(id),
-            _ => None,
+            Some(&Binding::Function(id)) => {
+                return Some((lookup.display_signature_for(id).to_owned(), false));
+            }
+            _ => return None,
         },
-    }?;
-    Some((lookup.display_signature_for(decl_id).to_owned(), false))
+    }
 }
 
 /// Extract top-level parameter segments (including an optional trailing
@@ -1714,9 +1837,18 @@ fn compute_completions(
                     continue;
                 }
                 let (kind, detail) = match binding {
-                    Binding::Function(decl_id) => (
-                        CompletionKind::Function,
-                        Some(lookup.display_signature_for(*decl_id).to_owned()),
+                    Binding::Function(decl_id) => {
+                        if ctx.after_at {
+                            continue;
+                        }
+                        (
+                            CompletionKind::Function,
+                            Some(lookup.display_signature_for(*decl_id).to_owned()),
+                        )
+                    }
+                    Binding::Struct(struct_id) => (
+                        CompletionKind::Type,
+                        Some(lookup.struct_display_signature_for(*struct_id).to_owned()),
                     ),
                     Binding::Namespace(m) => (
                         CompletionKind::Module,
@@ -1760,6 +1892,24 @@ fn compute_completions(
             );
 
         if let Some(recv_ty) = receiver_ty {
+            // Named struct fields on `Type::Struct(type_id)`
+            if let Type::Struct(type_id) = &recv_ty
+                && let Some(sig) = lookup.struct_sig_by_type_id(type_id)
+                && let StructSigKind::Named { fields } = &sig.kind
+            {
+                for (field_name, field_ty, _) in fields {
+                    if !field_name.starts_with(&ctx.partial) || !seen.insert(field_name.clone()) {
+                        continue;
+                    }
+                    items.push(CompletionCandidate {
+                        label: field_name.clone(),
+                        kind: CompletionKind::Variable,
+                        detail: Some(format_type(field_ty)),
+                        replace_span: ctx.replace_span,
+                    });
+                }
+            }
+
             // User-defined methods on `recv_ty`
             let mut user_methods: Vec<(&String, &MethodSig)> = module
                 .scope
@@ -1811,7 +1961,49 @@ fn compute_completions(
         return items;
     }
 
-    // Bare identifier / `#` completion
+    // Bare identifier / `#` / `@` completion
+    if ctx.after_at {
+        // After `@` or `@!`, offer struct types, namespaces, and `Data`.
+        if "Data".starts_with(&ctx.partial) && seen.insert("Data".to_owned()) {
+            items.push(CompletionCandidate {
+                label: "Data".to_owned(),
+                kind: CompletionKind::Type,
+                detail: Some("built-in type".into()),
+                replace_span: ctx.replace_span,
+            });
+        }
+        let mut bindings: Vec<(&String, &Binding)> = module
+            .scope
+            .bindings
+            .iter()
+            .filter(|(name, _)| name.as_str() != DOC_ENTRY)
+            .collect();
+        bindings.sort_by_key(|(k, _)| *k);
+        for (name, binding) in bindings {
+            if !name.starts_with(&ctx.partial) || !seen.insert(name.clone()) {
+                continue;
+            }
+            let (kind, detail) = match binding {
+                Binding::Struct(struct_id) => (
+                    CompletionKind::Type,
+                    Some(lookup.struct_display_signature_for(*struct_id).to_owned()),
+                ),
+                Binding::Namespace(m) => (
+                    CompletionKind::Module,
+                    Some(format!("module \"{}\"", lookup.module_path_for(*m))),
+                ),
+                Binding::Function(_) => continue,
+            };
+            items.push(CompletionCandidate {
+                label: name.clone(),
+                kind,
+                detail,
+                replace_span: ctx.replace_span,
+            });
+        }
+        return items;
+    }
+
     // 1. In-scope local variables & parameters (innermost first)
     for entry in module.local_scopes.iter().rev() {
         if entry.scope_span.contains_inclusive(offset)
@@ -1827,7 +2019,7 @@ fn compute_completions(
         }
     }
 
-    // 2. Module scope bindings (local functions, imported functions, namespaces)
+    // 2. Module scope bindings (local functions, structs, imported functions, namespaces)
     let mut bindings: Vec<(&String, &Binding)> = module
         .scope
         .bindings
@@ -1843,6 +2035,10 @@ fn compute_completions(
             Binding::Function(decl_id) => (
                 CompletionKind::Function,
                 Some(lookup.display_signature_for(*decl_id).to_owned()),
+            ),
+            Binding::Struct(struct_id) => (
+                CompletionKind::Type,
+                Some(lookup.struct_display_signature_for(*struct_id).to_owned()),
             ),
             Binding::Namespace(m) => (
                 CompletionKind::Module,
@@ -1881,7 +2077,9 @@ fn compute_completions(
 
     // 4. Built-in types & keywords in `.not` code mode
     if !module.is_document && !ctx.after_hash {
-        for ty_name in ["Unit", "Bool", "Int", "Float", "String", "Inline", "Block"] {
+        for ty_name in [
+            "Unit", "Bool", "Int", "Float", "String", "Inline", "Block", "Data",
+        ] {
             if ty_name.starts_with(&ctx.partial) && seen.insert(ty_name.to_owned()) {
                 items.push(CompletionCandidate {
                     label: ty_name.to_owned(),
@@ -1893,7 +2091,10 @@ fn compute_completions(
         }
         for kw in [
             "fn",
+            "struct",
             "let",
+            "for",
+            "in",
             "if",
             "else",
             "match",
@@ -1917,8 +2118,9 @@ fn compute_completions(
     items
 }
 
-fn extract_decl_locations(path: &str, module: &Module) -> Vec<DeclLocation> {
+fn extract_decl_locations(path: &str, module: &Module) -> (Vec<DeclLocation>, Vec<DeclLocation>) {
     let mut locs = Vec::new();
+    let mut struct_locs = Vec::new();
     for decl in &module.declarations {
         match decl {
             Decl::Import(_) => {}
@@ -1936,9 +2138,16 @@ fn extract_decl_locations(path: &str, module: &Module) -> Vec<DeclLocation> {
                     signature: format_method_signature(method),
                 });
             }
+            Decl::Struct(st) => {
+                struct_locs.push(DeclLocation {
+                    module: path.to_owned(),
+                    name_span: st.name_span,
+                    signature: format_struct_signature(st),
+                });
+            }
         }
     }
-    locs
+    (locs, struct_locs)
 }
 
 struct CompletionCtx {
@@ -1947,6 +2156,7 @@ struct CompletionCtx {
     partial: String,
     replace_span: Span,
     after_hash: bool,
+    after_at: bool,
 }
 
 fn completion_context(source: &str, offset: usize, is_document: bool) -> Option<CompletionCtx> {
@@ -1986,7 +2196,9 @@ fn completion_context(source: &str, offset: usize, is_document: bool) -> Option<
         }
         let recv_start = scan_receiver_start(bytes, recv_end);
         let receiver = source[recv_start..recv_end].to_owned();
-        if is_document && !preceded_by_hash(bytes, recv_start) {
+        let after_hash = preceded_by_hash(bytes, recv_start);
+        let after_at = preceded_by_at(bytes, recv_start);
+        if is_document && !after_hash && !after_at {
             return None;
         }
         return Some(CompletionCtx {
@@ -1994,13 +2206,15 @@ fn completion_context(source: &str, offset: usize, is_document: bool) -> Option<
             dot_offset: dot_pos as u32,
             partial,
             replace_span,
-            after_hash: preceded_by_hash(bytes, recv_start),
+            after_hash,
+            after_at,
         });
     }
 
     let after_hash = ident_start > 0 && bytes[ident_start - 1] == b'#';
-    if is_document && !after_hash {
-        // In `.not` documents, only trigger code completion after `#` (or inside `#(...)`).
+    let after_at = preceded_by_at(bytes, ident_start);
+    if is_document && !after_hash && !after_at {
+        // In `.not` documents, only trigger code completion after `#`, `@`/`@!`, or inside `#(...)`.
         if !inside_hash_parens(&source[..offset]) {
             return None;
         }
@@ -2012,6 +2226,7 @@ fn completion_context(source: &str, offset: usize, is_document: bool) -> Option<
         partial,
         replace_span,
         after_hash,
+        after_at,
     })
 }
 
@@ -2055,6 +2270,16 @@ fn preceded_by_hash(bytes: &[u8], pos: usize) -> bool {
     pos > 0 && bytes[pos - 1] == b'#'
 }
 
+fn preceded_by_at(bytes: &[u8], pos: usize) -> bool {
+    if pos > 0 && bytes[pos - 1] == b'@' {
+        pos == 1 || !is_ident_byte(bytes[pos - 2])
+    } else if pos > 1 && bytes[pos - 1] == b'!' && bytes[pos - 2] == b'@' {
+        pos == 2 || !is_ident_byte(bytes[pos - 3])
+    } else {
+        false
+    }
+}
+
 fn inside_hash_parens(prefix: &str) -> bool {
     let bytes = prefix.as_bytes();
     let mut depth = 0i32;
@@ -2089,6 +2314,8 @@ fn build_module_semantic_index(
     view: &InterfaceView<'_>,
     decl_locations: &[Vec<DeclLocation>],
     extra_decl_locations: Option<&[DeclLocation]>,
+    struct_locations: &[Vec<DeclLocation>],
+    extra_struct_locations: Option<&[DeclLocation]>,
     resolve_doc_link: &dyn Fn(&str, Option<&str>) -> Option<(String, Span)>,
 ) -> ModuleIndex {
     let mut hovers = Vec::new();
@@ -2144,6 +2371,8 @@ fn build_module_semantic_index(
                             view,
                             decl_locations,
                             extra_decl_locations,
+                            struct_locations,
+                            extra_struct_locations,
                             &mut hovers,
                             &mut definitions,
                         );
@@ -2155,6 +2384,8 @@ fn build_module_semantic_index(
                                 view,
                                 decl_locations,
                                 extra_decl_locations,
+                                struct_locations,
+                                extra_struct_locations,
                                 &mut hovers,
                                 &mut definitions,
                             );
@@ -2204,6 +2435,20 @@ fn build_module_semantic_index(
                     semantic_tokens.push(SemanticToken {
                         span: method.name_span,
                         kind: SemanticTokenKind::Method,
+                        modifiers: SEMANTIC_MOD_DECLARATION,
+                    });
+                }
+            }
+            Decl::Struct(st) => {
+                if !st.name_span.is_empty() {
+                    decl_name_spans.push(st.name_span);
+                    hovers.push(HoverInfo {
+                        span: st.name_span,
+                        contents: format!("```not\n{}\n```", format_struct_signature(st)),
+                    });
+                    semantic_tokens.push(SemanticToken {
+                        span: st.name_span,
+                        kind: SemanticTokenKind::Type,
                         modifiers: SEMANTIC_MOD_DECLARATION,
                     });
                 }
@@ -2269,6 +2514,8 @@ fn build_module_semantic_index(
             view,
             decl_locations,
             extra_decl_locations,
+            struct_locations,
+            extra_struct_locations,
             &mut hovers,
             &mut definitions,
         );
@@ -2348,6 +2595,7 @@ fn build_module_semantic_index(
                 TokenKind::Import
                 | TokenKind::As
                 | TokenKind::Fn
+                | TokenKind::Struct
                 | TokenKind::Where
                 | TokenKind::Match
                 | TokenKind::Let
@@ -2387,7 +2635,18 @@ fn build_module_semantic_index(
                     let text = &source[tok.span.start as usize..tok.span.end as usize];
                     if matches!(
                         text,
-                        "Unit" | "Bool" | "Int" | "Float" | "String" | "Inline" | "Block" | "Type"
+                        "Unit"
+                            | "Bool"
+                            | "Int"
+                            | "Float"
+                            | "String"
+                            | "Inline"
+                            | "Block"
+                            | "Data"
+                            | "Json"
+                            | "List"
+                            | "Never"
+                            | "Type"
                     ) {
                         semantic_tokens.push(SemanticToken {
                             span: tok.span,
@@ -2401,6 +2660,23 @@ fn build_module_semantic_index(
                             modifiers: 0,
                         });
                     } else if type_param_names.contains(text) {
+                        semantic_tokens.push(SemanticToken {
+                            span: tok.span,
+                            kind: SemanticTokenKind::Type,
+                            modifiers: 0,
+                        });
+                    } else if let Some(&Binding::Struct(sid)) = scope.bindings.get(text) {
+                        push_binding_info(
+                            tok.span,
+                            Binding::Struct(sid),
+                            view,
+                            decl_locations,
+                            extra_decl_locations,
+                            struct_locations,
+                            extra_struct_locations,
+                            &mut hovers,
+                            &mut definitions,
+                        );
                         semantic_tokens.push(SemanticToken {
                             span: tok.span,
                             kind: SemanticTokenKind::Type,
@@ -2475,6 +2751,13 @@ fn push_binding_semantic_token(
                 modifiers,
             });
         }
+        Binding::Struct(_) => {
+            out.push(SemanticToken {
+                span,
+                kind: SemanticTokenKind::Type,
+                modifiers: extra_modifiers,
+            });
+        }
         Binding::Namespace(module_id) => {
             let mut modifiers = extra_modifiers;
             if module_id == ModuleId::NOTIST {
@@ -2503,12 +2786,29 @@ fn lookup_decl_location<'a>(
     }
 }
 
+fn lookup_struct_location<'a>(
+    struct_id: StructId,
+    struct_locations: &'a [Vec<DeclLocation>],
+    extra_struct_locations: Option<&'a [DeclLocation]>,
+) -> &'a DeclLocation {
+    if struct_id.module.0 == struct_locations.len()
+        && let Some(extra) = extra_struct_locations
+    {
+        &extra[struct_id.index]
+    } else {
+        &struct_locations[struct_id.module.0][struct_id.index]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_binding_info(
     span: Span,
     binding: Binding,
     view: &InterfaceView<'_>,
     decl_locations: &[Vec<DeclLocation>],
     extra_decl_locations: Option<&[DeclLocation]>,
+    struct_locations: &[Vec<DeclLocation>],
+    extra_struct_locations: Option<&[DeclLocation]>,
     hovers: &mut Vec<HoverInfo>,
     definitions: &mut Vec<DefinitionLink>,
 ) {
@@ -2532,6 +2832,18 @@ fn push_binding_info(
                     contents: format!("```not\n{}\n```", loc.signature),
                 });
             }
+        }
+        Binding::Struct(struct_id) => {
+            let loc = lookup_struct_location(struct_id, struct_locations, extra_struct_locations);
+            definitions.push(DefinitionLink {
+                origin_span: span,
+                target_module: loc.module.clone(),
+                target_span: loc.name_span,
+            });
+            hovers.push(HoverInfo {
+                span,
+                contents: format!("```not\n{}\n```", loc.signature),
+            });
         }
         Binding::Namespace(module_id) => {
             if module_id == ModuleId::NOTIST {
@@ -2628,6 +2940,46 @@ fn format_function_signature(func: &Function) -> String {
     out
 }
 
+fn format_struct_signature(st: &StructDecl) -> String {
+    match &st.kind {
+        StructKind::Unit => format!("struct {};", st.name),
+        StructKind::Tuple(fields) => {
+            let inner = fields
+                .iter()
+                .map(|f| {
+                    let mut s = format_type(&f.ty);
+                    if let Some(default) = &f.default {
+                        s.push_str(" = ");
+                        s.push_str(&format_expr(default));
+                    }
+                    s
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("struct {}({inner});", st.name)
+        }
+        StructKind::Named(fields) => {
+            if fields.is_empty() {
+                format!("struct {} {{}}", st.name)
+            } else {
+                let inner = fields
+                    .iter()
+                    .map(|f| {
+                        let mut s = format!("{}: {}", f.name, format_type(&f.ty));
+                        if let Some(default) = &f.default {
+                            s.push_str(" = ");
+                            s.push_str(&format_expr(default));
+                        }
+                        s
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("struct {} {{ {inner} }}", st.name)
+            }
+        }
+    }
+}
+
 fn format_method_signature(method: &Method) -> String {
     let mut out = format!(
         "fn {}.{}({}",
@@ -2675,6 +3027,20 @@ fn format_expr(expr: &Expr) -> String {
         }
         ExprKind::Name(name) => name.clone(),
         ExprKind::Member(base, member) => format!("{}.{member}", format_expr(base)),
+        ExprKind::TupleIndex(base, idx, _) => format!("{}.{idx}", format_expr(base)),
+        ExprKind::StructLiteral { target, fields } => {
+            let target_s = format_expr(target);
+            if fields.is_empty() {
+                format!("{target_s} {{}}")
+            } else {
+                let fields_s = fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, format_expr(&f.value)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{target_s} {{ {fields_s} }}")
+            }
+        }
         ExprKind::Unary(op, operand) => {
             let op = match op {
                 UnaryOp::Not => "!",
@@ -2751,10 +3117,12 @@ fn extract_document_outline_and_links(
 ) {
     let blocks = match &body.kind {
         ExprKind::BlockLiteral(blocks) => blocks,
-        ExprKind::AttachAttrs(_, inner) => match &inner.kind {
-            ExprKind::BlockLiteral(blocks) => blocks,
-            _ => return,
-        },
+        ExprKind::Document { body: inner, .. } | ExprKind::AttachAttrs(_, inner) => {
+            match &inner.kind {
+                ExprKind::BlockLiteral(blocks) => blocks,
+                _ => return,
+            }
+        }
         _ => return,
     };
 
@@ -2871,9 +3239,7 @@ fn collect_block_outline_and_links(
         } => {
             collect_inline_links(title, links, images);
             let title_text = inline_pieces_plain_text(title);
-            let has_explicit_id = attrs
-                .iter()
-                .any(|e| e.key == "id" && matches!(e.value, AttrLiteral::String(_)));
+            let has_explicit_id = attrs_have_explicit_id(attrs);
             if !has_explicit_id && !inline_pieces_has_expr(title) {
                 let base = heading_slug(&title_text);
                 let mut candidate = base.clone();
@@ -2952,20 +3318,40 @@ fn inline_pieces_has_expr(pieces: &[InlinePiece]) -> bool {
     })
 }
 
+fn attrs_have_explicit_id(attrs: &[AttrExpr]) -> bool {
+    attrs.iter().any(|attr| {
+        if let ExprKind::StructLiteral { target, fields } = &attr.expr.kind
+            && matches!(&target.kind, ExprKind::Name(n) if n == "Data")
+        {
+            fields
+                .iter()
+                .any(|f| f.name == "id" && matches!(&f.value.kind, ExprKind::String(_)))
+        } else {
+            false
+        }
+    })
+}
+
 fn record_attr_id(
-    attrs: &[crate::ast::AttrEntry],
+    attrs: &[AttrExpr],
     span: Span,
     ids: &mut BTreeMap<String, Span>,
     explicit_anchor_spans: &mut BTreeMap<String, Span>,
 ) {
-    for entry in attrs {
-        if entry.key == "id"
-            && let AttrLiteral::String(id) = &entry.value
+    for attr in attrs {
+        if let ExprKind::StructLiteral { target, fields } = &attr.expr.kind
+            && matches!(&target.kind, ExprKind::Name(n) if n == "Data")
         {
-            ids.entry(id.clone()).or_insert(span);
-            explicit_anchor_spans
-                .entry(id.clone())
-                .or_insert(entry.span);
+            for field in fields {
+                if field.name == "id"
+                    && let ExprKind::String(id) = &field.value.kind
+                {
+                    ids.entry(id.clone()).or_insert(span);
+                    explicit_anchor_spans
+                        .entry(id.clone())
+                        .or_insert(field.span);
+                }
+            }
         }
     }
 }
@@ -3004,7 +3390,8 @@ pub fn is_valid_ident(name: &str) -> bool {
     }
     !matches!(
         name,
-        "fn" | "let"
+        "fn" | "struct"
+            | "let"
             | "if"
             | "else"
             | "match"

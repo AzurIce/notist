@@ -47,6 +47,7 @@ fn data_to_json(value: &Data) -> serde_json::Value {
         Data::Float(f) => serde_json::Number::from_f64(*f)
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         Data::String(s) => serde_json::Value::String(s.to_string()),
+        Data::Path(p) => serde_json::Value::String(p.as_str().to_owned()),
         Data::List(items) => serde_json::Value::Array(items.iter().map(data_to_json).collect()),
         Data::Dict(entries) => {
             let mut map = serde_json::Map::new();

@@ -1,2 +1,2 @@
 #import "./views.not" as view;
-#view.item("./private/items.json", "42")
+#view.item(p"./private/items.json", "42")

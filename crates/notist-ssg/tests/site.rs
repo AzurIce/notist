@@ -13,8 +13,8 @@ fn vault(files: &[(&str, &str)]) -> Vault<MemoryResources> {
 
 #[test]
 fn structured_records_are_build_time_bodies_not_published_data() {
-    let page = "#import \"../views/lib.not\" as view\n#view.show(\"../private/items.json\")";
-    let module = "fn show(source: String) -> Block { let root = read_json(source); para(text(root.get(\"name\").as_string(\"\"))) }";
+    let page = "#import \"../views/lib.not\" as view\n#view.show(p\"../private/items.json\")";
+    let module = "fn show(source: Path) -> Block { let root = read_json(source); para(text(root.get(\"name\").as_string(\"\"))) }";
     let mut host = vault(&[
         ("content/index.md", page),
         ("content/two.md", page),

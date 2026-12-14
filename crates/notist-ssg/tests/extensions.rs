@@ -49,7 +49,7 @@ fn generated_documents_share_fixed_text_inputs_without_publication() {
         ) -> Result<(), Error> {
             input.documents.insert(
                 "a.md".into(),
-                "#import \"../views/lib.not\" as view\n#view.show(\"../private/input.txt\")".into(),
+                "#import \"../views/lib.not\" as view\n#view.show(p\"../private/input.txt\")".into(),
             );
             input
                 .documents
@@ -64,7 +64,7 @@ fn generated_documents_share_fixed_text_inputs_without_publication() {
     resources.insert("content/old.md", "stale disk source");
     resources.insert(
         "views/lib.not",
-        "fn show(source: String) -> Block { para(text(read_text(source))) }",
+        "fn show(source: Path) -> Block { para(text(read_text(source))) }",
     );
     resources.insert("private/input.txt", "private body <&>");
     let mut vault = Vault::new(resources);
@@ -96,7 +96,7 @@ fn compile_extensions_overlay_virtual_data_files_for_read_json_without_publishin
         ) -> Result<(), Error> {
             input.documents.insert(
                 "index.md".into(),
-                "#import \"../views/lib.not\" as view\n#view.show(\".data/runtime.json\")".into(),
+                "#import \"../views/lib.not\" as view\n#view.show(p\".data/runtime.json\")".into(),
             );
             input.data_files.insert(
                 ".data/runtime.json".into(),
@@ -104,7 +104,7 @@ fn compile_extensions_overlay_virtual_data_files_for_read_json_without_publishin
             );
             input.documents.insert(
                 "nested/page.md".into(),
-                "#import \"../../views/lib.not\" as view\n#view.show(\"../.data/runtime.json\")"
+                "#import \"../../views/lib.not\" as view\n#view.show(p\"../.data/runtime.json\")"
                     .into(),
             );
             Ok(())
@@ -113,7 +113,7 @@ fn compile_extensions_overlay_virtual_data_files_for_read_json_without_publishin
     let mut resources = MemoryResources::new("/site");
     resources.insert(
         "views/lib.not",
-        "fn show(source: String) -> Block { para(text(read_json(source).get(\"name\").as_string(\"\"))) }",
+        "fn show(source: Path) -> Block { para(text(read_json(source).get(\"name\").as_string(\"\"))) }",
     );
     let mut vault = Vault::new(resources);
     let site = Builder::default()

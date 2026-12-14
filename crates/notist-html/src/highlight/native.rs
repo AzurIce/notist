@@ -65,6 +65,7 @@ fn is_builtin_type(ident: &str) -> bool {
             | "Float"
             | "Bool"
             | "String"
+            | "Path"
             | "Inline"
             | "Block"
             | "Data"
@@ -189,6 +190,15 @@ fn highlight_code(source: &str, html: &mut String) {
         // Raw string r#"..."#
         if let Some(end) = scan_raw_string(bytes, i) {
             emit(html, Some("z-string"), &source[i..end]);
+            i = end;
+            prev_kw = None;
+            expect_type = false;
+            continue;
+        }
+        // Path literal p"..."
+        if b == b'p' && bytes.get(i + 1) == Some(&b'"') {
+            let end = scan_string(bytes, i + 1);
+            emit(html, Some("z-string z-other"), &source[i..end]);
             i = end;
             prev_kw = None;
             expect_type = false;

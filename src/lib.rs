@@ -35,21 +35,21 @@ pub use notist_core::ide::{
     CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
     HoverInfo, LinkWarning, ParameterHelp, SEMANTIC_MOD_DECLARATION, SEMANTIC_MOD_DEFAULT_LIBRARY,
     SemanticToken, SemanticTokenKind, SharedIdeModules, SignatureHelpInfo, SingleDocAnalysis,
-    StaticLink, SymbolKind, WorkspaceAnalysis, check_document_images, check_document_links,
-    extract_document_summary, is_valid_anchor_id, is_valid_ident, relative_posix_path,
-    resolve_local_link_target, summarize_source,
+    StaticLink, StaticPath, SymbolKind, WorkspaceAnalysis, check_document_images,
+    check_document_links, check_document_paths, extract_document_summary, is_valid_anchor_id,
+    is_valid_ident, relative_posix_path, resolve_local_link_target, summarize_source,
 };
 pub use session::{
     CodeActionSuggestion, DiagnosticSeverity, DocumentWidgets, EvaluatedDocument, EvaluatedWidget,
     PrepareRenameInfo, ReferenceLocation, TextReplacement, WorkspaceDiagnostic,
-    WorkspaceDiagnosticKind, WorkspaceSession, WorkspaceSymbolItem,
+    WorkspaceDiagnosticKind, WorkspaceSession, WorkspaceSymbolItem, is_inside_path_literal,
 };
 pub use notist_core::{
     Attrs, Block, BlockKind, BlockNode, CoreDiagnostic, CustomNode, CustomValue, Data, DataHost,
     DiagnosticPhase, DocumentFrontend, EditorDecor, EditorDecorKind, EditorDocument,
     EditorFrontend, EvalLimits, FromValue, Inline, InlineKind, InlineNode, IntoArgs, JsonValue,
-    LineIndex, NoDataHost, ReplacementError, ReplacementSpec, Span, StructFields, StructValue,
-    TaskCheckbox, TypeId, Utf16OffsetMap, Utf16Position, Utf16Range, Value, WidgetSlot,
-    WidgetSlotKind, WidgetValue, heading_slug,
+    LineIndex, NoDataHost, PathError, ReplacementError, ReplacementSpec, ResourcePath, Span,
+    StructFields, StructValue, TaskCheckbox, TypeId, Utf16OffsetMap, Utf16Position, Utf16Range,
+    Value, WidgetSlot, WidgetSlotKind, WidgetValue, heading_slug, validate_path_literal,
 };
 pub use resources::{FsResources, MemoryResources, OverlayResources, ResourceError, Resources};

@@ -6,7 +6,8 @@ use std::{
 };
 
 use notist_core::{
-    Attrs, Block, BlockKind, CustomNode, CustomValue, Data, Inline, InlineKind, Span, TableAlign,
+    Attrs, Block, BlockKind, CustomNode, CustomValue, Data, Inline, InlineKind, ResourcePath, Span,
+    StructFields, TableAlign,
 };
 
 use crate::{code_language, escape_attribute, escape_text, is_safe_url};
@@ -24,6 +25,22 @@ pub trait RenderHooks {
     /// When `None`, falls back to `<div/span class="notist-component notist-{name}" ...>`.
     fn web_component_tag(&self, _custom: &CustomNode) -> Option<&str> {
         None
+    }
+
+    /// Resolve a workspace-relative [`ResourcePath`] into a host URL suitable for
+    /// rendering inside `CustomNode` HTML attributes. Returns `None` when no
+    /// public URL mapping is available (such as standalone rendering or private
+    /// workspace paths).
+    fn resolve_path(&mut self, _path: &ResourcePath) -> Option<String> {
+        None
+    }
+
+    /// Validate a URL returned by [`Self::resolve_path`]. Defaults to [`is_safe_url`].
+    /// Host preview environments with trusted custom asset schemes (such as
+    /// `celestite-file://`) may override this while still rejecting dangerous
+    /// schemes (`javascript:`, `vbscript:`, `data:`).
+    fn is_safe_resolved_url(&self, url: &str) -> bool {
+        is_safe_url(url)
     }
 
     /// Render a `Link` inline node. Implementations may call [`render_inline_to`] to render `label`.
@@ -721,19 +738,151 @@ fn render_table_cell<H: RenderHooks>(
     let _ = write!(out, "</{tag}>");
 }
 
-fn custom_value_to_scalar_json(val: &CustomValue) -> Option<serde_json::Value> {
-    match val {
-        CustomValue::Unit => Some(serde_json::Value::Null),
-        CustomValue::Bool(b) => Some(serde_json::Value::Bool(*b)),
-        CustomValue::Int(n) => Some(serde_json::Value::Number((*n).into())),
-        CustomValue::Float(f) => serde_json::Number::from_f64(*f).map(serde_json::Value::Number),
-        CustomValue::String(s) => Some(serde_json::Value::String(s.to_string())),
-        CustomValue::Data(d) => serde_json::from_str(&d.to_json_string()).ok(),
-        CustomValue::List(items) => {
-            let arr: Option<Vec<_>> = items.iter().map(custom_value_to_scalar_json).collect();
-            arr.map(serde_json::Value::Array)
+fn resolve_safe_path<H: RenderHooks>(path: &ResourcePath, hooks: &mut H) -> Option<String> {
+    let url = hooks.resolve_path(path)?;
+    if hooks.is_safe_resolved_url(&url) {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+fn write_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
         }
-        CustomValue::Inline(_) | CustomValue::Block(_) => None,
+    }
+    out.push('"');
+}
+
+fn write_resolved_data_json<H: RenderHooks>(data: &Data, hooks: &mut H, out: &mut String) {
+    match data {
+        Data::Unit => out.push_str("null"),
+        Data::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Data::Int(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Data::Float(f) => {
+            if f.is_finite() {
+                let _ = write!(out, "{f}");
+            } else {
+                out.push_str("null");
+            }
+        }
+        Data::String(s) => write_json_string(s, out),
+        Data::Path(p) => match resolve_safe_path(p, hooks) {
+            Some(url) => write_json_string(&url, out),
+            None => out.push_str("null"),
+        },
+        Data::List(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_resolved_data_json(item, hooks, out);
+            }
+            out.push(']');
+        }
+        Data::Dict(entries) => {
+            out.push('{');
+            for (idx, (k, v)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_string(k, out);
+                out.push(':');
+                write_resolved_data_json(v, hooks, out);
+            }
+            out.push('}');
+        }
+        Data::Struct(type_id, fields) => {
+            out.push_str("{\"$type\":");
+            write_json_string(&type_id.canonical(), out);
+            out.push_str(",\"kind\":");
+            match fields {
+                StructFields::Unit => {
+                    out.push_str("\"unit\",\"fields\":null");
+                }
+                StructFields::Tuple(items) => {
+                    out.push_str("\"tuple\",\"fields\":[");
+                    for (idx, item) in items.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        write_resolved_data_json(item, hooks, out);
+                    }
+                    out.push(']');
+                }
+                StructFields::Named(entries) => {
+                    out.push_str("\"named\",\"fields\":{");
+                    for (idx, (k, v)) in entries.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        write_json_string(k, out);
+                        out.push(':');
+                        write_resolved_data_json(v, hooks, out);
+                    }
+                    out.push('}');
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn custom_value_is_content(val: &CustomValue) -> bool {
+    match val {
+        CustomValue::Inline(_) | CustomValue::Block(_) => true,
+        CustomValue::List(items) => items.iter().any(custom_value_is_content),
+        _ => false,
+    }
+}
+
+fn write_resolved_custom_json<H: RenderHooks>(val: &CustomValue, hooks: &mut H, out: &mut String) {
+    match val {
+        CustomValue::Unit => out.push_str("null"),
+        CustomValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        CustomValue::Int(n) => {
+            let _ = write!(out, "{n}");
+        }
+        CustomValue::Float(f) => {
+            if f.is_finite() {
+                let _ = write!(out, "{f}");
+            } else {
+                out.push_str("null");
+            }
+        }
+        CustomValue::String(s) => write_json_string(s, out),
+        CustomValue::Path(p) => match resolve_safe_path(p, hooks) {
+            Some(url) => write_json_string(&url, out),
+            None => out.push_str("null"),
+        },
+        CustomValue::Data(d) => write_resolved_data_json(d, hooks, out),
+        CustomValue::List(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_resolved_custom_json(item, hooks, out);
+            }
+            out.push(']');
+        }
+        CustomValue::Inline(_) | CustomValue::Block(_) => out.push_str("null"),
     }
 }
 
@@ -796,7 +945,7 @@ fn render_default_slot_value<H: RenderHooks>(val: &CustomValue, hooks: &mut H, o
     }
 }
 
-fn write_custom_prop_attrs(custom: &CustomNode, out: &mut String) {
+fn write_custom_prop_attrs<H: RenderHooks>(custom: &CustomNode, hooks: &mut H, out: &mut String) {
     for (k, v) in custom.props.iter() {
         let attr_name = format!("notist-{}", to_kebab_case(k));
         match v {
@@ -813,14 +962,20 @@ fn write_custom_prop_attrs(custom: &CustomNode, out: &mut String) {
             CustomValue::String(s) => {
                 let _ = write!(out, " {attr_name}=\"{}\"", escape_attribute(s));
             }
+            CustomValue::Path(p) | CustomValue::Data(Data::Path(p)) => {
+                if let Some(url) = resolve_safe_path(p, hooks) {
+                    let _ = write!(out, " {attr_name}=\"{}\"", escape_attribute(&url));
+                }
+            }
             CustomValue::Data(d) => {
-                let encoded = d.to_json_string();
+                let mut encoded = String::new();
+                write_resolved_data_json(d, hooks, &mut encoded);
                 let _ = write!(out, " {attr_name}=\"{}\"", escape_attribute(&encoded));
             }
             CustomValue::List(_) => {
-                if let Some(json_val) = custom_value_to_scalar_json(v)
-                    && let Ok(encoded) = serde_json::to_string(&json_val)
-                {
+                if !custom_value_is_content(v) {
+                    let mut encoded = String::new();
+                    write_resolved_custom_json(v, hooks, &mut encoded);
                     let _ = write!(out, " {attr_name}=\"{}\"", escape_attribute(&encoded));
                 }
             }
@@ -851,7 +1006,7 @@ fn render_custom_node<H: RenderHooks>(
     let tag_opt = hooks.web_component_tag(custom).map(str::to_owned);
     if let Some(tag) = tag_opt {
         let _ = write!(out, "<{tag} notist-content=\"{content_mode}\"");
-        write_custom_prop_attrs(custom, out);
+        write_custom_prop_attrs(custom, hooks, out);
         write_common_attrs(attrs, false, out);
         if is_block {
             hooks.write_block_span_attrs(span, out);
@@ -868,7 +1023,7 @@ fn render_custom_node<H: RenderHooks>(
             escape_attribute(&custom.module),
             escape_attribute(&custom.name),
         );
-        write_custom_prop_attrs(custom, out);
+        write_custom_prop_attrs(custom, hooks, out);
         write_common_attrs(attrs, false, out);
         if is_block {
             hooks.write_block_span_attrs(span, out);

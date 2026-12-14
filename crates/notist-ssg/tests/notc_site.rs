@@ -246,7 +246,7 @@ fn ssg_routes_math_nodes_via_notc_replacement_and_supports_collapsed_plain_summa
 #[test]
 fn ssg_evaluates_data_driven_pages_with_cached_json_host_lists_tables_and_containers() {
     let views = r#"
-fn item_page(source: String, idx: Int) -> Block {
+fn item_page(source: Path, idx: Int) -> Block {
     let items = read_json(source);
     let rec = items.at(idx);
     let id = rec.at(0).as_string("");
@@ -261,7 +261,7 @@ fn item_page(source: String, idx: Int) -> Block {
     ]
 }
 
-fn catalog_page(source: String) -> Block {
+fn catalog_page(source: Path) -> Block {
     let page = read_json(source);
     let count = page.get("count").as_int(0);
     let rows = for rec in page.get("items").as_list() {
@@ -290,9 +290,9 @@ fn catalog_page(source: String) -> Block {
         ("modules/views.not", views),
         ("content/.data/shard.json", r#"[["1","Gil"],["2","Fire Shard"]]"#),
         ("content/.data/catalog.json", r#"{"count":2,"items":[["1","Gil"],["2","Fire Shard"]]}"#),
-        ("content/items/index.md", "#import \"../../modules/views.not\" as views;\n#views.catalog_page(\"../.data/catalog.json\")\n"),
-        ("content/items/1.md", "#import \"../../modules/views.not\" as views;\n#views.item_page(\"../.data/shard.json\", 0)\n"),
-        ("content/items/2.md", "#import \"../../modules/views.not\" as views;\n#views.item_page(\"../.data/shard.json\", 1)\n"),
+        ("content/items/index.md", "#import \"../../modules/views.not\" as views;\n#views.catalog_page(p\"../.data/catalog.json\")\n"),
+        ("content/items/1.md", "#import \"../../modules/views.not\" as views;\n#views.item_page(p\"../.data/shard.json\", 0)\n"),
+        ("content/items/2.md", "#import \"../../modules/views.not\" as views;\n#views.item_page(p\"../.data/shard.json\", 1)\n"),
     ]);
 
     let output = Builder::default()
@@ -316,21 +316,21 @@ fn catalog_page(source: String) -> Block {
 #[test]
 fn static_analysis_barrier_rejects_type_errors_before_evaluating_any_document() {
     let views = r#"
-fn load(source: String) -> Block {
+fn load(source: Path) -> Block {
     let data = read_json(source);
     para(text(data.get("name").as_string("")))
 }
 "#;
     // `a.not` is statically valid, but evaluating it would fail with a runtime HostError
     // because `./does-not-exist.json` does not exist.
-    // `b.not` has a static type error (`Int` passed where `String` is required).
+    // `b.not` has a static type error (`Int` passed where `Path` is required).
     // The static barrier between `site.analyze` and `site.evaluate` must report `b.not`'s
     // static type diagnostic and NEVER evaluate `a.not`.
     let mut v = vault(&[
         ("modules/views.not", views),
         (
             "content/a.md",
-            "#import \"../modules/views.not\" as views\n#views.load(\"./does-not-exist.json\")\n",
+            "#import \"../modules/views.not\" as views\n#views.load(p\"./does-not-exist.json\")\n",
         ),
         (
             "content/b.md",
@@ -350,7 +350,7 @@ fn load(source: String) -> Block {
         diags[0]
             .diagnostic
             .message
-            .contains("expected `String`, found `Int`"),
+            .contains("expected `Path`, found `Int`"),
         "unexpected diagnostic: {:?}",
         diags[0]
     );
@@ -362,7 +362,7 @@ fn ssg_renders_strike_underline_list_start_table_alignments_read_text_and_mid_do
         (
             "modules/ui.not",
             r#"
-fn note_from(path: String) -> Block {
+fn note_from(path: Path) -> Block {
     para(underline(text(read_text(path))))
 }
 "#,
@@ -383,7 +383,7 @@ Some ~~struck~~ text.
 
 #import "../modules/ui.not" as ui
 
-#ui.note_from("./.data/snippet.txt")
+#ui.note_from(p"./.data/snippet.txt")
 "#,
         ),
     ]);

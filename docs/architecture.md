@@ -8,9 +8,9 @@
 
 Notist 采用“纯语言内核 → 统一 `Engine` 门面 → 渲染与宿主应用”的三层边界：
 
-- `notist-core`：纯内存、零文件系统/网络 IO、支持 `wasm32-unknown-unknown`。负责词法/语法解析、Markdown 前端、模块图解析、单遍类型检查与 `SemanticSink` 录制、泛型特化与声明替换、求值与沙箱限额（`EvalLimits`）、内容树 IR（`Block` / `Inline` / `CustomNode`）以及统一诊断 `CoreDiagnostic`。
-- `notist`：面向外部用户的**唯一门面 crate**，通过 Cargo features 分级（`default = ["fs", "parallel"]`；`default-features = false` 为纯内存 / WASM 兼容版本）。收敛为 4 个一等概念：`Engine`、`Compiled`（含 `CompiledDoc` / `PreparedFn`）、`Analysis` 与统一 `Diagnostic`，并重导出 Content IR、`Value` / `IntoArgs` / `FromValue`、`Resources` 与 `Executor`。
-- `notist-html`：将 `notist_core` 的内容树渲染为安全 HTML，负责代码高亮与自定义组件节点的 Web Component 标签映射。
+- `notist-core`：纯内存、零文件系统/网络 IO、支持 `wasm32-unknown-unknown`。负责词法/语法解析、Markdown 前端、模块图解析、POD `struct` 与统一 `Data` 模型、单遍类型检查与 `SemanticSink` 录制、泛型特化与声明替换、求值与沙箱限额（`EvalLimits`）、内容树 IR（`Block` 含 `BlockKind::Document` 根边界 / `Inline` / `Attrs` / `CustomNode`）以及统一诊断 `CoreDiagnostic`。
+- `notist`：面向外部用户的**唯一门面 crate**，通过 Cargo features 分级（`default = ["fs", "parallel"]`；`default-features = false` 为纯内存 / WASM 兼容版本）。收敛为 4 个一等概念：`Engine`、`Compiled`（含 `CompiledDoc` / `PreparedFn`）、`Analysis` 与统一 `Diagnostic`，并重导出 Content IR、`Data` / `StructValue` / `TypeId`、`Value` / `IntoArgs` / `FromValue`、`Resources` 与 `Executor`。
+- `notist-html`：将 `notist_core` 的内容树渲染为安全 HTML，负责选择性白名单属性投影（不泄漏类型化结构体与文档根元数据）、代码高亮与自定义组件节点的 Web Component 标签映射。
 - 上层消费方：`notist-cli`、`notist lsp`、`notist-ssg` 以及外部 Rust/WASM 嵌入方——全部统一调用 `notist::Engine`。
 
 #pele.diagram(r#"""
@@ -65,7 +65,7 @@ flowchart LR
         proj["CheckedProject\n+ with_replacements\n+ 共享单态函数预降级"]
         lower["lower_entry / check_standalone_document / eval_expr"]
         eval["Evaluator (+ DataHost + EvalLimits)\nrun / call / eval_document"]
-        ir["Value / Content IR\n(Block / Inline / CustomNode)"]
+        ir["Value / Data / Content IR\n(Document / Block / Inline / CustomNode)"]
         proj --> lower --> eval --> ir
     end
 

@@ -2,7 +2,7 @@
 
 # `notist-html`：Content 树到 HTML 的映射规范
 
-`notist-html` 负责把 `notist-core` 产出的 `Block` / `Inline` Content IR 渲染为安全、确定性的 HTML 字符串（核心实现位于 `crates/notist-html/src/render.rs`）。它本身不依赖文件系统，也不绑定任何特定 SSG 或 Web 框架，通过 `RenderHooks` trait 允许不同宿主定制路由、代码高亮与 Web Component 标签映射。
+`notist-html` 负责把 `notist-core` 产出的 `Block` / `Inline` Content IR 渲染为安全、确定性的 HTML 字符串（核心实现位于 `crates/notist-html/src/render.rs`）。它本身不依赖文件系统，也不绑定任何特定 SSG 或 Web 框架，通过 `RenderHooks` trait 允许不同宿主定制路由、代码高亮、源码位置映射与 Web Component 标签映射。
 
 ---
 
@@ -12,17 +12,17 @@
 
 #pele.diagram(r#"""
 flowchart LR
-    ir["Block (Content IR)"] --> sec["1. block.sectionize()\n折叠标题为嵌套 Section"]
-    sec --> ids["2. collect_heading_ids\n收集显式 id 并前序生成去重 slug"]
+    ir["Block (Content IR)"] --> sec["1. block.sectionize()\n保留 Document 边界并折叠标题为 Section"]
+    sec --> ids["2. collect_document_headings\n收集显式 id 并前序生成去重 slug"]
     ids --> walk["3. render_block_to / render_inline_to\n配合 RenderHooks 递归序列化"]
     walk --> html["HTML 片段字符串"]
 """#)
 
 ### 标题 ID 生成规则
 
-1. 先扫描文档中已有的显式 `@(id: "...")`（含 `CustomNode` 内部）加入已用集合 `used`。
-2. 按前序遍历每个 `Section`（读取其 `heading`）及独立 `Heading`：
-   - 若节点已有显式 `id` 属性，直接使用；
+1. 先扫描文档中已有的显式匿名 `@{ id: "..." }`（穿透 `Document` 与 `CustomNode` 内部）加入已用集合 `used`。
+2. 按前序遍历每个 `Section`（优先读取提升到 `Section` 上的 `id`，再回退检查内层 `heading`）及独立 `Heading`：
+   - 若节点已有显式匿名 `id` 字符串属性，直接使用；
    - 否则将标题 `plain_text()` 转为小写 slug（保留字母数字与 `_`，其余字符折叠为 `-`，为空时回退 `"section"`）；
    - 若 slug 已存在于 `used`，依次追加 `-2`、`-3`……直至唯一。
 
@@ -35,19 +35,23 @@ flowchart LR
 | `render_link(target, label, attrs, out)` | 经 `is_safe_url` 校验后输出 `<a href="...">` | SSG 内部 `.md` 路由改写、相对路径计算 |
 | `render_image(target, alt, attrs, out)` | 经 `is_safe_url` 校验后输出 `<img ... loading="lazy" decoding="async">` | SSG/Vite 静态资源路径改写 |
 | `render_math(expr, is_block, attrs, out)` | 输出 `<div/span class="notist-math">` | 编辑器或 KaTeX/MathML 自定义渲染 |
+| `render_block_math(expr, attrs, span, out)` | 默认转发给 `render_math(..., true, ...)` | 编辑器块级数学源码 span 同步 |
+| `write_block_span_attrs(span, out)` | 空实现 | 编辑器预览输出 `data-notist-line` / `data-notist-start` 同步锚点 |
 | `highlight_code(lang, text)` | 启用 `highlight` feature 时调用 syntect 高亮 | 构建期语法高亮输出 `<span class="z-...">` |
 
 ---
 
-## 2. 通用属性透传与转义规则
+## 2. 选择性 HTML 属性投影与安全规则
 
-`Attrs` 中的属性**不会**全部裸露到 HTML 上，以保持语义属性和 DOM 属性的边界清晰：
+`Attrs(Arc<[Data]>)` 严格区分**业务/语义注解**与 **DOM 属性**，`notist-html` 采用显式白名单做选择性投影，绝不把所有注解裸露到 HTML 上：
 
-- **`write_common_attrs`** 仅透传值为 `AttrValue::String` 且键名为以下三类的属性：
-  - `id`（若由 `Section`/`Heading` 已经输出了 `id`，则跳过防重复）
+- **`write_common_attrs` / `has_html_wrapper_attrs` 显式白名单**：仅检查**匿名 `Data::Dict` 条目**中值为 `Data::String` 且键名属于以下三类的属性：
+  - `id`（若外层 `Section` / `Heading` 已经输出 `id`，则通过 `skip_id = true` 跳过防重复）
   - `class`
   - `aria-*` 与 `data-*`
-- 其余键（如 `title`、`draft`、`tags`、`collapsed` 等文档或业务语义属性）以及非 `String` 类型值均不写入 HTML 标签。
+- **类型化 `Data::Struct` 永不泄漏**：无论结构体名称或字段名是什么（即使某个 `struct Agent` 恰好定义了名为 `id` 或 `class` 的 `String` 字段），`Data::Struct` 注解**永远不会**被自动投影为 HTML 属性。
+- **文档级 `@!` 元数据永不产出 DOM 包装**：`BlockKind::Document(body)` 节点上的 `attrs` 仅作为页面级元数据供 SSG / 宿主消费，渲染时直接透传渲染 `body`，绝不会因为 `@!{ id: "...", class: "..." }` 生成外层 `<div>`。
+- **其余匿名键与非 `String` 值不写入 HTML**：如 `title`、`draft`、`tags`、`collapsed` 等语义属性，以及 `Bool` / `Int` / `List` 类型值均不自动写入 HTML 标签。
 - **转义与 URL 安全**：
   - 文本内容转义 `&`、`<`、`>`；属性值额外转义 `"`、`'`。
   - `is_safe_url` 过滤 `javascript:`、`vbscript:`、`data:` 等危险协议（含空白/控制字符混淆规避）；不安全的链接仅渲染其 `label` 文本，不安全的图片被跳过。
@@ -58,19 +62,20 @@ flowchart LR
 
 | `BlockKind` | HTML 输出 | 细节说明 |
 | :--- | :--- | :--- |
-| `Fragment(children)` | 直接拼接子节点；若挂有可渲染包装属性（`id`/`class`/`aria-*`/`data-*`），则外包 `<div ...>...</div>` | 无属性 `Fragment` 零额外 DOM 包装 |
-| `Section { heading, body }` | `<section id="..." ...><h{level} ...>...</h{level}>...body...</section>` | `id` 挂在 `<section>` 上，内层 `<h{level}>` 不重复输出 `id` |
-| `Heading { level, title }` | `<h{level} id="..." ...>...title...</h{level}>` | 未经 `sectionize()` 的独立标题直接挂 `id` |
-| `Paragraph(inline)` | `<p ...>...inline...</p>` | 透传通用属性 |
+| `Document(body)` | 直接渲染 `body` | 文档根边界；文档级 `@!` 注解是页面元数据，不输出任何 HTML 包装元素或属性 |
+| `Fragment(children)` | 直接拼接子节点；若挂有可渲染包装属性（匿名 `id`/`class`/`aria-*`/`data-*`），则外包 `<div ...>...</div>` | 无可渲染包装属性时零额外 DOM 包装 |
+| `Section { heading, body }` | `<section id="..." ...><h{level} ...>...</h{level}>...body...</section>` | `sectionize()` 仅将匿名 `id` 提升至 `<section>`；标题上的 `class`/`data-*` 等非 `id` 匿名属性保留在内层 `<h{level}>` 上，且不重复输出 `id` |
+| `Heading { level, title }` | `<h{level} id="..." ...>...title...</h{level}>` | 未经 `sectionize()` 的独立标题直接挂 `id` 及其他白名单属性 |
+| `Paragraph(inline)` | `<p ...>...inline...</p>` | 透传白名单通用属性 |
 | `List { ordered, start, items }` | `<ul ...>` 或 `<ol start="..." ...>` + `<li>...</li>` | 仅当 `ordered && start != 1` 时输出 `start`；若列表项是单个 `Paragraph`，直接将行内内容展开进 `<li>`（紧凑列表），否则递归渲染块 |
-| `Quote(body)` | `<blockquote ...>...body...</blockquote>` | 透传通用属性 |
-| `Divider` | `<hr>` | 无属性 |
-| `Table { headers, alignments, rows }` | `<table ...><thead><tr><th>...</th></tr></thead><tbody><tr><td>...</td></tr></tbody></table>` | `Left`/`Center`/`Right` 输出 `style="text-align:..."`；若单元格本身是带包装属性的 `Text`/`Fragment`，自动把属性**提升**到 `<th>`/`<td>` 上，避免多包一层 `<span>` |
-| `Callout { kind, body }` | `<aside class="callout callout-{kind}" id="...">...body...</aside>` | 仅透传 `id` 属性 |
+| `Quote(body)` | `<blockquote ...>...body...</blockquote>` | 透传白名单通用属性 |
+| `Divider` | `<hr>` | 仅可附加 `write_block_span_attrs` |
+| `Table { headers, alignments, rows }` | `<table ...><thead><tr><th>...</th></tr></thead><tbody><tr><td>...</td></tr></tbody></table>` | `Left`/`Center`/`Right` 输出 `style="text-align:..."`；若单元格本身是带白名单包装属性的 `Text`/`Fragment`，自动把属性**提升**到 `<th>`/`<td>` 上，避免多包一层 `<span>` |
+| `Callout { kind, body }` | `<aside class="callout callout-{kind}" id="...">...body...</aside>` | 仅透传匿名 `id` 属性 |
 | `CodeBlock { lang, text }` | `<pre><code class="language-{lang}">...</code></pre>` | 从 `lang`（如 `rust,no_run`）提取首个语言 token；命中高亮则直接输出高亮 HTML，否则转义纯文本 |
-| `Math(expr)` | 委托 `hooks.render_math(expr, true, ...)` | 默认 `<div class="notist-math" ...>{escaped}</div>` |
-| `Div(body)` | `<div ...>...body...</div>` | 透传通用属性 |
-| `SectionBox(body)` | `<section ...>...body...</section>` | 透传通用属性 |
+| `Math(expr)` | 委托 `hooks.render_block_math(expr, ...)` | 默认 `<div class="notist-math" ...>{escaped}</div>` |
+| `Div(body)` | `<div ...>...body...</div>` | 透传白名单通用属性 |
+| `SectionBox(body)` | `<section ...>...body...</section>` | 透传白名单通用属性 |
 | `Custom(custom)` | 见第 5 节 **HTML Slot ABI** | 支持 Web Component 标签与无 JS 语义回退 |
 
 ---
@@ -79,13 +84,13 @@ flowchart LR
 
 | `InlineKind` | HTML 输出 | 细节说明 |
 | :--- | :--- | :--- |
-| `Fragment(children)` | 直接拼接子节点；若挂有可渲染包装属性则外包 `<span ...>...</span>` | 无属性时零包装 |
+| `Fragment(children)` | 直接拼接子节点；若挂有可渲染包装属性则外包 `<span ...>...</span>` | 无可渲染包装属性时零包装 |
 | `Text(text)` | 转义文本；若挂有可渲染包装属性则外包 `<span ...>...</span>` | 同上 |
-| `Strong(inner)` | `<strong ...>...</strong>` | 透传通用属性 |
-| `Emph(inner)` | `<em ...>...</em>` | 透传通用属性 |
-| `Strike(inner)` | `<del ...>...</del>` | 透传通用属性 |
-| `Underline(inner)` | `<u ...>...</u>` | 透传通用属性 |
-| `Raw(code)` | `<code ...>{escaped}</code>` | 透传通用属性 |
+| `Strong(inner)` | `<strong ...>...</strong>` | 透传白名单通用属性 |
+| `Emph(inner)` | `<em ...>...</em>` | 透传白名单通用属性 |
+| `Strike(inner)` | `<del ...>...</del>` | 透传白名单通用属性 |
+| `Underline(inner)` | `<u ...>...</u>` | 透传白名单通用属性 |
+| `Raw(code)` | `<code ...>{escaped}</code>` | 透传白名单通用属性 |
 | `Math(expr)` | 委托 `hooks.render_math(expr, false, ...)` | 默认 `<span class="notist-math" ...>{escaped}</span>` |
 | `Link { target, label }` | 委托 `hooks.render_link(...)` | 默认 `<a href="{target}" ...>...label...</a>` |
 | `Image { target, alt }` | 委托 `hooks.render_image(...)` | 默认 `<img src="{target}" alt="{alt}" loading="lazy" decoding="async" ...>` |
@@ -117,14 +122,15 @@ flowchart LR
 
 `CustomNode.props` 中的每个非内容参数严格一对一映射为 `notist-<kebab-name>` 属性（参数名中的下划线 `_` 转换为连字符 `-`，避免与 `title`、`hidden`、`id` 等 HTML 原生全局属性冲突）：
 
-| `CustomValue` 类型 | HTML 属性输出 | 示例（参数 `open` / `max_width` / `tags`） |
+| `CustomValue` 类型 | HTML 属性输出 | 示例（参数 `open` / `max_width` / `config` / `tags`） |
 | :--- | :--- | :--- |
 | `Bool(true)` | **HTML 布尔存在属性**（无值） | `notist-open` |
 | `Bool(false)` | **省略属性** | *(不输出)* |
 | `Unit` | **省略属性** | *(不输出)* |
 | `Int(n)` / `Float(f)` | 数字字符串 | `notist-max-width="640"` |
 | `String(s)` | 转义后的原样字符串（无多余 JSON 引号） | `notist-title="Details"` |
-| `List`（纯标量/嵌套标量列表） | 转义后的 JSON 数组字符串 | `notist-tags="[&quot;a&quot;,&quot;b&quot;]"` |
+| `Data(d)`（含 POD `struct`） | 转义后的 `d.to_json_string()`（`Data::Dict` 为 JSON 对象，`Data::Struct` 保留 `$type`/`kind`/`fields`） | `notist-config="{&quot;theme&quot;:&quot;dark&quot;}"` |
+| `List`（纯标量 / `Data` / 嵌套列表） | 转义后的 JSON 数组字符串 | `notist-tags="[&quot;a&quot;,&quot;b&quot;]"` |
 | `Inline` / `Block` / 内容 `List` | **不输出属性**，转为 Light DOM 具名槽 | 见下方 5.3 |
 
 ### 5.3 内容槽（Light DOM Slot）映射

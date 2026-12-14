@@ -18,7 +18,7 @@ members = [
 
 [features]
 default = ["fs", "parallel"]
-fs = ["dep:cap-std"]
+fs = ["dep:cap-std", "dep:toml"]
 parallel = ["dep:rayon"]
 
 [dependencies]
@@ -31,6 +31,7 @@ serde = { version = "1", features = ["derive"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cap-std = { version = "4", optional = true }
 rayon = { version = "1.11", optional = true }
+toml = { version = "0.8", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -19,12 +19,13 @@ use crate::{
 use notist_core::{
     Block, CheckedDocument, CheckedProgram, CheckedProject, CoreDiagnostic, DataHost, Decl,
     DiagnosticPhase, DocumentError, DocumentFrontend, EvalLimits, ExecutionError, FromValue,
-    IntoArgs, JsonValue, Module, NoDataHost, ProjectDiagnosticKind, ReplacementError,
-    ReplacementSpec, Span, check_parsed_modules, format_replacement_error,
+    IntoArgs, JsonValue, Module, NoDataHost, PackageImportContext, ProjectDiagnosticKind,
+    ReplacementError, ReplacementSpec, Span, check_parsed_modules_with_context,
+    format_replacement_error,
     ide::{
         CompletionCandidate, DefinitionTarget, DocumentSymbol, HoverInfo, WorkspaceAnalysis,
     },
-    parse_file_with_frontends, resolve_import_path,
+    normalize_module_key, parse_file_with_frontends, resolve_import_path,
 };
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 use notist_core::{BlockPiece, Expr, ExprKind, InlinePiece};
@@ -207,6 +208,7 @@ pub struct LoadedSource {
 pub struct Engine {
     resources: Option<Arc<dyn Resources + Send + Sync>>,
     inline_sources: Vec<(String, Arc<str>)>,
+    package_context: Arc<PackageImportContext>,
     overlays: Vec<(PathBuf, String)>,
     virtual_overlays: Vec<(String, String)>,
     frontends: Vec<Arc<dyn DocumentFrontend + Send + Sync>>,
@@ -282,6 +284,23 @@ impl Engine {
     /// Attach an unsaved virtual-only overlay (e.g. an unsaved untitled editor buffer).
     pub fn with_virtual_overlay(mut self, virtual_path: String, source: String) -> Self {
         self.virtual_overlays.push((virtual_path, source));
+        self
+    }
+
+    /// Configure pure in-memory [`PackageImportContext`] for package & builtin resolution.
+    pub fn with_package_context(mut self, context: PackageImportContext) -> Self {
+        self.package_context = Arc::new(context);
+        self
+    }
+
+    /// Attach a [`crate::packages::ResolvedPackageEnv`] (package import graph + dependency `.not` modules).
+    #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+    pub fn with_resolved_packages(mut self, env: &crate::packages::ResolvedPackageEnv) -> Self {
+        self.package_context = Arc::new(env.import_context.clone());
+        for module in &env.dep_modules {
+            self.inline_sources
+                .push((module.module_key.clone(), Arc::clone(&module.source)));
+        }
         self
     }
 
@@ -405,7 +424,25 @@ impl Engine {
     #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
     pub fn compile_file(&self, entry: impl AsRef<Path>) -> Result<Compiled, CompileError> {
         let seeds = self.path_replacement_seeds();
-        let (vroot, entry_rel, loaded) = load_graph_from_path(entry.as_ref(), &seeds, &self.frontends)?;
+        let (vroot, entry_rel, mut loaded) = load_graph_from_path(
+            entry.as_ref(),
+            &seeds,
+            &self.frontends,
+            self.package_context.strict_packages,
+        )?;
+        let extra_keys: Vec<&str> = self
+            .replacements
+            .iter()
+            .flat_map(|r| [r.from_module.as_str(), r.to_module.as_str()])
+            .collect();
+        expand_package_imports(
+            &mut loaded,
+            &self.package_context,
+            &self.inline_sources,
+            &extra_keys,
+            &[],
+            &self.frontend_refs(),
+        );
         let default_host = self.resolve_default_host(Some(&vroot));
         self.check_loaded(vroot, entry_rel, loaded, default_host, None)
     }
@@ -422,8 +459,21 @@ impl Engine {
         import_seeds: &[(&Path, &str)],
     ) -> Result<Compiled, CompileError> {
         let required_seeds = self.path_replacement_seeds();
-        let (vroot, loaded) =
-            load_shared_modules_from_resources(resources, base_paths, import_seeds, &required_seeds)?;
+        let extra_keys: Vec<&str> = self
+            .replacements
+            .iter()
+            .flat_map(|r| [r.from_module.as_str(), r.to_module.as_str()])
+            .collect();
+        let (vroot, loaded) = load_shared_modules_from_resources(
+            resources,
+            base_paths,
+            import_seeds,
+            &required_seeds,
+            &self.package_context,
+            &self.inline_sources,
+            &extra_keys,
+            &self.frontend_refs(),
+        )?;
         let default_host = self.resolve_default_host(None);
         self.check_loaded(vroot, None, loaded, default_host, Some(&|p| normalize(&resources.resolve(p))))
     }
@@ -450,8 +500,25 @@ impl Engine {
     #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
     pub fn analyze_file(&self, entry: impl AsRef<Path>) -> Result<Analysis, CompileError> {
         let seeds = self.path_replacement_seeds();
-        let (vroot, entry_rel, loaded) =
-            load_graph_from_path(entry.as_ref(), &seeds, &self.frontends)?;
+        let (vroot, entry_rel, mut loaded) = load_graph_from_path(
+            entry.as_ref(),
+            &seeds,
+            &self.frontends,
+            self.package_context.strict_packages,
+        )?;
+        let extra_keys: Vec<&str> = self
+            .replacements
+            .iter()
+            .flat_map(|r| [r.from_module.as_str(), r.to_module.as_str()])
+            .collect();
+        expand_package_imports(
+            &mut loaded,
+            &self.package_context,
+            &self.inline_sources,
+            &extra_keys,
+            &[],
+            &self.frontend_refs(),
+        );
         Ok(self.run_analysis(vroot, entry_rel, loaded))
     }
 
@@ -464,13 +531,23 @@ impl Engine {
         workspace_root: Option<&Path>,
         follow_doc_links: bool,
     ) -> (PathBuf, Vec<LoadedSource>) {
-        load_graph_with_overlays(
+        let (vroot, mut loaded) = load_graph_with_overlays(
             workspace_root,
             &self.overlays,
             &self.virtual_overlays,
             follow_doc_links,
             &self.frontends,
-        )
+            self.package_context.strict_packages,
+        );
+        expand_package_imports(
+            &mut loaded,
+            &self.package_context,
+            &self.inline_sources,
+            &[],
+            &[],
+            &self.frontend_refs(),
+        );
+        (vroot, loaded)
     }
 
     /// Discover workspace sources with unsaved overlays applied (used by
@@ -495,13 +572,7 @@ impl Engine {
         workspace_root: Option<&Path>,
         follow_doc_links: bool,
     ) -> Analysis {
-        let (vroot, loaded) = load_graph_with_overlays(
-            workspace_root,
-            &self.overlays,
-            &self.virtual_overlays,
-            follow_doc_links,
-            &self.frontends,
-        );
+        let (vroot, loaded) = self.load_workspace_sources_with_root(workspace_root, follow_doc_links);
         self.run_analysis(vroot, None, loaded)
     }
 
@@ -657,7 +728,7 @@ impl Engine {
             .map(|(rel, module)| (*rel, module))
             .collect();
 
-        let project = match check_parsed_modules(&module_refs) {
+        let project = match check_parsed_modules_with_context(&module_refs, Arc::clone(&self.package_context)) {
             Ok(project) if diagnostics.is_empty() => project,
             Ok(_) => return Err(CompileError::Diagnostics(diagnostics)),
             Err(type_diags) => {
@@ -703,7 +774,11 @@ impl Engine {
             .iter()
             .map(|f| (f.virtual_path.as_str(), f.source.as_ref()))
             .collect();
-        let workspace = WorkspaceAnalysis::analyze_with_frontends(&pairs, &frontends);
+        let workspace = WorkspaceAnalysis::analyze_with_context(
+            &pairs,
+            &frontends,
+            &self.package_context,
+        );
 
         let meta_by_rel: HashMap<&str, (&Path, &Arc<str>)> = files
             .iter()
@@ -868,7 +943,7 @@ impl Compiled {
     /// Pre-lower a single `(module, entry)` subgraph for repeated low-overhead calls.
     pub fn prepare(&self, module: &str, entry: &str) -> Result<PreparedFn, EvalError> {
         let program = self.project.lower_entry(module, entry)?;
-        let normalized = notist_core::normalize_path(module).unwrap_or_else(|| module.to_owned());
+        let normalized = normalize_module_key(module).unwrap_or_else(|| module.to_owned());
         Ok(PreparedFn {
             program,
             module: normalized,
@@ -1086,7 +1161,7 @@ impl Analysis {
     }
 
     pub fn diagnostics_for(&self, path: &str) -> Vec<&Diagnostic> {
-        let key = notist_core::normalize_path(path).unwrap_or_else(|| path.to_owned());
+        let key = normalize_module_key(path).unwrap_or_else(|| path.to_owned());
         self.diagnostics
             .iter()
             .filter(|d| d.module() == key)
@@ -1282,6 +1357,7 @@ fn load_graph_from_path(
     entry: &Path,
     extra_seeds: &[PathBuf],
     frontends: &[Arc<dyn DocumentFrontend + Send + Sync>],
+    strict_packages: bool,
 ) -> Result<(PathBuf, Option<String>, Vec<LoadedSource>), CompileError> {
     let abs = std::fs::canonicalize(entry).unwrap_or_else(|_| {
         if entry.is_absolute() {
@@ -1371,7 +1447,11 @@ fn load_graph_from_path(
         let parsed = parse_file_with_frontends(&hint, &src, &frontend_refs);
         let parent = fs_path.parent().unwrap_or(Path::new("."));
         for decl in &parsed.program.root.declarations {
-            if let Decl::Import(import) = decl {
+            if let Decl::Import(import) = decl
+                && (!strict_packages
+                    || import.path.starts_with("./")
+                    || import.path.starts_with("../"))
+            {
                 let target_fs = normalize(&parent.join(&import.path));
                 if visited.insert(target_fs.clone())
                     && let Ok(target_src) = std::fs::read_to_string(&target_fs)
@@ -1404,6 +1484,7 @@ fn load_graph_with_overlays(
     extra_virtual: &[(String, String)],
     follow_doc_links: bool,
     frontends: &[Arc<dyn DocumentFrontend + Send + Sync>],
+    strict_packages: bool,
 ) -> (PathBuf, Vec<LoadedSource>) {
     let mut fs_paths: Vec<PathBuf> = overlays.iter().map(|(p, _)| p.clone()).collect();
     if let Some(root) = workspace_root {
@@ -1460,7 +1541,14 @@ fn load_graph_with_overlays(
         let mut refs: Vec<String> = Vec::new();
         for decl in &parsed.program.root.declarations {
             match decl {
-                Decl::Import(import) => refs.push(import.path.clone()),
+                Decl::Import(import) => {
+                    if !strict_packages
+                        || import.path.starts_with("./")
+                        || import.path.starts_with("../")
+                    {
+                        refs.push(import.path.clone());
+                    }
+                }
                 Decl::Function(func) if follow_doc_links && !rel.ends_with(".not") => {
                     if let Some(body) = &func.body {
                         collect_link_paths(body, &mut refs);
@@ -1495,11 +1583,16 @@ fn load_graph_with_overlays(
     (vroot, by_rel.into_values().collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_shared_modules_from_resources<R: Resources + ?Sized>(
     resources: &R,
     base_paths: &[PathBuf],
     import_seeds: &[(&Path, &str)],
     required_seeds: &[PathBuf],
+    package_context: &PackageImportContext,
+    inline_sources: &[(String, Arc<str>)],
+    extra_virtual_keys: &[&str],
+    frontends: &[&dyn DocumentFrontend],
 ) -> Result<(PathBuf, Vec<LoadedSource>), CompileError> {
     let mut all_paths: Vec<PathBuf> = Vec::with_capacity(1 + base_paths.len());
     all_paths.push(resources.root().to_path_buf());
@@ -1509,6 +1602,7 @@ fn load_shared_modules_from_resources<R: Resources + ?Sized>(
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
     let mut required_set: HashSet<PathBuf> = HashSet::new();
+    let mut doc_pkg_seeds: Vec<String> = Vec::new();
 
     for mod_path in required_seeds {
         let target_fs = normalize(&resources.resolve(mod_path));
@@ -1525,9 +1619,17 @@ fn load_shared_modules_from_resources<R: Resources + ?Sized>(
         }
         let parent = doc_path.parent().unwrap_or(resources.root());
         for import_path in import_paths {
-            let target_fs = normalize(&parent.join(&import_path));
-            if visited.insert(target_fs.clone()) {
-                queue.push_back(target_fs);
+            if !package_context.strict_packages
+                || import_path.starts_with("./")
+                || import_path.starts_with("../")
+            {
+                let target_fs = normalize(&parent.join(&import_path));
+                if visited.insert(target_fs.clone()) {
+                    queue.push_back(target_fs);
+                }
+            }
+            if !import_path.starts_with("./") && !import_path.starts_with("../") {
+                doc_pkg_seeds.push(import_path);
             }
         }
     }
@@ -1562,7 +1664,11 @@ fn load_shared_modules_from_resources<R: Resources + ?Sized>(
         let parsed = notist_core::parse(&source_arc);
         let parent = target_fs.parent().unwrap_or(resources.root());
         for decl in &parsed.program.root.declarations {
-            if let Decl::Import(import) = decl {
+            if let Decl::Import(import) = decl
+                && (!package_context.strict_packages
+                    || import.path.starts_with("./")
+                    || import.path.starts_with("../"))
+            {
                 let next_fs = normalize(&parent.join(&import.path));
                 if visited.insert(next_fs.clone()) {
                     queue.push_back(next_fs);
@@ -1573,7 +1679,7 @@ fn load_shared_modules_from_resources<R: Resources + ?Sized>(
     }
 
     let vroot = common_root_dir(&all_paths);
-    let files = raw_modules
+    let mut files: Vec<LoadedSource> = raw_modules
         .into_iter()
         .map(|(path, source)| LoadedSource {
             virtual_path: to_virtual_path(&vroot, &path),
@@ -1581,7 +1687,85 @@ fn load_shared_modules_from_resources<R: Resources + ?Sized>(
             source,
         })
         .collect();
+    expand_package_imports(
+        &mut files,
+        package_context,
+        inline_sources,
+        extra_virtual_keys,
+        &doc_pkg_seeds,
+        frontends,
+    );
     Ok((vroot, files))
+}
+
+fn expand_package_imports(
+    files: &mut Vec<LoadedSource>,
+    package_context: &PackageImportContext,
+    inline_sources: &[(String, Arc<str>)],
+    extra_virtual_keys: &[&str],
+    extra_doc_pkg_specs: &[String],
+    frontends: &[&dyn DocumentFrontend],
+) {
+    if inline_sources.is_empty() && extra_virtual_keys.is_empty() {
+        return;
+    }
+    let inline_map: HashMap<&str, &Arc<str>> = inline_sources
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    let mut visited: HashSet<String> = files.iter().map(|f| f.virtual_path.clone()).collect();
+    let mut queue: VecDeque<String> = VecDeque::new();
+
+    for &key in extra_virtual_keys {
+        if inline_map.contains_key(key) && visited.insert(key.to_owned()) {
+            queue.push_back(key.to_owned());
+        }
+    }
+
+    for spec in extra_doc_pkg_specs {
+        if let Ok(canon_key) = package_context.resolve_import("", spec)
+            && inline_map.contains_key(canon_key.as_str())
+            && visited.insert(canon_key.clone())
+        {
+            queue.push_back(canon_key);
+        }
+    }
+
+    for file in files.iter() {
+        let parsed = parse_file_with_frontends(&file.virtual_path, &file.source, frontends);
+        for decl in &parsed.program.root.declarations {
+            if let Decl::Import(import) = decl
+                && let Ok(canon_key) =
+                    package_context.resolve_import(&file.virtual_path, &import.path)
+                && inline_map.contains_key(canon_key.as_str())
+                && visited.insert(canon_key.clone())
+            {
+                queue.push_back(canon_key);
+            }
+        }
+    }
+
+    while let Some(canon_key) = queue.pop_front() {
+        let Some(&source) = inline_map.get(canon_key.as_str()) else {
+            continue;
+        };
+        let parsed = parse_file_with_frontends(&canon_key, source, frontends);
+        for decl in &parsed.program.root.declarations {
+            if let Decl::Import(import) = decl
+                && let Ok(next_key) =
+                    package_context.resolve_import(&canon_key, &import.path)
+                && inline_map.contains_key(next_key.as_str())
+                && visited.insert(next_key.clone())
+            {
+                queue.push_back(next_key);
+            }
+        }
+        files.push(LoadedSource {
+            path: PathBuf::from(&canon_key),
+            virtual_path: canon_key,
+            source: Arc::clone(source),
+        });
+    }
 }
 
 fn should_skip_dir_name(name: &str) -> bool {

@@ -13,6 +13,10 @@ pub mod discover;
 pub mod engine;
 pub mod execution;
 pub mod inputs;
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+pub mod manifest;
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+pub mod packages;
 pub mod resources;
 pub mod session;
 
@@ -45,11 +49,14 @@ pub use session::{
     WorkspaceDiagnosticKind, WorkspaceSession, WorkspaceSymbolItem,
 };
 pub use notist_core::{
-    Attrs, Block, BlockKind, BlockNode, CoreDiagnostic, CustomNode, CustomValue, Data, DataHost,
-    DiagnosticPhase, DocumentFrontend, EditorDecor, EditorDecorKind, EditorDocument,
-    EditorFrontend, EvalLimits, FromValue, Inline, InlineKind, InlineNode, IntoArgs, JsonValue,
-    LineIndex, NoDataHost, ReplacementError, ReplacementSpec, Span, StructFields, StructValue,
-    TaskCheckbox, TypeId, Utf16OffsetMap, Utf16Position, Utf16Range, Value, WidgetSlot,
-    WidgetSlotKind, WidgetValue, heading_slug,
+    Attrs, Block, BlockKind, BlockNode, BuiltinPackageInfo, ComponentOverride, CoreDiagnostic,
+    CustomNode, CustomValue, Data, DataHost, DiagnosticPhase, DocumentFrontend, EditorDecor,
+    EditorDecorKind, EditorDocument, EditorFrontend, EvalLimits, FileTree, FromValue, Inline,
+    InlineKind, InlineNode, IntoArgs, JsonValue, LineIndex, MemoryFileTree, NoDataHost, Package,
+    PackageId, PackageImportContext, PackageManifest, PackageResolver, ReplacementError,
+    ReplacementSpec, ResolveError, ResolvedImport, Span, StructFields, StructValue, TaskCheckbox,
+    TypeId, Utf16OffsetMap, Utf16Position, Utf16Range, Value, WidgetSlot, WidgetSlotKind,
+    WidgetValue, book_collapsed_type_id, builtin_package_source, heading_slug,
+    is_canonical_package_module, normalize_git_url, package_slug, ssg_page_type_id,
 };
 pub use resources::{FsResources, MemoryResources, OverlayResources, ResourceError, Resources};

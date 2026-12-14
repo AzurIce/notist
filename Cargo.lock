@@ -990,6 +990,7 @@ dependencies = [
  "rayon",
  "serde",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

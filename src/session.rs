@@ -19,17 +19,19 @@ use std::sync::{Arc, Mutex};
 use comemo::{Track, Tracked, memoize, track};
 use notist_core::{
     Block, CheckedProject, CoreDiagnostic, DataHost, Decl, DiagnosticPhase, DocumentError,
-    EditorDocument, EvalLimits, Import, JsonValue, LineIndex, ParseResult, ProjectDiagnosticKind,
-    ReplacementErrorKind, ReplacementSpec, Span, TypeError, Utf16OffsetMap, Utf16Range,
-    WidgetSlotKind, WidgetValue, check_project, format_replacement_error,
+    EditorDocument, EvalLimits, Import, JsonValue, LineIndex, PackageImportContext, ParseResult,
+    ProjectDiagnosticKind, ReplacementErrorKind, ReplacementSpec, Span, TypeError, Utf16OffsetMap,
+    Utf16Range, WidgetSlotKind, WidgetValue, builtin_package_source, builtin_packages,
+    check_project_with_context, format_replacement_error,
     ide::{
         CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
         HoverInfo, LinkWarning, SemanticToken, SharedIdeModules, SignatureHelpInfo,
         SingleDocAnalysis, SymbolKind, WorkspaceAnalysis, check_document_images,
-        check_document_links, extract_document_summary, is_valid_anchor_id, is_valid_ident,
-        relative_posix_path, resolve_local_link_target,
+        check_document_links, extract_document_summary_with_context, is_valid_anchor_id,
+        is_valid_ident, relative_posix_path, resolve_local_link_target,
     },
-    normalize_path, parse_document, parse_file, parse_markdown_editor_decor, resolve_import_path,
+    is_canonical_package_module, normalize_module_key, parse_document, parse_file,
+    parse_markdown_editor_decor, resolve_import_path,
 };
 
 static NEXT_FILE_REV: AtomicU64 = AtomicU64::new(1);
@@ -91,10 +93,40 @@ impl Hash for VersionedReplacements {
     }
 }
 
+#[derive(Debug, Clone)]
+struct VersionedPackageContext {
+    rev: u64,
+    ctx: Arc<PackageImportContext>,
+}
+
+impl Default for VersionedPackageContext {
+    fn default() -> Self {
+        Self {
+            rev: next_global_rev(),
+            ctx: Arc::new(PackageImportContext::default()),
+        }
+    }
+}
+
+impl PartialEq for VersionedPackageContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.rev == other.rev
+    }
+}
+
+impl Eq for VersionedPackageContext {}
+
+impl Hash for VersionedPackageContext {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.rev.hash(state);
+    }
+}
+
 struct WorkspaceWorld {
     files: BTreeMap<String, VersionedStr>,
     manifest_rev: u64,
     replacements: VersionedReplacements,
+    package_context: VersionedPackageContext,
 }
 
 impl Default for WorkspaceWorld {
@@ -103,6 +135,7 @@ impl Default for WorkspaceWorld {
             files: BTreeMap::new(),
             manifest_rev: next_global_rev(),
             replacements: VersionedReplacements::default(),
+            package_context: VersionedPackageContext::default(),
         }
     }
 }
@@ -126,6 +159,10 @@ impl WorkspaceWorld {
 
     fn replacements(&self) -> VersionedReplacements {
         self.replacements.clone()
+    }
+
+    fn package_context(&self) -> VersionedPackageContext {
+        self.package_context.clone()
     }
 }
 
@@ -313,6 +350,19 @@ impl WorkspaceSession {
         self.world.replacements = VersionedReplacements {
             rev: next_global_rev(),
             specs: Arc::from(specs),
+        };
+        true
+    }
+
+    /// Update active package & builtin import context for this workspace.
+    /// Returns `true` if the effective context changed.
+    pub fn set_package_context(&mut self, ctx: PackageImportContext) -> bool {
+        if self.world.package_context.ctx.as_ref() == &ctx {
+            return false;
+        }
+        self.world.package_context = VersionedPackageContext {
+            rev: next_global_rev(),
+            ctx: Arc::new(ctx),
         };
         true
     }
@@ -1281,7 +1331,11 @@ impl WorkspaceSession {
                 let mut candidates: Vec<(bool, String, String)> = self
                     .source_paths()
                     .into_iter()
-                    .filter(|p| p.ends_with(".not") && p != norm)
+                    .filter(|p| {
+                        p.ends_with(".not")
+                            && p != norm
+                            && !is_canonical_package_module(p)
+                    })
                     .filter_map(|p| {
                         let rel = relative_posix_path(norm, &p);
                         let is_prefix = rel.starts_with(partial);
@@ -1295,6 +1349,29 @@ impl WorkspaceSession {
                         }
                     })
                     .collect();
+                for builtin in builtin_packages() {
+                    let spec = builtin.id.as_str();
+                    let is_prefix = spec.starts_with(partial);
+                    if partial.is_empty()
+                        || is_prefix
+                        || spec.to_lowercase().contains(&partial.to_lowercase())
+                    {
+                        candidates.push((
+                            !is_prefix,
+                            spec.to_owned(),
+                            format!("builtin package {}", builtin.id),
+                        ));
+                    }
+                }
+                for (alias, pkg_id) in self.world.package_context.ctx.dependency_aliases_for(norm) {
+                    let is_prefix = alias.starts_with(partial);
+                    if partial.is_empty()
+                        || is_prefix
+                        || alias.to_lowercase().contains(&partial.to_lowercase())
+                    {
+                        candidates.push((!is_prefix, alias, format!("package {pkg_id}")));
+                    }
+                }
                 candidates.sort();
                 return Some(
                     candidates
@@ -1548,7 +1625,7 @@ impl WorkspaceSession {
 }
 
 fn normalize_virtual_path(path: &str) -> String {
-    normalize_path(path).unwrap_or_else(|| path.replace('\\', "/"))
+    normalize_module_key(path).unwrap_or_else(|| path.replace('\\', "/"))
 }
 
 enum RenameTarget {
@@ -1753,10 +1830,12 @@ fn memo_document_summary(
     path: &str,
 ) -> Option<Arc<DocumentSummary>> {
     let file = world.file(path)?;
+    let pkg_ctx = world.package_context();
     let parsed = parse_source_file(path, &file.text);
-    Some(Arc::new(extract_document_summary(
+    Some(Arc::new(extract_document_summary_with_context(
         path,
         &parsed.program.root,
+        pkg_ctx.ctx.as_ref(),
     )))
 }
 
@@ -1802,6 +1881,7 @@ fn collect_not_closure(
     world: Tracked<WorkspaceWorld>,
     entry_path: &str,
 ) -> (Vec<String>, Vec<String>) {
+    let pkg_ctx = world.package_context();
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut present: BTreeSet<String> = BTreeSet::new();
     let mut missing: BTreeSet<String> = BTreeSet::new();
@@ -1813,9 +1893,12 @@ fn collect_not_closure(
     while let Some(cur) = queue.pop_front() {
         let imports = memo_file_imports(world, &cur);
         for imp in imports.iter() {
-            let Ok(target) = resolve_import_path(&cur, &imp.path) else {
+            let Ok(target) = pkg_ctx.ctx.resolve_import(&cur, &imp.path) else {
                 continue;
             };
+            if builtin_package_source(&target).is_some() {
+                continue;
+            }
             if !visited.insert(target.clone()) {
                 continue;
             }
@@ -1836,6 +1919,7 @@ fn memo_shared_ide_modules(
     world: Tracked<WorkspaceWorld>,
     not_paths: Arc<[String]>,
 ) -> Arc<SharedIdeModules> {
+    let pkg_ctx = world.package_context();
     let mut sources: Vec<(String, Arc<str>)> = Vec::with_capacity(not_paths.len());
     for path in not_paths.iter() {
         if let Some(file) = world.file(path) {
@@ -1846,7 +1930,10 @@ fn memo_shared_ide_modules(
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_ref()))
         .collect();
-    Arc::new(SharedIdeModules::analyze(&pairs))
+    Arc::new(SharedIdeModules::analyze_with_context(
+        &pairs,
+        Arc::clone(&pkg_ctx.ctx),
+    ))
 }
 
 #[memoize]
@@ -1880,6 +1967,7 @@ fn memo_replacement_diagnostics(world: Tracked<WorkspaceWorld>) -> Arc<[Workspac
     if reps.specs.is_empty() {
         return Arc::from([]);
     }
+    let pkg_ctx = world.package_context();
 
     let mut path_set: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
@@ -1896,7 +1984,7 @@ fn memo_replacement_diagnostics(world: Tracked<WorkspaceWorld>) -> Arc<[Workspac
     }
     while let Some(cur) = queue.pop_front() {
         for imp in memo_file_imports(world, &cur).iter() {
-            if let Ok(target) = resolve_import_path(&cur, &imp.path)
+            if let Ok(target) = pkg_ctx.ctx.resolve_import(&cur, &imp.path)
                 && world.file(&target).is_some()
                 && path_set.insert(target.clone())
             {
@@ -1917,7 +2005,7 @@ fn memo_replacement_diagnostics(world: Tracked<WorkspaceWorld>) -> Arc<[Workspac
         .collect();
 
     let mut out = Vec::new();
-    match check_project(&pairs) {
+    match check_project_with_context(&pairs, Arc::clone(&pkg_ctx.ctx)) {
         Ok(project) => {
             if let Err(errs) = project.with_replacements(&reps.specs) {
                 for err in errs {
@@ -1985,6 +2073,7 @@ fn memo_shared_project(
     not_paths: Arc<[String]>,
 ) -> Arc<SharedProjectCache> {
     let reps = world.replacements();
+    let pkg_ctx = world.package_context();
     let mut path_set: BTreeSet<String> = not_paths.iter().cloned().collect();
     // Ensure any `.not` modules referenced by active `Notist.toml` replacement
     // rules (and their transitive imports) are included in the shared project.
@@ -2002,7 +2091,7 @@ fn memo_shared_project(
     }
     while let Some(cur) = rep_queue.pop_front() {
         for imp in memo_file_imports(world, &cur).iter() {
-            if let Ok(target) = resolve_import_path(&cur, &imp.path)
+            if let Ok(target) = pkg_ctx.ctx.resolve_import(&cur, &imp.path)
                 && world.file(&target).is_some()
                 && path_set.insert(target.clone())
             {
@@ -2023,7 +2112,7 @@ fn memo_shared_project(
         .map(|(p, s)| (p.as_str(), s.as_ref()))
         .collect();
 
-    if let Ok(project) = check_project(&pairs) {
+    if let Ok(project) = check_project_with_context(&pairs, Arc::clone(&pkg_ctx.ctx)) {
         let project = if reps.specs.is_empty() {
             project
         } else {
@@ -2038,7 +2127,8 @@ fn memo_shared_project(
     // every individually valid `.not` module so unrelated widgets keep working.
     let mut valid_sources: Vec<(String, Arc<str>)> = Vec::new();
     for (p, s) in &sources {
-        if check_project(&[(p.as_str(), s.as_ref())]).is_ok() {
+        if check_project_with_context(&[(p.as_str(), s.as_ref())], Arc::clone(&pkg_ctx.ctx)).is_ok()
+        {
             valid_sources.push((p.clone(), Arc::clone(s)));
         }
     }
@@ -2046,8 +2136,12 @@ fn memo_shared_project(
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_ref()))
         .collect();
-    let project = check_project(&valid_pairs)
-        .unwrap_or_else(|_| check_project(&[]).expect("empty project always checks"));
+    let project = check_project_with_context(&valid_pairs, Arc::clone(&pkg_ctx.ctx)).unwrap_or_else(
+        |_| {
+            check_project_with_context(&[], Arc::clone(&pkg_ctx.ctx))
+                .expect("empty project always checks")
+        },
+    );
     let project = if reps.specs.is_empty() {
         project
     } else {
@@ -2182,11 +2276,13 @@ fn memo_eval_single_widget(
     // Collect transitive `.not` closure from `doc_imports` (not from `doc_path`
     // itself!) so editing unrelated text in `doc_path` never invalidates this
     // memoized widget evaluation.
+    let pkg_ctx = world.package_context();
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut present: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     for imp in doc_imports.iter() {
-        if let Ok(target) = resolve_import_path(doc_path, &imp.path)
+        if let Ok(target) = pkg_ctx.ctx.resolve_import(doc_path, &imp.path)
+            && builtin_package_source(&target).is_none()
             && visited.insert(target.clone())
             && world.file(&target).is_some()
         {
@@ -2197,7 +2293,8 @@ fn memo_eval_single_widget(
     while let Some(cur) = queue.pop_front() {
         let nested = memo_file_imports(world, &cur);
         for imp in nested.iter() {
-            if let Ok(target) = resolve_import_path(&cur, &imp.path)
+            if let Ok(target) = pkg_ctx.ctx.resolve_import(&cur, &imp.path)
+                && builtin_package_source(&target).is_none()
                 && visited.insert(target.clone())
                 && world.file(&target).is_some()
             {
@@ -2245,6 +2342,7 @@ fn memo_workspace_analysis(
     world: Tracked<WorkspaceWorld>,
     paths: Arc<[String]>,
 ) -> Arc<WorkspaceAnalysis> {
+    let pkg_ctx = world.package_context();
     let mut loaded: Vec<(String, Arc<str>)> = Vec::with_capacity(paths.len());
     for path in paths.iter() {
         if let Some(file) = world.file(path) {
@@ -2255,7 +2353,11 @@ fn memo_workspace_analysis(
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_ref()))
         .collect();
-    Arc::new(WorkspaceAnalysis::analyze(&pairs))
+    Arc::new(WorkspaceAnalysis::analyze_with_context(
+        &pairs,
+        &[],
+        &pkg_ctx.ctx,
+    ))
 }
 
 #[cfg(test)]

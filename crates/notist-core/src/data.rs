@@ -298,6 +298,8 @@ impl Data {
 
     /// Serialize this `Data` value to RFC 8259 JSON.
     ///
+    /// - `Data::Path` serializes directly as its canonical workspace-relative path string
+    ///   (without a `$path` wrapper); `Data::parse` / `read_json` never produces `Data::Path`.
     /// - `Data::Dict` serializes as a plain JSON object.
     /// - `Data::Struct` preserves nominal type identity as:
     ///   `{"$type":"<module>::<name>","kind":"unit|tuple|named","fields":...}`.

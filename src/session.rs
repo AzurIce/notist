@@ -672,11 +672,19 @@ impl WorkspaceSession {
     /// Check whether a workspace-relative path (file or directory) exists in
     /// this session or according to `extra_exists`.
     fn workspace_path_exists(&self, target_rel: &str, extra_exists: &impl Fn(&str) -> bool) -> bool {
-        if target_rel.is_empty() || self.world.files.contains_key(target_rel) {
+        if target_rel.is_empty() {
+            return true;
+        }
+        if !is_canonical_package_module(target_rel) && self.world.files.contains_key(target_rel) {
             return true;
         }
         let dir_prefix = format!("{target_rel}/");
-        if self.world.files.keys().any(|k| k.starts_with(&dir_prefix)) {
+        if self
+            .world
+            .files
+            .keys()
+            .any(|k| !is_canonical_package_module(k) && k.starts_with(&dir_prefix))
+        {
             return true;
         }
         extra_exists(target_rel)
@@ -1469,7 +1477,13 @@ impl WorkspaceSession {
             let replace_span = Span::new(path_start as u32, path_end as u32);
             let root_relative = partial.starts_with('/');
 
-            let mut all_files: BTreeSet<String> = self.world.files.keys().cloned().collect();
+            let mut all_files: BTreeSet<String> = self
+                .world
+                .files
+                .keys()
+                .filter(|p| !is_canonical_package_module(p))
+                .cloned()
+                .collect();
             for extra in extra_paths {
                 let norm_extra = normalize_virtual_path(extra);
                 if !norm_extra.is_empty() {
@@ -2864,5 +2878,28 @@ See [arch](./target.md#system-architecture), [bad anchor](./target.md#nope), [mi
         assert_eq!(rep_diags[0].kind, WorkspaceDiagnosticKind::Replacement);
         assert_eq!(rep_diags[0].severity, DiagnosticSeverity::Error);
         assert!(rep_diags[0].message.contains("lib/missing.not"));
+    }
+
+    #[test]
+    fn path_completions_and_existence_ignore_canonical_package_module_keys() {
+        let mut session = WorkspaceSession::new();
+        session.set_file(
+            "git+https://github.com/org/cards#cards/lib.not",
+            "fn card(src: Path) -> Block;\n",
+        );
+        session.set_file("path+vendor/ui/lib.not", "fn badge() -> Inline;\n");
+        session.set_file("docs/asset.json", "{}");
+        session.set_file("docs/page.md", "# Test\n\n#card(p\"/\")\n");
+
+        let offset = "# Test\n\n#card(p\"/".len() as u32;
+        let completions = session.file_completions("docs/page.md", offset);
+        let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
+        assert!(labels.contains(&"/docs/asset.json"), "labels: {labels:?}");
+        assert!(
+            !labels
+                .iter()
+                .any(|l| l.contains("git+") || l.contains("path+")),
+            "canonical package keys must never leak into p\"...\" completions: {labels:?}"
+        );
     }
 }

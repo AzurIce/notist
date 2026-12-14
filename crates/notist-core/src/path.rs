@@ -19,6 +19,7 @@ pub enum PathError {
     AbsoluteJoin,
     EscapesRoot,
     NonCanonical,
+    RelativeInPackage,
 }
 
 impl fmt::Display for PathError {
@@ -34,6 +35,9 @@ impl fmt::Display for PathError {
             }
             Self::EscapesRoot => f.write_str("path escapes the workspace logical root"),
             Self::NonCanonical => f.write_str("path is not in canonical workspace-relative form"),
+            Self::RelativeInPackage => f.write_str(
+                "relative path literals are not allowed inside external or builtin package modules; use a workspace-root path starting with `/` or accept a `Path` parameter",
+            ),
         }
     }
 }
@@ -123,8 +127,11 @@ impl ResourcePath {
     /// (a workspace-relative source file path such as `"docs/page.md"` or
     /// `"components/lib.not"`).
     ///
-    /// - Leading `/` anchors to the workspace logical root.
-    /// - Relative paths anchor to the parent directory of `from_source`.
+    /// - Leading `/` anchors to the workspace logical root (allowed in both
+    ///   workspace files and external/builtin package modules).
+    /// - Relative paths anchor to the parent directory of `from_source`, and are
+    ///   rejected inside canonical package modules (`git+...`, `path+...`,
+    ///   `notist/.../*.not`) with [`PathError::RelativeInPackage`].
     /// - Lexically normalizes `.`, `..`, and repeated `/`; rejects escaping the
     ///   workspace logical root.
     pub fn resolve(from_source: &str, raw: &str) -> Result<Self, PathError> {
@@ -132,6 +139,9 @@ impl ResourcePath {
         let mut segments: Vec<&str> = Vec::new();
         if !raw.starts_with('/') {
             let trimmed_source = from_source.trim_start_matches('/');
+            if is_package_module_source(trimmed_source) {
+                return Err(PathError::RelativeInPackage);
+            }
             if let Some((parent, _)) = trimmed_source.rsplit_once('/') {
                 for seg in parent.split('/') {
                     match seg {
@@ -173,6 +183,12 @@ impl ResourcePath {
     pub fn is_root(&self) -> bool {
         self.0.is_empty()
     }
+}
+
+fn is_package_module_source(source: &str) -> bool {
+    source.starts_with("git+")
+        || source.starts_with("path+")
+        || (source.starts_with("notist/") && source.ends_with(".not"))
 }
 
 fn apply_segments<'a>(segments: &mut Vec<&'a str>, raw: &'a str) -> Result<(), PathError> {
@@ -317,5 +333,44 @@ mod tests {
         let root = ResourcePath::resolve("index.md", ".").unwrap();
         assert!(root.is_root());
         assert_eq!(root.join("a.json").unwrap().as_str(), "a.json");
+    }
+
+    #[test]
+    fn canonical_package_modules_reject_relative_paths_and_allow_workspace_root_paths() {
+        for pkg_mod in [
+            "git+https://github.com/org/pele#pele/lib.not",
+            "git+https://github.com/org/pele#pele/sub/mod.not",
+            "path+vendor/cards/lib.not",
+            "path+/nix/store/abc123-cards/lib.not",
+            "notist/ssg/lib.not",
+            "notist/ssg/book.not",
+        ] {
+            for rel in ["./data.json", "data.json", "../escape.json", "."] {
+                assert_eq!(
+                    ResourcePath::resolve(pkg_mod, rel),
+                    Err(PathError::RelativeInPackage),
+                    "expected RelativeInPackage for ({pkg_mod}, {rel})"
+                );
+            }
+            assert_eq!(
+                ResourcePath::resolve(pkg_mod, "/assets//logo.png")
+                    .unwrap()
+                    .as_str(),
+                "assets/logo.png"
+            );
+            assert!(ResourcePath::resolve(pkg_mod, "/").unwrap().is_root());
+            assert_eq!(
+                ResourcePath::resolve(pkg_mod, "/../escape.json"),
+                Err(PathError::EscapesRoot)
+            );
+        }
+
+        // A regular workspace markdown file inside a user `notist/` directory is NOT a builtin `.not` module.
+        assert_eq!(
+            ResourcePath::resolve("notist/guide.md", "./img.png")
+                .unwrap()
+                .as_str(),
+            "notist/img.png"
+        );
     }
 }

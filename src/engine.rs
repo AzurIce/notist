@@ -25,10 +25,10 @@ use notist_core::{
     ide::{
         CompletionCandidate, DefinitionTarget, DocumentSymbol, HoverInfo, WorkspaceAnalysis,
     },
-    normalize_module_key, parse_file_with_frontends, resolve_import_path,
+    normalize_module_key, parse_file_with_frontends,
 };
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
-use notist_core::{BlockPiece, Expr, ExprKind, InlinePiece};
+use notist_core::{BlockPiece, Expr, ExprKind, InlinePiece, resolve_import_path};
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fmt,

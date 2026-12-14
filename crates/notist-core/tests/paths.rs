@@ -372,3 +372,234 @@ fn check_data_path() -> Data {
     let parsed_json = Data::parse(r#"{"p": "docs/cover.png"}"#).unwrap();
     assert!(matches!(parsed_json.get("p"), Data::String(_)));
 }
+
+#[test]
+fn path_in_typed_annotations_data_literals_and_packages_seams() {
+    use notist_core::{
+        MemoryFileTree, Package, PackageId, PackageImportContext, PackageManifest, PackageResolver,
+        ResolveError, ResolvedImport, TypeId, check_project_with_context,
+        load_package_graph_with_notist_modules,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // 1. Typed `@!PageMeta { cover: p"..." }`, `@AssetTag(p"...")`, direct `Data { k: p"..." }`
+    //    (without `data(...)`), and `data(p"...")` preserve `Data::Path` in-memory while keeping
+    //    JSON serialization consistent across `to_json_string()`.
+    let meta_mod = r#"
+struct PageMeta {
+    cover: Path,
+    fallback: Path = p"/shared/default.png",
+}
+
+struct AssetTag(Path);
+
+fn make_dict() -> Data {
+    Data {
+        direct_path: p"./direct.json",
+        wrapped_path: data(p"./wrapped.json"),
+        raw_str: "lib/direct.json",
+    }
+}
+"#;
+    let doc_src = r#"@!meta.PageMeta { cover: p"./banner.png" }
+@!{ src: p"./data.json" }
+#import "../lib/meta.not" as meta
+
+@meta.AssetTag(p"./hero.svg")
+@{ link_path: p"./guide.md" }
+# Hello
+"#;
+    let project = check_project(&[("lib/meta.not", meta_mod), ("docs/page.md", doc_src)])
+        .expect("typed & dict Path annotations should check");
+
+    let Value::Data(dict_val) = project.run("lib/meta.not", "make_dict").unwrap() else {
+        panic!("expected Data");
+    };
+    assert_eq!(
+        dict_val.get("direct_path"),
+        Data::Path(ResourcePath::from_canonical("lib/direct.json").unwrap())
+    );
+    assert_eq!(
+        dict_val.get("wrapped_path"),
+        Data::Path(ResourcePath::from_canonical("lib/wrapped.json").unwrap())
+    );
+    assert_eq!(
+        dict_val.get("raw_str"),
+        Data::String(Arc::from("lib/direct.json"))
+    );
+    assert_ne!(dict_val.get("direct_path"), dict_val.get("raw_str"));
+
+    let block = project.eval_document("docs/page.md").expect("evals");
+    let doc_attrs = block.doc_attrs().expect("doc attrs");
+    let page_meta_id = TypeId::new("lib/meta.not", "PageMeta");
+    let page_meta = doc_attrs
+        .last_typed(&page_meta_id)
+        .expect("PageMeta struct annotation preserved");
+    assert_eq!(
+        page_meta.field("cover"),
+        Some(&Data::Path(ResourcePath::from_canonical("docs/banner.png").unwrap()))
+    );
+    assert_eq!(
+        page_meta.field("fallback"),
+        Some(&Data::Path(
+            ResourcePath::from_canonical("shared/default.png").unwrap()
+        ))
+    );
+    assert_eq!(
+        doc_attrs.get("src"),
+        Some(&Data::Path(ResourcePath::from_canonical("docs/data.json").unwrap()))
+    );
+
+    // 2. External `git+...` package with `Path` params & root-relative `p"/..."` default works,
+    //    while relative `p"./..."` inside a canonical package module fails statically.
+    struct MapResolver {
+        packages: BTreeMap<PackageId, Arc<Package>>,
+    }
+    impl PackageResolver for MapResolver {
+        fn resolve(
+            &self,
+            from: &PackageId,
+            specifier: &str,
+        ) -> Result<ResolvedImport, ResolveError> {
+            let pkg = self.packages.get(from).ok_or_else(|| ResolveError::Io("missing pkg".into()))?;
+            let (alias, sub) = match specifier.split_once('/') {
+                Some((a, s)) => (a, Some(s)),
+                None => (specifier, None),
+            };
+            let target_id = pkg
+                .manifest
+                .dependencies
+                .get(alias)
+                .ok_or_else(|| ResolveError::UnknownPackage {
+                    from: from.clone(),
+                    alias: alias.to_owned(),
+                })?;
+            let target_pkg = self.load_package(target_id)?;
+            let rel_path = target_pkg.resolve_subpath(specifier, sub)?;
+            Ok(ResolvedImport {
+                package: target_id.clone(),
+                rel_path,
+            })
+        }
+
+        fn load_package(&self, id: &PackageId) -> Result<Arc<Package>, ResolveError> {
+            self.packages
+                .get(id)
+                .cloned()
+                .ok_or_else(|| ResolveError::Io(format!("missing package {id}")))
+        }
+    }
+
+    let root_id = PackageId::path(".");
+    let media_id = PackageId::git("https://example.com/org/media", "media");
+
+    let mut media_files = MemoryFileTree::new();
+    media_files.insert(
+        "lib.not",
+        r#"
+struct Cover {
+    src: Path,
+    fallback: Path = p"/assets/fallback.png",
+}
+
+fn show(src: Path, cover: Cover) -> Block;
+"#,
+    );
+    let media_pkg = Arc::new(Package {
+        id: media_id.clone(),
+        manifest: PackageManifest {
+            name: "media".into(),
+            entry: "lib.not".into(),
+            ..PackageManifest::default()
+        },
+        files: Arc::new(media_files),
+    });
+
+    let mut root_files = MemoryFileTree::new();
+    root_files.insert(
+        "docs/post.md",
+        r#"#import "media" as media
+
+#media.show(p"./hero.png", media.Cover { src: p"./thumb.png" })
+"#,
+    );
+    let mut root_deps = BTreeMap::new();
+    root_deps.insert("media".into(), media_id.clone());
+    let root_pkg = Arc::new(Package {
+        id: root_id.clone(),
+        manifest: PackageManifest {
+            name: "site".into(),
+            entry: "lib.not".into(),
+            dependencies: root_deps,
+            ..PackageManifest::default()
+        },
+        files: Arc::new(root_files),
+    });
+
+    let mut packages = BTreeMap::new();
+    packages.insert(root_id.clone(), root_pkg);
+    packages.insert(media_id.clone(), media_pkg);
+    let resolver = MapResolver { packages };
+
+    let graph = load_package_graph_with_notist_modules(
+        &resolver,
+        &root_id,
+        &["docs/post.md"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .expect("package graph loads");
+    let file_refs: Vec<(&str, &str)> = graph
+        .modules
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_ref()))
+        .collect();
+    let pkg_project = check_project_with_context(&file_refs, Arc::new(graph.context))
+        .expect("package project with Path checks");
+    let pkg_block = pkg_project.eval_document("docs/post.md").expect("evals");
+    let notist_core::BlockKind::Custom(custom) = &pkg_block.doc_body().node().kind else {
+        panic!("expected Custom block, got {:?}", pkg_block.doc_body().node().kind);
+    };
+    assert_eq!(custom.module.as_ref(), "git+https://example.com/org/media#media/lib.not");
+    assert_eq!(
+        custom.props[0].1,
+        CustomValue::Path(ResourcePath::from_canonical("docs/hero.png").unwrap())
+    );
+    let CustomValue::Data(Data::Struct(tid, notist_core::StructFields::Named(fields))) = &custom.props[1].1 else {
+        panic!("expected Cover struct prop");
+    };
+    assert_eq!(tid.canonical(), "git+https://example.com/org/media#media/lib.not::Cover");
+    assert_eq!(
+        fields[0],
+        (Arc::from("src"), Data::Path(ResourcePath::from_canonical("docs/thumb.png").unwrap()))
+    );
+    assert_eq!(
+        fields[1],
+        (
+            Arc::from("fallback"),
+            Data::Path(ResourcePath::from_canonical("assets/fallback.png").unwrap())
+        )
+    );
+
+    // 3. Relative path literal inside a canonical package module is rejected cleanly.
+    let mut bad_ctx = PackageImportContext::default();
+    bad_ctx.mount_notist_module("bad/lib.not", "fn broken() -> Path { p\"./local.json\" }\n");
+    let bad_errs = check_project_with_context(
+        &[(
+            "git+https://example.com/org/bad#bad/lib.not",
+            "fn broken() -> Path { p\"./local.json\" }\n",
+        )],
+        Arc::new(bad_ctx),
+    )
+    .expect_err("relative path literal in package module must fail statically");
+    assert!(
+        bad_errs.iter().any(|d| matches!(
+            &d.kind,
+            ProjectDiagnosticKind::Type {
+                error: TypeError::InvalidPath { message, .. },
+                ..
+            } if message.contains("package")
+        )),
+        "expected package path error, got {bad_errs:?}"
+    );
+}

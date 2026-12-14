@@ -183,3 +183,100 @@ fn read_private(source: Path) -> Block {
         "unexpected diagnostics: {missing_diags:?}"
     );
 }
+
+#[test]
+fn ssg_package_component_mounting_works_with_path_props_structs_and_document_attrs() {
+    let media_toml = "[package]\nname = \"media\"\n";
+    let media_lib = r#"
+struct MediaSpec {
+    src: Path,
+    fallback: Path = p"/content/docs/default.json",
+}
+
+fn viewer(source: Path, spec: MediaSpec, meta: Data) -> Block;
+"#;
+    let media_js = "export default class MediaViewer extends HTMLElement {}\n";
+    let root_toml = r#"[package]
+name = "site"
+
+[dependencies]
+media = { path = "vendor/media" }
+"#;
+    let doc = r#"@!ssg.Page { title: "Package Media" }
+@!{ cover: p"./cover.png" }
+#import "notist/ssg" as ssg
+#import "media" as media
+
+#media.viewer(
+    p"./model.glb",
+    media.MediaSpec { src: p"./preview.png" },
+    Data { asset: p"./data.json", label: "ok" },
+)
+"#;
+
+    let files = [
+        ("Notist.toml", root_toml),
+        ("vendor/media/Notist.toml", media_toml),
+        ("vendor/media/lib.not", media_lib),
+        ("vendor/media/components/viewer.js", media_js),
+        ("content/docs/page.md", doc),
+        ("content/docs/model.glb", "glb-bytes"),
+        ("content/docs/preview.png", "png-bytes"),
+        ("content/docs/default.json", "{}"),
+        ("content/docs/data.json", "{}"),
+        ("content/docs/cover.png", "cover-bytes"),
+    ];
+
+    let config = SiteConfig {
+        directory_urls: true,
+        ..SiteConfig::default()
+    };
+    let site = Builder::default()
+        .build(&mut vault(&files), &config)
+        .expect("package + Path SSG build succeeds");
+
+    let pkg_id = notist::PackageId::path("vendor/media");
+    let slug = notist::package_slug(&pkg_id, "media");
+    let expected_tag = format!("notist-{slug}-viewer");
+    let expected_js = format!("_notist/pkgs/{slug}/components/viewer.js");
+
+    assert!(
+        site.files.contains_key(Path::new(&expected_js)),
+        "missing mounted component JS `{expected_js}`; files: {:?}",
+        site.files.keys().collect::<Vec<_>>()
+    );
+    let comp_reg = html(&site, "_notist/components.js");
+    assert!(comp_reg.contains(&expected_tag), "components.js: {comp_reg}");
+    assert!(comp_reg.contains(&format!("pkgs/{slug}/components/viewer.js")), "components.js: {comp_reg}");
+
+    let page_html = html(&site, "docs/page/index.html");
+    assert!(page_html.contains(&format!("<{expected_tag} ")), "html: {page_html}");
+    assert!(page_html.contains(r#"notist-source="../model.glb""#), "html: {page_html}");
+    assert!(page_html.contains(r#"&quot;src&quot;:&quot;../preview.png&quot;"#), "html: {page_html}");
+    assert!(page_html.contains(r#"&quot;fallback&quot;:&quot;../default.json&quot;"#), "html: {page_html}");
+    assert!(page_html.contains(r#"&quot;asset&quot;:&quot;../data.json&quot;"#), "html: {page_html}");
+    // Document `@!` attrs stay isolated from HTML DOM output.
+    assert!(!page_html.contains("cover.png"), "doc attr must not leak to HTML: {page_html}");
+
+    for published in [
+        "docs/model.glb",
+        "docs/preview.png",
+        "docs/default.json",
+        "docs/data.json",
+    ] {
+        assert!(
+            site.files.contains_key(Path::new(published)),
+            "expected published asset `{published}`"
+        );
+    }
+    let page = site
+        .pages
+        .iter()
+        .find(|p| p.route.path == Path::new("docs/page.md"))
+        .expect("page present");
+    assert_eq!(page.title, "Package Media");
+    assert_eq!(
+        page.attrs.get("cover"),
+        Some(&serde_json::Value::String("content/docs/cover.png".into()))
+    );
+}

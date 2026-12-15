@@ -806,7 +806,7 @@ impl ProjectLspState {
         out
     }
 
-    fn collect_diagnostic_updates(
+    fn collect_file_diagnostic_updates(
         &self,
         published: &mut HashMap<Url, Vec<Diagnostic>>,
         targets: impl IntoIterator<Item = String>,
@@ -849,7 +849,15 @@ impl ProjectLspState {
                 updates.push((uri, diags, version));
             }
         }
+        updates
+    }
 
+    fn collect_manifest_diagnostic_updates(
+        &self,
+        published: &mut HashMap<Url, Vec<Diagnostic>>,
+        open_versions: &HashMap<Url, i32>,
+    ) -> Vec<(Url, Vec<Diagnostic>, Option<i32>)> {
+        let mut updates = Vec::new();
         if let Some(manifest_uri) = self.manifest_uri.clone() {
             let mut manifest_diags = Vec::new();
             if let Some(err) = &self.manifest_error {
@@ -898,7 +906,19 @@ impl ProjectLspState {
                 updates.push((manifest_uri, manifest_diags, version));
             }
         }
+        updates
+    }
 
+    fn collect_diagnostic_updates(
+        &self,
+        published: &mut HashMap<Url, Vec<Diagnostic>>,
+        targets: impl IntoIterator<Item = String>,
+        force_uri: Option<(&Url, Option<i32>)>,
+        open_versions: &HashMap<Url, i32>,
+    ) -> Vec<(Url, Vec<Diagnostic>, Option<i32>)> {
+        let mut updates =
+            self.collect_file_diagnostic_updates(published, targets, force_uri, open_versions);
+        updates.extend(self.collect_manifest_diagnostic_updates(published, open_versions));
         updates
     }
 
@@ -2948,6 +2968,52 @@ fn load_transient_disk_not_deps(
     }
 }
 
+async fn send_progress_report(
+    client: &Client,
+    token: &NumberOrString,
+    message: String,
+    percentage: u32,
+) {
+    client
+        .send_notification::<Progress>(ProgressParams {
+            token: token.clone(),
+            value: ProgressParamsValue::WorkDone(WorkDoneProgress::Report(
+                WorkDoneProgressReport {
+                    cancellable: Some(false),
+                    message: Some(message),
+                    percentage: Some(percentage.min(100)),
+                },
+            )),
+        })
+        .await;
+}
+
+fn project_progress_label(key: &ProjectKey, canon_ws: &Path) -> String {
+    let logical_root = key.logical_root();
+    if let Ok(rel) = logical_root.strip_prefix(canon_ws) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let trimmed = rel_str.trim_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        return "workspace".to_owned();
+    }
+    logical_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_owned()
+}
+
+fn progress_pct_for_work(done: usize, total: usize) -> u32 {
+    if total == 0 {
+        return 90;
+    }
+    let scaled = (done.min(total) as u64 * 75) / (total as u64);
+    15 + (scaled as u32)
+}
+
 /// Lane 2: background / watched-file multi-project workspace synchronization
 /// & incremental diagnostic diff publication (`L1`, `L2`).
 async fn sync_vault_from_disk(
@@ -2958,6 +3024,9 @@ async fn sync_vault_from_disk(
     config_path: Option<&Path>,
     report_progress: bool,
 ) {
+    const MAX_UNTHROTTLED_PROJECT_REPORTS: usize = 50;
+    const FILE_PROGRESS_MIN_CHUNK: usize = 16;
+
     let token = NumberOrString::String("notist/vault-index".into());
     if report_progress {
         let _ = client
@@ -3001,62 +3070,112 @@ async fn sync_vault_from_disk(
 
     let total = discovered.len();
     if report_progress && total > 0 {
-        client
-            .send_notification::<Progress>(ProgressParams {
-                token: token.clone(),
-                value: ProgressParamsValue::WorkDone(WorkDoneProgress::Report(
-                    WorkDoneProgressReport {
-                        cancellable: Some(false),
-                        message: Some(format!("Analyzing {total} files…")),
-                        percentage: Some(50),
-                    },
-                )),
-            })
-            .await;
+        send_progress_report(
+            client,
+            &token,
+            format!("Discovered {total} files; resolving projects…"),
+            10,
+        )
+        .await;
     }
 
-    let open_docs = documents_lock.lock().await.clone();
-    let open_versions: HashMap<Url, i32> = open_docs
-        .iter()
-        .map(|(u, d)| (u.clone(), d.version))
-        .collect();
+    let initial_open_docs = documents_lock.lock().await.clone();
+    let canon_ws = canonical_or_norm(root);
+    let config_owned = config_path.map(Path::to_path_buf);
 
-    let updates = {
+    // Group discovered disk files by their owning `ProjectKey` (`L1`) off the
+    // async executor and without holding `state_lock`.
+    let (mut grouped_disk, mut manifest_cache) = tokio::task::spawn_blocking({
+        let canon_ws = canon_ws.clone();
+        move || {
+            let mut manifest_cache = ManifestCache::new();
+            let mut grouped_disk: BTreeMap<ProjectKey, Vec<(PathBuf, Url, Arc<str>)>> =
+                BTreeMap::new();
+            for (fs_path, uri, text) in discovered {
+                let key = match ProjectContext::resolve_key_for_path(
+                    &fs_path,
+                    config_owned.as_deref(),
+                    &mut manifest_cache,
+                ) {
+                    Ok(ProjectKey::Manifest(m)) => ProjectKey::Manifest(m),
+                    Ok(ProjectKey::Standalone(_)) => ProjectKey::Standalone(canon_ws.clone()),
+                    Err(_) => ProjectKey::Standalone(canon_ws.clone()),
+                };
+                grouped_disk
+                    .entry(key)
+                    .or_default()
+                    .push((fs_path, uri, Arc::from(text)));
+            }
+            (grouped_disk, manifest_cache)
+        }
+    })
+    .await
+    .unwrap_or_default();
+
+    let all_keys: Vec<ProjectKey> = {
         let mut state = state_lock.lock().await;
         state.workspace_root = Some(root.to_path_buf());
-        let canon_ws = canonical_or_norm(root);
-        let mut manifest_cache = ManifestCache::new();
-
-        // Group discovered disk files AND open documents by their owning `ProjectKey` (`L1`).
-        let mut grouped_disk: BTreeMap<ProjectKey, Vec<(PathBuf, Url, Arc<str>)>> = BTreeMap::new();
-        for (fs_path, uri, text) in discovered {
-            let key = match ProjectContext::resolve_key_for_path(
-                &fs_path,
-                config_path,
-                &mut manifest_cache,
-            ) {
-                Ok(ProjectKey::Manifest(m)) => ProjectKey::Manifest(m),
-                Ok(ProjectKey::Standalone(_)) => ProjectKey::Standalone(canon_ws.clone()),
-                Err(_) => ProjectKey::Standalone(canon_ws.clone()),
-            };
-            state.uri_primary_project.insert(uri.clone(), key.clone());
-            grouped_disk
-                .entry(key)
-                .or_default()
-                .push((fs_path, uri, Arc::from(text)));
+        for (key, files) in &grouped_disk {
+            for (_, uri, _) in files {
+                state.uri_primary_project.insert(uri.clone(), key.clone());
+            }
         }
-
-        let mut all_keys: BTreeSet<ProjectKey> = grouped_disk.keys().cloned().collect();
-        all_keys.extend(state.projects.keys().cloned());
-        for uri in open_docs.keys() {
+        let mut keys: BTreeSet<ProjectKey> = grouped_disk.keys().cloned().collect();
+        keys.extend(state.projects.keys().cloned());
+        for uri in initial_open_docs.keys() {
             let key = state.resolve_project_key_for_uri(uri, &mut manifest_cache);
             state.uri_primary_project.insert(uri.clone(), key.clone());
-            all_keys.insert(key);
+            keys.insert(key);
+        }
+        keys.into_iter().collect()
+    };
+
+    let project_count = all_keys.len();
+    let project_weights: Vec<usize> = all_keys
+        .iter()
+        .map(|k| grouped_disk.get(k).map_or(0, Vec::len).max(1))
+        .collect();
+    let total_weight: usize = project_weights.iter().sum::<usize>().max(1);
+    let project_report_stride = project_count.div_ceil(MAX_UNTHROTTLED_PROJECT_REPORTS).max(1);
+    let file_chunk_size = total.div_ceil(25).max(FILE_PROGRESS_MIN_CHUNK);
+    let mut completed_weight: usize = 0;
+    let mut last_pct: u32 = 10;
+    let mut updates: Vec<(Url, Vec<Diagnostic>, Option<i32>)> = Vec::new();
+
+    for (proj_idx, key) in all_keys.into_iter().enumerate() {
+        let idx = proj_idx + 1;
+        let weight = project_weights[proj_idx];
+        let project_label = project_progress_label(&key, &canon_ws);
+
+        if report_progress && total > 0 {
+            let should_report = project_count <= MAX_UNTHROTTLED_PROJECT_REPORTS
+                || idx == 1
+                || idx == project_count
+                || proj_idx % project_report_stride == 0;
+            let pct = progress_pct_for_work(completed_weight, total_weight)
+                .max(last_pct)
+                .min(90);
+            if should_report || pct >= last_pct + 2 {
+                last_pct = pct;
+                send_progress_report(
+                    client,
+                    &token,
+                    format!("Analyzing {project_label} ({idx}/{project_count})…"),
+                    pct,
+                )
+                .await;
+            }
         }
 
-        let mut out = Vec::new();
-        for key in all_keys {
-            let disk_list = grouped_disk.remove(&key).unwrap_or_default();
+        let disk_list = grouped_disk.remove(&key).unwrap_or_default();
+        let open_docs = documents_lock.lock().await.clone();
+        let open_versions: HashMap<Url, i32> = open_docs
+            .iter()
+            .map(|(u, d)| (u.clone(), d.version))
+            .collect();
+
+        let deferred_rels_for_chunks: Option<Vec<String>> = {
+            let mut state = state_lock.lock().await;
             let (stale_from_ctx, all_rels_for_proj) = {
                 let LspState {
                     projects,
@@ -3159,23 +3278,101 @@ async fn sync_vault_from_disk(
                 (stale_uris, live_rels.into_iter().collect::<Vec<_>>())
             };
 
-            out.extend(state.clear_stale_diagnostics(stale_from_ctx));
+            updates.extend(state.clear_stale_diagnostics(stale_from_ctx));
+            if report_progress && total > 0 && all_rels_for_proj.len() > file_chunk_size {
+                Some(all_rels_for_proj)
+            } else {
+                let LspState {
+                    projects,
+                    published,
+                    ..
+                } = &mut *state;
+                if let Some(project) = projects.get(&key) {
+                    updates.extend(project.collect_diagnostic_updates(
+                        published,
+                        all_rels_for_proj,
+                        None,
+                        &open_versions,
+                    ));
+                }
+                None
+            }
+        };
+
+        if let Some(all_rels_for_proj) = deferred_rels_for_chunks {
+            let rel_total = all_rels_for_proj.len();
+            let mut processed_rels = 0usize;
+            for chunk in all_rels_for_proj.chunks(file_chunk_size) {
+                let fresh_versions: HashMap<Url, i32> = documents_lock
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|(u, d)| (u.clone(), d.version))
+                    .collect();
+                {
+                    let mut state = state_lock.lock().await;
+                    let LspState {
+                        projects,
+                        published,
+                        ..
+                    } = &mut *state;
+                    if let Some(project) = projects.get(&key) {
+                        updates.extend(project.collect_file_diagnostic_updates(
+                            published,
+                            chunk.iter().cloned(),
+                            None,
+                            &fresh_versions,
+                        ));
+                    }
+                }
+
+                processed_rels += chunk.len();
+                if processed_rels < rel_total {
+                    let partial_weight =
+                        completed_weight + (weight * processed_rels) / rel_total.max(1);
+                    let pct = progress_pct_for_work(partial_weight, total_weight)
+                        .max(last_pct)
+                        .min(90);
+                    if pct > last_pct {
+                        last_pct = pct;
+                        send_progress_report(
+                            client,
+                            &token,
+                            format!(
+                                "Analyzing {project_label} ({idx}/{project_count}, {processed_rels}/{rel_total} files)…"
+                            ),
+                            pct,
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            let fresh_versions: HashMap<Url, i32> = documents_lock
+                .lock()
+                .await
+                .iter()
+                .map(|(u, d)| (u.clone(), d.version))
+                .collect();
+            let mut state = state_lock.lock().await;
             let LspState {
                 projects,
                 published,
                 ..
             } = &mut *state;
             if let Some(project) = projects.get(&key) {
-                out.extend(project.collect_diagnostic_updates(
-                    published,
-                    all_rels_for_proj,
-                    None,
-                    &open_versions,
-                ));
+                updates.extend(
+                    project.collect_manifest_diagnostic_updates(published, &fresh_versions),
+                );
             }
         }
-        out
-    };
+
+        completed_weight += weight;
+    }
+
+    if report_progress && total > 0 {
+        send_progress_report(client, &token, "Publishing diagnostics…".into(), 95).await;
+    }
 
     for (uri, diagnostics, version) in updates {
         client

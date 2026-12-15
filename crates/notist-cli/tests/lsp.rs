@@ -2444,3 +2444,162 @@ Contract body.
         json!("struct Human;\nstruct Readonly;\nstruct Note(String);\n")
     );
 }
+
+#[test]
+fn startup_work_done_progress_reports_multi_project_indexing_and_empty_workspace() {
+    // 1. Multi-project workspace with `window.workDoneProgress: true`.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let site_a = root.join("site-a");
+    let site_b = root.join("site-b");
+    std::fs::create_dir_all(&site_a).unwrap();
+    std::fs::create_dir_all(&site_b).unwrap();
+
+    std::fs::write(site_a.join("Notist.toml"), "[package]\nname = \"site-a\"\n").unwrap();
+    std::fs::write(
+        site_a.join("lib.not"),
+        "fn badge(text: Inline) -> Inline { strong(text) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        site_a.join("index.md"),
+        "#import \"./lib.not\": badge\n# Site A\n\n#badge[Ready]\n",
+    )
+    .unwrap();
+
+    std::fs::write(site_b.join("Notist.toml"), "[package]\nname = \"site-b\"\n").unwrap();
+    std::fs::write(site_b.join("guide.md"), "# Site B\n\nAll good.\n").unwrap();
+
+    let mut server = Lsp::initialized_with_capabilities(
+        root,
+        json!({ "window": { "workDoneProgress": true } }),
+    );
+
+    let mut create_token = None;
+    let mut progress_values = Vec::new();
+    loop {
+        let msg = server.until(|m| {
+            m["method"] == "window/workDoneProgress/create" || m["method"] == "$/progress"
+        });
+        if msg["method"] == "window/workDoneProgress/create" {
+            assert!(
+                progress_values.is_empty(),
+                "window/workDoneProgress/create must arrive before $/progress notifications"
+            );
+            create_token = Some(msg["params"]["token"].clone());
+        } else if msg["method"] == "$/progress" {
+            if let Some(tok) = &create_token {
+                assert_eq!(&msg["params"]["token"], tok);
+            }
+            let val = msg["params"]["value"].clone();
+            let is_end = val["kind"] == "end";
+            progress_values.push(val);
+            if is_end {
+                break;
+            }
+        }
+    }
+
+    assert_eq!(
+        create_token,
+        Some(json!("notist/vault-index")),
+        "expected WorkDoneProgressCreate with vault-index token"
+    );
+    assert!(
+        progress_values.len() >= 6,
+        "expected Begin, discovery report, per-project reports, publish report, and End; got: {progress_values:#?}"
+    );
+
+    // Begin
+    let begin = &progress_values[0];
+    assert_eq!(begin["kind"], json!("begin"));
+    assert_eq!(begin["title"], json!("Indexing Notist workspace"));
+    assert_eq!(begin["message"], json!("Discovering files…"));
+    assert_eq!(begin["percentage"], json!(0));
+
+    // End
+    let end = progress_values.last().unwrap();
+    assert_eq!(end["kind"], json!("end"));
+    assert_eq!(end["message"], json!("Indexed 3 files"));
+
+    // Progressive Reports with non-decreasing percentages
+    let reports = &progress_values[1..progress_values.len() - 1];
+    assert!(
+        !reports.is_empty(),
+        "expected intermediate Report notifications"
+    );
+    let mut prev_pct = begin["percentage"].as_u64().unwrap();
+    let mut seen_pcts = vec![prev_pct];
+    let mut messages = Vec::new();
+    for report in reports {
+        assert_eq!(report["kind"], json!("report"), "unexpected event: {report}");
+        let pct = report["percentage"]
+            .as_u64()
+            .expect("report must carry percentage");
+        assert!(pct <= 100, "percentage out of bounds: {pct}");
+        assert!(
+            pct >= prev_pct,
+            "progress percentages must be non-decreasing: prev={prev_pct}, cur={pct}, all={progress_values:#?}"
+        );
+        if pct > prev_pct {
+            seen_pcts.push(pct);
+        }
+        prev_pct = pct;
+        messages.push(report["message"].as_str().unwrap_or("").to_owned());
+    }
+
+    assert!(
+        seen_pcts.len() >= 4,
+        "expected progressive increasing percentages, got {seen_pcts:?} in {progress_values:#?}"
+    );
+    assert_eq!(reports[0]["percentage"], json!(10));
+    assert_eq!(
+        reports[0]["message"],
+        json!("Discovered 3 files; resolving projects…")
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("Analyzing site-a (1/2)…")),
+        "expected site-a project report in {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("Analyzing site-b (2/2)…")),
+        "expected site-b project report in {messages:?}"
+    );
+    assert_eq!(reports.last().unwrap()["percentage"], json!(95));
+    assert_eq!(
+        reports.last().unwrap()["message"],
+        json!("Publishing diagnostics…")
+    );
+
+    // 2. Empty workspace (0 files) finishes cleanly with Begin -> End.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let mut empty_server = Lsp::initialized_with_capabilities(
+        empty_dir.path(),
+        json!({ "window": { "workDoneProgress": true } }),
+    );
+    let mut saw_empty_create = false;
+    let mut empty_progress = Vec::new();
+    loop {
+        let msg = empty_server.until(|m| {
+            m["method"] == "window/workDoneProgress/create" || m["method"] == "$/progress"
+        });
+        if msg["method"] == "window/workDoneProgress/create" {
+            saw_empty_create = true;
+        } else {
+            let val = msg["params"]["value"].clone();
+            let is_end = val["kind"] == "end";
+            empty_progress.push(val);
+            if is_end {
+                break;
+            }
+        }
+    }
+    assert!(saw_empty_create, "expected WorkDoneProgressCreate on empty workspace");
+    assert_eq!(empty_progress.first().unwrap()["kind"], json!("begin"));
+    assert_eq!(empty_progress.last().unwrap()["kind"], json!("end"));
+    assert_eq!(
+        empty_progress.last().unwrap()["message"],
+        json!("Indexed 0 files")
+    );
+}

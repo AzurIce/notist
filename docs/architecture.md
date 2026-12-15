@@ -158,7 +158,7 @@ flowchart TB
 
 `notist-ssg`（`crates/notist-ssg/`）在原生模式下通过 `ProjectContext::from_manifest` 与 `notist::Engine` 驱动，保留“**共享 `.not` 模块一次编译 + 全站文档静态检查屏障 + 并发求值渲染 + 事务发布**”四阶段流水线：
 
-1. **发现、依赖观察与路由规划**：由 `notist-ssg::host` 单遍解析 `Notist.toml` 并通过 `ProjectContext` 装配包环境、挂载 `notist/ssg` 与 `notist/ssg/book` 虚拟模块，同时将 `Notist.lock`、`path` 包清单/源码/组件资产登记到 `Files` 观察集（供 `serve` 文件监控）；经 `Vault` 发现文档/资产/目录，执行 `before_compile` 扩展（生成虚拟文档与内存 `data_files`）。
+1. **发现、依赖观察与路由规划**：由 `notist-ssg::host` 单遍解析 `Notist.toml` 并通过 `ProjectContext` 装配包环境、在默认内置 `notist/exp/agents` 基础上合并挂载 `notist/ssg` 与 `notist/ssg/book` 虚拟模块，同时将 `Notist.lock`、`path` 包清单/源码/组件资产登记到 `Files` 观察集（供 `serve` 文件监控）；经 `Vault` 发现文档/资产/目录，执行 `before_compile` 扩展（生成虚拟文档与内存 `data_files`）。
 2. **共享 `.not` 模块一次编译**：`Engine::new().with_path_replacements(rules).compile_shared_modules(...)` 一次完成 `#import` 扫描、共享 `.not` 递归加载、静态检查与替换，产出不可变 `Sync` 的 `Compiled`。
 3. **全站文档并发静态检查（静态屏障）**：`Executor::map_chunks` 并行调用 `shared_compiled.compile_doc_with_path(...)` 产出 `CompiledDoc`（通过 `FunctionId` 零克隆复用共享函数）。非恢复模式下，任何语法或类型错误在此直接中止构建。
 4. **并发求值、共享 `PublishPlan` 与发布**：`SsgDataHost` 在 `OverlayResources` 上提供有界缓存读取，并把求值期读取到的 `path` 包数据文件同步记入观察集；随后基于共享 `PublishPlan` 校验并聚合 `_notist/pkgs/<pkg-slug>/...` 与 `_notist/components.js`，并行解析站内链接与 `notist_html` 渲染（使用 `extract_page_metadata` 统一解释 `@!Page`），经 `before_template` + Tera 模板 + Sass 原子发布。

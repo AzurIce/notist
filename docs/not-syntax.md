@@ -350,7 +350,8 @@ import "theme-kit" as theme_kit;                // 包名含 `-` 非合法标识
 import "ui/cards" as cards;                     // 包内子模块 -> `<ui>/cards.not` 或 `<ui>/cards/lib.not`
 import "ui/cards.not" as cards_file;            // 显式 `.not` 后缀直指单个文件
 
-// 3. 保留内置命名空间 `notist` 的可注入子模块（需宿主挂载或启用对应 feature，如 `ssg`）
+// 3. 保留内置命名空间 `notist` 的虚拟子模块（核心内置 `notist/exp/agents` 默认可用；`notist/ssg*` 需宿主挂载或启用 `ssg` feature）
+import "notist/exp/agents": Human, Readonly, Note;
 import "notist/ssg": Page;
 import "notist/ssg/book": Collapsed;
 ```
@@ -358,7 +359,7 @@ import "notist/ssg/book": Collapsed;
 关键解析与诊断规则：
 - **子模块歧义显式报错**：对无 `.not` 后缀的包内子路径（如 `"ui/cards"`），若目标包中**同时存在** `cards.not` 与 `cards/lib.not`，编译器直接报歧义错误，要求改写为显式后缀或消除重名。
 - **默认别名合法性校验**：省略 `as` 时，默认别名取路径最后一段（去掉 `.not`），且必须通过 `.not` 标识符校验（ASCII 字母/`_` 开头，仅含字母/数字/`_`）。因此包含连字符的包名（如 `"theme-kit"`）**必须**使用 `as theme_kit`（或按名/通配符导入），否则静态报错。
-- **`notist` 根 prelude vs 可注入子模块**：核心内置函数始终通过 prelude 直接可用，也可通过保留命名空间 `notist` 显式限定调用（如 `notist.math<Block>("x^2")`、`notist.data(x)`）。`notist` 根本身没有可导入的 `lib.not`（`import "notist"` 会报明确诊断）；`notist/ssg` 与 `notist/ssg/book` 属于宿主按需注入的虚拟子模块（在 CLI 启用 `ssg` feature 或显式挂载 SSG 内置包时可用）。
+- **`notist` 根 prelude vs 虚拟子模块**：核心内置函数始终通过 prelude 直接可用，也可通过保留命名空间 `notist` 显式限定调用（如 `notist.math<Block>("x^2")`、`notist.data(x)`）。`notist` 根本身没有可导入的 `lib.not`（`import "notist"` 会报明确诊断）；`notist/exp/agents` 由 `notist-core` 默认内置（定义 `Human`、`Readonly`、`Note(String)`）；`notist/ssg` 与 `notist/ssg/book` 属于宿主按需注入的虚拟子模块（在 CLI 启用 `ssg` feature 或显式挂载 SSG 内置包时可用）。
 - **`.md` 中的导入**：在 `.md` 文档顶部书写时在 `import` 前加 `#`（分号可选），例如 `#import "pele" as pele`、`#import "notist/ssg": Page`。更多包解析与工作区细节参见[包与组件系统](./packages.md)。
 
 ---

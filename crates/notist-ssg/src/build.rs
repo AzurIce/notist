@@ -1762,6 +1762,7 @@ mod tests {
             .map(|path| Page {
                 route: Route::new(content.join(path), content).unwrap(),
                 title: path.into(),
+                description: String::new(),
                 template: None,
                 draft: false,
                 attrs: BTreeMap::from([(
@@ -1851,6 +1852,7 @@ mod tests {
             .map(|i| Page {
                 route: Route::new(content.join(format!("p{i}.md")), content).unwrap(),
                 title: format!("page-{i}"),
+                description: String::new(),
                 template: None,
                 draft: false,
                 attrs: BTreeMap::new(),

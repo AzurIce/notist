@@ -40,7 +40,7 @@ pub trait PackageResolver: Send + Sync {
 #pele.diagram(r#"""
 flowchart TB
     subgraph sources["三种平等依赖来源"]
-        builtin["Builtin\n统一内置包 `notist`\n宿主挂载虚拟子模块 (notist/ssg, notist/ssg/book)"]
+        builtin["Builtin\n统一内置包 `notist`\n核心内置 (notist/exp/agents) + 宿主挂载 (notist/ssg, notist/ssg/book)"]
         path["path 依赖\n本地目录 / Nix Store\nRootedDir 有界直读 + 增量依赖跟踪"]
         git["git 依赖\nWorkspace 成员发现\n系统 git + XDG 只读缓存 + 旁路 .meta.toml"]
     end
@@ -75,17 +75,22 @@ flowchart TB
 所有内置能力统一归属单一的保留内置包 **`notist`**（规范 `PackageId` 为 `"notist"`，免清单声明即可直接访问，且禁止第三方包将 `[package].name` 或 `[dependencies]` 键声明为 `"notist"`）：
 
 - **核心语言 prelude：`notist` 根命名空间**：类比 Rust `core`，提供内置标量/内容构造器（`heading`、`para`、`math`、`data`、`read_json` 等）与基础类型方法；所有 `.not` / `.md` 默认可用，也可通过 `notist.*` 显式限定。注意 **`notist` 根本身没有可导入的 `lib.not`**（`import "notist"` 会报明确诊断），prelude 与可导入虚拟子模块是两类能力。
-- **可注入的虚拟子模块挂载机制（`notist-core` 零下游耦合）**：
-  - `notist-core` 本身**不硬编码任何 SSG 或 Book 协议定义**，仅在 `"notist"` 包上提供纯内存的虚拟 `.not` 文件挂载接口（`PackageImportContext::mount_notist_modules` / `Engine::with_notist_modules` / `WorkspaceSession::mount_notist_modules` / `load_package_graph_with_notist_modules`）；多个虚拟提供者合并到同一不可变文件树中，若重复定义同一路径则显式冲突报错。
-  - 下游工具按需将自己的轻量 POD `struct` 协议挂载到 `"notist"` 包树中。例如 **`notist-ssg`** 拥有并注册以下两个虚拟子模块（当 `notist-cli` 启用 `ssg` feature 时，`check` / `html` / `lsp` 等命令自动挂载它们；独立无 `ssg` feature 的嵌入方需显式挂载）：
-    - `notist/ssg` → `ssg/lib.not`（定义 `struct Page { title: String = "", template: String = "", draft: Bool = false }`，规范 `TypeId` 为 `notist/ssg/lib.not::Page`；注意当前 `draft` 仅作为页面元数据透传，并非发布过滤开关）；
+- **核心内置与宿主可注入的虚拟子模块挂载机制（`notist-core` 零下游耦合）**：
+  - `notist-core` 本身**不硬编码任何 SSG 或 Book 协议定义**，默认在 `"notist"` 包上挂载与渲染前端/宿主无关的核心实验性虚拟子模块，同时提供纯内存虚拟 `.not` 挂载接口（`PackageImportContext::mount_notist_modules` / `Engine::with_notist_modules` / `WorkspaceSession::mount_notist_modules` / `load_package_graph_with_notist_modules`）；多个虚拟提供者合并到同一不可变文件树中，互不覆盖。
+  - **`notist-core` 默认内置子模块**（无需启用 `ssg` feature，在 `notist-core --no-default-features`、WASM、CLI、LSP、SSG 与 Celestite 中开箱即用）：
+    - `notist/exp/agents` → `exp/agents.not`（定义 `struct Human;`、`struct Readonly;`、`struct Note(String);`，规范 `TypeId` 分别为 `notist/exp/agents.not::Human`、`notist/exp/agents.not::Readonly`、`notist/exp/agents.not::Note`，用于为文档或内容块标注人机协作归属、只读契约与审阅批注）。
+  - 下游工具按需将自己的轻量 POD `struct` 协议追加挂载到 `"notist"` 包树中。例如 **`notist-ssg`** 拥有并注册以下两个虚拟子模块（当 `notist-cli` 启用 `ssg` feature 时，`check` / `html` / `lsp` 等命令自动挂载它们；独立无 `ssg` feature 的嵌入方需显式挂载）：
+    - `notist/ssg` → `ssg/lib.not`（定义 `struct Page { title: String = "", description: String = "", template: String = "", draft: Bool = false }`，规范 `TypeId` 为 `notist/ssg/lib.not::Page`；`description` 作为顶层 `page.description` 暴露给 Tera 模板并在内置模板非空时输出 `<meta name="description">`，`draft: true` 默认跳过发布，可用 `--drafts` 包含）；
     - `notist/ssg/book` → `ssg/book.not`（定义 `struct Collapsed;`，规范 `TypeId` 为 `notist/ssg/book.not::Collapsed`）。
   - 写作端无需在 `Notist.toml` 声明依赖即可直接导入：
     ```markdown
     #import "notist/ssg": Page
     #import "notist/ssg/book": Collapsed
+    #import "notist/exp/agents": Human, Readonly, Note
 
-    @!Page { title: "包与组件系统" }
+    @!Page { title: "包与组件系统", description: "去中心化包管理、内置子模块与组件机制" }
+    @!Human
+    @!Note("核心架构规范，修改前请人工复核")
     ```
 - **官方组件包不硬编码进编译器**：`pele`、`mermaid`、`shader`、`katex`、`grammar`、`typst` 等重型/富交互组件包独立托管在 [`AzurIce/notist-components`](https://github.com/AzurIce/notist-components) 中作为普通外部包分发，不内置进 `notist` 二进制，确保组件演进与编译器发布节奏完全解耦。
 
@@ -148,7 +153,7 @@ legacy = { git = "https://example.com/team/widgets", rev = "c4b6e6cdef44bdc5d0da
 
 | 来源 | 规范 `PackageId` 格式 | 示例 |
 | :--- | :--- | :--- |
-| `Builtin` | 唯一规范身份 `notist` | `notist`（子模块挂载于 `notist/ssg/lib.not`、`notist/ssg/book.not` 等） |
+| `Builtin` | 唯一规范身份 `notist` | `notist`（子模块挂载于 `notist/exp/agents.not`、`notist/ssg/lib.not`、`notist/ssg/book.not` 等） |
 | `git` | `git+<normalized_url>#<package.name>`（无 `[package]` 走 `subdir` 时为 `#<subdir>`） | `git+https://github.com/AzurIce/notist-components#pele` |
 | `path` | `path+<canonical_local_id>`（Workspace 内为相对根路径，外部为规范路径标识） | `path+packages/ui` |
 
@@ -163,7 +168,7 @@ URL 规范化会统一剥离末尾 `.git` 与多余 `/`、小写协议与主机�
 | **同一来源、同包、同提交，仅重命名依赖别名** | 保持完全相同的 `PackageId`、`TypeId` 与 `CustomNode` 身份（例如 `pele` 与 `diag = { package = "pele", ... }` 无缝互通且复用组件） |
 | **同一 Git 仓库、同包，但指向不同提交/ref** | **V1 显式拒绝冲突**：依赖解析检测到同一 `PackageId` 对应不同 commit SHA 时直接报错并打印依赖链，不做静默覆盖（多版本共存留待后续版本） |
 | **本地 `path` 切换为 `git`、移动外部 checkout 或作为另一项目的根包编译** | 规范模块前缀会随之变化（根包模块无包前缀，外部 `path` 带目录路径），因此 `TypeId` 不应被当作跨安装的永久外部 Schema ID |
-| **`notist/ssg`、`notist/ssg/book` 虚拟子模块** | 模块路径稳定（`notist/ssg/lib.not`），协议字段演化由拥有者 `notist-ssg` 负责兼容 |
+| **`notist/exp/agents`、`notist/ssg`、`notist/ssg/book` 虚拟子模块** | 模块路径稳定（如 `notist/exp/agents.not`、`notist/ssg/lib.not`），协议字段演化分别由 `notist-core` / `notist-ssg` 负责兼容 |
 
 ### 3.4 包模块中的 `Path`（`p"..."`）定义点锚定与按需发布
 
@@ -348,7 +353,7 @@ V1 刻意将 `[[component]]` 限制为**仅 `name` 与 `path` 两个字段**（�
 | 能力模块 | V1 当前状态 | 说明与后续演进边界 |
 | :--- | :--- | :--- |
 | **清单与 `ProjectContext`** | 已落地 | 统一 `Notist.toml` 解析、`ManifestCache` 单遍解析、`ProjectContext` 共享于 `check` / `html` / `build` / `lsp` |
-| **内置包与 `path` 依赖** | 已落地 | `notist` 根 prelude + 可注入 `notist/ssg` & `notist/ssg/book`；`RootedDir` 有界不跟随符号链接读写；`path` 依赖源码与数据纳入增量依赖跟踪 |
+| **内置包与 `path` 依赖** | 已落地 | `notist` 根 prelude + 默认内置 `notist/exp/agents` + 宿主可注入 `notist/ssg` & `notist/ssg/book`；`RootedDir` 有界不跟随符号链接读写；`path` 依赖源码与数据纳入增量依赖跟踪 |
 | **`git` 依赖与 `Notist.lock`** | 已落地 | 系统 `git` 拉取、Workspace 成员发现、40 位 SHA 校验、旁路 `.meta.toml` 缓存、原子 `Notist.lock`、`CacheOnly` 单边隔离；V1 显式拒绝同包多版本冲突 |
 | **组件发现、共享 `PublishPlan` 与 LSP 预览闭环** | 已落地 | `components/` 自动发现、`[[component]]` 覆写校验、统一回退标签、`notist-ssg` / `notist html` / `notist lsp`（`notist/readPackageAsset` + `notist/readVirtualDocument`）全链路闭环 |
 | **官方组件包生态** | 已迁移至 `AzurIce/notist-components` | `pele`、`mermaid`、`shader`、`katex`、`grammar`、`typst` 独立托管并通过 `Notist.lock` 锁定；未来可按需引入多版本实例身份与按页注册脚本 |

@@ -280,14 +280,44 @@ impl fmt::Debug for Package {
     }
 }
 
+/// Relative path of `notist/exp/agents` inside the built-in `"notist"` package.
+pub const EXP_AGENTS_REL_PATH: &str = "exp/agents.not";
+
+/// Embedded `.not` source for `notist/exp/agents` (`notist/exp/agents.not`).
+pub const EXP_AGENTS_SOURCE: &str = include_str!("../builtins/exp/agents.not");
+
+/// Core built-in virtual `.not` modules mounted by default under `"notist"`.
+pub fn core_notist_modules() -> [(&'static str, &'static str); 1] {
+    [(EXP_AGENTS_REL_PATH, EXP_AGENTS_SOURCE)]
+}
+
+/// Canonical `TypeId` for `notist/exp/agents`'s `Human` struct (`notist/exp/agents.not::Human`).
+pub fn exp_agents_human_type_id() -> crate::TypeId {
+    crate::TypeId::new("notist/exp/agents.not", "Human")
+}
+
+/// Canonical `TypeId` for `notist/exp/agents`'s `Readonly` struct (`notist/exp/agents.not::Readonly`).
+pub fn exp_agents_readonly_type_id() -> crate::TypeId {
+    crate::TypeId::new("notist/exp/agents.not", "Readonly")
+}
+
+/// Canonical `TypeId` for `notist/exp/agents`'s `Note` struct (`notist/exp/agents.not::Note`).
+pub fn exp_agents_note_type_id() -> crate::TypeId {
+    crate::TypeId::new("notist/exp/agents.not", "Note")
+}
+
 /// Build a virtual [`Package`] representing the built-in `"notist"` package
-/// populated with caller-supplied `(rel_path, source)` virtual `.not` files.
+/// populated with core built-in modules plus caller-supplied `(rel_path, source)`
+/// virtual `.not` files.
 pub fn notist_virtual_package<P, S>(modules: impl IntoIterator<Item = (P, S)>) -> Package
 where
     P: AsRef<str>,
     S: AsRef<str>,
 {
     let mut files = MemoryFileTree::new();
+    for (rel_path, source) in core_notist_modules() {
+        files.insert(rel_path, source.as_bytes());
+    }
     for (rel_path, source) in modules {
         files.insert(rel_path.as_ref(), source.as_ref().as_bytes());
     }
@@ -666,7 +696,11 @@ pub fn is_canonical_package_module(path: &str) -> bool {
 /// Pure in-memory package-aware import resolution context stored inside
 /// [`crate::CheckedProject`], [`crate::ide::WorkspaceAnalysis`], and
 /// [`crate::ide::SharedIdeModules`].
-#[derive(Debug, Clone, Default)]
+///
+/// [`Default::default()`] mounts `notist-core`'s core built-in virtual modules
+/// (such as `notist/exp/agents`) on the unified `"notist"` package. Use
+/// [`Self::empty()`] if an unmounted context is explicitly needed.
+#[derive(Debug, Clone)]
 pub struct PackageImportContext {
     /// Structured origin (`Workspace`, `Package`, or `Builtin`) for each module key.
     pub module_origins: BTreeMap<String, ModuleOrigin>,
@@ -730,7 +764,33 @@ impl PartialEq for PackageImportContext {
 
 impl Eq for PackageImportContext {}
 
+impl Default for PackageImportContext {
+    fn default() -> Self {
+        let mut ctx = Self::empty();
+        ctx.mount_notist_modules(core_notist_modules());
+        ctx
+    }
+}
+
 impl PackageImportContext {
+    /// Create a completely empty [`PackageImportContext`] with no built-in
+    /// virtual modules mounted.
+    pub fn empty() -> Self {
+        Self {
+            module_origins: BTreeMap::new(),
+            module_packages: BTreeMap::new(),
+            package_prefixes: BTreeMap::new(),
+            package_deps: BTreeMap::new(),
+            package_files: BTreeMap::new(),
+            package_trees: BTreeMap::new(),
+            notist_modules: BTreeMap::new(),
+            default_package: None,
+            strict_packages: false,
+            explicit_errors: BTreeMap::new(),
+            relative_import_overrides: BTreeMap::new(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.module_origins.is_empty()
             && self.module_packages.is_empty()

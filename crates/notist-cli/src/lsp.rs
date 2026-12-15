@@ -2818,7 +2818,14 @@ impl Backend {
                 let found = state
                     .projects
                     .values()
-                    .find_map(|p| p.session.notist_module_source(&raw_key));
+                    .find_map(|p| p.session.notist_module_source(&raw_key))
+                    .or_else(|| {
+                        let rel = raw_key.strip_prefix("notist/")?;
+                        notist_core::core_notist_modules()
+                            .into_iter()
+                            .find(|(r, _)| *r == rel)
+                            .map(|(_, src)| Arc::from(src))
+                    });
                 #[cfg(feature = "ssg")]
                 let found = found.or_else(|| {
                     let rel = raw_key.strip_prefix("notist/")?;

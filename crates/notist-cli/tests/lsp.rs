@@ -2326,3 +2326,121 @@ fn render_card() -> Block {
     assert!(!no_base_html.contains("asset.bin"), "no_base_html: {no_base_html}");
     assert!(!no_base_html.contains("doc.pdf"), "no_base_html: {no_base_html}");
 }
+
+#[test]
+fn cli_check_and_lsp_builtin_notist_exp_agents_definition_read_and_rename_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+
+    let doc_path = root.join("docs/guide.md");
+    let doc_src = "\
+#import \"notist/ssg\": Page
+#import \"notist/exp/agents\": Human, Readonly, Note
+@!Page { title: \"Agents Guide\", description: \"Editorial ownership markers\" }
+@!Human
+@!Note(\"Human-authored spec\")
+
+@Readonly
+# Stable Contract
+
+@Note(\"Preserve exact wording\")
+Contract body.
+";
+    std::fs::write(&doc_path, doc_src).unwrap();
+
+    // 1. `notist check` succeeds cleanly on a standalone document using both `notist/ssg`
+    //    (`Page.description`) and `notist/exp/agents` (`Human`, `Readonly`, `Note`).
+    let check_out = Command::new(env!("CARGO_BIN_EXE_notist"))
+        .args(["check", "--offline", doc_path.to_str().unwrap()])
+        .current_dir(root)
+        .output()
+        .expect("run notist check");
+    assert!(
+        check_out.status.success(),
+        "notist check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_out.stdout),
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    // 2. LSP: zero diagnostics, goto-definition -> `notist-builtin:///notist/exp/agents.not`,
+    //    `notist/readVirtualDocument` serves exact read-only source, and `prepareRename`/`rename`
+    //    refuse renaming `Human`, `Readonly`, and `Note`.
+    let mut server = Lsp::initialized(root);
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let open_diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(
+        open_diags["params"]["diagnostics"],
+        json!([]),
+        "expected zero diagnostics for notist/exp/agents + Page.description: {open_diags}"
+    );
+
+    // Goto-definition on `Human` (line 3: `@!Human`, char 3), `Note` (line 4: `@!Note(...)`, char 3),
+    // and `Readonly` (line 6: `@Readonly`, char 2).
+    for (req_id, line, ch, expected_def_line, sym_name) in [
+        (10, 3u32, 3u32, 0u32, "Human"),
+        (11, 6u32, 2u32, 1u32, "Readonly"),
+        (12, 4u32, 3u32, 2u32, "Note"),
+    ] {
+        let def = server.request(
+            req_id,
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": doc_uri },
+                "position": { "line": line, "character": ch }
+            }),
+        );
+        assert_eq!(
+            def["result"]["uri"],
+            json!("notist-builtin:///notist/exp/agents.not"),
+            "goto-def for {sym_name} must jump to builtin agents virtual URI: {def}"
+        );
+        assert_eq!(
+            def["result"]["range"]["start"]["line"],
+            json!(expected_def_line),
+            "goto-def line mismatch for {sym_name}: {def}"
+        );
+
+        // `prepareRename` must return null for builtin symbols.
+        let prep = server.request(
+            req_id + 10,
+            "textDocument/prepareRename",
+            json!({
+                "textDocument": { "uri": doc_uri },
+                "position": { "line": line, "character": ch }
+            }),
+        );
+        assert!(
+            prep["result"].is_null(),
+            "prepareRename must refuse builtin {sym_name}: {prep}"
+        );
+
+        // `rename` must return an RPC error mentioning read-only module.
+        let ren = server.request(
+            req_id + 20,
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": doc_uri },
+                "position": { "line": line, "character": ch },
+                "newName": "RenamedSym"
+            }),
+        );
+        let err_msg = ren["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            err_msg.contains("read-only"),
+            "rename must refuse builtin {sym_name} with read-only error, got: {ren}"
+        );
+    }
+
+    // `notist/readVirtualDocument` returns the exact embedded source as read-only.
+    let vdoc = server.request(
+        40,
+        "notist/readVirtualDocument",
+        json!({ "uri": "notist-builtin:///notist/exp/agents.not" }),
+    );
+    assert_eq!(vdoc["result"]["readOnly"], json!(true));
+    assert_eq!(
+        vdoc["result"]["text"],
+        json!("struct Human;\nstruct Readonly;\nstruct Note(String);\n")
+    );
+}

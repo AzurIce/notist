@@ -1,8 +1,9 @@
 use notist_core::{
-    CheckedProject, Data, MemoryFileTree, Package, PackageId, PackageImportContext,
+    BlockKind, CheckedProject, Data, MemoryFileTree, Package, PackageId, PackageImportContext,
     PackageManifest, PackageResolver, ProjectDiagnosticKind, ResolveError, ResolvedImport,
-    TypeError, TypeId, Value, check_project_with_context, load_package_graph,
-    load_package_graph_with_notist_modules,
+    StructFields, TypeError, TypeId, Value, check_project, check_project_with_context,
+    exp_agents_human_type_id, exp_agents_note_type_id, exp_agents_readonly_type_id,
+    load_package_graph, load_package_graph_with_notist_modules,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -477,4 +478,124 @@ fn detects_cyclic_package_dependencies() {
     let resolver = MapResolver::new([a, b]);
     let err = load_package_graph(&resolver, &a_id, &["lib.not"]).unwrap_err();
     assert!(matches!(err, ResolveError::DependencyCycle { .. }), "{err}");
+}
+
+#[test]
+fn builtin_notist_exp_agents_is_mounted_by_default_and_coexists_with_host_modules() {
+    // 1. Named imports (`Human`, `Readonly`, `Note`) work out of the box via `check_project`
+    //    without any manual virtual module mounting.
+    let named_doc = r#"
+#import "notist/exp/agents": Human, Readonly, Note
+@!Human
+@!Note("Document owned by human reviewer")
+
+@Readonly
+# Locked Section
+
+@Note("Do not auto-edit this paragraph")
+Protected body text.
+"#;
+    let project = check_project(&[("named.md", named_doc)]).expect("notist/exp/agents checks");
+    let block = project.eval_document("named.md").expect("evals cleanly");
+
+    let doc_attrs = block.doc_attrs().expect("expected doc attrs");
+    let human_id = TypeId::new("notist/exp/agents.not", "Human");
+    let readonly_id = TypeId::new("notist/exp/agents.not", "Readonly");
+    let note_id = TypeId::new("notist/exp/agents.not", "Note");
+    assert_eq!(human_id, exp_agents_human_type_id());
+    assert_eq!(readonly_id, exp_agents_readonly_type_id());
+    assert_eq!(note_id, exp_agents_note_type_id());
+    assert!(doc_attrs.has_typed(&human_id));
+    assert!(doc_attrs.has_typed(&note_id));
+
+    let note_doc_item = doc_attrs
+        .items()
+        .iter()
+        .find(|item| matches!(item, Data::Struct(id, _) if id == &note_id))
+        .expect("expected @!Note in doc attrs");
+    assert_eq!(
+        note_doc_item,
+        &Data::Struct(
+            note_id.clone(),
+            StructFields::Tuple(Arc::from([Data::String(Arc::from(
+                "Document owned by human reviewer"
+            ))]))
+        )
+    );
+
+    let BlockKind::Document(body) = &block.node().kind else {
+        panic!("expected Document root, got {:?}", block.node().kind);
+    };
+    let BlockKind::Fragment(children) = &body.node().kind else {
+        panic!("expected Fragment body, got {:?}", body.node().kind);
+    };
+    assert!(
+        children
+            .iter()
+            .any(|b| b.node().attrs.has_typed(&readonly_id)),
+        "expected @Readonly on heading block"
+    );
+    assert!(
+        children.iter().any(|b| {
+            b.node().attrs.items().iter().any(|item| {
+                item == &Data::Struct(
+                    note_id.clone(),
+                    StructFields::Tuple(Arc::from([Data::String(Arc::from(
+                        "Do not auto-edit this paragraph"
+                    ))])),
+                )
+            })
+        }),
+        "expected @Note(\"...\") on paragraph block"
+    );
+
+    // 2. Namespace alias import (`as agents`) works identically.
+    let alias_doc = r#"
+#import "notist/exp/agents" as agents
+@!agents.Human
+@!agents.Note("Alias note")
+
+@agents.Readonly
+Hello from alias.
+"#;
+    let alias_project = check_project(&[("alias.md", alias_doc)]).expect("alias import checks");
+    let alias_block = alias_project.eval_document("alias.md").expect("evals");
+    let alias_doc_attrs = alias_block.doc_attrs().expect("expected doc attrs");
+    assert!(alias_doc_attrs.has_typed(&human_id));
+    assert!(alias_doc_attrs.has_typed(&note_id));
+
+    // 3. Mounting additional virtual modules (`ssg/lib.not`, `ssg/book.not`) onto the default
+    //    context merges cleanly into `PackageId::notist()` without dropping `exp/agents.not`.
+    let mut merged_ctx = PackageImportContext::default();
+    let mut ssg_tree = MemoryFileTree::new();
+    ssg_tree.insert(
+        "ssg/lib.not",
+        "struct Page { title: String = \"\", description: String = \"\", template: String = \"\", draft: Bool = false }\n",
+    );
+    ssg_tree.insert("ssg/book.not", "struct Collapsed;\n");
+    merged_ctx.mount_notist_tree(&ssg_tree);
+
+    assert!(merged_ctx.notist_module_source("notist/exp/agents.not").is_some());
+    assert!(merged_ctx.notist_module_source("notist/ssg/lib.not").is_some());
+    assert!(merged_ctx.notist_module_source("notist/ssg/book.not").is_some());
+    assert!(merged_ctx.package_path_exists(&PackageId::notist(), "exp/agents.not"));
+    assert!(merged_ctx.package_path_exists(&PackageId::notist(), "ssg/lib.not"));
+    assert!(merged_ctx.package_path_exists(&PackageId::notist(), "ssg/book.not"));
+
+    let combined_doc = r#"
+#import "notist/ssg": Page
+#import "notist/exp/agents": Human, Note
+@!Page { title: "Combined", description: "Both builtins" }
+@!Human
+@!Note("Keep intact")
+
+Body.
+"#;
+    let combined = check_project_with_context(&[("combined.md", combined_doc)], Arc::new(merged_ctx))
+        .expect("combined ssg + exp/agents checks cleanly");
+    let combined_block = combined.eval_document("combined.md").expect("evals");
+    let combined_attrs = combined_block.doc_attrs().unwrap();
+    assert!(combined_attrs.has_typed(&TypeId::new("notist/ssg/lib.not", "Page")));
+    assert!(combined_attrs.has_typed(&human_id));
+    assert!(combined_attrs.has_typed(&note_id));
 }

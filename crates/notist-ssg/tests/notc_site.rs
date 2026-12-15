@@ -515,6 +515,114 @@ fn builtin_notist_ssg_page_struct_and_fallback_defaults() {
 }
 
 #[test]
+fn page_description_and_builtin_exp_agents_work_together_in_ssg() {
+    // 1. Custom template verifying `page.description` for typed, stacked, omitted, and anonymous docs,
+    //    plus simultaneous imports of `notist/ssg` and `notist/exp/agents`.
+    let mut v = vault(&[
+        (
+            "templates/page.tera",
+            "TITLE={{ page.title }}|DESC={{ page.description }}|HAS_DESC={% if page.description %}yes{% else %}no{% endif %}|HTML={{ page.html | safe }}",
+        ),
+        (
+            "content/with_desc.md",
+            r#"#import "notist/ssg": Page
+#import "notist/exp/agents": Human, Readonly, Note
+@!Page { title: "Agent Guide", description: "Guides & <rules> for agents" }
+@!Human
+@!Note("Human-maintained guide")
+
+@Readonly
+# Agent Guide
+
+@Note("Keep exact wording")
+Hello world.
+"#,
+        ),
+        (
+            "content/stacked.md",
+            r#"#import "notist/ssg": Page
+@!Page { title: "First", description: "First desc" }
+@!Page { description: "Second desc" }
+@!Page { title: "Final" }
+
+Stacked body.
+"#,
+        ),
+        (
+            "content/omitted.md",
+            r#"#import "notist/ssg": Page
+@!Page { title: "Omitted" }
+
+No description.
+"#,
+        ),
+        (
+            "content/anonymous.md",
+            r#"@!{ description: "Ignored anonymous" }
+
+# Anonymous Page
+"#,
+        ),
+    ]);
+
+    let out = Builder::default()
+        .build(&mut v, &SiteConfig::default())
+        .expect("SSG build with Page.description and notist/exp/agents succeeds");
+
+    let with_desc = html(&out, "with_desc.html");
+    assert!(
+        with_desc.starts_with(
+            "TITLE=Agent Guide|DESC=Guides &amp; &lt;rules&gt; for agents|HAS_DESC=yes|"
+        ),
+        "unexpected with_desc html: {with_desc}"
+    );
+    assert!(with_desc.contains("Hello world."));
+
+    let stacked = html(&out, "stacked.html");
+    assert!(
+        stacked.starts_with("TITLE=Final|DESC=Second desc|HAS_DESC=yes|"),
+        "unexpected stacked html: {stacked}"
+    );
+
+    let omitted = html(&out, "omitted.html");
+    assert!(
+        omitted.starts_with("TITLE=Omitted|DESC=|HAS_DESC=no|"),
+        "unexpected omitted html: {omitted}"
+    );
+
+    let anon = html(&out, "anonymous.html");
+    assert!(
+        anon.starts_with("TITLE=Anonymous Page|DESC=|HAS_DESC=no|"),
+        "anonymous @!{{ description }} must not populate page.description: {anon}"
+    );
+
+    // 2. Built-in default template emits `<meta name="description">` only when non-empty.
+    let mut default_vault = vault(&[
+        (
+            "content/described.md",
+            "#import \"notist/ssg\": Page\n@!Page { title: \"Described\", description: \"A & B\" }\n\nBody.\n",
+        ),
+        (
+            "content/plain.md",
+            "#import \"notist/ssg\": Page\n@!Page { title: \"Plain\" }\n\nBody.\n",
+        ),
+    ]);
+    let default_out = Builder::default()
+        .build(&mut default_vault, &SiteConfig::default())
+        .expect("default template build succeeds");
+    let described_html = html(&default_out, "described.html");
+    assert!(
+        described_html.contains(r#"<meta name="description" content="A &amp; B">"#),
+        "expected escaped meta description, got: {described_html}"
+    );
+    let plain_html = html(&default_out, "plain.html");
+    assert!(
+        !plain_html.contains(r#"name="description""#),
+        "empty description must not emit meta tag: {plain_html}"
+    );
+}
+
+#[test]
 fn package_components_discovery_overrides_assets_and_non_leak() {
     let mut v = vault(&[
         (

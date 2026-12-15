@@ -55,12 +55,13 @@ pub use module::{
     normalize_module_key, normalize_path, resolve_import_path,
 };
 pub use package::{
-    ComponentOverride, FileTree, LoadedPackageGraph, MemoryFileTree, ModuleOrigin, Package,
-    PackageId, PackageImportContext, PackageManifest, PackageResolver, ResolveError,
-    ResolvedImport, fnv1a_64, is_canonical_package_module, load_package_graph,
-    load_package_graph_with_notist_modules, normalize_git_url, notist_virtual_package,
-    package_slug, resolve_package_subpath, sanitize_slug_part, validate_git_ref_name,
-    validate_git_url,
+    ComponentOverride, EXP_AGENTS_REL_PATH, EXP_AGENTS_SOURCE, FileTree, LoadedPackageGraph,
+    MemoryFileTree, ModuleOrigin, Package, PackageId, PackageImportContext, PackageManifest,
+    PackageResolver, ResolveError, ResolvedImport, core_notist_modules, exp_agents_human_type_id,
+    exp_agents_note_type_id, exp_agents_readonly_type_id, fnv1a_64, is_canonical_package_module,
+    load_package_graph, load_package_graph_with_notist_modules, normalize_git_url,
+    notist_virtual_package, package_slug, resolve_package_subpath, sanitize_slug_part,
+    validate_git_ref_name, validate_git_url,
 };
 pub use parser::{
     ParseResult, parse, parse_document, parse_expr, parse_file, parse_file_with_frontends,

@@ -18,6 +18,8 @@ pub struct Heading {
 pub struct Page {
     pub route: Route,
     pub title: String,
+    #[serde(default)]
+    pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     #[serde(default)]
@@ -107,13 +109,14 @@ fn data_to_json(value: &Data) -> serde_json::Value {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageMetadata {
     pub title: Option<String>,
+    pub description: Option<String>,
     pub template: Option<String>,
     pub draft: bool,
 }
 
 /// Extract typed SSG `@!Page` metadata from `block`'s document attributes
-/// (`notist/ssg::Page`). Legacy anonymous `@!{ title, template, draft }` keys
-/// are intentionally ignored so SSG builds and LSP preview agree 100% (`D5`).
+/// (`notist/ssg::Page`). Legacy anonymous `@!{ title, description, template, draft }`
+/// keys are intentionally ignored so SSG builds and LSP preview agree 100% (`D5`).
 pub fn extract_page_metadata(block: &Block) -> PageMetadata {
     let mut meta = PageMetadata::default();
     if let Some(doc_attrs) = block.doc_attrs() {
@@ -126,6 +129,9 @@ pub fn extract_page_metadata(block: &Block) -> PageMetadata {
                     match (k.as_ref(), v) {
                         ("title", Data::String(s)) if !s.is_empty() => {
                             meta.title = Some(s.to_string());
+                        }
+                        ("description", Data::String(s)) if !s.is_empty() => {
+                            meta.description = Some(s.to_string());
                         }
                         ("template", Data::String(s)) if !s.is_empty() => {
                             meta.template = Some(s.to_string());
@@ -150,10 +156,10 @@ impl Document {
     ) -> Result<Self, Error> {
         let root = block.sectionize();
 
-        // SSG protocol fields (`title`, `template`, `draft`) are read EXCLUSIVELY
-        // from typed `@!Page` (`notist/ssg`). Legacy anonymous `@!{ title, template, draft }`
-        // keys are NOT interpreted by SSG. Non-SSG anonymous metadata remains available
-        // in `page.attrs` for custom templates.
+        // SSG protocol fields (`title`, `description`, `template`, `draft`) are read
+        // EXCLUSIVELY from typed `@!Page` (`notist/ssg`). Legacy anonymous
+        // `@!{ title, description, template, draft }` keys are NOT interpreted by SSG.
+        // Non-SSG anonymous metadata remains available in `page.attrs` for custom templates.
         let mut attrs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
         let page_meta = extract_page_metadata(&root);
 
@@ -169,7 +175,8 @@ impl Document {
                     Data::Struct(id, StructFields::Named(fields)) if id == &page_type => {
                         for (k, v) in fields.iter() {
                             match (k.as_ref(), v) {
-                                ("title" | "template", Data::String(s)) if s.is_empty() => {}
+                                ("title" | "description" | "template", Data::String(s))
+                                    if s.is_empty() => {}
                                 _ => {
                                     attrs.insert(k.to_string(), data_to_json(v));
                                 }
@@ -181,6 +188,7 @@ impl Document {
             }
         }
         let typed_title = page_meta.title;
+        let typed_description = page_meta.description.unwrap_or_default();
         let typed_template = page_meta.template;
         let typed_draft = page_meta.draft;
 
@@ -243,6 +251,7 @@ impl Document {
             page: Page {
                 route,
                 title,
+                description: typed_description,
                 template: typed_template,
                 draft: typed_draft,
                 attrs,
@@ -298,6 +307,66 @@ mod tests {
                 .map(|h| h.id.as_str())
                 .collect::<Vec<_>>(),
             ["custom", "same-title", "same-title-2"]
+        );
+    }
+
+    #[test]
+    fn extracts_typed_page_description_and_ignores_anonymous_description() {
+        let mut ctx = PackageImportContext::default();
+        crate::mount_virtual_modules(&mut ctx);
+        let ctx = std::sync::Arc::new(ctx);
+
+        // 1. Typed `@!Page { description }` populates `PageMetadata.description` and `Page.description`.
+        let typed_doc = r#"
+#import "notist/ssg": Page
+@!Page { title: "First", description: "Initial summary" }
+@!Page { title: "Final" }
+
+Body.
+"#;
+        let project = check_project_with_context(&[("typed.md", typed_doc)], ctx.clone()).unwrap();
+        let block = project.eval_document("typed.md").unwrap();
+        let meta = extract_page_metadata(&block);
+        assert_eq!(meta.title.as_deref(), Some("Final"));
+        assert_eq!(meta.description.as_deref(), Some("Initial summary"));
+        let route =
+            Route::plan(PathBuf::from("content/typed.md"), Path::new("content"), true).unwrap();
+        let document = Document::from_block(route, block, "Site").unwrap();
+        assert_eq!(document.page.title, "Final");
+        assert_eq!(document.page.description, "Initial summary");
+
+        // 2. Omitted description defaults cleanly to empty string and does not pollute `page.attrs`.
+        let omitted_doc = r#"
+#import "notist/ssg": Page
+@!Page { title: "No Desc" }
+
+Body.
+"#;
+        let project =
+            check_project_with_context(&[("omitted.md", omitted_doc)], ctx.clone()).unwrap();
+        let block = project.eval_document("omitted.md").unwrap();
+        let route =
+            Route::plan(PathBuf::from("content/omitted.md"), Path::new("content"), true).unwrap();
+        let document = Document::from_block(route, block, "Site").unwrap();
+        assert_eq!(document.page.description, "");
+        assert!(!document.page.attrs.contains_key("description"));
+
+        // 3. Anonymous `@!{ description: "..." }` is ignored for `Page.description` (typed-only rule).
+        let anon_doc = r#"
+@!{ description: "Legacy anonymous description" }
+
+# Plain Heading
+"#;
+        let project = check_project_with_context(&[("anon.md", anon_doc)], ctx).unwrap();
+        let block = project.eval_document("anon.md").unwrap();
+        assert_eq!(extract_page_metadata(&block).description, None);
+        let route =
+            Route::plan(PathBuf::from("content/anon.md"), Path::new("content"), true).unwrap();
+        let document = Document::from_block(route, block, "Site").unwrap();
+        assert_eq!(document.page.description, "");
+        assert_eq!(
+            document.page.attrs.get("description"),
+            Some(&serde_json::json!("Legacy anonymous description"))
         );
     }
 }

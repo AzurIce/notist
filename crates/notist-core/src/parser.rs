@@ -1,13 +1,13 @@
 use crate::ast::{
-    BinaryOp, Decl, Expr, ExprKind, Function, Import, ImportKind, ImportMember, Method, Module,
-    Param, Program, Span, Type, TypeMatchArm, TypeParam, TypePattern, UnaryOp, WhereExpr,
-    WhereExprKind,
+    AttrExpr, BinaryOp, Decl, Expr, ExprKind, Function, Import, ImportKind, ImportMember, Method,
+    Module, NamedField, Param, Program, Span, StructDecl, StructKind, StructLiteralField,
+    TupleField, Type, TypeMatchArm, TypeParam, TypePattern, UnaryOp, WhereExpr, WhereExprKind,
 };
 use crate::frontend::{DocumentFrontend, MarkdownFrontend};
 use crate::lexer::{ParseDiagnostic, Token, TokenKind, lex};
 use crate::markdown::parse_content_literal;
 
-const MAX_PARSE_DEPTH: usize = 128;
+const MAX_PARSE_DEPTH: usize = 96;
 
 #[derive(Debug)]
 pub struct ParseResult {
@@ -26,6 +26,7 @@ pub fn parse(source: &str) -> ParseResult {
         tokens,
         pos: 0,
         depth: 0,
+        allow_struct_literal: true,
         diagnostics,
     };
     let declarations = parser.module();
@@ -47,6 +48,7 @@ pub fn parse_expr(source: &str) -> Result<Expr, Vec<ParseDiagnostic>> {
         tokens,
         pos: 0,
         depth: 0,
+        allow_struct_literal: true,
         diagnostics,
     };
     let expr = parser.standalone_expr();
@@ -118,6 +120,7 @@ pub(crate) fn parse_embedded_import(
         tokens,
         pos: 0,
         depth: 0,
+        allow_struct_literal: true,
         diagnostics: lex_diags,
     };
     let import = parser.import_decl_inner(false).ok();
@@ -143,6 +146,7 @@ pub(crate) fn parse_embedded_expr(
         tokens,
         pos: 0,
         depth,
+        allow_struct_literal: true,
         diagnostics: lex_diags,
     };
     let expr = parser.primary().ok();
@@ -171,11 +175,157 @@ pub(crate) fn parse_embedded_postfix(
         tokens,
         pos: 0,
         depth,
+        allow_struct_literal: true,
         diagnostics: lex_diags,
     };
     let expr = parser.postfix().ok();
     diagnostics.extend(parser.diagnostics);
     expr.map(|e| (e, end))
+}
+
+/// Parse an annotation body after `@` or `@!`, supporting:
+/// - `{ k: v, ... }` (sugar for `Data { k: v, ... }`)
+/// - `Data { k: v, ... }` / `Agent { k: v, ... }` / `meta.Agent { k: v, ... }`
+/// - `Tag(...)` / `meta.Tag(...)` / `Measure()`
+/// - `Wide` / `meta.Wide` (unit struct)
+///
+/// When `declarative` is `true` (`.md` documents), restricts the expression to
+/// literals and pure POD struct / `Data` / list constructors.
+pub(crate) fn parse_embedded_attr_expr(
+    slice: &str,
+    base_offset: usize,
+    at_span: Span,
+    declarative: bool,
+    depth: usize,
+    diagnostics: &mut Vec<ParseDiagnostic>,
+) -> Option<AttrExpr> {
+    let (mut tokens, mut lex_diags) = lex(slice);
+    offset_tokens(&mut tokens, base_offset as u32);
+    offset_diagnostics(&mut lex_diags, base_offset as u32);
+    let mut parser = Parser {
+        source: slice,
+        base_offset,
+        tokens,
+        pos: 0,
+        depth,
+        allow_struct_literal: true,
+        diagnostics: lex_diags,
+    };
+
+    let expr_res = if parser.at(TokenKind::LBrace) {
+        let target = Expr::new(ExprKind::Name("Data".to_owned()), at_span);
+        parser.parse_struct_literal(target)
+    } else {
+        parser.postfix()
+    };
+
+    let expr = match expr_res {
+        Ok(expr) => {
+            if !parser.at(TokenKind::Eof) {
+                let extra = parser.current();
+                parser.error(
+                    extra.span,
+                    format!(
+                        "unexpected {} in attribute annotation",
+                        extra.kind.describe()
+                    ),
+                );
+            }
+            Some(expr)
+        }
+        Err(()) => None,
+    };
+
+    if let Some(ref e) = expr
+        && declarative
+    {
+        validate_declarative_attr_expr(e, &mut parser.diagnostics);
+    }
+
+    diagnostics.extend(parser.diagnostics);
+    expr.map(|expr| AttrExpr {
+        span: at_span.merge(expr.span),
+        expr,
+        declarative,
+    })
+}
+
+fn is_path_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Name(_) => true,
+        ExprKind::Member(base, _) => is_path_expr(base),
+        _ => false,
+    }
+}
+
+fn validate_declarative_attr_expr(expr: &Expr, diagnostics: &mut Vec<ParseDiagnostic>) {
+    match &expr.kind {
+        ExprKind::Name(_) => {}
+        ExprKind::Member(base, _) if is_path_expr(base) => {}
+        ExprKind::Call(callee, args, None) if is_path_expr(callee) => {
+            for arg in args {
+                validate_declarative_value_expr(arg, diagnostics);
+            }
+        }
+        ExprKind::MethodCall(receiver, _, args, None) if is_path_expr(receiver) => {
+            for arg in args {
+                validate_declarative_value_expr(arg, diagnostics);
+            }
+        }
+        ExprKind::StructLiteral { target, fields } if is_path_expr(target) => {
+            for field in fields {
+                validate_declarative_value_expr(&field.value, diagnostics);
+            }
+        }
+        _ => {
+            diagnostics.push(ParseDiagnostic {
+                span: expr.span,
+                message: "only literals and pure POD struct/Data constructors are allowed in Markdown annotations".into(),
+            });
+        }
+    }
+}
+
+fn validate_declarative_value_expr(expr: &Expr, diagnostics: &mut Vec<ParseDiagnostic>) {
+    match &expr.kind {
+        ExprKind::Unit
+        | ExprKind::EmptyParen
+        | ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::String(_)
+        | ExprKind::Path(_) => {}
+        ExprKind::Unary(UnaryOp::Neg, operand)
+            if matches!(operand.kind, ExprKind::Int(_) | ExprKind::Float(_)) => {}
+        ExprKind::ListLiteral(items) => {
+            for item in items {
+                validate_declarative_value_expr(item, diagnostics);
+            }
+        }
+        ExprKind::Name(_) => {}
+        ExprKind::Member(base, _) if is_path_expr(base) => {}
+        ExprKind::Call(callee, args, None) if is_path_expr(callee) => {
+            for arg in args {
+                validate_declarative_value_expr(arg, diagnostics);
+            }
+        }
+        ExprKind::MethodCall(receiver, _, args, None) if is_path_expr(receiver) => {
+            for arg in args {
+                validate_declarative_value_expr(arg, diagnostics);
+            }
+        }
+        ExprKind::StructLiteral { target, fields } if is_path_expr(target) => {
+            for field in fields {
+                validate_declarative_value_expr(&field.value, diagnostics);
+            }
+        }
+        _ => {
+            diagnostics.push(ParseDiagnostic {
+                span: expr.span,
+                message: "only literals and pure POD struct/Data constructors are allowed in Markdown annotations".into(),
+            });
+        }
+    }
 }
 
 fn offset_tokens(tokens: &mut [Token], offset: u32) {
@@ -222,6 +372,12 @@ fn scan_embedded_postfix_end(bytes: &[u8]) -> usize {
             b'.' if i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') => {
                 i += 2;
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
+            b'.' if i + 1 < len && bytes[i + 1].is_ascii_digit() => {
+                i += 2;
+                while i < len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
             }
@@ -292,6 +448,7 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    allow_struct_literal: bool,
     diagnostics: Vec<ParseDiagnostic>,
 }
 
@@ -368,7 +525,10 @@ impl<'a> Parser<'a> {
         let mut declarations = Vec::new();
         while !self.at(TokenKind::Eof) {
             let start_pos = self.pos;
-            if self.at(TokenKind::Import) || self.at(TokenKind::Fn) {
+            if self.at(TokenKind::Import)
+                || self.at(TokenKind::Struct)
+                || self.at(TokenKind::Fn)
+            {
                 match self.declaration() {
                     Ok(decl) => declarations.push(decl),
                     Err(()) => self.recover_to_next_decl(start_pos),
@@ -378,7 +538,7 @@ impl<'a> Parser<'a> {
                 self.error(
                     token.span,
                     format!(
-                        "expected top-level `import` or `fn` declaration, found {}",
+                        "expected top-level `import`, `struct`, or `fn` declaration, found {}",
                         token.kind.describe()
                     ),
                 );
@@ -402,7 +562,7 @@ impl<'a> Parser<'a> {
     }
 
     fn at_decl_start(&self) -> bool {
-        if self.at(TokenKind::Import) {
+        if self.at(TokenKind::Import) || self.at(TokenKind::Struct) {
             return true;
         }
         if !self.at(TokenKind::Fn) {
@@ -440,6 +600,9 @@ impl<'a> Parser<'a> {
         if self.at(TokenKind::Import) {
             return self.import_decl().map(Decl::Import);
         }
+        if self.at(TokenKind::Struct) {
+            return self.struct_decl().map(Decl::Struct);
+        }
         let fn_tok = self.expect(TokenKind::Fn)?;
         let is_method = match self.kind() {
             TokenKind::Ident => self.peek(1).kind == TokenKind::Dot,
@@ -450,6 +613,111 @@ impl<'a> Parser<'a> {
             self.method_decl(fn_tok.span).map(Decl::Method)
         } else {
             self.function_decl(fn_tok.span).map(Decl::Function)
+        }
+    }
+
+    fn struct_decl(&mut self) -> Result<StructDecl, ()> {
+        let struct_tok = self.expect(TokenKind::Struct)?;
+        let name_tok = self.expect(TokenKind::Ident)?;
+        let name = self.text(name_tok.span).to_owned();
+        match self.kind() {
+            TokenKind::Semi => {
+                let semi = self.advance();
+                Ok(StructDecl {
+                    name,
+                    name_span: name_tok.span,
+                    kind: StructKind::Unit,
+                    span: struct_tok.span.merge(semi.span),
+                })
+            }
+            TokenKind::LParen => {
+                self.advance();
+                let mut fields = Vec::new();
+                let mut saw_default = false;
+                while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                    let field_start = self.current().span;
+                    let ty = self.parse_type()?;
+                    let default = if self.at(TokenKind::Eq) {
+                        self.advance();
+                        saw_default = true;
+                        Some(self.expression()?)
+                    } else {
+                        if saw_default {
+                            self.error(
+                                field_start,
+                                "tuple struct field without a default cannot follow a field with a default",
+                            );
+                        }
+                        None
+                    };
+                    let field_end = self.tokens[self.pos.saturating_sub(1)].span;
+                    fields.push(TupleField {
+                        ty,
+                        default,
+                        span: field_start.merge(field_end),
+                    });
+                    if self.at(TokenKind::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RParen)?;
+                let semi = self.expect(TokenKind::Semi)?;
+                Ok(StructDecl {
+                    name,
+                    name_span: name_tok.span,
+                    kind: StructKind::Tuple(fields),
+                    span: struct_tok.span.merge(semi.span),
+                })
+            }
+            TokenKind::LBrace => {
+                self.advance();
+                let mut fields = Vec::new();
+                while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+                    let field_tok = self.expect(TokenKind::Ident)?;
+                    let field_name = self.text(field_tok.span).to_owned();
+                    self.expect(TokenKind::Colon)?;
+                    let ty = self.parse_type()?;
+                    let default = if self.at(TokenKind::Eq) {
+                        self.advance();
+                        Some(self.expression()?)
+                    } else {
+                        None
+                    };
+                    let field_end = self.tokens[self.pos.saturating_sub(1)].span;
+                    fields.push(NamedField {
+                        name: field_name,
+                        name_span: field_tok.span,
+                        ty,
+                        default,
+                        span: field_tok.span.merge(field_end),
+                    });
+                    if self.at(TokenKind::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                let close = self.expect(TokenKind::RBrace)?;
+                Ok(StructDecl {
+                    name,
+                    name_span: name_tok.span,
+                    kind: StructKind::Named(fields),
+                    span: struct_tok.span.merge(close.span),
+                })
+            }
+            _ => {
+                let tok = self.current();
+                self.error(
+                    tok.span,
+                    format!(
+                        "expected `;`, `(`, or `{{` in `struct` declaration, found {}",
+                        tok.kind.describe()
+                    ),
+                );
+                Err(())
+            }
         }
     }
 
@@ -601,6 +869,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             depth: self.depth,
+            allow_struct_literal: true,
             diagnostics: Vec::new(),
         };
         let param = sub.parse_single_slot_param(tok.span);
@@ -862,15 +1131,33 @@ impl<'a> Parser<'a> {
         match self.kind() {
             TokenKind::Ident => {
                 let tok = self.advance();
-                match self.text(tok.span) {
+                let first = self.text(tok.span);
+                // Qualified type path like `meta.Agent` (stop before `.method(` in `fn meta.Agent.m(...)`).
+                if self.at(TokenKind::Dot)
+                    && self.peek(1).kind == TokenKind::Ident
+                    && self.peek(2).kind != TokenKind::LParen
+                {
+                    let mut segments = vec![first.to_owned()];
+                    while self.at(TokenKind::Dot)
+                        && self.peek(1).kind == TokenKind::Ident
+                        && self.peek(2).kind != TokenKind::LParen
+                    {
+                        self.advance();
+                        let seg_tok = self.advance();
+                        segments.push(self.text(seg_tok.span).to_owned());
+                    }
+                    return Ok(Type::Named(segments));
+                }
+                match first {
                     "Unit" => Ok(Type::Unit),
                     "Bool" => Ok(Type::Bool),
                     "Int" => Ok(Type::Int),
                     "Float" => Ok(Type::Float),
                     "String" => Ok(Type::String),
+                    "Path" => Ok(Type::Path),
                     "Inline" => Ok(Type::Inline),
                     "Block" => Ok(Type::Block),
-                    "Json" => Ok(Type::Json),
+                    "Data" | "Json" => Ok(Type::Data),
                     "List" => {
                         self.expect(TokenKind::Lt)?;
                         let elem = self.parse_type()?;
@@ -929,20 +1216,46 @@ impl<'a> Parser<'a> {
         }
 
         let open = self.expect(TokenKind::LBrace)?;
+        let prev_allow = self.allow_struct_literal;
+        self.allow_struct_literal = true;
         let mut stmts = Vec::new();
         let mut tail = None;
 
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
             if self.at(TokenKind::Let) {
                 let let_tok = self.advance();
-                let name_tok = self.expect(TokenKind::Ident)?;
+                let name_tok = match self.expect(TokenKind::Ident) {
+                    Ok(t) => t,
+                    Err(()) => {
+                        self.allow_struct_literal = prev_allow;
+                        return Err(());
+                    }
+                };
                 let name = self.text(name_tok.span).to_owned();
-                self.expect(TokenKind::Eq)?;
-                let initializer = self.expression()?;
-                self.expect(TokenKind::Semi)?;
+                if self.expect(TokenKind::Eq).is_err() {
+                    self.allow_struct_literal = prev_allow;
+                    return Err(());
+                }
+                let initializer = match self.expression() {
+                    Ok(e) => e,
+                    Err(()) => {
+                        self.allow_struct_literal = prev_allow;
+                        return Err(());
+                    }
+                };
+                if self.expect(TokenKind::Semi).is_err() {
+                    self.allow_struct_literal = prev_allow;
+                    return Err(());
+                }
                 stmts.push(Stmt::Let(let_tok.span, name, initializer));
             } else {
-                let expr = self.expression()?;
+                let expr = match self.expression() {
+                    Ok(e) => e,
+                    Err(()) => {
+                        self.allow_struct_literal = prev_allow;
+                        return Err(());
+                    }
+                };
                 if self.at(TokenKind::Semi) {
                     self.advance();
                     stmts.push(Stmt::Expr(expr));
@@ -953,6 +1266,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.allow_struct_literal = prev_allow;
         let close = self.expect(TokenKind::RBrace)?;
         let block_span = open.span.merge(close.span);
         let mut expr = tail.unwrap_or_else(|| Expr::new(ExprKind::Unit, block_span));
@@ -1051,7 +1365,11 @@ impl<'a> Parser<'a> {
         let bind_tok = self.expect(TokenKind::Ident)?;
         let binding = self.text(bind_tok.span).to_owned();
         self.expect(TokenKind::In)?;
-        let iterable = self.expression()?;
+        let prev_allow = self.allow_struct_literal;
+        self.allow_struct_literal = false;
+        let iterable = self.expression();
+        self.allow_struct_literal = prev_allow;
+        let iterable = iterable?;
         let (body, body_span) = self.block()?;
         Ok(Expr::new(
             ExprKind::For {
@@ -1105,7 +1423,11 @@ impl<'a> Parser<'a> {
 
     fn if_expr(&mut self) -> Result<Expr, ()> {
         let if_tok = self.expect(TokenKind::If)?;
-        let condition = self.expression()?;
+        let prev_allow = self.allow_struct_literal;
+        self.allow_struct_literal = false;
+        let condition = self.expression();
+        self.allow_struct_literal = prev_allow;
+        let condition = condition?;
         let (yes, _) = self.block()?;
         self.expect(TokenKind::Else)?;
         let (no, end_span) = if self.at(TokenKind::If) {
@@ -1276,6 +1598,9 @@ impl<'a> Parser<'a> {
                     let span = expr.span.merge(close.span);
                     expr = Expr::new(ExprKind::Instantiate(Box::new(expr), type_args), span);
                 }
+                TokenKind::LBrace if self.allow_struct_literal && is_path_expr(&expr) => {
+                    expr = self.parse_struct_literal(expr)?;
+                }
                 TokenKind::LParen => {
                     self.advance();
                     let args = self.arg_list()?;
@@ -1315,6 +1640,23 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Dot => {
                     self.advance();
+                    if self.at(TokenKind::Int) {
+                        let idx_tok = self.advance();
+                        let raw = self.text(idx_tok.span);
+                        let Ok(index) = raw.parse::<usize>() else {
+                            self.error(
+                                idx_tok.span,
+                                format!("invalid tuple field index `{raw}`"),
+                            );
+                            break;
+                        };
+                        let span = expr.span.merge(idx_tok.span);
+                        expr = Expr::new(
+                            ExprKind::TupleIndex(Box::new(expr), index, idx_tok.span),
+                            span,
+                        );
+                        continue;
+                    }
                     let Ok(name_tok) = self.expect(TokenKind::Ident) else {
                         break;
                     };
@@ -1353,16 +1695,119 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    fn arg_list(&mut self) -> Result<Vec<Expr>, ()> {
-        let mut args = Vec::new();
-        while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
-            args.push(self.expression()?);
+    fn parse_struct_literal(&mut self, target: Expr) -> Result<Expr, ()> {
+        let open = self.expect(TokenKind::LBrace)?;
+        let prev_allow = self.allow_struct_literal;
+        self.allow_struct_literal = true;
+        let mut fields = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            let (name, name_span) = if self.at(TokenKind::String) {
+                let tok = self.advance();
+                let decoded = match decode_string(self.text(tok.span)) {
+                    Ok(s) => s,
+                    Err(msg) => {
+                        self.error(tok.span, msg);
+                        self.allow_struct_literal = prev_allow;
+                        return Err(());
+                    }
+                };
+                (decoded, tok.span)
+            } else {
+                let first_tok = match self.expect(TokenKind::Ident) {
+                    Ok(t) => t,
+                    Err(()) => {
+                        self.allow_struct_literal = prev_allow;
+                        return Err(());
+                    }
+                };
+                let mut key = self.text(first_tok.span).to_owned();
+                let mut key_span = first_tok.span;
+                // Allow hyphenated keys such as `aria-label` or `data-role` inside `Data { ... }` / `@{ ... }`.
+                while self.at(TokenKind::Minus)
+                    && self.current().span.start == key_span.end
+                    && self.peek(1).span.start == self.current().span.end
+                    && matches!(
+                        self.peek(1).kind,
+                        TokenKind::Ident
+                            | TokenKind::Int
+                            | TokenKind::As
+                            | TokenKind::In
+                            | TokenKind::For
+                            | TokenKind::If
+                            | TokenKind::Else
+                            | TokenKind::Match
+                            | TokenKind::Let
+                            | TokenKind::Fn
+                            | TokenKind::Struct
+                            | TokenKind::Import
+                            | TokenKind::Where
+                            | TokenKind::True
+                            | TokenKind::False
+                    )
+                {
+                    self.advance();
+                    let next_tok = self.advance();
+                    key.push('-');
+                    key.push_str(self.text(next_tok.span));
+                    key_span = key_span.merge(next_tok.span);
+                }
+                (key, key_span)
+            };
+            if self.expect(TokenKind::Colon).is_err() {
+                self.allow_struct_literal = prev_allow;
+                return Err(());
+            }
+            let value = match self.expression() {
+                Ok(v) => v,
+                Err(()) => {
+                    self.allow_struct_literal = prev_allow;
+                    return Err(());
+                }
+            };
+            let field_span = name_span.merge(value.span);
+            fields.push(StructLiteralField {
+                name,
+                name_span,
+                value,
+                span: field_span,
+            });
             if self.at(TokenKind::Comma) {
                 self.advance();
             } else {
                 break;
             }
         }
+        self.allow_struct_literal = prev_allow;
+        let close = self.expect(TokenKind::RBrace)?;
+        let span = target.span.merge(open.span).merge(close.span);
+        Ok(Expr::new(
+            ExprKind::StructLiteral {
+                target: Box::new(target),
+                fields,
+            },
+            span,
+        ))
+    }
+
+    fn arg_list(&mut self) -> Result<Vec<Expr>, ()> {
+        let prev_allow = self.allow_struct_literal;
+        self.allow_struct_literal = true;
+        let mut args = Vec::new();
+        while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+            match self.expression() {
+                Ok(e) => args.push(e),
+                Err(()) => {
+                    self.allow_struct_literal = prev_allow;
+                    return Err(());
+                }
+            }
+            if self.at(TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.allow_struct_literal = prev_allow;
         Ok(args)
     }
 
@@ -1392,6 +1837,22 @@ impl<'a> Parser<'a> {
                     self.error(tok.span, msg);
                 })?;
                 Ok(Expr::new(ExprKind::String(value), tok.span))
+            }
+            TokenKind::Path => {
+                self.advance();
+                let raw = self.text(tok.span);
+                let value = match decode_path_literal(raw) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.error(tok.span, msg);
+                        return Ok(Expr::new(ExprKind::Path(String::new()), tok.span));
+                    }
+                };
+                if let Err(err) = crate::path::validate_path_literal(&value) {
+                    self.error(tok.span, err.to_string());
+                    return Ok(Expr::new(ExprKind::Path(String::new()), tok.span));
+                }
+                Ok(Expr::new(ExprKind::Path(value), tok.span))
             }
             TokenKind::Content => self.parse_content_token(),
             TokenKind::True => {
@@ -1426,10 +1887,21 @@ impl<'a> Parser<'a> {
                     let close = self.advance();
                     return Ok(Expr::new(ExprKind::EmptyParen, tok.span.merge(close.span)));
                 }
-                let first = self.expression()?;
+                let prev_allow = self.allow_struct_literal;
+                self.allow_struct_literal = true;
+                let first = match self.expression() {
+                    Ok(e) => e,
+                    Err(()) => {
+                        self.allow_struct_literal = prev_allow;
+                        return Err(());
+                    }
+                };
                 if self.at(TokenKind::Comma) {
-                    self.parse_list_tail(first, tok.span)
+                    let res = self.parse_list_tail(first, tok.span);
+                    self.allow_struct_literal = prev_allow;
+                    res
                 } else {
+                    self.allow_struct_literal = prev_allow;
                     let mut inner = first;
                     let close = self.expect(TokenKind::RParen)?;
                     inner.span = tok.span.merge(close.span);
@@ -1540,6 +2012,14 @@ fn decode_string(raw: &str) -> Result<String, &'static str> {
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .ok_or("invalid string literal")?;
+    unescape(inner)
+}
+
+fn decode_path_literal(raw: &str) -> Result<String, &'static str> {
+    let inner = raw
+        .strip_prefix("p\"")
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or("invalid path literal")?;
     unescape(inner)
 }
 

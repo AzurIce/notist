@@ -1,11 +1,14 @@
 use crate::ast::{BinaryOp, Span, Type, UnaryOp};
 use crate::builtin::BuiltinFn;
-use crate::check::{CheckedExpr, CheckedFunction, CheckedProgram, FunctionId, format_type};
-use crate::content::{
-    AttrValue, Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind,
+use crate::check::{
+    CheckedExpr, CheckedFunction, CheckedProgram, FunctionId, StructSigKind, format_type,
 };
-use crate::json::{DataHost, JsonValue, NoDataHost};
+use crate::content::{Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind};
+use crate::data::{Data, DataHost, NoDataHost, StructFields, StructValue, TypeId};
+use crate::package::{PackageId, PackageImportContext};
+use crate::path::{ResourcePath, ResourceRoot};
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -16,9 +19,11 @@ pub enum Value {
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Path(ResourcePath),
     Inline(Inline),
     Block(Block),
-    Json(JsonValue),
+    Data(Data),
+    Struct(Arc<StructValue>),
     List(Arc<[Value]>),
     Function(FunctionValue),
     Builtin(BuiltinFn, Span),
@@ -72,6 +77,12 @@ impl From<Arc<str>> for Value {
     }
 }
 
+impl From<ResourcePath> for Value {
+    fn from(v: ResourcePath) -> Self {
+        Self::Path(v)
+    }
+}
+
 impl From<Inline> for Value {
     fn from(v: Inline) -> Self {
         Self::Inline(v)
@@ -84,9 +95,15 @@ impl From<Block> for Value {
     }
 }
 
-impl From<JsonValue> for Value {
-    fn from(v: JsonValue) -> Self {
-        Self::Json(v)
+impl From<Data> for Value {
+    fn from(v: Data) -> Self {
+        Self::Data(v)
+    }
+}
+
+impl From<StructValue> for Value {
+    fn from(v: StructValue) -> Self {
+        Self::Struct(Arc::new(v))
     }
 }
 
@@ -174,6 +191,19 @@ impl TryFrom<Value> for Arc<str> {
     }
 }
 
+impl TryFrom<Value> for ResourcePath {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Path(v) => Ok(v),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "Path".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
 impl TryFrom<Value> for Inline {
     type Error = ExecutionError;
     fn try_from(value: Value) -> Result<Self, Self::Error> {
@@ -200,13 +230,26 @@ impl TryFrom<Value> for Block {
     }
 }
 
-impl TryFrom<Value> for JsonValue {
+impl TryFrom<Value> for Data {
     type Error = ExecutionError;
     fn try_from(value: Value) -> Result<Self, Self::Error> {
         match value {
-            Value::Json(v) => Ok(v),
+            Value::Data(v) => Ok(v),
             other => Err(ExecutionError::InvalidReturnType {
-                expected: "Json".into(),
+                expected: "Data".into(),
+                actual: value_type_name(&other),
+            }),
+        }
+    }
+}
+
+impl TryFrom<Value> for StructValue {
+    type Error = ExecutionError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Struct(v) => Ok((*v).clone()),
+            other => Err(ExecutionError::InvalidReturnType {
+                expected: "Struct".into(),
                 actual: value_type_name(&other),
             }),
         }
@@ -321,6 +364,11 @@ pub enum ExecutionError {
     StepLimitExceeded,
     IntegerOverflow,
     DivisionByZero,
+    InvalidPath {
+        message: String,
+        span: Span,
+    },
+    RuntimeTypeError(String),
     HostError(String),
     Panic(String),
 }
@@ -359,6 +407,8 @@ impl fmt::Display for ExecutionError {
             Self::StepLimitExceeded => f.write_str("maximum evaluation step limit exceeded"),
             Self::IntegerOverflow => f.write_str("integer arithmetic overflow"),
             Self::DivisionByZero => f.write_str("division by zero"),
+            Self::InvalidPath { message, .. } => write!(f, "invalid path: {message}"),
+            Self::RuntimeTypeError(msg) => write!(f, "runtime type error: {msg}"),
             Self::HostError(msg) => write!(f, "host error: {msg}"),
             Self::Panic(msg) => write!(f, "panic: {msg}"),
         }
@@ -392,7 +442,19 @@ macro_rules! impl_from_value_via_try_from {
     };
 }
 
-impl_from_value_via_try_from!((), bool, i64, f64, String, Arc<str>, Inline, Block, JsonValue);
+impl_from_value_via_try_from!(
+    (),
+    bool,
+    i64,
+    f64,
+    String,
+    Arc<str>,
+    ResourcePath,
+    Inline,
+    Block,
+    Data,
+    StructValue
+);
 
 impl<T: FromValue> FromValue for Vec<T> {
     fn from_value(value: Value) -> Result<Self, ExecutionError> {
@@ -409,10 +471,24 @@ impl<T: FromValue> FromValue for Vec<T> {
 struct EvalCtx<'a> {
     shared_functions: &'a [CheckedFunction],
     extra_functions: &'a [CheckedFunction],
-    doc_path: &'a str,
+    struct_schemas: &'a HashMap<TypeId, StructSigKind>,
     host: &'a dyn DataHost,
+    package_context: Option<&'a PackageImportContext>,
     limits: EvalLimits,
     steps: Cell<usize>,
+}
+
+fn read_package_text(
+    package_context: Option<&PackageImportContext>,
+    pkg_id: &PackageId,
+    rel: &str,
+) -> Result<Arc<str>, String> {
+    let Some(ctx) = package_context else {
+        return Err(format!(
+            "cannot read `{pkg_id}/{rel}`: no package file tree available"
+        ));
+    };
+    ctx.read_package_str(pkg_id, rel)
 }
 
 impl<'a> EvalCtx<'a> {
@@ -441,16 +517,19 @@ impl<'a> EvalCtx<'a> {
 pub(crate) fn eval_expr_with_shared_limits(
     shared_functions: &[CheckedFunction],
     extra_functions: &[CheckedFunction],
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
     body: &CheckedExpr,
-    doc_path: &str,
+    _doc_path: &str,
     host: &dyn DataHost,
+    package_context: Option<&PackageImportContext>,
     limits: EvalLimits,
 ) -> Result<Value, ExecutionError> {
     let ctx = EvalCtx {
         shared_functions,
         extra_functions,
-        doc_path,
+        struct_schemas,
         host,
+        package_context,
         limits,
         steps: Cell::new(0),
     };
@@ -508,7 +587,7 @@ impl CheckedProgram {
         &self,
         entry: &str,
         args: &[Value],
-        doc_path: &str,
+        _doc_path: &str,
         host: &dyn DataHost,
         limits: EvalLimits,
     ) -> Result<Value, ExecutionError> {
@@ -537,37 +616,51 @@ impl CheckedProgram {
         } else {
             (args, None)
         };
+        let mut normalized_reg_args = Vec::with_capacity(reg_args.len());
         for (index, (arg, expected_ty)) in reg_args.iter().zip(&function.params).enumerate() {
-            if !value_matches_type(arg, expected_ty, &self.functions) {
-                return Err(ExecutionError::InvalidArgumentType {
-                    index,
-                    expected: format_type(expected_ty),
-                    actual: value_type_name(arg),
-                });
+            match validate_and_normalize_value(arg, expected_ty, &self.functions, &self.struct_schemas)
+            {
+                Ok(val) => normalized_reg_args.push(val),
+                Err(reason) => {
+                    return Err(ExecutionError::InvalidArgumentType {
+                        index,
+                        expected: format_type(expected_ty),
+                        actual: reason,
+                    });
+                }
             }
         }
-        if let (Some(arg), Some(expected_ty)) = (slot_arg, &function.default_slot)
-            && !value_matches_type(arg, expected_ty, &self.functions)
+        let normalized_slot_arg = if let (Some(arg), Some(expected_ty)) =
+            (slot_arg, &function.default_slot)
         {
-            return Err(ExecutionError::InvalidArgumentType {
-                index: reg_len,
-                expected: format_type(expected_ty),
-                actual: value_type_name(arg),
-            });
-        }
+            match validate_and_normalize_value(arg, expected_ty, &self.functions, &self.struct_schemas)
+            {
+                Ok(val) => Some(val),
+                Err(reason) => {
+                    return Err(ExecutionError::InvalidArgumentType {
+                        index: reg_len,
+                        expected: format_type(expected_ty),
+                        actual: reason,
+                    });
+                }
+            }
+        } else {
+            None
+        };
         let ctx = EvalCtx {
             shared_functions: &self.functions,
             extra_functions: &[],
-            doc_path,
+            struct_schemas: &self.struct_schemas,
             host,
+            package_context: self.package_context.as_deref(),
             limits,
             steps: Cell::new(0),
         };
         call_value(
             &ctx,
             Value::Function(FunctionValue(id)),
-            reg_args.to_vec(),
-            slot_arg.cloned(),
+            normalized_reg_args,
+            normalized_slot_arg,
             &mut Vec::new(),
             0,
             Span::DUMMY,
@@ -575,29 +668,279 @@ impl CheckedProgram {
     }
 }
 
-fn value_matches_type(value: &Value, expected: &Type, functions: &[CheckedFunction]) -> bool {
+/// Validate a cross-boundary `StructValue` against its declared schema:
+/// checks `TypeId`, struct kind (`Unit`/`Tuple`/`Named`), field count,
+/// duplicate/unknown/missing fields, nested field types, and reorders `Named`
+/// fields into canonical declaration order.
+fn validate_and_normalize_struct(
+    sv: &StructValue,
+    expected_tid: Option<&TypeId>,
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
+) -> Result<StructValue, String> {
+    if let Some(tid) = expected_tid
+        && &sv.type_id != tid
+    {
+        return Err(format!(
+            "struct `{}` (expected `{}`)",
+            sv.type_id, tid
+        ));
+    }
+    let Some(schema) = struct_schemas.get(&sv.type_id) else {
+        if expected_tid.is_some() {
+            return Err(format!("unknown struct type `{}`", sv.type_id));
+        }
+        // Unknown struct inside dynamic `Data`: still recursively validate nested structs if known.
+        let fields = match &sv.fields {
+            StructFields::Unit => StructFields::Unit,
+            StructFields::Tuple(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    out.push(validate_and_normalize_dynamic_data(item, struct_schemas)?);
+                }
+                StructFields::Tuple(Arc::from(out))
+            }
+            StructFields::Named(entries) => {
+                let mut seen = HashSet::with_capacity(entries.len());
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries.iter() {
+                    if !seen.insert(k.as_ref()) {
+                        return Err(format!(
+                            "duplicate field `{k}` in struct `{}`",
+                            sv.type_id
+                        ));
+                    }
+                    out.push((
+                        Arc::clone(k),
+                        validate_and_normalize_dynamic_data(v, struct_schemas)?,
+                    ));
+                }
+                StructFields::Named(Arc::from(out))
+            }
+        };
+        return Ok(StructValue {
+            type_id: sv.type_id.clone(),
+            fields,
+        });
+    };
+
+    match (schema, &sv.fields) {
+        (StructSigKind::Unit, StructFields::Unit) => Ok(StructValue::unit(sv.type_id.clone())),
+        (StructSigKind::Unit, _) => Err(format!(
+            "struct `{}` expects unit fields, found non-unit payload",
+            sv.type_id
+        )),
+        (StructSigKind::Tuple { fields: expected_tys, .. }, StructFields::Tuple(items)) => {
+            if items.len() != expected_tys.len() {
+                return Err(format!(
+                    "tuple struct `{}` expects {} field(s), found {}",
+                    sv.type_id,
+                    expected_tys.len(),
+                    items.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, (item, expected_ty)) in items.iter().zip(expected_tys).enumerate() {
+                let normalized =
+                    validate_and_normalize_data(item, expected_ty, struct_schemas).map_err(
+                        |err| {
+                            format!(
+                                "tuple struct `{}` field `.{idx}` invalid: {err}",
+                                sv.type_id
+                            )
+                        },
+                    )?;
+                out.push(normalized);
+            }
+            Ok(StructValue::tuple(sv.type_id.clone(), out))
+        }
+        (StructSigKind::Tuple { .. }, _) => Err(format!(
+            "struct `{}` expects tuple fields, found different payload kind",
+            sv.type_id
+        )),
+        (StructSigKind::Named { fields: expected_fields }, StructFields::Named(entries)) => {
+            let mut by_name: HashMap<&str, &Data> = HashMap::with_capacity(entries.len());
+            for (k, v) in entries.iter() {
+                if by_name.insert(k.as_ref(), v).is_some() {
+                    return Err(format!(
+                        "duplicate field `{k}` in struct `{}`",
+                        sv.type_id
+                    ));
+                }
+            }
+            for (k, _) in entries.iter() {
+                if !expected_fields.iter().any(|(name, _, _)| name == k.as_ref()) {
+                    return Err(format!(
+                        "unknown field `{k}` in struct `{}`",
+                        sv.type_id
+                    ));
+                }
+            }
+            let mut ordered = Vec::with_capacity(expected_fields.len());
+            for (field_name, field_ty, _) in expected_fields {
+                let Some(raw_val) = by_name.get(field_name.as_str()) else {
+                    return Err(format!(
+                        "missing field `{field_name}` in struct `{}`",
+                        sv.type_id
+                    ));
+                };
+                let normalized =
+                    validate_and_normalize_data(raw_val, field_ty, struct_schemas).map_err(
+                        |err| {
+                            format!(
+                                "struct `{}` field `{field_name}` invalid: {err}",
+                                sv.type_id
+                            )
+                        },
+                    )?;
+                ordered.push((Arc::from(field_name.as_str()), normalized));
+            }
+            Ok(StructValue::named(sv.type_id.clone(), ordered))
+        }
+        (StructSigKind::Named { .. }, _) => Err(format!(
+            "struct `{}` expects named fields, found different payload kind",
+            sv.type_id
+        )),
+    }
+}
+
+fn validate_and_normalize_dynamic_data(
+    data: &Data,
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
+) -> Result<Data, String> {
+    match data {
+        Data::Unit
+        | Data::Bool(_)
+        | Data::Int(_)
+        | Data::Float(_)
+        | Data::String(_)
+        | Data::Path(_) => Ok(data.clone()),
+        Data::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(validate_and_normalize_dynamic_data(item, struct_schemas)?);
+            }
+            Ok(Data::List(Arc::from(out)))
+        }
+        Data::Dict(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries.iter() {
+                out.push((
+                    Arc::clone(k),
+                    validate_and_normalize_dynamic_data(v, struct_schemas)?,
+                ));
+            }
+            Ok(Data::dict(out))
+        }
+        Data::Struct(tid, fields) => {
+            let sv = StructValue {
+                type_id: tid.clone(),
+                fields: fields.clone(),
+            };
+            Ok(validate_and_normalize_struct(&sv, None, struct_schemas)?.to_data())
+        }
+    }
+}
+
+fn validate_and_normalize_data(
+    data: &Data,
+    expected: &Type,
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
+) -> Result<Data, String> {
+    match (expected, data) {
+        (Type::Data, _) => validate_and_normalize_dynamic_data(data, struct_schemas),
+        (Type::Unit, Data::Unit)
+        | (Type::Bool, Data::Bool(_))
+        | (Type::Int, Data::Int(_))
+        | (Type::Float, Data::Float(_))
+        | (Type::String, Data::String(_))
+        | (Type::Path, Data::Path(_)) => Ok(data.clone()),
+        (Type::List(elem), Data::List(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(validate_and_normalize_data(item, elem, struct_schemas)?);
+            }
+            Ok(Data::List(Arc::from(out)))
+        }
+        (Type::Struct(tid), Data::Struct(actual_tid, fields)) => {
+            let sv = StructValue {
+                type_id: actual_tid.clone(),
+                fields: fields.clone(),
+            };
+            Ok(validate_and_normalize_struct(&sv, Some(tid), struct_schemas)?.to_data())
+        }
+        _ => Err(format!(
+            "expected `{}`, found `{}`",
+            format_type(expected),
+            data_type_name(data)
+        )),
+    }
+}
+
+fn data_type_name(data: &Data) -> String {
+    match data {
+        Data::Unit => "Unit".into(),
+        Data::Bool(_) => "Bool".into(),
+        Data::Int(_) => "Int".into(),
+        Data::Float(_) => "Float".into(),
+        Data::String(_) => "String".into(),
+        Data::Path(_) => "Path".into(),
+        Data::List(_) => "List<_>".into(),
+        Data::Dict(_) => "Data".into(),
+        Data::Struct(tid, _) => tid.to_string(),
+    }
+}
+
+fn validate_and_normalize_value(
+    value: &Value,
+    expected: &Type,
+    functions: &[CheckedFunction],
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
+) -> Result<Value, String> {
     match (expected, value) {
         (Type::Unit, Value::Unit)
         | (Type::Bool, Value::Bool(_))
         | (Type::Int, Value::Int(_))
         | (Type::Float, Value::Float(_))
         | (Type::String, Value::String(_))
+        | (Type::Path, Value::Path(_))
         | (Type::Inline, Value::Inline(_))
-        | (Type::Block, Value::Block(_))
-        | (Type::Json, Value::Json(_)) => true,
+        | (Type::Block, Value::Block(_)) => Ok(value.clone()),
+        (Type::Data, Value::Data(d)) => {
+            Ok(Value::Data(validate_and_normalize_dynamic_data(d, struct_schemas)?))
+        }
+        (Type::Struct(tid), Value::Struct(sv)) => {
+            let normalized = validate_and_normalize_struct(sv, Some(tid), struct_schemas)?;
+            Ok(Value::Struct(Arc::new(normalized)))
+        }
         (Type::List(elem), Value::List(items)) => {
-            items.iter().all(|item| value_matches_type(item, elem, functions))
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                match validate_and_normalize_value(item, elem, functions, struct_schemas) {
+                    Ok(v) => out.push(v),
+                    Err(reason) => {
+                        if matches!(elem.as_ref(), Type::Struct(_)) {
+                            return Err(reason);
+                        }
+                        return Err(value_type_name(value));
+                    }
+                }
+            }
+            Ok(Value::List(Arc::from(out)))
         }
         (Type::Function(params, ret), Value::Function(FunctionValue(id))) => {
-            functions.get(id.0).is_some_and(|f| {
+            if functions.get(id.0).is_some_and(|f| {
                 let mut all_params = f.params.clone();
                 if let Some(slot) = &f.default_slot {
                     all_params.push(slot.clone());
                 }
                 all_params == *params && f.returns == **ret
-            })
+            }) {
+                Ok(value.clone())
+            } else {
+                Err(value_type_name(value))
+            }
         }
-        _ => false,
+        _ => Err(value_type_name(value)),
     }
 }
 
@@ -608,36 +951,190 @@ fn value_type_name(value: &Value) -> String {
         Value::Int(_) => "Int".into(),
         Value::Float(_) => "Float".into(),
         Value::String(_) => "String".into(),
+        Value::Path(_) => "Path".into(),
         Value::Inline(_) => "Inline".into(),
         Value::Block(_) => "Block".into(),
-        Value::Json(_) => "Json".into(),
+        Value::Data(_) => "Data".into(),
+        Value::Struct(sv) => sv.type_id.name.to_string(),
         Value::List(_) => "List<_>".into(),
         Value::Function(_) | Value::Builtin(_, _) => "Function".into(),
     }
 }
 
-fn value_to_custom_value(val: Value) -> CustomValue {
+fn value_to_data(val: Value) -> Result<Data, ExecutionError> {
     match val {
-        Value::Unit => CustomValue::Unit,
-        Value::Bool(b) => CustomValue::Bool(b),
-        Value::Int(n) => CustomValue::Int(n),
-        Value::Float(f) => CustomValue::Float(f),
-        Value::String(s) => CustomValue::String(s),
-        Value::Inline(i) => CustomValue::Inline(i),
-        Value::Block(b) => CustomValue::Block(b),
-        Value::Json(j) => CustomValue::String(Arc::from(j.to_string())),
-        Value::List(items) => CustomValue::List(
-            items
-                .iter()
-                .cloned()
-                .map(value_to_custom_value)
-                .collect::<Vec<_>>()
-                .into(),
-        ),
-        Value::Function(_) | Value::Builtin(_, _) => {
-            unreachable!("checked extern prop")
+        Value::Unit => Ok(Data::Unit),
+        Value::Bool(b) => Ok(Data::Bool(b)),
+        Value::Int(n) => Ok(Data::Int(n)),
+        Value::Float(f) => Ok(Data::Float(f)),
+        Value::String(s) => Ok(Data::String(s)),
+        Value::Path(p) => Ok(Data::Path(p)),
+        Value::Data(d) => Ok(d),
+        Value::Struct(sv) => Ok(sv.to_data()),
+        Value::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter().cloned() {
+                out.push(value_to_data(item)?);
+            }
+            Ok(Data::List(Arc::from(out)))
+        }
+        Value::Inline(_) | Value::Block(_) | Value::Function(_) | Value::Builtin(_, _) => {
+            Err(ExecutionError::RuntimeTypeError(format!(
+                "non-POD value of type `{}` cannot be converted to `Data`",
+                value_type_name(&val)
+            )))
         }
     }
+}
+
+fn data_to_typed_value(
+    data: &Data,
+    ty: &Type,
+    struct_schemas: &HashMap<TypeId, StructSigKind>,
+) -> Result<Value, ExecutionError> {
+    match ty {
+        Type::Data => Ok(Value::Data(data.clone())),
+        Type::Unit => match data {
+            Data::Unit => Ok(Value::Unit),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `Unit`, found `{}`",
+                data_type_name(data)
+            ))),
+        },
+        Type::Bool => match data {
+            Data::Bool(b) => Ok(Value::Bool(*b)),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `Bool`, found `{}`",
+                data_type_name(data)
+            ))),
+        },
+        Type::Int => match data {
+            Data::Int(n) => Ok(Value::Int(*n)),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `Int`, found `{}`",
+                data_type_name(data)
+            ))),
+        },
+        Type::Float => match data {
+            Data::Float(f) => Ok(Value::Float(*f)),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `Float`, found `{}`",
+                data_type_name(data)
+            ))),
+        },
+        Type::String => match data {
+            Data::String(s) => Ok(Value::String(Arc::clone(s))),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `String`, found `{}`",
+                data_type_name(data)
+            ))),
+        },
+        Type::Path => match data {
+            Data::Path(p) => Ok(Value::Path(p.clone())),
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `Path`, found `{}`",
+                data_type_name(data)
+            ))),
+        },
+        Type::List(elem) => match data {
+            Data::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    out.push(data_to_typed_value(item, elem, struct_schemas)?);
+                }
+                Ok(Value::List(Arc::from(out)))
+            }
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `{}`, found `{}`",
+                format_type(ty),
+                data_type_name(data)
+            ))),
+        },
+        Type::Struct(expected_tid) => match data {
+            Data::Struct(type_id, fields) => {
+                let sv = StructValue {
+                    type_id: type_id.clone(),
+                    fields: fields.clone(),
+                };
+                let normalized =
+                    validate_and_normalize_struct(&sv, Some(expected_tid), struct_schemas)
+                        .map_err(ExecutionError::RuntimeTypeError)?;
+                Ok(Value::Struct(Arc::new(normalized)))
+            }
+            _ => Err(ExecutionError::RuntimeTypeError(format!(
+                "expected `{}`, found `{}`",
+                format_type(ty),
+                data_type_name(data)
+            ))),
+        },
+        _ => Err(ExecutionError::RuntimeTypeError(format!(
+            "unsupported POD field type `{}`",
+            format_type(ty)
+        ))),
+    }
+}
+
+fn type_contains_content(ty: &Type) -> bool {
+    match ty {
+        Type::Inline | Type::Block => true,
+        Type::List(elem) => type_contains_content(elem),
+        _ => false,
+    }
+}
+
+fn value_to_custom_value(val: Value, ty: &Type) -> Result<CustomValue, ExecutionError> {
+    match val {
+        Value::Unit => Ok(CustomValue::Unit),
+        Value::Bool(b) => Ok(CustomValue::Bool(b)),
+        Value::Int(n) => Ok(CustomValue::Int(n)),
+        Value::Float(f) => Ok(CustomValue::Float(f)),
+        Value::String(s) => Ok(CustomValue::String(s)),
+        Value::Path(p) => Ok(CustomValue::Path(p)),
+        Value::Inline(i) => Ok(CustomValue::Inline(i)),
+        Value::Block(b) => Ok(CustomValue::Block(b)),
+        Value::Data(d) => Ok(CustomValue::Data(d)),
+        Value::Struct(sv) => Ok(CustomValue::Data(sv.to_data())),
+        Value::List(items) => {
+            let elem_ty = match ty {
+                Type::List(elem) => elem.as_ref(),
+                _ => &Type::Data,
+            };
+            let is_content = type_contains_content(elem_ty);
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter().cloned() {
+                out.push(value_to_custom_value(item, elem_ty)?);
+            }
+            if is_content {
+                Ok(CustomValue::ContentList(Arc::from(out)))
+            } else {
+                Ok(CustomValue::DataList(Arc::from(out)))
+            }
+        }
+        Value::Function(_) | Value::Builtin(_, _) => {
+            Err(ExecutionError::RuntimeTypeError(
+                "function values cannot be passed as custom component properties".into(),
+            ))
+        }
+    }
+}
+
+fn eval_attr_list(
+    ctx: &EvalCtx<'_>,
+    attr_exprs: &[CheckedExpr],
+    stack: &mut Vec<Value>,
+    base: usize,
+    depth: usize,
+    call_span: Span,
+) -> Result<Attrs, ExecutionError> {
+    if attr_exprs.is_empty() {
+        return Ok(Attrs::empty());
+    }
+    let mut items = Vec::with_capacity(attr_exprs.len());
+    for attr_expr in attr_exprs {
+        let val = evaluate(ctx, attr_expr, stack, base, depth, call_span)?;
+        items.push(value_to_data(val)?);
+    }
+    Ok(Attrs::from_items(items))
 }
 
 fn evaluate(
@@ -656,6 +1153,7 @@ fn evaluate(
         C::Int(n) => Ok(Value::Int(*n)),
         C::Float(f) => Ok(Value::Float(*f)),
         C::String(s) => Ok(Value::String(Arc::clone(s))),
+        C::Path(p) => Ok(Value::Path(p.clone())),
         C::Local(slot) => Ok(stack[base + slot].clone()),
         C::Function(id) => Ok(Value::Function(FunctionValue(*id))),
         C::Builtin(builtin, span) => Ok(Value::Builtin(*builtin, *span)),
@@ -667,10 +1165,15 @@ fn evaluate(
                 };
                 inlines.push(inline);
             }
+            let node_span = if !call_span.is_empty() {
+                call_span
+            } else {
+                *span
+            };
             Ok(Value::Inline(Inline::fragment(
                 inlines,
                 attrs.clone(),
-                *span,
+                node_span,
             )))
         }
         C::BlockFragment(items, attrs, span) => {
@@ -681,7 +1184,24 @@ fn evaluate(
                 };
                 blocks.push(block);
             }
-            Ok(Value::Block(Block::fragment(blocks, attrs.clone(), *span)))
+            let node_span = if !call_span.is_empty() {
+                call_span
+            } else {
+                *span
+            };
+            Ok(Value::Block(Block::fragment(
+                blocks,
+                attrs.clone(),
+                node_span,
+            )))
+        }
+        C::Document(body, attr_exprs, span) => {
+            let attrs = eval_attr_list(ctx, attr_exprs, stack, base, depth, call_span)?;
+            let Value::Block(body_block) = evaluate(ctx, body, stack, base, depth, call_span)?
+            else {
+                unreachable!("checked document body")
+            };
+            Ok(Value::Block(Block::document(body_block, attrs, *span)))
         }
         C::BlockTable {
             headers,
@@ -701,21 +1221,28 @@ fn evaluate(
             for row in rows {
                 let mut eval_row = Vec::with_capacity(row.len());
                 for cell in row {
-                    let Value::Inline(inl) = evaluate(ctx, cell, stack, base, depth, call_span)? else {
+                    let Value::Inline(inl) = evaluate(ctx, cell, stack, base, depth, call_span)?
+                    else {
                         unreachable!("checked table cell")
                     };
                     eval_row.push(inl);
                 }
                 eval_rows.push(Arc::from(eval_row));
             }
+            let node_span = if !call_span.is_empty() {
+                call_span
+            } else {
+                *span
+            };
+            let eval_attrs = eval_attr_list(ctx, attrs, stack, base, depth, call_span)?;
             Ok(Value::Block(Block::new(
                 BlockKind::Table {
                     headers: Arc::from(eval_headers),
                     alignments: Arc::clone(alignments),
                     rows: Arc::from(eval_rows),
                 },
-                attrs.clone(),
-                *span,
+                eval_attrs,
+                node_span,
             )))
         }
         C::List(items) => {
@@ -725,9 +1252,154 @@ fn evaluate(
             }
             Ok(Value::List(Arc::from(out)))
         }
+        C::DataDict(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let val = evaluate(ctx, v, stack, base, depth, call_span)?;
+                out.push((Arc::clone(k), value_to_data(val)?));
+            }
+            Ok(Value::Data(Data::dict(out)))
+        }
+        C::ToData(inner) => {
+            let val = evaluate(ctx, inner, stack, base, depth, call_span)?;
+            Ok(Value::Data(value_to_data(val)?))
+        }
+        C::StructUnit(type_id) => Ok(Value::Struct(Arc::new(StructValue::unit(type_id.clone())))),
+        C::StructTuple(type_id, args) => {
+            let mut items = Vec::with_capacity(args.len());
+            for arg in args {
+                let val = evaluate(ctx, arg, stack, base, depth, call_span)?;
+                items.push(value_to_data(val)?);
+            }
+            Ok(Value::Struct(Arc::new(StructValue::tuple(
+                type_id.clone(),
+                items,
+            ))))
+        }
+        C::StructNamed(type_id, fields) => {
+            let mut entries = Vec::with_capacity(fields.len());
+            for (name, expr) in fields {
+                let val = evaluate(ctx, expr, stack, base, depth, call_span)?;
+                entries.push((Arc::clone(name), value_to_data(val)?));
+            }
+            Ok(Value::Struct(Arc::new(StructValue::named(
+                type_id.clone(),
+                entries,
+            ))))
+        }
+        C::FieldAccess(receiver, idx, field_ty) => {
+            let Value::Struct(sv) = evaluate(ctx, receiver, stack, base, depth, call_span)? else {
+                return Err(ExecutionError::RuntimeTypeError(
+                    "field access receiver is not a struct".into(),
+                ));
+            };
+            let StructFields::Named(fields) = &sv.fields else {
+                return Err(ExecutionError::RuntimeTypeError(format!(
+                    "struct `{}` does not have named fields",
+                    sv.type_id
+                )));
+            };
+            let Some((_, field_val)) = fields.get(*idx) else {
+                return Err(ExecutionError::RuntimeTypeError(format!(
+                    "field index {idx} out of bounds for struct `{}`",
+                    sv.type_id
+                )));
+            };
+            data_to_typed_value(field_val, field_ty, ctx.struct_schemas)
+        }
+        C::TupleIndex(receiver, idx, field_ty) => {
+            let Value::Struct(sv) = evaluate(ctx, receiver, stack, base, depth, call_span)? else {
+                return Err(ExecutionError::RuntimeTypeError(
+                    "tuple index receiver is not a struct".into(),
+                ));
+            };
+            let StructFields::Tuple(items) = &sv.fields else {
+                return Err(ExecutionError::RuntimeTypeError(format!(
+                    "struct `{}` does not have tuple fields",
+                    sv.type_id
+                )));
+            };
+            let Some(item) = items.get(*idx) else {
+                return Err(ExecutionError::RuntimeTypeError(format!(
+                    "tuple index {idx} out of bounds for struct `{}`",
+                    sv.type_id
+                )));
+            };
+            data_to_typed_value(item, field_ty, ctx.struct_schemas)
+        }
+        C::TypedAttrs {
+            receiver,
+            is_block,
+            type_id,
+        } => {
+            let recv = evaluate(ctx, receiver, stack, base, depth, call_span)?;
+            let found = match (*is_block, recv) {
+                (true, Value::Block(b)) => b.node().attrs.typed(type_id),
+                (false, Value::Inline(i)) => i.node().attrs.typed(type_id),
+                _ => {
+                    return Err(ExecutionError::RuntimeTypeError(
+                        "typed attrs receiver has unexpected type".into(),
+                    ));
+                }
+            };
+            let mut values = Vec::with_capacity(found.len());
+            for sv in found {
+                let normalized =
+                    validate_and_normalize_struct(&sv, Some(type_id), ctx.struct_schemas)
+                        .map_err(ExecutionError::RuntimeTypeError)?;
+                values.push(Value::Struct(Arc::new(normalized)));
+            }
+            Ok(Value::List(Arc::from(values)))
+        }
+        C::TypedAttrOr {
+            receiver,
+            is_block,
+            type_id,
+            default,
+        } => {
+            let recv = evaluate(ctx, receiver, stack, base, depth, call_span)?;
+            let def_val = evaluate(ctx, default, stack, base, depth, call_span)?;
+            let found = match (*is_block, recv) {
+                (true, Value::Block(b)) => b.node().attrs.last_typed(type_id),
+                (false, Value::Inline(i)) => i.node().attrs.last_typed(type_id),
+                _ => {
+                    return Err(ExecutionError::RuntimeTypeError(
+                        "typed attr_or receiver has unexpected type".into(),
+                    ));
+                }
+            };
+            match found {
+                Some(sv) => {
+                    let normalized =
+                        validate_and_normalize_struct(&sv, Some(type_id), ctx.struct_schemas)
+                            .map_err(ExecutionError::RuntimeTypeError)?;
+                    Ok(Value::Struct(Arc::new(normalized)))
+                }
+                None => Ok(def_val),
+            }
+        }
+        C::HasTypedAttr {
+            receiver,
+            is_block,
+            type_id,
+        } => {
+            let recv = evaluate(ctx, receiver, stack, base, depth, call_span)?;
+            let has = match (*is_block, recv) {
+                (true, Value::Block(b)) => b.node().attrs.has_typed(type_id),
+                (false, Value::Inline(i)) => i.node().attrs.has_typed(type_id),
+                _ => {
+                    return Err(ExecutionError::RuntimeTypeError(
+                        "has_typed_attr receiver has unexpected type".into(),
+                    ));
+                }
+            };
+            Ok(Value::Bool(has))
+        }
         C::For(iterable, body) => {
             let Value::List(items) = evaluate(ctx, iterable, stack, base, depth, call_span)? else {
-                unreachable!("checked for iterable")
+                return Err(ExecutionError::RuntimeTypeError(
+                    "`for` iterable is not a list".into(),
+                ));
             };
             let mut out = Vec::with_capacity(items.len());
             for item in items.iter() {
@@ -747,14 +1419,16 @@ fn evaluate(
             span,
         } => {
             let mut eval_props = Vec::with_capacity(props.len());
-            for (k, expr) in props {
-                let val = value_to_custom_value(evaluate(ctx, expr, stack, base, depth, call_span)?);
+            for (k, expr, prop_ty) in props {
+                let raw_val = evaluate(ctx, expr, stack, base, depth, call_span)?;
+                let val = value_to_custom_value(raw_val, prop_ty)?;
                 eval_props.push((Arc::clone(k), val));
             }
             let eval_slot = match default_slot {
-                Some(expr) => Some(Box::new(value_to_custom_value(evaluate(
-                    ctx, expr, stack, base, depth, call_span,
-                )?))),
+                Some((expr, slot_ty)) => {
+                    let raw_val = evaluate(ctx, expr, stack, base, depth, call_span)?;
+                    Some(Box::new(value_to_custom_value(raw_val, slot_ty)?))
+                }
                 None => None,
             };
             let node_span = if !call_span.is_empty() {
@@ -782,11 +1456,14 @@ fn evaluate(
                 )))
             }
         }
-        C::AttachAttrs(inner, attrs) => match evaluate(ctx, inner, stack, base, depth, call_span)? {
-            Value::Inline(inline) => Ok(Value::Inline(inline.with_attrs(attrs.clone()))),
-            Value::Block(block) => Ok(Value::Block(block.with_attrs(attrs.clone()))),
-            _ => unreachable!("checked attribute target"),
-        },
+        C::AttachAttrs(inner, attr_exprs) => {
+            let attrs = eval_attr_list(ctx, attr_exprs, stack, base, depth, call_span)?;
+            match evaluate(ctx, inner, stack, base, depth, call_span)? {
+                Value::Inline(inline) => Ok(Value::Inline(inline.with_attrs(attrs))),
+                Value::Block(block) => Ok(Value::Block(block.with_attrs(attrs))),
+                _ => unreachable!("checked attribute target"),
+            }
+        }
         C::Let(initializer, body) => {
             let value = evaluate(ctx, initializer, stack, base, depth, call_span)?;
             stack.push(value);
@@ -856,7 +1533,7 @@ fn evaluate(
                 Some(s) => Some(evaluate(ctx, s, stack, base, depth, call_span)?),
                 None => None,
             };
-            let effective_span = if !span.is_empty() { *span } else { call_span };
+            let effective_span = if !call_span.is_empty() { call_span } else { *span };
             call_value(
                 ctx,
                 callee_value,
@@ -952,13 +1629,13 @@ fn call_value(
     }
 }
 
-fn attr_to_arc_str(value: &AttrValue) -> Arc<str> {
+fn attr_to_arc_str(value: &Data) -> Arc<str> {
     match value {
-        AttrValue::String(s) => Arc::clone(s),
-        AttrValue::Bool(b) => Arc::from(b.to_string()),
-        AttrValue::Int(n) => Arc::from(n.to_string()),
-        AttrValue::Float(f) => Arc::from(f.to_string()),
-        AttrValue::List(_) => Arc::from(value.to_string()),
+        Data::String(s) => Arc::clone(s),
+        Data::Bool(b) => Arc::from(b.to_string()),
+        Data::Int(n) => Arc::from(n.to_string()),
+        Data::Float(f) => Arc::from(f.to_string()),
+        other => Arc::from(other.to_string()),
     }
 }
 
@@ -975,6 +1652,12 @@ fn eval_builtin(
         match args.next() {
             Some(Value::String(s)) => s,
             _ => unreachable!("checked string builtin argument"),
+        }
+    };
+    let take_path = |args: &mut std::vec::IntoIter<Value>| -> ResourcePath {
+        match args.next() {
+            Some(Value::Path(p)) => p,
+            _ => unreachable!("checked path builtin argument"),
         }
     };
     let take_int = |args: &mut std::vec::IntoIter<Value>| -> i64 {
@@ -1013,10 +1696,10 @@ fn eval_builtin(
             _ => unreachable!("checked list builtin argument"),
         }
     };
-    let take_json = |args: &mut std::vec::IntoIter<Value>| -> JsonValue {
+    let take_data = |args: &mut std::vec::IntoIter<Value>| -> Data {
         match args.next() {
-            Some(Value::Json(j)) => j,
-            _ => unreachable!("checked json builtin argument"),
+            Some(Value::Data(d)) => d,
+            _ => unreachable!("checked data builtin argument"),
         }
     };
 
@@ -1062,11 +1745,29 @@ fn eval_builtin(
                 span,
             ))
         }
+        BuiltinFn::LinkPath => {
+            let target = take_path(&mut args);
+            let label = take_inline(&mut args);
+            Value::Inline(Inline::new(
+                InlineKind::LinkPath { target, label },
+                Attrs::empty(),
+                span,
+            ))
+        }
         BuiltinFn::Image => {
             let target = take_string(&mut args);
             let alt = take_string(&mut args);
             Value::Inline(Inline::new(
                 InlineKind::Image { target, alt },
+                Attrs::empty(),
+                span,
+            ))
+        }
+        BuiltinFn::ImagePath => {
+            let target = take_path(&mut args);
+            let alt = take_string(&mut args);
+            Value::Inline(Inline::new(
+                InlineKind::ImagePath { target, alt },
                 Attrs::empty(),
                 span,
             ))
@@ -1202,24 +1903,59 @@ fn eval_builtin(
             Value::Block(Block::fragment(items, Attrs::empty(), span))
         }
         BuiltinFn::ReadJson => {
-            let path = take_string(&mut args);
-            let json = ctx
-                .host
-                .read_json(ctx.doc_path, &path)
-                .map_err(ExecutionError::HostError)?;
-            Value::Json(json)
+            let path = take_path(&mut args);
+            let data = match path.root() {
+                ResourceRoot::Workspace => ctx
+                    .host
+                    .read_json(&path)
+                    .map_err(ExecutionError::HostError)?,
+                ResourceRoot::Package(pkg_id) => {
+                    ctx.host.on_package_read(pkg_id, path.rel());
+                    let text = match ctx
+                        .host
+                        .read_package_text(pkg_id, path.rel(), ctx.package_context)
+                    {
+                        Some(res) => res.map_err(ExecutionError::HostError)?,
+                        None => read_package_text(ctx.package_context, pkg_id, path.rel())
+                            .map_err(ExecutionError::HostError)?
+                            .to_string(),
+                    };
+                    Data::parse(&text).map_err(|err| {
+                        ExecutionError::HostError(format!("invalid JSON in `{path}`: {err}"))
+                    })?
+                }
+            };
+            Value::Data(data)
         }
         BuiltinFn::ReadText => {
-            let path = take_string(&mut args);
-            let text = ctx
-                .host
-                .read_text(ctx.doc_path, &path)
-                .map_err(ExecutionError::HostError)?;
+            let path = take_path(&mut args);
+            let text = match path.root() {
+                ResourceRoot::Workspace => ctx
+                    .host
+                    .read_text(&path)
+                    .map_err(ExecutionError::HostError)?,
+                ResourceRoot::Package(pkg_id) => {
+                    ctx.host.on_package_read(pkg_id, path.rel());
+                    match ctx
+                        .host
+                        .read_package_text(pkg_id, path.rel(), ctx.package_context)
+                    {
+                        Some(res) => res.map_err(ExecutionError::HostError)?,
+                        None => read_package_text(ctx.package_context, pkg_id, path.rel())
+                            .map_err(ExecutionError::HostError)?
+                            .to_string(),
+                    }
+                }
+            };
             Value::String(Arc::from(text))
         }
         BuiltinFn::Panic => {
             let message = take_string(&mut args);
             return Err(ExecutionError::Panic(message.to_string()));
+        }
+        BuiltinFn::ToData => {
+            let val = args.next().expect("checked data() argument");
+            Value::Data(value_to_data(val)?)
         }
         BuiltinFn::IntToString => Value::String(Arc::from(take_int(&mut args).to_string())),
         BuiltinFn::FloatToString => Value::String(Arc::from(take_float(&mut args).to_string())),
@@ -1246,45 +1982,56 @@ fn eval_builtin(
             Value::String(Arc::from(text.replace(&*from, &*to)))
         }
         BuiltinFn::StringTrim => Value::String(Arc::from(take_string(&mut args).trim())),
+        BuiltinFn::PathJoin => {
+            let base = take_path(&mut args);
+            let rel = take_string(&mut args);
+            let joined = base
+                .join(&rel)
+                .map_err(|err| ExecutionError::InvalidPath {
+                    message: err.to_string(),
+                    span,
+                })?;
+            Value::Path(joined)
+        }
         BuiltinFn::ListLen => Value::Int(take_list(&mut args).len() as i64),
-        BuiltinFn::JsonGet => {
-            let json = take_json(&mut args);
+        BuiltinFn::DataGet => {
+            let data = take_data(&mut args);
             let key = take_string(&mut args);
-            Value::Json(json.get(&key))
+            Value::Data(data.get(&key))
         }
-        BuiltinFn::JsonAt => {
-            let json = take_json(&mut args);
+        BuiltinFn::DataAt => {
+            let data = take_data(&mut args);
             let index = take_int(&mut args);
-            Value::Json(json.at(index))
+            Value::Data(data.at(index))
         }
-        BuiltinFn::JsonAsString => {
-            let json = take_json(&mut args);
+        BuiltinFn::DataAsString => {
+            let data = take_data(&mut args);
             let default = take_string(&mut args);
-            Value::String(json.as_string(&default))
+            Value::String(data.as_string(&default))
         }
-        BuiltinFn::JsonAsInt => {
-            let json = take_json(&mut args);
+        BuiltinFn::DataAsInt => {
+            let data = take_data(&mut args);
             let default = take_int(&mut args);
-            Value::Int(json.as_int(default))
+            Value::Int(data.as_int(default))
         }
-        BuiltinFn::JsonAsBool => {
-            let json = take_json(&mut args);
+        BuiltinFn::DataAsBool => {
+            let data = take_data(&mut args);
             let default = take_bool(&mut args);
-            Value::Bool(json.as_bool(default))
+            Value::Bool(data.as_bool(default))
         }
-        BuiltinFn::JsonAsList => {
-            let json = take_json(&mut args);
-            let list = json.as_list();
-            let values: Vec<Value> = list.iter().cloned().map(Value::Json).collect();
+        BuiltinFn::DataAsList => {
+            let data = take_data(&mut args);
+            let list = data.as_list();
+            let values: Vec<Value> = list.iter().cloned().map(Value::Data).collect();
             Value::List(Arc::from(values))
         }
-        BuiltinFn::JsonLen => {
-            let json = take_json(&mut args);
-            Value::Int(json.len())
+        BuiltinFn::DataLen => {
+            let data = take_data(&mut args);
+            Value::Int(data.len())
         }
-        BuiltinFn::JsonIsNull => {
-            let json = take_json(&mut args);
-            Value::Bool(json.is_null())
+        BuiltinFn::DataIsNull => {
+            let data = take_data(&mut args);
+            Value::Bool(data.is_null())
         }
         BuiltinFn::InlinePlainText => {
             let inline = take_inline(&mut args);
@@ -1294,7 +2041,7 @@ fn eval_builtin(
             let inline = take_inline(&mut args);
             let key = take_string(&mut args);
             let value = take_string(&mut args);
-            Value::Inline(inline.with_attr(key, AttrValue::String(value)))
+            Value::Inline(inline.with_attr(key, Data::String(value)))
         }
         BuiltinFn::InlineAttrOr => {
             let inline = take_inline(&mut args);
@@ -1351,7 +2098,7 @@ fn eval_builtin(
             let block = take_block(&mut args);
             let key = take_string(&mut args);
             let value = take_string(&mut args);
-            Value::Block(block.with_attr(key, AttrValue::String(value)))
+            Value::Block(block.with_attr(key, Data::String(value)))
         }
         BuiltinFn::BlockAttrOr => {
             let block = take_block(&mut args);
@@ -1404,9 +2151,11 @@ fn value_eq(a: &Value, b: &Value) -> bool {
         (Value::Int(x), Value::Int(y)) => x == y,
         (Value::Float(x), Value::Float(y)) => x == y,
         (Value::String(x), Value::String(y)) => x == y,
+        (Value::Path(x), Value::Path(y)) => x == y,
         (Value::Inline(x), Value::Inline(y)) => x == y,
         (Value::Block(x), Value::Block(y)) => x == y,
-        (Value::Json(x), Value::Json(y)) => x == y,
+        (Value::Data(x), Value::Data(y)) => x == y,
+        (Value::Struct(x), Value::Struct(y)) => x == y,
         (Value::List(xs), Value::List(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| value_eq(x, y))
         }

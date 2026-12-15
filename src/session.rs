@@ -18,18 +18,21 @@ use std::sync::{Arc, Mutex};
 
 use comemo::{Track, Tracked, memoize, track};
 use notist_core::{
-    CheckedProject, CoreDiagnostic, DataHost, Decl, DiagnosticPhase, DocumentError, EditorDocument,
-    EvalLimits, Import, JsonValue, LineIndex, ProjectDiagnosticKind, ReplacementErrorKind,
-    ReplacementSpec, Span, TypeError, Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue,
-    check_project, format_replacement_error,
+    Block, CheckedProject, CoreDiagnostic, Data, DataHost, Decl, DiagnosticPhase, DocumentError,
+    EditorDocument, EvalLimits, Import, LineIndex, ModuleOrigin, PackageId, PackageImportContext,
+    ParseResult, ProjectDiagnosticKind, ReplacementErrorKind, ReplacementSpec, ResourcePath,
+    ResourceRoot, Span, TypeError, Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue,
+    check_project_with_context, format_replacement_error,
     ide::{
         CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
         HoverInfo, LinkWarning, SemanticToken, SharedIdeModules, SignatureHelpInfo,
         SingleDocAnalysis, SymbolKind, WorkspaceAnalysis, check_document_images,
-        check_document_links, extract_document_summary, is_valid_anchor_id, is_valid_ident,
+        check_document_links, check_document_paths_with_context,
+        extract_document_summary_with_context, is_valid_anchor_id, is_valid_ident,
         relative_posix_path, resolve_local_link_target,
     },
-    normalize_path, parse_file, parse_markdown_editor_decor, resolve_import_path,
+    normalize_module_key, normalize_path, parse_document, parse_file,
+    parse_markdown_editor_decor,
 };
 
 static NEXT_FILE_REV: AtomicU64 = AtomicU64::new(1);
@@ -91,18 +94,51 @@ impl Hash for VersionedReplacements {
     }
 }
 
+#[derive(Debug, Clone)]
+struct VersionedPackageContext {
+    rev: u64,
+    ctx: Arc<PackageImportContext>,
+}
+
+impl Default for VersionedPackageContext {
+    fn default() -> Self {
+        Self {
+            rev: next_global_rev(),
+            ctx: Arc::new(PackageImportContext::default()),
+        }
+    }
+}
+
+impl PartialEq for VersionedPackageContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.rev == other.rev
+    }
+}
+
+impl Eq for VersionedPackageContext {}
+
+impl Hash for VersionedPackageContext {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.rev.hash(state);
+    }
+}
+
 struct WorkspaceWorld {
     files: BTreeMap<String, VersionedStr>,
+    package_data: BTreeMap<(PackageId, String), VersionedStr>,
     manifest_rev: u64,
     replacements: VersionedReplacements,
+    package_context: VersionedPackageContext,
 }
 
 impl Default for WorkspaceWorld {
     fn default() -> Self {
         Self {
             files: BTreeMap::new(),
+            package_data: BTreeMap::new(),
             manifest_rev: next_global_rev(),
             replacements: VersionedReplacements::default(),
+            package_context: VersionedPackageContext::default(),
         }
     }
 }
@@ -111,6 +147,10 @@ impl Default for WorkspaceWorld {
 impl WorkspaceWorld {
     fn file(&self, path: &str) -> Option<VersionedStr> {
         self.files.get(path).cloned()
+    }
+
+    fn package_data(&self, pkg: &PackageId, rel: &str) -> Option<VersionedStr> {
+        self.package_data.get(&(pkg.clone(), rel.to_owned())).cloned()
     }
 
     fn all_source_paths(&self) -> Arc<[String]> {
@@ -127,10 +167,26 @@ impl WorkspaceWorld {
     fn replacements(&self) -> VersionedReplacements {
         self.replacements.clone()
     }
+
+    fn package_context(&self) -> VersionedPackageContext {
+        self.package_context.clone()
+    }
 }
 
 fn is_source_path(path: &str) -> bool {
-    path.ends_with(".not") || path.ends_with(".md") || path.ends_with(".markdown")
+    path.ends_with(".not")
+        || path.ends_with(".md")
+        || path.ends_with(".markdown")
+        || path.ends_with(".nmd")
+        || path.ends_with(".notmd")
+}
+
+fn parse_source_file(path: &str, source: &str) -> ParseResult {
+    if path.ends_with(".not") {
+        parse_file(path, source)
+    } else {
+        parse_document(source)
+    }
 }
 
 /// Result of evaluating a single live-preview widget slot in a document.
@@ -154,6 +210,26 @@ pub struct DocumentWidgets {
     /// Normalized relative data paths requested by `read_json`/`read_text`
     /// that are not yet present in the session.
     pub missing_data: Vec<String>,
+    /// Workspace data paths observed during evaluation.
+    pub observed_workspace_reads: Vec<String>,
+    /// Package data `(PackageId, rel_path)` files observed during evaluation (`D6`).
+    pub observed_package_reads: Vec<(PackageId, String)>,
+}
+
+/// Complete full-document evaluation result for preview rendering.
+#[derive(Debug, Clone)]
+pub struct EvaluatedDocument {
+    pub value: Result<Block, String>,
+    /// Normalized relative `.not` import paths referenced by the document (or
+    /// its transitive imports) that are not yet present in the session.
+    pub missing_imports: Vec<String>,
+    /// Normalized relative data paths requested by `read_json`/`read_text`
+    /// that are not yet present in the session.
+    pub missing_data: Vec<String>,
+    /// Workspace data paths observed during evaluation.
+    pub observed_workspace_reads: Vec<String>,
+    /// Package data `(PackageId, rel_path)` files observed during evaluation (`D6`).
+    pub observed_package_reads: Vec<(PackageId, String)>,
 }
 
 /// A cross-workspace reference or Markdown backlink location.
@@ -203,6 +279,7 @@ pub enum WorkspaceDiagnosticKind {
     Type,
     Link,
     Image,
+    Path,
     Replacement,
 }
 
@@ -214,6 +291,7 @@ impl WorkspaceDiagnosticKind {
             Self::Type => "type",
             Self::Link => "link",
             Self::Image => "image",
+            Self::Path => "path",
             Self::Replacement => "replacement",
         }
     }
@@ -225,6 +303,7 @@ impl WorkspaceDiagnosticKind {
             Self::Type => "notc:type",
             Self::Link => "notist:link",
             Self::Image => "notist:image",
+            Self::Path => "notist:path",
             Self::Replacement => "notist:replacement",
         }
     }
@@ -252,6 +331,7 @@ pub struct CodeActionSuggestion {
 /// Incremental, pure-memory workspace session backed by [`comemo`].
 pub struct WorkspaceSession {
     world: WorkspaceWorld,
+    mounted_notist_modules: BTreeMap<String, Arc<str>>,
     widget_limits: EvalLimits,
     evict_age: usize,
 }
@@ -266,6 +346,7 @@ impl WorkspaceSession {
     pub fn new() -> Self {
         Self {
             world: WorkspaceWorld::default(),
+            mounted_notist_modules: BTreeMap::new(),
             widget_limits: EvalLimits {
                 max_call_depth: 64,
                 max_steps: Some(100_000),
@@ -280,6 +361,58 @@ impl WorkspaceSession {
         self
     }
 
+    /// Mount a virtual `.not` module under the built-in `"notist"` package.
+    /// Mounted modules are preserved across [`Self::set_package_context`] calls.
+    pub fn mount_notist_module(&mut self, rel_path: &str, source: impl Into<Arc<str>>) -> bool {
+        let Some(norm) = normalize_path(rel_path) else {
+            return false;
+        };
+        let src: Arc<str> = source.into();
+        if self
+            .mounted_notist_modules
+            .get(&norm)
+            .is_some_and(|existing| existing.as_ref() == src.as_ref())
+        {
+            return false;
+        }
+        self.mounted_notist_modules.insert(norm.clone(), Arc::clone(&src));
+        let mut ctx = (*self.world.package_context.ctx).clone();
+        ctx.mount_notist_module(&norm, src);
+        self.world.package_context = VersionedPackageContext {
+            rev: next_global_rev(),
+            ctx: Arc::new(ctx),
+        };
+        true
+    }
+
+    /// Mount multiple virtual `(rel_path, source)` `.not` modules under `"notist"`.
+    pub fn mount_notist_modules<P, S>(
+        &mut self,
+        modules: impl IntoIterator<Item = (P, S)>,
+    ) -> bool
+    where
+        P: AsRef<str>,
+        S: Into<Arc<str>>,
+    {
+        let mut changed = false;
+        for (rel_path, source) in modules {
+            if self.mount_notist_module(rel_path.as_ref(), source) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Look up the source of a mounted virtual `"notist"` module by its canonical
+    /// module key (e.g. `"notist/ssg/lib.not"` or `"notist/ssg/book.not"`).
+    pub fn notist_module_source(&self, module_key: &str) -> Option<Arc<str>> {
+        self.world
+            .package_context
+            .ctx
+            .notist_module_source(module_key)
+            .cloned()
+    }
+
     /// Update active `Notist.toml` declaration replacement specifications.
     /// Returns `true` if the effective replacement list changed.
     pub fn set_replacements(&mut self, specs: Vec<ReplacementSpec>) -> bool {
@@ -290,6 +423,99 @@ impl WorkspaceSession {
             rev: next_global_rev(),
             specs: Arc::from(specs),
         };
+        true
+    }
+
+    /// Update active package & builtin import context for this workspace.
+    /// Any virtual `"notist"` modules mounted via [`Self::mount_notist_module`] /
+    /// [`Self::mount_notist_modules`] are preserved automatically.
+    /// Returns `true` if the effective context changed.
+    pub fn set_package_context(&mut self, mut ctx: PackageImportContext) -> bool {
+        for (rel_path, source) in &self.mounted_notist_modules {
+            if !ctx.notist_modules.contains_key(rel_path) {
+                ctx.mount_notist_module(rel_path, Arc::clone(source));
+            }
+        }
+        if self.world.package_context.ctx.as_ref() == &ctx {
+            return false;
+        }
+        self.world.package_context = VersionedPackageContext {
+            rev: next_global_rev(),
+            ctx: Arc::new(ctx),
+        };
+        true
+    }
+
+    /// Return the current monotonic revision of the active [`PackageImportContext`].
+    /// Remains unchanged when structurally equivalent contexts are passed to
+    /// [`Self::set_package_context`] (`D6`).
+    pub fn package_context_revision(&self) -> u64 {
+        self.world.package_context.rev
+    }
+
+    /// Return a shared handle to the active [`PackageImportContext`].
+    pub fn package_context(&self) -> &Arc<PackageImportContext> {
+        &self.world.package_context.ctx
+    }
+
+    /// Insert or update a tracked package data file (`read_text`/`read_json`)
+    /// so `comemo` invalidates ONLY evaluations that read `(pkg, rel)` (`D6`).
+    /// Returns `true` if the stored text actually changed.
+    pub fn set_package_data(
+        &mut self,
+        pkg: &PackageId,
+        rel: &str,
+        content: impl Into<Arc<str>>,
+    ) -> bool {
+        let Some(norm_rel) = normalize_path(rel) else {
+            return false;
+        };
+        let key = (pkg.clone(), norm_rel);
+        let text: Arc<str> = content.into();
+        if let Some(existing) = self.world.package_data.get(&key)
+            && existing.text.as_ref() == text.as_ref()
+        {
+            return false;
+        }
+        self.world.package_data.insert(
+            key,
+            VersionedStr {
+                rev: next_global_rev(),
+                text,
+            },
+        );
+        true
+    }
+
+    /// Remove a tracked package data file entry (e.g. when deleted on disk).
+    pub fn remove_package_data(&mut self, pkg: &PackageId, rel: &str) -> bool {
+        let Some(norm_rel) = normalize_path(rel) else {
+            return false;
+        };
+        self.world
+            .package_data
+            .remove(&(pkg.clone(), norm_rel))
+            .is_some()
+    }
+
+    /// Return `true` iff `module` belongs to a writable origin (`Workspace` or
+    /// local `path+` package). Built-in `"notist"` virtual modules and Git
+    /// snapshots (`git+...`) are strictly read-only (`L5`).
+    pub fn is_module_writable(&self, module: &str) -> bool {
+        let norm = normalize_virtual_path(module);
+        let ctx = &self.world.package_context.ctx;
+        if let Some(origin) = ctx.module_origin(&norm) {
+            return match origin {
+                ModuleOrigin::Workspace { .. } => true,
+                ModuleOrigin::Builtin { .. } => false,
+                ModuleOrigin::Package { package_id, .. } => {
+                    package_id.as_str().starts_with("path+")
+                }
+            };
+        }
+        if ctx.is_builtin_module(&norm) || norm.starts_with("git+") {
+            return false;
+        }
         true
     }
 
@@ -530,6 +756,75 @@ impl WorkspaceSession {
         })
     }
 
+    /// Check whether a workspace-relative path (file or directory) exists in
+    /// this session or according to `extra_exists`.
+    fn workspace_path_exists(&self, target_rel: &str, extra_exists: &impl Fn(&str) -> bool) -> bool {
+        if target_rel.is_empty() {
+            return true;
+        }
+        if !self
+            .world
+            .package_context
+            .ctx
+            .is_external_or_builtin_module(target_rel)
+            && self.world.files.contains_key(target_rel)
+        {
+            return true;
+        }
+        let dir_prefix = format!("{target_rel}/");
+        if self.world.files.keys().any(|k| {
+            !self
+                .world
+                .package_context
+                .ctx
+                .is_external_or_builtin_module(k)
+                && k.starts_with(&dir_prefix)
+        }) {
+            return true;
+        }
+        extra_exists(target_rel)
+    }
+
+    fn resource_path_exists(
+        &self,
+        path: &ResourcePath,
+        extra_exists: &impl Fn(&str) -> bool,
+    ) -> bool {
+        if path.is_root() {
+            return true;
+        }
+        match path.root() {
+            ResourceRoot::Workspace => self.workspace_path_exists(path.rel(), extra_exists),
+            ResourceRoot::Package(pkg_id) => self
+                .world
+                .package_context
+                .ctx
+                .package_path_exists(pkg_id, path.rel()),
+        }
+    }
+
+    /// Per-file incremental static `p"..."` path literal warnings for `path`.
+    pub fn file_path_warnings(
+        &self,
+        path: &str,
+        extra_exists: impl Fn(&str) -> bool,
+    ) -> Vec<LinkWarning> {
+        let norm = normalize_virtual_path(path);
+        let tracked = self.world.track();
+        let Some(summary) = memo_document_summary(tracked, &norm) else {
+            return Vec::new();
+        };
+        if summary.paths.is_empty() {
+            return Vec::new();
+        }
+        check_document_paths_with_context(
+            &norm,
+            &summary.paths,
+            &self.world.package_context.ctx,
+            |resolved| self.resource_path_exists(resolved, &extra_exists),
+        )
+    }
+
     /// Memoized static diagnostics for active `Notist.toml` replacement rules.
     pub fn replacement_diagnostics(&self) -> Vec<WorkspaceDiagnostic> {
         memo_replacement_diagnostics(self.world.track()).to_vec()
@@ -586,6 +881,16 @@ impl WorkspaceSession {
             }
         }
 
+        for warn in self.file_path_warnings(&norm, &extra_exists) {
+            out.push(WorkspaceDiagnostic {
+                module: norm.clone(),
+                span: warn.span,
+                severity: DiagnosticSeverity::Warning,
+                kind: WorkspaceDiagnosticKind::Path,
+                message: warn.message,
+            });
+        }
+
         for diag in self.replacement_diagnostics() {
             if diag.module == norm {
                 out.push(diag);
@@ -606,11 +911,48 @@ impl WorkspaceSession {
 
     /// Per-file hover info at UTF-8 `byte_offset`.
     pub fn file_hover(&self, path: &str, byte_offset: u32) -> Option<HoverInfo> {
+        self.file_hover_with_exists(path, byte_offset, |_| false)
+    }
+
+    /// Per-file hover info at UTF-8 `byte_offset`, enriching `p"..."` path
+    /// literals with target existence status via `extra_exists`.
+    pub fn file_hover_with_exists(
+        &self,
+        path: &str,
+        byte_offset: u32,
+        extra_exists: impl Fn(&str) -> bool,
+    ) -> Option<HoverInfo> {
         let norm = normalize_virtual_path(path);
         if !self.world.files.contains_key(&norm) {
             return None;
         }
         let tracked = self.world.track();
+        if let Some(summary) = memo_document_summary(tracked, &norm)
+            && let Some(item) = summary
+                .paths
+                .iter()
+                .find(|p| p.span.contains_inclusive(byte_offset))
+            && !item.raw.is_empty()
+            && let Ok(resolved) = ResourcePath::resolve_with_context(
+                &norm,
+                &item.raw,
+                &self.world.package_context.ctx,
+            )
+        {
+            let exists = self.resource_path_exists(&resolved, &extra_exists);
+            let status = if exists { "exists" } else { "not found" };
+            let detail = match resolved.root() {
+                ResourceRoot::Workspace => format!("Workspace path: `{resolved}` ({status})"),
+                ResourceRoot::Package(pkg_id) => {
+                    let rel_display = if resolved.is_root() { "." } else { resolved.rel() };
+                    format!("Package `{pkg_id}` path: `{rel_display}` ({status})")
+                }
+            };
+            return Some(HoverInfo {
+                span: item.span,
+                contents: format!("```not\nPath: {resolved}\n```\n\n{detail}"),
+            });
+        }
         if norm.ends_with(".not") {
             let shared = shared_ide_for_not_file(tracked, &norm);
             shared.hover(&norm, byte_offset).cloned()
@@ -634,9 +976,21 @@ impl WorkspaceSession {
         }
     }
 
-    /// Per-file completions at UTF-8 `byte_offset` (covering `#import` paths,
-    /// Markdown link paths & `#anchor`s, and `.not`/Notist code symbols).
+    /// Per-file completions at UTF-8 `byte_offset` (covering `p"..."` paths,
+    /// `#import` paths, Markdown link paths & `#anchor`s, and `.not`/Notist code symbols).
     pub fn file_completions(&self, path: &str, byte_offset: u32) -> Vec<CompletionCandidate> {
+        self.file_completions_with_extra_paths(path, byte_offset, &[])
+    }
+
+    /// Per-file completions at UTF-8 `byte_offset`, supplying additional
+    /// workspace-relative file paths (e.g. non-source assets on disk) for
+    /// `p"..."` path literal completions.
+    pub fn file_completions_with_extra_paths(
+        &self,
+        path: &str,
+        byte_offset: u32,
+        extra_paths: &[String],
+    ) -> Vec<CompletionCandidate> {
         let norm = normalize_virtual_path(path);
         let Some(file) = self.world.files.get(&norm) else {
             return Vec::new();
@@ -648,6 +1002,7 @@ impl WorkspaceSession {
             &norm,
             &file.text,
             byte_offset as usize,
+            extra_paths,
         ) {
             return items;
         }
@@ -893,15 +1248,32 @@ impl WorkspaceSession {
     }
 
     /// Compute workspace-wide edits to safely rename a local variable/parameter,
-    /// user `.not` function/method, or explicit `@(id: "...")` anchor.
+    /// local import alias, user `.not` function/method, or explicit `@(id: "...")` anchor.
+    ///
+    /// Strictly refuses renaming symbols defined in read-only origins (`Builtin` or
+    /// Git-sourced `Package`) and verifies every outgoing edit targets a writable file (`L5`).
     pub fn rename(
         &self,
         path: &str,
         byte_offset: u32,
         new_name: &str,
     ) -> Result<Vec<TextReplacement>, String> {
-        let Some(target) = self.resolve_rename_target(path, byte_offset) else {
-            return Err("symbol at cursor cannot be renamed".into());
+        let target = match self.resolve_rename_target(path, byte_offset) {
+            Some(target) => target,
+            None => {
+                // Provide an explicit refusal message if the cursor points at a
+                // symbol defined in a read-only module (`Builtin` or Git `Package`).
+                let norm = normalize_virtual_path(path);
+                if let Some(def) = self.file_goto_definition(&norm, byte_offset)
+                    && !self.is_module_writable(&def.module)
+                {
+                    return Err(format!(
+                        "cannot rename symbol defined in read-only module `{}`",
+                        def.module
+                    ));
+                }
+                return Err("symbol at cursor cannot be renamed".into());
+            }
         };
         let tracked = self.world.track();
         let mut edits = Vec::new();
@@ -912,6 +1284,9 @@ impl WorkspaceSession {
                 old_name,
                 ..
             } => {
+                if !self.is_module_writable(&module) {
+                    return Err(format!("cannot edit read-only module `{module}`"));
+                }
                 if !is_valid_ident(new_name) {
                     return Err(format!("`{new_name}` is not a valid Notist identifier"));
                 }
@@ -938,6 +1313,12 @@ impl WorkspaceSession {
                 }
                 let refs = self.file_references(path, byte_offset, true);
                 for r in refs {
+                    if !self.is_module_writable(&r.module) {
+                        return Err(format!(
+                            "cannot rename symbol because reference or definition resides in read-only module `{}`",
+                            r.module
+                        ));
+                    }
                     let Some(file) = self.world.files.get(&r.module) else {
                         continue;
                     };
@@ -958,6 +1339,11 @@ impl WorkspaceSession {
                 decl_value_span,
                 ..
             } => {
+                if !self.is_module_writable(&target_module) {
+                    return Err(format!(
+                        "cannot rename anchor in read-only module `{target_module}`"
+                    ));
+                }
                 if !is_valid_anchor_id(new_name) {
                     return Err(format!("`{new_name}` is not a valid anchor id"));
                 }
@@ -992,6 +1378,16 @@ impl WorkspaceSession {
                         }
                     }
                 }
+            }
+        }
+
+        // Final safety invariant: reject the entire rename if ANY edit targets a read-only module.
+        for edit in &edits {
+            if !self.is_module_writable(&edit.module) {
+                return Err(format!(
+                    "refusing rename targeting read-only module `{}`",
+                    edit.module
+                ));
             }
         }
 
@@ -1135,6 +1531,9 @@ impl WorkspaceSession {
                 .copied()
                 .find(|s| !s.is_empty() && s.contains_inclusive(byte_offset))
         {
+            if !self.is_module_writable(&norm) {
+                return None;
+            }
             let old_name = slice_span(&file.text, placeholder_span)?.to_owned();
             if is_valid_ident(&old_name) {
                 return Some(RenameTarget::Local {
@@ -1195,8 +1594,12 @@ impl WorkspaceSession {
         } else {
             memo_single_doc_analysis(tracked, &norm)?.goto_definition(byte_offset)?
         };
-        // Only user `.not` declarations with non-empty `name_span` can be renamed (not module paths or built-ins).
-        if !target.module.ends_with(".not") || target.span.is_empty() {
+        // Only writable user `.not` declarations with non-empty `name_span` can be
+        // renamed (never built-ins or read-only Git package snapshots, `L5`).
+        if !target.module.ends_with(".not")
+            || target.span.is_empty()
+            || !self.is_module_writable(&target.module)
+        {
             return None;
         }
         let target_file = self.world.files.get(&target.module)?;
@@ -1227,6 +1630,7 @@ impl WorkspaceSession {
         norm: &str,
         source: &str,
         offset: usize,
+        extra_paths: &[String],
     ) -> Option<Vec<CompletionCandidate>> {
         let offset = offset.min(source.len());
         let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
@@ -1235,6 +1639,125 @@ impl WorkspaceSession {
             .map_or(source.len(), |i| offset + i);
         let before = &source[line_start..offset];
         let trimmed = before.trim_start();
+
+        // 0. Path literal `p"..."` completion (works in both `.not` and `.md`,
+        //    supporting both relative and `/`-anchored workspace OR package root paths `D7.1`).
+        if let Some(content_start_rel) = find_active_path_literal(before) {
+            let path_start = line_start + content_start_rel;
+            let path_end = find_closing_quote(&source[offset..line_end])
+                .map_or(offset, |rel| offset + rel);
+            let partial = &source[path_start..offset];
+            let replace_span = Span::new(path_start as u32, path_end as u32);
+            let root_relative = partial.starts_with('/');
+
+            let pkg_ctx = &self.world.package_context.ctx;
+            let (base_rel, all_files): (String, BTreeSet<String>) =
+                if let Some((pkg_id, pkg_rel)) = pkg_ctx.package_source_location(norm) {
+                    // Inside a package (`path`, Git, or builtin): list candidates STRICTLY
+                    // from THAT package's `FileTree` (never mixing consumer workspace files!).
+                    let mut files = BTreeSet::new();
+                    if let Some(tree) = pkg_ctx.package_trees.get(pkg_id) {
+                        for rel in tree.list_files() {
+                            if let Some(norm_f) = normalize_path(&rel) {
+                                files.insert(norm_f);
+                            }
+                        }
+                    }
+                    if pkg_id.is_builtin() {
+                        for rel in pkg_ctx.notist_modules.keys() {
+                            files.insert(rel.clone());
+                        }
+                    }
+                    (pkg_rel.to_owned(), files)
+                } else {
+                    let mut files: BTreeSet<String> = self
+                        .world
+                        .files
+                        .keys()
+                        .filter(|p| !pkg_ctx.is_external_or_builtin_module(p))
+                        .cloned()
+                        .collect();
+                    for extra in extra_paths {
+                        let norm_extra = normalize_virtual_path(extra);
+                        if !norm_extra.is_empty() {
+                            files.insert(norm_extra);
+                        }
+                    }
+                    (norm.to_owned(), files)
+                };
+            let mut all_dirs: BTreeSet<String> = BTreeSet::new();
+            for p in &all_files {
+                let mut cur = p.as_str();
+                while let Some((dir, _)) = cur.rsplit_once('/') {
+                    if !dir.is_empty() {
+                        all_dirs.insert(dir.to_owned());
+                    }
+                    cur = dir;
+                }
+            }
+
+            let partial_lower = partial.to_lowercase();
+            let mut candidates: Vec<(bool, bool, String, String)> = Vec::new();
+            let mut seen_labels: BTreeSet<String> = BTreeSet::new();
+
+            let mut push_candidate = |is_dir: bool, full: String| {
+                let label = if root_relative {
+                    if is_dir {
+                        format!("/{full}/")
+                    } else {
+                        format!("/{full}")
+                    }
+                } else {
+                    let rel = relative_posix_path(&base_rel, &full);
+                    if is_dir {
+                        if rel.ends_with('/') {
+                            rel
+                        } else {
+                            format!("{rel}/")
+                        }
+                    } else {
+                        rel
+                    }
+                };
+                if !seen_labels.insert(label.clone()) {
+                    return;
+                }
+                let stripped = label.strip_prefix("./").unwrap_or(&label);
+                let is_prefix = label.starts_with(partial)
+                    || (!root_relative && !partial.starts_with("./") && stripped.starts_with(partial));
+                if partial.is_empty()
+                    || is_prefix
+                    || label.to_lowercase().contains(&partial_lower)
+                {
+                    let detail = if is_dir {
+                        format!("{full}/")
+                    } else {
+                        full
+                    };
+                    candidates.push((!is_prefix, !is_dir, label, detail));
+                }
+            };
+
+            for dir in all_dirs {
+                push_candidate(true, dir);
+            }
+            for file in all_files {
+                push_candidate(false, file);
+            }
+
+            candidates.sort();
+            return Some(
+                candidates
+                    .into_iter()
+                    .map(|(_, _, label, detail)| CompletionCandidate {
+                        label,
+                        kind: CompletionKind::File,
+                        detail: Some(detail),
+                        replace_span,
+                    })
+                    .collect(),
+            );
+        }
 
         // 1. `#import "..."` (in `.md`) or `import "..."` (in `.not`)
         let import_prefix = if norm.ends_with(".not") {
@@ -1257,7 +1780,11 @@ impl WorkspaceSession {
                 let mut candidates: Vec<(bool, String, String)> = self
                     .source_paths()
                     .into_iter()
-                    .filter(|p| p.ends_with(".not") && p != norm)
+                    .filter(|p| {
+                        p.ends_with(".not")
+                            && p != norm
+                            && !self.world.package_context.ctx.is_external_or_builtin_module(p)
+                    })
                     .filter_map(|p| {
                         let rel = relative_posix_path(norm, &p);
                         let is_prefix = rel.starts_with(partial);
@@ -1271,6 +1798,15 @@ impl WorkspaceSession {
                         }
                     })
                     .collect();
+                for (spec, detail) in self.world.package_context.ctx.import_completion_targets(norm) {
+                    let is_prefix = spec.starts_with(partial);
+                    if partial.is_empty()
+                        || is_prefix
+                        || spec.to_lowercase().contains(&partial.to_lowercase())
+                    {
+                        candidates.push((!is_prefix, spec, detail));
+                    }
+                }
                 candidates.sort();
                 return Some(
                     candidates
@@ -1434,6 +1970,8 @@ impl WorkspaceSession {
 
         let mut widgets = Vec::with_capacity(decor.byte_doc.widget_slots.len());
         let mut missing_data_set = BTreeSet::new();
+        let mut observed_ws_set = BTreeSet::new();
+        let mut observed_pkg_set = BTreeSet::new();
 
         for (byte_slot, utf16_slot) in decor
             .byte_doc
@@ -1456,6 +1994,12 @@ impl WorkspaceSession {
             for dep in outcome.missing_data.iter() {
                 missing_data_set.insert(dep.clone());
             }
+            for dep in outcome.observed_workspace_reads.iter() {
+                observed_ws_set.insert(dep.clone());
+            }
+            for dep in outcome.observed_package_reads.iter() {
+                observed_pkg_set.insert(dep.clone());
+            }
             widgets.push(EvaluatedWidget {
                 slot_id: byte_slot.id,
                 kind: byte_slot.kind,
@@ -1470,7 +2014,288 @@ impl WorkspaceSession {
             widgets,
             missing_imports,
             missing_data: missing_data_set.into_iter().collect(),
+            observed_workspace_reads: observed_ws_set.into_iter().collect(),
+            observed_package_reads: observed_pkg_set.into_iter().collect(),
         })
+    }
+
+    /// Evaluate every widget slot in `path` using on-demand tracked data loading
+    /// (replacing multi-round retry loops, `D7.2`), caching any loaded workspace
+    /// or package data into `self` for subsequent `comemo` hits.
+    pub fn eval_widgets_with_loader(
+        &mut self,
+        path: &str,
+        loader: &(dyn Fn(&ResourcePath) -> Result<Option<String>, String> + Sync),
+    ) -> Option<DocumentWidgets> {
+        let norm = normalize_virtual_path(path);
+        if !self.world.files.contains_key(&norm) {
+            return None;
+        }
+        // Fast warm path: if all data dependencies are already in `self.world`,
+        // return straight from `comemo` memoization.
+        if let Some(cached) = self.eval_widgets(&norm)
+            && cached.missing_data.is_empty()
+        {
+            self.seed_observed_package_data(&cached.observed_package_reads, loader);
+            return Some(cached);
+        }
+
+        let source = self.world.files.get(&norm)?.text.clone();
+        let tracked = self.world.track();
+        let decor = memo_editor_decor(tracked, &norm)?;
+        let imports = memo_file_imports(tracked, &norm);
+        let (_, missing_imports) = collect_not_closure(tracked, &norm);
+
+        let pkg_ctx = self.world.package_context.ctx.clone();
+        let not_paths = collect_not_closure_from_imports(tracked, &norm, &imports);
+        let shared = memo_shared_project(tracked, Arc::from(not_paths));
+
+        let mut widgets = Vec::with_capacity(decor.byte_doc.widget_slots.len());
+        let mut missing_data_set = BTreeSet::new();
+        let mut observed_ws_set = BTreeSet::new();
+        let mut observed_pkg_set = BTreeSet::new();
+        let mut newly_loaded_ws: BTreeMap<String, Arc<str>> = BTreeMap::new();
+        let mut newly_loaded_pkg: BTreeMap<(PackageId, String), Arc<str>> = BTreeMap::new();
+
+        for (byte_slot, utf16_slot) in decor
+            .byte_doc
+            .widget_slots
+            .iter()
+            .zip(decor.utf16_doc.widget_slots.iter())
+        {
+            let start = (byte_slot.span.start as usize).min(source.len());
+            let end = (byte_slot.span.end as usize).min(source.len()).max(start);
+            let snippet = &source[start..end];
+
+            let host = OnDemandDataHost::new(&self.world, &pkg_ctx, loader);
+            let value = shared
+                .project
+                .eval_widget_snippet(&norm, &imports, snippet, byte_slot.kind, &host, self.widget_limits)
+                .map_err(format_doc_error);
+            let collected = host.into_collected();
+            missing_data_set.extend(collected.missing_data);
+            observed_ws_set.extend(collected.observed_ws);
+            observed_pkg_set.extend(collected.observed_pkg);
+            newly_loaded_ws.extend(collected.loaded_ws);
+            newly_loaded_pkg.extend(collected.loaded_pkg);
+
+            widgets.push(EvaluatedWidget {
+                slot_id: byte_slot.id,
+                kind: byte_slot.kind,
+                is_block: byte_slot.is_block,
+                byte_span: byte_slot.span,
+                range: utf16_slot.span,
+                value,
+            });
+        }
+
+        for (rel, text) in newly_loaded_ws {
+            self.set_file(&rel, text);
+        }
+        for ((pkg, rel), text) in newly_loaded_pkg {
+            self.set_package_data(&pkg, &rel, text);
+        }
+
+        Some(DocumentWidgets {
+            widgets,
+            missing_imports,
+            missing_data: missing_data_set.into_iter().collect(),
+            observed_workspace_reads: observed_ws_set.into_iter().collect(),
+            observed_package_reads: observed_pkg_set.into_iter().collect(),
+        })
+    }
+
+    /// Evaluate a full Notist Markdown document to its root [`Block`] IR with
+    /// `comemo` memoization, `Notist.toml` replacement support, and transitive
+    /// `.not` & `DataHost` dependency tracking.
+    ///
+    /// Returns `None` if `path` is not present in the session or is a `.not`
+    /// code module rather than a Markdown document.
+    pub fn eval_document(&self, path: &str) -> Option<EvaluatedDocument> {
+        let norm = normalize_virtual_path(path);
+        if norm.ends_with(".not") {
+            return None;
+        }
+        self.world.files.get(&norm)?;
+        let tracked = self.world.track();
+        let (_, missing_imports) = collect_not_closure(tracked, &norm);
+        let outcome = memo_eval_document(tracked, &norm, self.widget_limits)?;
+        Some(EvaluatedDocument {
+            value: outcome.value.clone(),
+            missing_imports,
+            missing_data: outcome.missing_data.iter().cloned().collect(),
+            observed_workspace_reads: outcome.observed_workspace_reads.iter().cloned().collect(),
+            observed_package_reads: outcome.observed_package_reads.iter().cloned().collect(),
+        })
+    }
+
+    /// Evaluate `path` with single-pass on-demand tracked data loading (`D7.2`)
+    /// so sequential reads across arbitrary numbers of files succeed on the very
+    /// first request (bounded by an explicit read-count & byte budget).
+    pub fn eval_document_with_loader(
+        &mut self,
+        path: &str,
+        loader: &(dyn Fn(&ResourcePath) -> Result<Option<String>, String> + Sync),
+    ) -> Option<EvaluatedDocument> {
+        let norm = normalize_virtual_path(path);
+        if norm.ends_with(".not") || !self.world.files.contains_key(&norm) {
+            return None;
+        }
+        // Fast warm path: hit `comemo` memoization directly when nothing is missing.
+        if let Some(cached) = self.eval_document(&norm)
+            && cached.missing_data.is_empty()
+        {
+            self.seed_observed_package_data(&cached.observed_package_reads, loader);
+            return Some(cached);
+        }
+
+        let source = self.world.files.get(&norm)?.text.clone();
+        let (evaluated, loaded_ws, loaded_pkg) =
+            self.eval_source_with_loader(&norm, &source, loader);
+        for (rel, text) in loaded_ws {
+            self.set_file(&rel, text);
+        }
+        for ((pkg, rel), text) in loaded_pkg {
+            self.set_package_data(&pkg, &rel, text);
+        }
+        Some(evaluated)
+    }
+
+    /// Evaluate transient document `transient_text` at logical `doc_path` against
+    /// an isolated read-only snapshot WITHOUT mutating `self` (`L3`).
+    pub fn eval_transient_document_with_loader(
+        &self,
+        doc_path: &str,
+        transient_text: &str,
+        loader: &(dyn Fn(&ResourcePath) -> Result<Option<String>, String> + Sync),
+    ) -> EvaluatedDocument {
+        let norm = normalize_virtual_path(doc_path);
+        let (evaluated, _, _) = self.eval_source_with_loader(&norm, transient_text, loader);
+        evaluated
+    }
+
+    fn seed_observed_package_data(
+        &mut self,
+        observed: &[(PackageId, String)],
+        loader: &(dyn Fn(&ResourcePath) -> Result<Option<String>, String> + Sync),
+    ) {
+        for (pkg, rel) in observed {
+            if let Some(norm_rel) = normalize_path(rel)
+                && !self.world.package_data.contains_key(&(pkg.clone(), norm_rel.clone()))
+            {
+                let res_path = ResourcePath::from_package_canonical(pkg.clone(), &norm_rel);
+                if let Ok(rp) = res_path
+                    && let Ok(Some(text)) = loader(&rp)
+                {
+                    self.set_package_data(pkg, &norm_rel, text);
+                } else if let Ok(text) = self.world.package_context.ctx.read_package_str(pkg, &norm_rel) {
+                    self.set_package_data(pkg, &norm_rel, text);
+                }
+            }
+        }
+    }
+
+    fn eval_source_with_loader(
+        &self,
+        norm: &str,
+        source: &str,
+        loader: &(dyn Fn(&ResourcePath) -> Result<Option<String>, String> + Sync),
+    ) -> (
+        EvaluatedDocument,
+        BTreeMap<String, Arc<str>>,
+        BTreeMap<(PackageId, String), Arc<str>>,
+    ) {
+        let parsed = parse_source_file(norm, source);
+        if !parsed.diagnostics.is_empty() {
+            let message = parsed
+                .diagnostics
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+                .join("\n");
+            return (
+                EvaluatedDocument {
+                    value: Err(message),
+                    missing_imports: Vec::new(),
+                    missing_data: Vec::new(),
+                    observed_workspace_reads: Vec::new(),
+                    observed_package_reads: Vec::new(),
+                },
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+        }
+
+        let imports: Vec<Import> = parsed
+            .program
+            .root
+            .declarations
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Import(imp) => Some(imp.clone()),
+                _ => None,
+            })
+            .collect();
+        let tracked = self.world.track();
+        let (present, missing_imports) =
+            collect_not_closure_from_imports_with_missing(tracked, norm, &imports);
+        let shared = memo_shared_project(tracked, Arc::from(present));
+        if let Some(err) = shared.replacement_errors.first() {
+            return (
+                EvaluatedDocument {
+                    value: Err(err.clone()),
+                    missing_imports,
+                    missing_data: Vec::new(),
+                    observed_workspace_reads: Vec::new(),
+                    observed_package_reads: Vec::new(),
+                },
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+        }
+        let checked = match shared
+            .project
+            .check_standalone_document(norm, &parsed.program.root)
+        {
+            Ok(doc) => doc,
+            Err(diags) => {
+                let message = diags
+                    .into_iter()
+                    .map(|d| d.message())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return (
+                    EvaluatedDocument {
+                        value: Err(message),
+                        missing_imports,
+                        missing_data: Vec::new(),
+                        observed_workspace_reads: Vec::new(),
+                        observed_package_reads: Vec::new(),
+                    },
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                );
+            }
+        };
+
+        let pkg_ctx = &self.world.package_context.ctx;
+        let host = OnDemandDataHost::new(&self.world, pkg_ctx, loader);
+        let value = shared
+            .project
+            .eval_checked_document_with_limits(&checked, &host, self.widget_limits)
+            .map_err(|err| err.to_string());
+        let collected = host.into_collected();
+        (
+            EvaluatedDocument {
+                value,
+                missing_imports,
+                missing_data: collected.missing_data.into_iter().collect(),
+                observed_workspace_reads: collected.observed_ws.into_iter().collect(),
+                observed_package_reads: collected.observed_pkg.into_iter().collect(),
+            },
+            collected.loaded_ws,
+            collected.loaded_pkg,
+        )
     }
 
     /// Analyze a single document together with its transitive `.not` imports
@@ -1502,7 +2327,7 @@ impl WorkspaceSession {
 }
 
 fn normalize_virtual_path(path: &str) -> String {
-    normalize_path(path).unwrap_or_else(|| path.replace('\\', "/"))
+    normalize_module_key(path).unwrap_or_else(|| path.replace('\\', "/"))
 }
 
 enum RenameTarget {
@@ -1707,10 +2532,12 @@ fn memo_document_summary(
     path: &str,
 ) -> Option<Arc<DocumentSummary>> {
     let file = world.file(path)?;
-    let parsed = parse_file(path, &file.text);
-    Some(Arc::new(extract_document_summary(
+    let pkg_ctx = world.package_context();
+    let parsed = parse_source_file(path, &file.text);
+    Some(Arc::new(extract_document_summary_with_context(
         path,
         &parsed.program.root,
+        pkg_ctx.ctx.as_ref(),
     )))
 }
 
@@ -1736,7 +2563,7 @@ fn memo_file_imports(world: Tracked<WorkspaceWorld>, path: &str) -> Arc<[Import]
     let Some(file) = world.file(path) else {
         return Arc::from([]);
     };
-    let parsed = parse_file(path, &file.text);
+    let parsed = parse_source_file(path, &file.text);
     let imports: Vec<Import> = parsed
         .program
         .root
@@ -1756,6 +2583,7 @@ fn collect_not_closure(
     world: Tracked<WorkspaceWorld>,
     entry_path: &str,
 ) -> (Vec<String>, Vec<String>) {
+    let pkg_ctx = world.package_context();
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut present: BTreeSet<String> = BTreeSet::new();
     let mut missing: BTreeSet<String> = BTreeSet::new();
@@ -1767,9 +2595,12 @@ fn collect_not_closure(
     while let Some(cur) = queue.pop_front() {
         let imports = memo_file_imports(world, &cur);
         for imp in imports.iter() {
-            let Ok(target) = resolve_import_path(&cur, &imp.path) else {
+            let Ok(target) = pkg_ctx.ctx.resolve_import(&cur, &imp.path) else {
                 continue;
             };
+            if pkg_ctx.ctx.notist_module_source(&target).is_some() {
+                continue;
+            }
             if !visited.insert(target.clone()) {
                 continue;
             }
@@ -1790,6 +2621,7 @@ fn memo_shared_ide_modules(
     world: Tracked<WorkspaceWorld>,
     not_paths: Arc<[String]>,
 ) -> Arc<SharedIdeModules> {
+    let pkg_ctx = world.package_context();
     let mut sources: Vec<(String, Arc<str>)> = Vec::with_capacity(not_paths.len());
     for path in not_paths.iter() {
         if let Some(file) = world.file(path) {
@@ -1800,7 +2632,10 @@ fn memo_shared_ide_modules(
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_ref()))
         .collect();
-    Arc::new(SharedIdeModules::analyze(&pairs))
+    Arc::new(SharedIdeModules::analyze_with_context(
+        &pairs,
+        Arc::clone(&pkg_ctx.ctx),
+    ))
 }
 
 #[memoize]
@@ -1834,6 +2669,7 @@ fn memo_replacement_diagnostics(world: Tracked<WorkspaceWorld>) -> Arc<[Workspac
     if reps.specs.is_empty() {
         return Arc::from([]);
     }
+    let pkg_ctx = world.package_context();
 
     let mut path_set: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
@@ -1850,7 +2686,7 @@ fn memo_replacement_diagnostics(world: Tracked<WorkspaceWorld>) -> Arc<[Workspac
     }
     while let Some(cur) = queue.pop_front() {
         for imp in memo_file_imports(world, &cur).iter() {
-            if let Ok(target) = resolve_import_path(&cur, &imp.path)
+            if let Ok(target) = pkg_ctx.ctx.resolve_import(&cur, &imp.path)
                 && world.file(&target).is_some()
                 && path_set.insert(target.clone())
             {
@@ -1871,7 +2707,7 @@ fn memo_replacement_diagnostics(world: Tracked<WorkspaceWorld>) -> Arc<[Workspac
         .collect();
 
     let mut out = Vec::new();
-    match check_project(&pairs) {
+    match check_project_with_context(&pairs, Arc::clone(&pkg_ctx.ctx)) {
         Ok(project) => {
             if let Err(errs) = project.with_replacements(&reps.specs) {
                 for err in errs {
@@ -1928,9 +2764,159 @@ fn memo_replacement_diagnostics(world: Tracked<WorkspaceWorld>) -> Arc<[Workspac
     Arc::from(out)
 }
 
+fn collect_not_closure_from_imports(
+    world: Tracked<WorkspaceWorld>,
+    doc_path: &str,
+    doc_imports: &[Import],
+) -> Vec<String> {
+    collect_not_closure_from_imports_with_missing(world, doc_path, doc_imports).0
+}
+
+fn collect_not_closure_from_imports_with_missing(
+    world: Tracked<WorkspaceWorld>,
+    doc_path: &str,
+    doc_imports: &[Import],
+) -> (Vec<String>, Vec<String>) {
+    let pkg_ctx = world.package_context();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut present: BTreeSet<String> = BTreeSet::new();
+    let mut missing: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for imp in doc_imports {
+        if let Ok(target) = pkg_ctx.ctx.resolve_import(doc_path, &imp.path)
+            && pkg_ctx.ctx.notist_module_source(&target).is_none()
+            && visited.insert(target.clone())
+        {
+            if world.file(&target).is_some() {
+                present.insert(target.clone());
+                queue.push_back(target);
+            } else {
+                missing.insert(target);
+            }
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        let nested = memo_file_imports(world, &cur);
+        for imp in nested.iter() {
+            if let Ok(target) = pkg_ctx.ctx.resolve_import(&cur, &imp.path)
+                && pkg_ctx.ctx.notist_module_source(&target).is_none()
+                && visited.insert(target.clone())
+            {
+                if world.file(&target).is_some() {
+                    present.insert(target.clone());
+                    queue.push_back(target);
+                } else {
+                    missing.insert(target);
+                }
+            }
+        }
+    }
+    (present.into_iter().collect(), missing.into_iter().collect())
+}
+
 #[derive(Clone)]
 struct SharedProjectCache {
     project: Arc<CheckedProject>,
+    replacement_errors: Arc<[String]>,
+}
+
+/// Topologically isolate failing subgraphs when the full `.not` closure fails
+/// typechecking (`D7.3`): accept healthy modules along with their transitive
+/// dependencies in bottom-up dependency order so healthy dependent modules
+/// don't spuriously fail solo re-checks.
+fn isolate_healthy_modules(
+    world: Tracked<WorkspaceWorld>,
+    pkg_ctx: &Arc<PackageImportContext>,
+    sources: &[(String, Arc<str>)],
+) -> CheckedProject {
+    let source_map: BTreeMap<&str, &Arc<str>> =
+        sources.iter().map(|(p, s)| (p.as_str(), s)).collect();
+
+    // Build direct dependency edges within `sources`.
+    let mut deps_of: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (path, _) in sources {
+        let mut deps = Vec::new();
+        for imp in memo_file_imports(world, path).iter() {
+            if let Ok(target) = pkg_ctx.resolve_import(path, &imp.path)
+                && source_map.contains_key(target.as_str())
+                && target != *path
+            {
+                deps.push(target);
+            }
+        }
+        deps.sort();
+        deps.dedup();
+        deps_of.insert(path.as_str(), deps);
+    }
+
+    // Post-order DFS ordering so dependencies are considered before dependents.
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut order: Vec<String> = Vec::with_capacity(sources.len());
+    fn dfs<'a>(
+        node: &'a str,
+        deps_of: &BTreeMap<&'a str, Vec<String>>,
+        visited: &mut BTreeSet<String>,
+        order: &mut Vec<String>,
+    ) {
+        if !visited.insert(node.to_owned()) {
+            return;
+        }
+        if let Some(deps) = deps_of.get(node) {
+            for dep in deps {
+                if let Some((&dep_key, _)) = deps_of.get_key_value(dep.as_str()) {
+                    dfs(dep_key, deps_of, visited, order);
+                }
+            }
+        }
+        order.push(node.to_owned());
+    }
+    for (path, _) in sources {
+        dfs(path.as_str(), &deps_of, &mut visited, &mut order);
+    }
+
+    let mut accepted: BTreeSet<String> = BTreeSet::new();
+    let mut last_good: Option<CheckedProject> = None;
+
+    for cand in order {
+        // If any direct dependency within `sources` was already rejected, skip `cand`.
+        if deps_of
+            .get(cand.as_str())
+            .is_some_and(|deps| deps.iter().any(|d| !accepted.contains(d)))
+        {
+            continue;
+        }
+        let mut trial: Vec<(&str, &str)> = accepted
+            .iter()
+            .filter_map(|p| source_map.get(p.as_str()).map(|s| (p.as_str(), s.as_ref())))
+            .collect();
+        if let Some(src) = source_map.get(cand.as_str()) {
+            trial.push((cand.as_str(), src.as_ref()));
+        }
+        if let Ok(proj) = check_project_with_context(&trial, Arc::clone(pkg_ctx)) {
+            accepted.insert(cand);
+            last_good = Some(proj);
+        }
+    }
+
+    last_good.unwrap_or_else(|| {
+        check_project_with_context(&[], Arc::clone(pkg_ctx)).expect("empty project always checks")
+    })
+}
+
+fn apply_replacements_tracking_errors(
+    project: CheckedProject,
+    specs: &[ReplacementSpec],
+) -> (CheckedProject, Arc<[String]>) {
+    if specs.is_empty() {
+        return (project, Arc::from([]));
+    }
+    match project.with_replacements(specs) {
+        Ok(replaced) => (replaced, Arc::from([])),
+        Err(errs) => {
+            let messages: Vec<String> = errs.iter().map(format_replacement_error).collect();
+            (project, Arc::from(messages))
+        }
+    }
 }
 
 #[memoize]
@@ -1939,6 +2925,7 @@ fn memo_shared_project(
     not_paths: Arc<[String]>,
 ) -> Arc<SharedProjectCache> {
     let reps = world.replacements();
+    let pkg_ctx = world.package_context();
     let mut path_set: BTreeSet<String> = not_paths.iter().cloned().collect();
     // Ensure any `.not` modules referenced by active `Notist.toml` replacement
     // rules (and their transitive imports) are included in the shared project.
@@ -1956,7 +2943,7 @@ fn memo_shared_project(
     }
     while let Some(cur) = rep_queue.pop_front() {
         for imp in memo_file_imports(world, &cur).iter() {
-            if let Ok(target) = resolve_import_path(&cur, &imp.path)
+            if let Ok(target) = pkg_ctx.ctx.resolve_import(&cur, &imp.path)
                 && world.file(&target).is_some()
                 && path_set.insert(target.clone())
             {
@@ -1977,44 +2964,31 @@ fn memo_shared_project(
         .map(|(p, s)| (p.as_str(), s.as_ref()))
         .collect();
 
-    if let Ok(project) = check_project(&pairs) {
-        let project = if reps.specs.is_empty() {
-            project
-        } else {
-            project.with_replacements(&reps.specs).unwrap_or(project)
-        };
+    if let Ok(project) = check_project_with_context(&pairs, Arc::clone(&pkg_ctx.ctx)) {
+        let (project, replacement_errors) = apply_replacements_tracking_errors(project, &reps.specs);
         return Arc::new(SharedProjectCache {
             project: Arc::new(project),
+            replacement_errors,
         });
     }
 
-    // Fallback: if one `.not` module in the closure is broken, still compile
-    // every individually valid `.not` module so unrelated widgets keep working.
-    let mut valid_sources: Vec<(String, Arc<str>)> = Vec::new();
-    for (p, s) in &sources {
-        if check_project(&[(p.as_str(), s.as_ref())]).is_ok() {
-            valid_sources.push((p.clone(), Arc::clone(s)));
-        }
-    }
-    let valid_pairs: Vec<(&str, &str)> = valid_sources
-        .iter()
-        .map(|(p, s)| (p.as_str(), s.as_ref()))
-        .collect();
-    let project = check_project(&valid_pairs)
-        .unwrap_or_else(|_| check_project(&[]).expect("empty project always checks"));
-    let project = if reps.specs.is_empty() {
-        project
-    } else {
-        project.with_replacements(&reps.specs).unwrap_or(project)
-    };
+    // Topology-aware subgraph isolation (`D7.3`).
+    let isolated = isolate_healthy_modules(world, &pkg_ctx.ctx, &sources);
+    let (project, replacement_errors) = apply_replacements_tracking_errors(isolated, &reps.specs);
     Arc::new(SharedProjectCache {
         project: Arc::new(project),
+        replacement_errors,
     })
 }
+
+const MAX_ON_DEMAND_READS: usize = 512;
+const MAX_ON_DEMAND_BYTES: usize = 64 * 1024 * 1024;
 
 struct TrackedDataHost<'a> {
     world: Tracked<'a, WorkspaceWorld>,
     missing: Mutex<BTreeSet<String>>,
+    observed_ws: Mutex<BTreeSet<String>>,
+    observed_pkg: Mutex<BTreeSet<(PackageId, String)>>,
 }
 
 impl<'a> TrackedDataHost<'a> {
@@ -2022,39 +2996,395 @@ impl<'a> TrackedDataHost<'a> {
         Self {
             world,
             missing: Mutex::new(BTreeSet::new()),
+            observed_ws: Mutex::new(BTreeSet::new()),
+            observed_pkg: Mutex::new(BTreeSet::new()),
         }
-    }
-
-    fn resolve(&self, from_doc: &str, rel_path: &str) -> Result<String, String> {
-        resolve_import_path(from_doc, rel_path)
-            .map_err(|err| notist_core::format_type_error(&err))
     }
 }
 
 impl DataHost for TrackedDataHost<'_> {
-    fn read_json(&self, from_doc: &str, rel_path: &str) -> Result<JsonValue, String> {
-        let text = self.read_text(from_doc, rel_path)?;
-        JsonValue::parse(&text)
+    fn read_json(&self, path: &ResourcePath) -> Result<Data, String> {
+        let text = self.read_text(path)?;
+        Data::parse(&text)
     }
 
-    fn read_text(&self, from_doc: &str, rel_path: &str) -> Result<String, String> {
-        let target = self.resolve(from_doc, rel_path)?;
-        match self.world.file(&target) {
-            Some(file) => Ok(file.text.to_string()),
-            None => {
-                if let Ok(mut guard) = self.missing.lock() {
-                    guard.insert(target.clone());
+    fn read_text(&self, path: &ResourcePath) -> Result<String, String> {
+        match path.root() {
+            ResourceRoot::Package(pkg_id) => {
+                if let Some(res) = self.read_package_text(pkg_id, path.rel(), None) {
+                    res
+                } else {
+                    self.world
+                        .package_context()
+                        .ctx
+                        .read_package_str(pkg_id, path.rel())
+                        .map(|s| s.to_string())
                 }
-                Err(format!("data resource `{target}` is not loaded"))
+            }
+            ResourceRoot::Workspace => {
+                if path.is_root() {
+                    return Err("cannot read workspace root directory as a file".into());
+                }
+                let target = path.rel();
+                if let Ok(mut guard) = self.observed_ws.lock() {
+                    guard.insert(target.to_owned());
+                }
+                match self.world.file(target) {
+                    Some(file) => Ok(file.text.to_string()),
+                    None => {
+                        if let Ok(mut guard) = self.missing.lock() {
+                            guard.insert(target.to_owned());
+                        }
+                        Err(format!("data resource `{target}` is not loaded"))
+                    }
+                }
             }
         }
     }
+
+    fn read_package_text(
+        &self,
+        pkg: &PackageId,
+        rel: &str,
+        ctx: Option<&PackageImportContext>,
+    ) -> Option<Result<String, String>> {
+        if rel.is_empty() {
+            return Some(Err(format!(
+                "cannot read package root directory of `{pkg}` as a file"
+            )));
+        }
+        let norm_rel = normalize_path(rel).unwrap_or_else(|| rel.to_owned());
+        if let Ok(mut guard) = self.observed_pkg.lock() {
+            guard.insert((pkg.clone(), norm_rel.clone()));
+        }
+        if let Some(tracked) = self.world.package_data(pkg, &norm_rel) {
+            return Some(Ok(tracked.text.to_string()));
+        }
+        let res = match ctx {
+            Some(c) => c.read_package_str(pkg, &norm_rel).map(|s| s.to_string()),
+            None => self
+                .world
+                .package_context()
+                .ctx
+                .read_package_str(pkg, &norm_rel)
+                .map(|s| s.to_string()),
+        };
+        Some(res)
+    }
+
+    fn on_package_read(&self, pkg: &PackageId, rel: &str) {
+        if !rel.is_empty()
+            && let Some(norm_rel) = normalize_path(rel)
+            && let Ok(mut guard) = self.observed_pkg.lock()
+        {
+            guard.insert((pkg.clone(), norm_rel));
+        }
+    }
+}
+
+struct OnDemandState {
+    reads_count: usize,
+    total_bytes: usize,
+    local_ws: HashMap<String, Arc<str>>,
+    local_pkg: HashMap<(PackageId, String), Arc<str>>,
+    loaded_ws: BTreeMap<String, Arc<str>>,
+    loaded_pkg: BTreeMap<(PackageId, String), Arc<str>>,
+    observed_ws: BTreeSet<String>,
+    observed_pkg: BTreeSet<(PackageId, String)>,
+    missing_data: BTreeSet<String>,
+}
+
+struct CollectedOnDemand {
+    loaded_ws: BTreeMap<String, Arc<str>>,
+    loaded_pkg: BTreeMap<(PackageId, String), Arc<str>>,
+    observed_ws: BTreeSet<String>,
+    observed_pkg: BTreeSet<(PackageId, String)>,
+    missing_data: BTreeSet<String>,
+}
+
+struct OnDemandDataHost<'a> {
+    world: &'a WorkspaceWorld,
+    pkg_ctx: &'a PackageImportContext,
+    loader: &'a (dyn Fn(&ResourcePath) -> Result<Option<String>, String> + Sync),
+    state: Mutex<OnDemandState>,
+}
+
+impl<'a> OnDemandDataHost<'a> {
+    fn new(
+        world: &'a WorkspaceWorld,
+        pkg_ctx: &'a PackageImportContext,
+        loader: &'a (dyn Fn(&ResourcePath) -> Result<Option<String>, String> + Sync),
+    ) -> Self {
+        Self {
+            world,
+            pkg_ctx,
+            loader,
+            state: Mutex::new(OnDemandState {
+                reads_count: 0,
+                total_bytes: 0,
+                local_ws: HashMap::new(),
+                local_pkg: HashMap::new(),
+                loaded_ws: BTreeMap::new(),
+                loaded_pkg: BTreeMap::new(),
+                observed_ws: BTreeSet::new(),
+                observed_pkg: BTreeSet::new(),
+                missing_data: BTreeSet::new(),
+            }),
+        }
+    }
+
+    fn into_collected(self) -> CollectedOnDemand {
+        let state = self.state.into_inner().expect("on-demand lock");
+        CollectedOnDemand {
+            loaded_ws: state.loaded_ws,
+            loaded_pkg: state.loaded_pkg,
+            observed_ws: state.observed_ws,
+            observed_pkg: state.observed_pkg,
+            missing_data: state.missing_data,
+        }
+    }
+}
+
+impl DataHost for OnDemandDataHost<'_> {
+    fn read_json(&self, path: &ResourcePath) -> Result<Data, String> {
+        let text = self.read_text(path)?;
+        Data::parse(&text)
+    }
+
+    fn read_text(&self, path: &ResourcePath) -> Result<String, String> {
+        match path.root() {
+            ResourceRoot::Package(pkg_id) => self
+                .read_package_text(pkg_id, path.rel(), Some(self.pkg_ctx))
+                .unwrap_or_else(|| {
+                    self.pkg_ctx
+                        .read_package_str(pkg_id, path.rel())
+                        .map(|s| s.to_string())
+                }),
+            ResourceRoot::Workspace => {
+                if path.is_root() {
+                    return Err("cannot read workspace root directory as a file".into());
+                }
+                let target = path.rel();
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.observed_ws.insert(target.to_owned());
+                    if let Some(cached) = st.local_ws.get(target) {
+                        return Ok(cached.to_string());
+                    }
+                }
+                if let Some(file) = self.world.files.get(target) {
+                    return Ok(file.text.to_string());
+                }
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if st.reads_count >= MAX_ON_DEMAND_READS {
+                        return Err(format!(
+                            "data read limit exceeded (maximum {MAX_ON_DEMAND_READS} on-demand reads per evaluation)"
+                        ));
+                    }
+                    st.reads_count += 1;
+                }
+                match (self.loader)(path)? {
+                    Some(text) => {
+                        let mut st = self.state.lock().unwrap();
+                        if st.total_bytes.saturating_add(text.len()) > MAX_ON_DEMAND_BYTES {
+                            return Err(format!(
+                                "data read byte budget exceeded (maximum {MAX_ON_DEMAND_BYTES} bytes per evaluation)"
+                            ));
+                        }
+                        st.total_bytes += text.len();
+                        let arc: Arc<str> = Arc::from(text.as_str());
+                        st.local_ws.insert(target.to_owned(), Arc::clone(&arc));
+                        st.loaded_ws.insert(target.to_owned(), arc);
+                        Ok(text)
+                    }
+                    None => {
+                        let mut st = self.state.lock().unwrap();
+                        st.missing_data.insert(target.to_owned());
+                        Err(format!("data resource `{target}` is not loaded"))
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_package_text(
+        &self,
+        pkg: &PackageId,
+        rel: &str,
+        ctx: Option<&PackageImportContext>,
+    ) -> Option<Result<String, String>> {
+        if rel.is_empty() {
+            return Some(Err(format!(
+                "cannot read package root directory of `{pkg}` as a file"
+            )));
+        }
+        let norm_rel = normalize_path(rel).unwrap_or_else(|| rel.to_owned());
+        let key = (pkg.clone(), norm_rel.clone());
+        {
+            let mut st = self.state.lock().unwrap();
+            st.observed_pkg.insert(key.clone());
+            if let Some(cached) = st.local_pkg.get(&key) {
+                return Some(Ok(cached.to_string()));
+            }
+        }
+        if let Some(tracked) = self.world.package_data.get(&key) {
+            return Some(Ok(tracked.text.to_string()));
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.reads_count >= MAX_ON_DEMAND_READS {
+                return Some(Err(format!(
+                    "data read limit exceeded (maximum {MAX_ON_DEMAND_READS} on-demand reads per evaluation)"
+                )));
+            }
+            st.reads_count += 1;
+        }
+        let rp = match ResourcePath::from_package_canonical(pkg.clone(), &norm_rel) {
+            Ok(rp) => rp,
+            Err(err) => return Some(Err(err.to_string())),
+        };
+        let loaded = match (self.loader)(&rp) {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => {
+                let active_ctx = ctx.unwrap_or(self.pkg_ctx);
+                active_ctx
+                    .read_package_str(pkg, &norm_rel)
+                    .map(|s| s.to_string())
+            }
+            Err(err) => Err(err),
+        };
+        match loaded {
+            Ok(text) => {
+                let mut st = self.state.lock().unwrap();
+                if st.total_bytes.saturating_add(text.len()) > MAX_ON_DEMAND_BYTES {
+                    return Some(Err(format!(
+                        "data read byte budget exceeded (maximum {MAX_ON_DEMAND_BYTES} bytes per evaluation)"
+                    )));
+                }
+                st.total_bytes += text.len();
+                let arc: Arc<str> = Arc::from(text.as_str());
+                st.local_pkg.insert(key.clone(), Arc::clone(&arc));
+                st.loaded_pkg.insert(key, arc);
+                Some(Ok(text))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    fn on_package_read(&self, pkg: &PackageId, rel: &str) {
+        if !rel.is_empty()
+            && let Some(norm_rel) = normalize_path(rel)
+            && let Ok(mut st) = self.state.lock()
+        {
+            st.observed_pkg.insert((pkg.clone(), norm_rel));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DocumentEvalOutcome {
+    value: Result<Block, String>,
+    missing_data: Arc<[String]>,
+    observed_workspace_reads: Arc<[String]>,
+    observed_package_reads: Arc<[(PackageId, String)]>,
+}
+
+#[memoize]
+fn memo_eval_document(
+    world: Tracked<WorkspaceWorld>,
+    doc_path: &str,
+    limits: EvalLimits,
+) -> Option<Arc<DocumentEvalOutcome>> {
+    let file = world.file(doc_path)?;
+    let parsed = parse_source_file(doc_path, &file.text);
+    if !parsed.diagnostics.is_empty() {
+        let message = parsed
+            .diagnostics
+            .into_iter()
+            .map(|d| d.message)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(Arc::new(DocumentEvalOutcome {
+            value: Err(message),
+            missing_data: Arc::from([]),
+            observed_workspace_reads: Arc::from([]),
+            observed_package_reads: Arc::from([]),
+        }));
+    }
+
+    let (present, _) = collect_not_closure(world, doc_path);
+    let not_paths: Arc<[String]> = Arc::from(present);
+    let shared = memo_shared_project(world, not_paths);
+    if let Some(err) = shared.replacement_errors.first() {
+        return Some(Arc::new(DocumentEvalOutcome {
+            value: Err(err.clone()),
+            missing_data: Arc::from([]),
+            observed_workspace_reads: Arc::from([]),
+            observed_package_reads: Arc::from([]),
+        }));
+    }
+    let checked = match shared
+        .project
+        .check_standalone_document(doc_path, &parsed.program.root)
+    {
+        Ok(doc) => doc,
+        Err(diags) => {
+            let message = diags
+                .into_iter()
+                .map(|d| d.message())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Some(Arc::new(DocumentEvalOutcome {
+                value: Err(message),
+                missing_data: Arc::from([]),
+                observed_workspace_reads: Arc::from([]),
+                observed_package_reads: Arc::from([]),
+            }));
+        }
+    };
+
+    let host = TrackedDataHost::new(world);
+    let value = shared
+        .project
+        .eval_checked_document_with_limits(&checked, &host, limits)
+        .map_err(|err| err.to_string());
+    let missing_data: Arc<[String]> = Arc::from(
+        host.missing
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    );
+    let observed_workspace_reads: Arc<[String]> = Arc::from(
+        host.observed_ws
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    );
+    let observed_package_reads: Arc<[(PackageId, String)]> = Arc::from(
+        host.observed_pkg
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    );
+
+    Some(Arc::new(DocumentEvalOutcome {
+        value,
+        missing_data,
+        observed_workspace_reads,
+        observed_package_reads,
+    }))
 }
 
 #[derive(Clone)]
 struct SingleWidgetOutcome {
     value: Result<WidgetValue, String>,
     missing_data: Arc<[String]>,
+    observed_workspace_reads: Arc<[String]>,
+    observed_package_reads: Arc<[(PackageId, String)]>,
 }
 
 #[memoize]
@@ -2066,36 +3396,17 @@ fn memo_eval_single_widget(
     kind: WidgetSlotKind,
     limits: EvalLimits,
 ) -> Arc<SingleWidgetOutcome> {
-    // Collect transitive `.not` closure from `doc_imports` (not from `doc_path`
-    // itself!) so editing unrelated text in `doc_path` never invalidates this
-    // memoized widget evaluation.
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut present: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    for imp in doc_imports.iter() {
-        if let Ok(target) = resolve_import_path(doc_path, &imp.path)
-            && visited.insert(target.clone())
-            && world.file(&target).is_some()
-        {
-            present.insert(target.clone());
-            queue.push_back(target);
-        }
-    }
-    while let Some(cur) = queue.pop_front() {
-        let nested = memo_file_imports(world, &cur);
-        for imp in nested.iter() {
-            if let Ok(target) = resolve_import_path(&cur, &imp.path)
-                && visited.insert(target.clone())
-                && world.file(&target).is_some()
-            {
-                present.insert(target.clone());
-                queue.push_back(target);
-            }
-        }
-    }
-
-    let not_paths: Arc<[String]> = Arc::from(present.into_iter().collect::<Vec<_>>());
+    let not_paths: Arc<[String]> =
+        Arc::from(collect_not_closure_from_imports(world, doc_path, &doc_imports));
     let shared = memo_shared_project(world, not_paths);
+    if let Some(err) = shared.replacement_errors.first() {
+        return Arc::new(SingleWidgetOutcome {
+            value: Err(err.clone()),
+            missing_data: Arc::from([]),
+            observed_workspace_reads: Arc::from([]),
+            observed_package_reads: Arc::from([]),
+        });
+    }
     let host = TrackedDataHost::new(world);
 
     let value = shared
@@ -2109,10 +3420,26 @@ fn memo_eval_single_widget(
             .into_iter()
             .collect::<Vec<_>>(),
     );
+    let observed_workspace_reads: Arc<[String]> = Arc::from(
+        host.observed_ws
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    );
+    let observed_package_reads: Arc<[(PackageId, String)]> = Arc::from(
+        host.observed_pkg
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    );
 
     Arc::new(SingleWidgetOutcome {
         value,
         missing_data,
+        observed_workspace_reads,
+        observed_package_reads,
     })
 }
 
@@ -2132,6 +3459,7 @@ fn memo_workspace_analysis(
     world: Tracked<WorkspaceWorld>,
     paths: Arc<[String]>,
 ) -> Arc<WorkspaceAnalysis> {
+    let pkg_ctx = world.package_context();
     let mut loaded: Vec<(String, Arc<str>)> = Vec::with_capacity(paths.len());
     for path in paths.iter() {
         if let Some(file) = world.file(path) {
@@ -2142,7 +3470,70 @@ fn memo_workspace_analysis(
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_ref()))
         .collect();
-    Arc::new(WorkspaceAnalysis::analyze(&pairs))
+    Arc::new(WorkspaceAnalysis::analyze_with_context(
+        &pairs,
+        &[],
+        &pkg_ctx.ctx,
+    ))
+}
+
+/// Return `true` when UTF-8 byte `offset` in `source` lies inside a single-line
+/// `p"..."` path literal (after `p"` and before any closing `"` or newline).
+pub fn is_inside_path_literal(source: &str, offset: usize) -> bool {
+    let offset = offset.min(source.len());
+    let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+    find_active_path_literal(&source[line_start..offset]).is_some()
+}
+
+/// If the end of `line_before_cursor` is inside an open `p"..."` path literal,
+/// returns the byte offset (relative to `line_before_cursor`) immediately after
+/// the opening `"` of that literal.
+fn find_active_path_literal(line_before_cursor: &str) -> Option<usize> {
+    let bytes = line_before_cursor.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'"' {
+            let is_path = i >= 1
+                && bytes[i - 1] == b'p'
+                && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+            let content_start = i + 1;
+            i += 1;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return is_path.then_some(content_start);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn find_closing_quote(rest_of_line: &str) -> Option<usize> {
+    let bytes = rest_of_line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+        } else if bytes[i] == b'"' {
+            return Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2174,7 +3565,7 @@ mod tests {
             "lib/ui.not",
             r#"
 fn show_ver() -> Inline {
-    let v = read_text("../data/version.txt");
+    let v = read_text(p"../data/version.txt");
     strong(text(v))
 }
 
@@ -2366,5 +3757,123 @@ See [arch](./target.md#system-architecture), [bad anchor](./target.md#nope), [mi
         assert_eq!(rep_diags[0].kind, WorkspaceDiagnosticKind::Replacement);
         assert_eq!(rep_diags[0].severity, DiagnosticSeverity::Error);
         assert!(rep_diags[0].message.contains("lib/missing.not"));
+    }
+
+    #[test]
+    fn path_completions_and_existence_ignore_canonical_package_module_keys() {
+        let mut session = WorkspaceSession::new();
+        session.set_file(
+            "git+https://github.com/org/cards#cards/lib.not",
+            "fn card(src: Path) -> Block;\n",
+        );
+        session.set_file("path+vendor/ui/lib.not", "fn badge() -> Inline;\n");
+        session.set_file("docs/asset.json", "{}");
+        session.set_file("docs/page.md", "# Test\n\n#card(p\"/\")\n");
+
+        let offset = "# Test\n\n#card(p\"/".len() as u32;
+        let completions = session.file_completions("docs/page.md", offset);
+        let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
+        assert!(labels.contains(&"/docs/asset.json"), "labels: {labels:?}");
+        assert!(
+            !labels
+                .iter()
+                .any(|l| l.contains("git+") || l.contains("path+")),
+            "canonical package keys must never leak into p\"...\" completions: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_session_validates_and_evaluates_package_anchored_paths_against_file_tree() {
+        use notist_core::{MemoryFileTree, PackageId};
+
+        let foo_id = PackageId::path("vendor/foo");
+        let foo_mod_key = foo_id.module_path("lib.not");
+
+        let mut foo_tree = MemoryFileTree::new();
+        foo_tree.insert("logo.png", b"png-bytes");
+        foo_tree.insert("assets/icon.svg", b"<svg/>");
+        foo_tree.insert("data.json", r#"{"title": "Session Foo"}"#);
+        foo_tree.insert("note.txt", "Hello from FileTree");
+
+        let valid_lib = r#"
+fn card() -> Block {
+    let title = read_json(p"./data.json").get("title").as_string("");
+    let note = read_text(p"./note.txt");
+    para(inlines((
+        text(title + "|" + note + " "),
+        image(p"./logo.png", "logo"),
+        image(p"/assets/icon.svg", "icon"),
+    )))
+}
+"#;
+        foo_tree.insert("lib.not", valid_lib);
+
+        let mut pkg_ctx = PackageImportContext {
+            default_package: Some(PackageId::path(".")),
+            strict_packages: true,
+            ..PackageImportContext::default()
+        };
+        pkg_ctx.package_prefixes.insert(PackageId::path("."), None);
+        pkg_ctx
+            .package_prefixes
+            .insert(foo_id.clone(), Some(foo_id.as_str().to_owned()));
+        pkg_ctx
+            .module_packages
+            .insert(foo_mod_key.clone(), foo_id.clone());
+        pkg_ctx
+            .package_files
+            .insert(foo_id.clone(), ["lib.not".to_owned()].into_iter().collect());
+        pkg_ctx.package_deps.insert(
+            PackageId::path("."),
+            [("foo".to_owned(), (foo_id.clone(), "lib.not".to_owned()))]
+                .into_iter()
+                .collect(),
+        );
+        pkg_ctx.insert_package_tree(foo_id.clone(), Arc::new(foo_tree));
+
+        let mut session = WorkspaceSession::new();
+        session.set_file(&foo_mod_key, valid_lib);
+        session.set_file("docs/page.md", "#import \"foo\" as foo\n\n#foo.card()\n");
+        session.set_package_context(pkg_ctx);
+
+        // Existing package files produce ZERO broken-path diagnostics!
+        let ok_diags = session.check_file(&foo_mod_key, |_| false);
+        assert!(
+            ok_diags.is_empty(),
+            "valid package paths must have zero diagnostics, got: {ok_diags:?}"
+        );
+
+        // Hover on `p"./logo.png"` reports the PackageId, relative path, and `exists`.
+        let logo_offset = valid_lib.find("p\"./logo.png\"").unwrap() as u32 + 3;
+        let hover = session
+            .file_hover(&foo_mod_key, logo_offset)
+            .expect("hover on package path");
+        assert!(hover.contents.contains(foo_id.as_str()), "{}", hover.contents);
+        assert!(hover.contents.contains("logo.png"), "{}", hover.contents);
+        assert!(hover.contents.contains("exists"), "{}", hover.contents);
+
+        // Evaluating consumer doc reads package data directly from FileTree with zero missing_data!
+        let eval = session
+            .eval_document("docs/page.md")
+            .expect("eval_document result");
+        assert!(eval.missing_data.is_empty(), "missing_data: {:?}", eval.missing_data);
+        let block = eval.value.expect("eval succeeded");
+        assert!(
+            block.plain_text().contains("Session Foo|Hello from FileTree"),
+            "plain_text: {}",
+            block.plain_text()
+        );
+
+        // Missing package file (`p"./missing.png"`) DOES produce a broken-path diagnostic!
+        let broken_lib = "fn bad() -> Inline { image(p\"./missing.png\", \"bad\") }\n";
+        session.set_file(&foo_mod_key, broken_lib);
+        let broken_diags = session.check_file(&foo_mod_key, |_| false);
+        assert!(
+            broken_diags.iter().any(|d| {
+                d.kind == WorkspaceDiagnosticKind::Path
+                    && d.message.contains("missing.png")
+            }),
+            "expected broken-path diagnostic for missing package file, got: {broken_diags:?}"
+        );
     }
 }

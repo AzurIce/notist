@@ -29,11 +29,11 @@ fn read_text_and_read_json_keep_check_static_and_never_publish_private_inputs() 
     for (path, source) in [
         (
             "doc.md",
-            "#import \"./view.not\" as view\n#view.show(\"./private.txt\", \"./private.json\")",
+            "#import \"./view.not\" as view\n#view.show(p\"./private.txt\", p\"./private.json\")",
         ),
         (
             "view.not",
-            r#"fn show(txt: String, js: String) -> Block {
+            r#"fn show(txt: Path, js: Path) -> Block {
                 let raw = read_text(txt);
                 let name = read_json(js).get("name").as_string("");
                 para(text(raw + ":" + name))
@@ -113,7 +113,13 @@ fn html_export_does_not_copy_symlink_or_directory_images() {
         .arg(out.path())
         .output()
         .unwrap();
-    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    assert!(
+        !res.status.success(),
+        "symlink and directory images must fail `notist html` instead of silently succeeding"
+    );
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(stderr.contains("link.svg"), "stderr: {stderr}");
+    assert!(stderr.contains("dir.svg"), "stderr: {stderr}");
     assert!(!out.path().join("link.svg").exists());
     assert!(!out.path().join("dir.svg").exists());
 }

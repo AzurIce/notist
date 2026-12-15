@@ -82,7 +82,7 @@ fn filesystem_discovery_exposes_portable_keys_with_and_without_book() {
                 write(
                     root.path(),
                     "docs/SUMMARY.md",
-                    "- [Home](README.md)\n- @(collapsed: true)[AI](ai/)",
+                    "#import \"notist/ssg/book\": Collapsed\n\n- [Home](README.md)\n- @Collapsed[AI](ai/)",
                 );
                 write(root.path(), "docs/unlisted.md", "#missing[]");
                 expected.extend(["SUMMARY.md".into(), "unlisted.md".into()]);

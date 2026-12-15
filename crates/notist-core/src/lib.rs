@@ -10,30 +10,33 @@ mod attrs;
 mod builtin;
 mod check;
 pub mod content;
+pub mod data;
 pub mod editor;
 mod eval;
 pub mod frontend;
 pub mod ide;
-pub mod json;
 mod lexer;
 mod markdown;
 mod module;
+pub mod package;
 mod parser;
+pub mod path;
 pub mod text;
 
 pub use ast::{
-    AttrEntry, AttrLiteral, BinaryOp, BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Function,
-    Import, ImportKind, ImportMember, InlinePiece, Method, Module, Param, Program, Span,
-    TableAlign, Type, TypeMatchArm, TypeParam, TypePattern, UnaryOp, WhereExpr, WhereExprKind,
+    AttrExpr, BinaryOp, BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Function, Import, ImportKind,
+    ImportMember, InlinePiece, Method, Module, NamedField, Param, Program, Span, StructDecl,
+    StructKind, StructLiteralField, TableAlign, TupleField, Type, TypeMatchArm, TypeParam,
+    TypePattern, UnaryOp, WhereExpr, WhereExprKind,
 };
 pub use builtin::BuiltinFn;
 pub use check::{
     CheckedProgram, Diagnostic, TypeError, check, format_type, format_type_error,
 };
 pub use content::{
-    AttrValue, Attrs, Block, BlockKind, BlockNode, CustomNode, CustomValue, Inline, InlineKind,
-    InlineNode,
+    Attrs, Block, BlockKind, BlockNode, CustomNode, CustomValue, Inline, InlineKind, InlineNode,
 };
+pub use data::{Data, DataHost, NoDataHost, StructFields, StructValue, TypeId};
 pub use editor::{
     EditorDecor, EditorDecorKind, EditorDocument, EditorFrontend, TaskCheckbox, WidgetSlot,
     WidgetSlotKind,
@@ -42,16 +45,28 @@ pub use eval::{EvalLimits, ExecutionError, FromValue, FunctionValue, IntoArgs, V
 pub use frontend::{
     DocumentFrontend, MarkdownFrontend, build_document_module, embedded, parse_markdown_document,
 };
-pub use json::{DataHost, JsonData, JsonValue, NoDataHost};
 pub use lexer::ParseDiagnostic;
 pub use markdown::parse_markdown_editor_decor;
 pub use module::{
     CheckedDocument, CheckedProject, CoreDiagnostic, DiagnosticPhase, DocumentError,
     ProjectDiagnostic, ProjectDiagnosticKind, ReplacementError, ReplacementErrorKind,
-    ReplacementSpec, WidgetValue, check_parsed_modules, check_project, eval_expr,
-    format_replacement_error, normalize_path, resolve_import_path,
+    ReplacementSpec, WidgetValue, check_parsed_modules, check_parsed_modules_with_context,
+    check_project, check_project_with_context, eval_expr, format_replacement_error,
+    normalize_module_key, normalize_path, resolve_import_path,
+};
+pub use package::{
+    ComponentOverride, FileTree, LoadedPackageGraph, MemoryFileTree, ModuleOrigin, Package,
+    PackageId, PackageImportContext, PackageManifest, PackageResolver, ResolveError,
+    ResolvedImport, fnv1a_64, is_canonical_package_module, load_package_graph,
+    load_package_graph_with_notist_modules, normalize_git_url, notist_virtual_package,
+    package_slug, resolve_package_subpath, sanitize_slug_part, validate_git_ref_name,
+    validate_git_url,
 };
 pub use parser::{
     ParseResult, parse, parse_document, parse_expr, parse_file, parse_file_with_frontends,
+};
+pub use path::{
+    PathError, ResourcePath, ResourceRoot, normalize_relative_path, validate_canonical_rel,
+    validate_path_literal,
 };
 pub use text::{LineIndex, Utf16OffsetMap, Utf16Position, Utf16Range, heading_slug};

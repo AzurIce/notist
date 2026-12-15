@@ -19,10 +19,14 @@ mod themes;
 pub mod vault;
 
 pub use build::BuildOutput;
+pub use builtins::{
+    SSG_BOOK_REL_PATH, SSG_BOOK_SOURCE, SSG_LIB_REL_PATH, SSG_LIB_SOURCE, book_collapsed_type_id,
+    mount_virtual_modules, ssg_page_type_id, virtual_modules,
+};
 pub use config::{Mount, SiteConfig};
 pub use diag::{Diagnostic, DiagnosticCode, Phase, SourceDiagnostic, TextRange, TextSize};
-pub use document::{Heading, Page};
-pub use notist::{Executor, ReplacementRule};
+pub use document::{Heading, Page, PageMetadata, extract_page_metadata};
+pub use notist::{Executor, ReplacementEndpoint, ReplacementRule, ResolvedReplacement};
 pub use routes::Route;
 pub use vault::{Vault, VaultError};
 use std::sync::Arc;
@@ -32,6 +36,10 @@ use std::sync::Arc;
 pub struct Builder {
     extensions: Vec<Box<dyn extensions::ExtensionFactory>>,
     replacements: Vec<ReplacementRule>,
+    replacement_specs: Vec<notist::ReplacementSpec>,
+    resolved_replacements: Vec<ResolvedReplacement>,
+    #[cfg(not(target_arch = "wasm32"))]
+    package_env: Option<Arc<notist::packages::ResolvedPackageEnv>>,
     executor: Option<Arc<Executor>>,
 }
 impl Builder {
@@ -53,6 +61,26 @@ impl Builder {
     /// Register `notist-core` declaration replacement rules (e.g. `notist.math` -> `katex.math`).
     pub fn with_replacements(mut self, rules: Vec<ReplacementRule>) -> Self {
         self.replacements.extend(rules);
+        self
+    }
+
+    /// Register canonical virtual-path `notist-core` replacement specs (for package dependencies).
+    pub fn with_replacement_specs(mut self, specs: Vec<notist::ReplacementSpec>) -> Self {
+        self.replacement_specs.extend(specs);
+        self
+    }
+
+    /// Register structured [`ResolvedReplacement`] rules spanning any combination
+    /// of local `.not` files, package modules, and the built-in `notist` module.
+    pub fn with_resolved_replacements(mut self, rules: Vec<ResolvedReplacement>) -> Self {
+        self.resolved_replacements.extend(rules);
+        self
+    }
+
+    /// Attach resolved workspace/package environment (dependencies + `components/` + `[[component]]`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_packages(mut self, env: Arc<notist::packages::ResolvedPackageEnv>) -> Self {
+        self.package_env = Some(env);
         self
     }
 
@@ -85,6 +113,10 @@ impl Builder {
             config,
             &self.extensions,
             &self.replacements,
+            &self.replacement_specs,
+            &self.resolved_replacements,
+            #[cfg(not(target_arch = "wasm32"))]
+            self.package_env.as_deref(),
             false,
             &executor,
         )
@@ -102,6 +134,10 @@ impl Builder {
             config,
             &self.extensions,
             &self.replacements,
+            &self.replacement_specs,
+            &self.resolved_replacements,
+            #[cfg(not(target_arch = "wasm32"))]
+            self.package_env.as_deref(),
             true,
             &executor,
         )

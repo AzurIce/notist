@@ -6,7 +6,8 @@ use crate::{
     document::{Document, diagnostic},
 };
 use notist_core::{
-    Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind, Span,
+    Block, BlockKind, CustomNode, CustomValue, Data, Inline, InlineKind, ResourcePath, Span,
+    StructFields,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,6 +25,21 @@ pub(crate) struct Reference {
 }
 
 impl Reference {
+    pub fn issue(&self, message: String) -> SourceDiagnostic {
+        let range = TextRange::new(self.span.start.into(), self.span.end.into());
+        let d = Diagnostic::new(Phase::Semantic, range, message);
+        diagnostic(&self.origin, &self.source_text, d)
+    }
+}
+
+pub(crate) struct PathRef {
+    pub path: ResourcePath,
+    pub origin: PathBuf,
+    span: Span,
+    source_text: Arc<str>,
+}
+
+impl PathRef {
     pub fn issue(&self, message: String) -> SourceDiagnostic {
         let range = TextRange::new(self.span.start.into(), self.span.end.into());
         let d = Diagnostic::new(Phase::Semantic, range, message);
@@ -66,6 +82,7 @@ pub(crate) struct PreparedPage {
     pub ids: BTreeSet<String>,
     heading_ids: Vec<String>,
     pub references: Vec<Reference>,
+    pub path_refs: Vec<PathRef>,
     /// Unique `(module_virtual_path, name)` custom content declarations used on this page.
     /// Used strictly by SSG to resolve optional web-component JS modules by convention.
     pub custom_nodes: BTreeSet<(String, String)>,
@@ -80,15 +97,17 @@ impl PreparedPage {
     ) -> Result<Self, Error> {
         let document = Document::from_block(route, block, site_title)?;
         let mut references = Vec::new();
+        let mut path_refs = Vec::new();
         let mut custom_nodes = BTreeSet::new();
         collect_block_references(
             &document.root,
             &document.page.route.source,
             &source_text,
             &mut references,
+            &mut path_refs,
             &mut custom_nodes,
         );
-        let (plan, heading_ids) = if custom_nodes.is_empty() {
+        let (plan, heading_ids) = if custom_nodes.is_empty() && path_refs.is_empty() {
             let mut buffer = String::new();
             let mut slots = Vec::with_capacity(references.len() * 2);
             let mut ctx = RenderCtx {
@@ -115,6 +134,7 @@ impl PreparedPage {
             ids: document.ids,
             heading_ids,
             references,
+            path_refs,
             custom_nodes,
         })
     }
@@ -122,6 +142,7 @@ impl PreparedPage {
     pub fn render_html(
         &self,
         resolved_urls: &[Option<String>],
+        resolved_paths: &BTreeMap<ResourcePath, String>,
         web_components: &BTreeMap<(String, String), String>,
     ) -> String {
         match &self.plan {
@@ -193,6 +214,7 @@ impl PreparedPage {
                     ref_cursor: 0,
                     target: RenderTarget::Direct {
                         resolved_urls,
+                        resolved_paths,
                         web_components,
                     },
                 };
@@ -206,6 +228,7 @@ impl PreparedPage {
 enum RenderTarget<'a> {
     Direct {
         resolved_urls: &'a [Option<String>],
+        resolved_paths: &'a BTreeMap<ResourcePath, String>,
         web_components: &'a BTreeMap<(String, String), String>,
     },
     Plan {
@@ -232,6 +255,13 @@ impl notist_html::RenderHooks for RenderCtx<'_> {
             RenderTarget::Direct { web_components, .. } => web_components
                 .get(&(custom.module.to_string(), custom.name.to_string()))
                 .map(String::as_str),
+            RenderTarget::Plan { .. } => None,
+        }
+    }
+
+    fn resolve_path(&mut self, path: &ResourcePath) -> Option<String> {
+        match &self.target {
+            RenderTarget::Direct { resolved_paths, .. } => resolved_paths.get(path).cloned(),
             RenderTarget::Plan { .. } => None,
         }
     }
@@ -334,49 +364,68 @@ fn collect_block_references(
     origin: &PathBuf,
     source_text: &Arc<str>,
     out: &mut Vec<Reference>,
+    path_refs: &mut Vec<PathRef>,
     customs: &mut BTreeSet<(String, String)>,
 ) {
     match &block.node().kind {
         BlockKind::Fragment(children) => {
             for child in children.iter() {
-                collect_block_references(child, origin, source_text, out, customs);
+                collect_block_references(child, origin, source_text, out, path_refs, customs);
             }
         }
         BlockKind::Paragraph(inline) | BlockKind::Heading { title: inline, .. } => {
-            collect_inline_references(inline, origin, source_text, out, customs);
+            collect_inline_references(inline, origin, source_text, out, path_refs, customs);
         }
         BlockKind::Section { heading, body } => {
-            collect_block_references(heading, origin, source_text, out, customs);
-            collect_block_references(body, origin, source_text, out, customs);
+            collect_block_references(heading, origin, source_text, out, path_refs, customs);
+            collect_block_references(body, origin, source_text, out, path_refs, customs);
         }
-        BlockKind::Callout { body, .. }
+        BlockKind::Document(body)
+        | BlockKind::Callout { body, .. }
         | BlockKind::Quote(body)
         | BlockKind::Div(body)
         | BlockKind::SectionBox(body) => {
-            collect_block_references(body, origin, source_text, out, customs);
+            collect_block_references(body, origin, source_text, out, path_refs, customs);
         }
         BlockKind::List { items, .. } => {
             for item in items.iter() {
-                collect_block_references(item, origin, source_text, out, customs);
+                collect_block_references(item, origin, source_text, out, path_refs, customs);
             }
         }
         BlockKind::Table { headers, rows, .. } => {
             for cell in headers.iter() {
-                collect_inline_references(cell, origin, source_text, out, customs);
+                collect_inline_references(cell, origin, source_text, out, path_refs, customs);
             }
             for row in rows.iter() {
                 for cell in row.iter() {
-                    collect_inline_references(cell, origin, source_text, out, customs);
+                    collect_inline_references(cell, origin, source_text, out, path_refs, customs);
                 }
             }
         }
         BlockKind::Custom(custom) => {
             customs.insert((custom.module.to_string(), custom.name.to_string()));
+            let span = block.node().span;
             for (_, val) in custom.props.iter() {
-                collect_custom_value_references(val, origin, source_text, out, customs);
+                collect_custom_value_references(
+                    val,
+                    origin,
+                    span,
+                    source_text,
+                    out,
+                    path_refs,
+                    customs,
+                );
             }
             if let Some(slot) = &custom.default_slot {
-                collect_custom_value_references(slot, origin, source_text, out, customs);
+                collect_custom_value_references(
+                    slot,
+                    origin,
+                    span,
+                    source_text,
+                    out,
+                    path_refs,
+                    customs,
+                );
             }
         }
         BlockKind::Math(_) | BlockKind::CodeBlock { .. } | BlockKind::Divider => {}
@@ -388,19 +437,20 @@ fn collect_inline_references(
     origin: &PathBuf,
     source_text: &Arc<str>,
     out: &mut Vec<Reference>,
+    path_refs: &mut Vec<PathRef>,
     customs: &mut BTreeSet<(String, String)>,
 ) {
     match &inline.node().kind {
         InlineKind::Fragment(children) => {
             for child in children.iter() {
-                collect_inline_references(child, origin, source_text, out, customs);
+                collect_inline_references(child, origin, source_text, out, path_refs, customs);
             }
         }
         InlineKind::Strong(inner)
         | InlineKind::Emph(inner)
         | InlineKind::Strike(inner)
         | InlineKind::Underline(inner) => {
-            collect_inline_references(inner, origin, source_text, out, customs);
+            collect_inline_references(inner, origin, source_text, out, path_refs, customs);
         }
         InlineKind::Link { target, label } => {
             out.push(Reference {
@@ -410,7 +460,16 @@ fn collect_inline_references(
                 span: inline.node().span,
                 source_text: Arc::clone(source_text),
             });
-            collect_inline_references(label, origin, source_text, out, customs);
+            collect_inline_references(label, origin, source_text, out, path_refs, customs);
+        }
+        InlineKind::LinkPath { target, label } => {
+            path_refs.push(PathRef {
+                path: target.clone(),
+                origin: origin.clone(),
+                span: inline.node().span,
+                source_text: Arc::clone(source_text),
+            });
+            collect_inline_references(label, origin, source_text, out, path_refs, customs);
         }
         InlineKind::Image { target, .. } => {
             out.push(Reference {
@@ -421,36 +480,125 @@ fn collect_inline_references(
                 source_text: Arc::clone(source_text),
             });
         }
+        InlineKind::ImagePath { target, .. } => {
+            path_refs.push(PathRef {
+                path: target.clone(),
+                origin: origin.clone(),
+                span: inline.node().span,
+                source_text: Arc::clone(source_text),
+            });
+        }
         InlineKind::Custom(custom) => {
             customs.insert((custom.module.to_string(), custom.name.to_string()));
+            let span = inline.node().span;
             for (_, val) in custom.props.iter() {
-                collect_custom_value_references(val, origin, source_text, out, customs);
+                collect_custom_value_references(
+                    val,
+                    origin,
+                    span,
+                    source_text,
+                    out,
+                    path_refs,
+                    customs,
+                );
             }
             if let Some(slot) = &custom.default_slot {
-                collect_custom_value_references(slot, origin, source_text, out, customs);
+                collect_custom_value_references(
+                    slot,
+                    origin,
+                    span,
+                    source_text,
+                    out,
+                    path_refs,
+                    customs,
+                );
             }
         }
         InlineKind::Math(_) | InlineKind::Text(_) | InlineKind::Raw(_) => {}
     }
 }
 
+fn collect_data_paths(
+    data: &Data,
+    origin: &PathBuf,
+    span: Span,
+    source_text: &Arc<str>,
+    path_refs: &mut Vec<PathRef>,
+) {
+    match data {
+        Data::Path(path) => {
+            path_refs.push(PathRef {
+                path: path.clone(),
+                origin: origin.clone(),
+                span,
+                source_text: Arc::clone(source_text),
+            });
+        }
+        Data::List(items) => {
+            for item in items.iter() {
+                collect_data_paths(item, origin, span, source_text, path_refs);
+            }
+        }
+        Data::Dict(entries) => {
+            for (_, v) in entries.iter() {
+                collect_data_paths(v, origin, span, source_text, path_refs);
+            }
+        }
+        Data::Struct(_, fields) => match fields {
+            StructFields::Unit => {}
+            StructFields::Tuple(items) => {
+                for item in items.iter() {
+                    collect_data_paths(item, origin, span, source_text, path_refs);
+                }
+            }
+            StructFields::Named(entries) => {
+                for (_, v) in entries.iter() {
+                    collect_data_paths(v, origin, span, source_text, path_refs);
+                }
+            }
+        },
+        Data::Unit | Data::Bool(_) | Data::Int(_) | Data::Float(_) | Data::String(_) => {}
+    }
+}
+
 fn collect_custom_value_references(
     val: &CustomValue,
     origin: &PathBuf,
+    span: Span,
     source_text: &Arc<str>,
     out: &mut Vec<Reference>,
+    path_refs: &mut Vec<PathRef>,
     customs: &mut BTreeSet<(String, String)>,
 ) {
     match val {
+        CustomValue::Path(path) => {
+            path_refs.push(PathRef {
+                path: path.clone(),
+                origin: origin.clone(),
+                span,
+                source_text: Arc::clone(source_text),
+            });
+        }
+        CustomValue::Data(d) => {
+            collect_data_paths(d, origin, span, source_text, path_refs);
+        }
         CustomValue::Inline(i) => {
-            collect_inline_references(i, origin, source_text, out, customs);
+            collect_inline_references(i, origin, source_text, out, path_refs, customs);
         }
         CustomValue::Block(b) => {
-            collect_block_references(b, origin, source_text, out, customs);
+            collect_block_references(b, origin, source_text, out, path_refs, customs);
         }
-        CustomValue::List(items) => {
+        CustomValue::DataList(items) | CustomValue::ContentList(items) => {
             for item in items.iter() {
-                collect_custom_value_references(item, origin, source_text, out, customs);
+                collect_custom_value_references(
+                    item,
+                    origin,
+                    span,
+                    source_text,
+                    out,
+                    path_refs,
+                    customs,
+                );
             }
         }
         _ => {}

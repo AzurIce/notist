@@ -54,7 +54,7 @@ impl Lsp {
         );
         assert_eq!(
             init["result"]["capabilities"]["completionProvider"]["triggerCharacters"],
-            json!(["#", ".", "/"])
+            json!(["#", "@", ".", "/", "\""])
         );
         assert_eq!(init["result"]["capabilities"]["textDocumentSync"], json!(2));
         assert_eq!(init["result"]["capabilities"]["referencesProvider"], json!(true));
@@ -80,7 +80,10 @@ impl Lsp {
             json!({
                 "protocolVersion": 1,
                 "editorDecor": true,
-                "evalWidgets": true
+                "evalWidgets": true,
+                "renderDocument": true,
+                "readPackageAsset": true,
+                "readVirtualDocument": true
             })
         );
         server.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
@@ -397,7 +400,7 @@ fn document_outline_and_cross_document_anchor_definition() {
     let target_path = temp.path().join("target.md");
     std::fs::write(
         &target_path,
-        "# Guide\n\n@(id: \"sec\")\n## Target Section\n\nDetails.\n",
+        "# Guide\n\n@{ id: \"sec\" }\n## Target Section\n\nDetails.\n",
     )
     .unwrap();
     let target_uri = url::Url::from_file_path(&target_path).unwrap().to_string();
@@ -421,7 +424,7 @@ fn document_outline_and_cross_document_anchor_definition() {
     server.open(
         &target_uri,
         1,
-        "# Guide\n\n@(id: \"sec\")\n## Target Section\n\nDetails.\n",
+        "# Guide\n\n@{ id: \"sec\" }\n## Target Section\n\nDetails.\n",
     );
     let outline = server.request(
         3,
@@ -525,7 +528,7 @@ fn eval_widgets_handles_disk_data_components_assets_and_isolation() {
 fn missing_js(src: String) -> Block;
 
 fn show_ver() -> Inline {
-    let v = read_text("../data/version.txt");
+    let v = read_text(p"../../data/version.txt");
     strong(text(v))
 }
 "#,
@@ -606,10 +609,12 @@ $$E = mc^2$$
         "diag html: {diag_html}"
     );
 
-    // 5. Web Component without JS entry on disk still renders canonical tag
+    // 5. Web Component without JS entry on disk emits unified semantic fallback (aligned with HTML/SSG)
     let missing_js_html = widgets[4]["html"].as_str().unwrap();
     assert!(
-        missing_js_html.contains("<notist-modules-pele-missing-js"),
+        missing_js_html.contains("class=\"notist-component notist-missing_js\"")
+            && missing_js_html.contains("data-component=\"modules/pele/lib.not::missing_js\"")
+            && !missing_js_html.contains("<notist-modules-pele-missing-js"),
         "missing_js html: {missing_js_html}"
     );
 
@@ -1092,7 +1097,7 @@ fn path_import_and_anchor_completions() {
     .unwrap();
     std::fs::write(
         root.join("notes/guide.md"),
-        "# Guide\n\n@(id: \"custom-sec\")\n## Custom\n\n## System Architecture\n",
+        "# Guide\n\n@{ id: \"custom-sec\" }\n## Custom\n\n## System Architecture\n",
     )
     .unwrap();
     let doc_path = root.join("notes/doc.md");
@@ -1172,7 +1177,7 @@ fn rename_and_auto_import_code_actions() {
     let guide_path = root.join("notes/guide.md");
     std::fs::write(
         &guide_path,
-        "# Guide\n\n@(id: \"old-sec\")\n## Section\n",
+        "# Guide\n\n@{ id: \"old-sec\" }\n## Section\n",
     )
     .unwrap();
     let a_path = root.join("notes/a.md");
@@ -1410,4 +1415,914 @@ to = "bad.math"
             && d["message"].as_str().unwrap().contains("missing_rep.not")),
         "expected replacement error on Notist.toml, got: {manifest_diags:?}"
     );
+}
+
+#[test]
+fn lsp_render_document_supports_live_edits_source_map_assets_components_and_inline_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::fs::create_dir_all(root.join("data")).unwrap();
+
+    std::fs::write(root.join("data/version.txt"), "v1.0").unwrap();
+    std::fs::write(root.join("lib/card.js"), "export default class Card extends HTMLElement {}").unwrap();
+    std::fs::write(
+        root.join("lib/ui.not"),
+        r#"
+fn card(title: String) -> Block;
+
+fn banner() -> Block {
+    let v = read_text(p"../data/version.txt");
+    callout("tip", para(text("Version " + v)))
+}
+"#,
+    )
+    .unwrap();
+
+    let doc_path = root.join("notes/doc.md");
+    let doc_src = r#"#import "../lib/ui.not" as ui
+
+# 中文标题
+
+第一段文本。
+
+#ui.banner()
+
+#ui.card("Hello")
+
+![图](../assets/demo.png)
+"#;
+    std::fs::write(&doc_path, doc_src).unwrap();
+
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let ui_uri = url::Url::from_file_path(root.join("lib/ui.not"))
+        .unwrap()
+        .to_string();
+
+    let mut server = Lsp::initialized(root);
+    server.open(&doc_uri, 1, doc_src);
+
+    let res = server.request(
+        10,
+        "notist/renderDocument",
+        json!({
+            "uri": doc_uri,
+            "sourceMap": true,
+            "render": {
+                "assetBaseUrl": "https://webview.local/root",
+                "mathMode": "raw"
+            }
+        }),
+    );
+    let result = &res["result"];
+    assert_eq!(result["version"], 1);
+    assert_eq!(result["title"], "中文标题");
+    assert!(result["error"].is_null());
+    let html = result["html"].as_str().expect("rendered html");
+    assert!(html.contains("<h1"), "expected heading in {html}");
+    assert!(html.contains("Version v1.0"), "expected data-driven banner in {html}");
+    assert!(html.contains("data-notist-line=\"2\""), "expected 0-based heading line in {html}");
+    assert!(html.contains("data-notist-start="), "expected UTF-16 start offset in {html}");
+    assert!(
+        html.contains("src=\"https://webview.local/root/assets/demo.png\""),
+        "expected rewritten asset URL in {html}"
+    );
+    assert!(
+        html.contains("notist-lib-card"),
+        "expected custom web component tag in {html}"
+    );
+
+    let headings = result["headings"].as_array().unwrap();
+    assert_eq!(headings.len(), 1);
+    assert_eq!(headings[0]["level"], 1);
+    assert_eq!(headings[0]["text"], "中文标题");
+    assert_eq!(headings[0]["line"], 2);
+
+    let components = result["components"].as_array().unwrap();
+    assert_eq!(components.len(), 1);
+    assert_eq!(components[0]["tag"], "notist-lib-card");
+    assert_eq!(components[0]["entryPath"], "lib/card.js");
+
+    // Live-editing the imported `.not` module updates `doc.md` preview immediately without saving!
+    let ui_updated = r#"
+fn card(title: String) -> Block;
+
+fn banner() -> Block {
+    callout("note", para(text("Live updated banner!")))
+}
+"#;
+    server.open(&ui_uri, 1, ui_updated);
+    let res2 = server.request(
+        11,
+        "notist/renderDocument",
+        json!({
+            "uri": doc_uri,
+            "sourceMap": true
+        }),
+    );
+    let html2 = res2["result"]["html"].as_str().expect("updated html");
+    assert!(html2.contains("Live updated banner!"), "expected live .not edit in {html2}");
+
+    // Inline `text` payload works even for an unopened `.nmd` document.
+    let nmd_uri = url::Url::from_file_path(root.join("notes/scratch.nmd"))
+        .unwrap()
+        .to_string();
+    let res3 = server.request(
+        12,
+        "notist/renderDocument",
+        json!({
+            "uri": nmd_uri,
+            "text": "# Scratch\n\nInline *preview*.",
+            "sourceMap": true
+        }),
+    );
+    let html3 = res3["result"]["html"].as_str().expect("nmd html");
+    assert!(html3.contains("<em>preview</em>"), "expected markdown html in {html3}");
+    assert_eq!(res3["result"]["title"], "Scratch");
+}
+
+#[test]
+fn struct_data_and_nextgen_attrs_work_end_to_end_in_lsp() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta_src = "\
+struct Wide;
+struct Tag(String);
+struct Agent {
+    human: Bool = false,
+    prompt: String = \"\",
+}
+
+fn Agent.is_locked(self) -> Bool {
+    self.human
+}
+
+fn check_agent(a: Agent) -> Bool {
+    a.is_locked()
+}
+";
+    let doc_src = "\
+@!{ title: \"Spec\" }
+#import \"./meta.not\" as meta
+#import \"./meta.not\": Agent, Wide
+
+@Wide
+@meta.Tag(\"rust\")
+@Agent { human: true }
+# Heading
+
+Email foo@bar.com and contact @Alice.
+";
+    let meta_path = dir.path().join("meta.not");
+    let doc_path = dir.path().join("doc.md");
+    std::fs::write(&meta_path, meta_src).unwrap();
+    std::fs::write(&doc_path, doc_src).unwrap();
+    let meta_uri = url::Url::from_file_path(&meta_path).unwrap().to_string();
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized(dir.path());
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": { "uri": meta_uri, "languageId": "not", "version": 1, "text": meta_src }
+        }
+    }));
+    let meta_diags = server.diagnostics(&meta_uri, 1);
+    assert!(
+        meta_diags["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected meta.not diagnostics: {meta_diags:?}"
+    );
+
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": { "uri": doc_uri, "languageId": "markdown", "version": 1, "text": doc_src }
+        }
+    }));
+    let doc_diags = server.diagnostics(&doc_uri, 1);
+    assert!(
+        doc_diags["params"]["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected doc.md diagnostics: {doc_diags:?}"
+    );
+
+    // 1. `documentSymbol` reports `SymbolKind::STRUCT` (23) for struct decls
+    let syms = server.request(
+        10,
+        "textDocument/documentSymbol",
+        json!({"textDocument": {"uri": meta_uri}}),
+    );
+    let sym_arr = syms["result"].as_array().unwrap();
+    assert!(
+        sym_arr.iter().any(|s| s["name"] == "Agent" && s["kind"] == 23),
+        "expected Agent with SymbolKind::STRUCT (23): {sym_arr:?}"
+    );
+
+    // 2. Hover & Goto-definition on `@Agent { human: true }` (line 6, char 2) in `doc.md`
+    let hover = server.request(
+        11,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 6, "character": 2}}),
+    );
+    let hover_val = hover["result"]["contents"]["value"].as_str().unwrap();
+    assert!(hover_val.contains("struct Agent {"), "hover: {hover_val}");
+
+    let def = server.request(
+        12,
+        "textDocument/definition",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 6, "character": 2}}),
+    );
+    assert_eq!(def["result"]["uri"], meta_uri);
+    assert_eq!(def["result"]["range"]["start"]["line"], 2);
+
+    // 3. `@` completion in `doc.md` (line 4, char 1 right after `@`)
+    let at_comp = server.request(
+        13,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 4, "character": 1}}),
+    );
+    let at_labels: Vec<&str> = at_comp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(at_labels.contains(&"Agent"), "at_labels: {at_labels:?}");
+    assert!(at_labels.contains(&"Data"), "at_labels: {at_labels:?}");
+
+    // 4. Dot-completion on `a.` in `meta.not` (line 12, char 6) offers struct fields + methods
+    let dot_comp = server.request(
+        14,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": meta_uri}, "position": {"line": 12, "character": 6}}),
+    );
+    let dot_labels: Vec<&str> = dot_comp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(dot_labels.contains(&"human"), "dot_labels: {dot_labels:?}");
+    assert!(dot_labels.contains(&"prompt"), "dot_labels: {dot_labels:?}");
+    assert!(dot_labels.contains(&"is_locked"), "dot_labels: {dot_labels:?}");
+
+    // 5. `notist/editorDecor` reports `notist_attr` for new syntax without flagging email/@Alice
+    let decor = server.request(
+        15,
+        "notist/editorDecor",
+        json!({ "uri": doc_uri }),
+    );
+    let decors = decor["result"]["decors"].as_array().unwrap();
+    let attr_count = decors
+        .iter()
+        .filter(|d| d["kind"]["type"] == "notist-attr")
+        .count();
+    assert_eq!(attr_count, 4, "expected 4 NotistAttr decors (@!{{}}, @Wide, @meta.Tag, @Agent), got {decors:?}");
+}
+
+#[test]
+fn lsp_builtin_packages_hover_definition_completion_and_cache_only_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repos_dir = root.join("repos");
+    let work = repos_dir.join("cards-work");
+    let bare = repos_dir.join("cards.git");
+    let cache_dir = root.join("xdg-cache");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    std::fs::write(work.join("Notist.toml"), "[package]\nname = \"cards\"\n").unwrap();
+    std::fs::write(
+        work.join("lib.not"),
+        "/// Render a card component.\nfn card(title: String) -> Block;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("theme.not"),
+        "fn accent() -> String { \"blue\" }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(work.join("layout/grid")).unwrap();
+    std::fs::write(
+        work.join("layout/grid/lib.not"),
+        "fn cols() -> Int { 12 }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(work.join("components")).unwrap();
+    std::fs::write(
+        work.join("components/card.js"),
+        "export default class Card extends HTMLElement {}\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-m", "init"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(&work)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@notist.example")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@notist.example")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+    let clone_out = Command::new("git")
+        .current_dir(&repos_dir)
+        .args(["clone", "--bare", work.to_str().unwrap(), bare.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(clone_out.status.success());
+    let repo_url = url::Url::from_directory_path(&bare).unwrap().to_string();
+
+    let proj = root.join("site");
+    std::fs::create_dir_all(proj.join("content/sub")).unwrap();
+    std::fs::write(proj.join("content/sub/README.md"), "# Sub\n").unwrap();
+    std::fs::write(
+        proj.join("Notist.toml"),
+        format!(
+            "[package]\nname = \"site\"\n\n[dependencies]\ncards = {{ git = \"{repo_url}\", branch = \"main\" }}\n"
+        ),
+    )
+    .unwrap();
+    let doc_path = proj.join("content/index.md");
+    let doc_text = "\
+@!ssg.Page { title: \"LSP Builtins\", draft: true }
+#import \"notist/ssg\" as ssg
+#import \"notist/ssg/book\": Collapsed
+#import \"cards\" as cards
+
+- @Collapsed[Part](sub/)
+
+#cards.card(\"Hello\")
+";
+    std::fs::write(&doc_path, doc_text).unwrap();
+
+    // Helper to spawn LSP with isolated XDG_CACHE_HOME
+    let spawn_lsp_with_cache = |cwd: &Path, cache: &Path| -> Lsp {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_notist"))
+            .arg("lsp")
+            .current_dir(cwd)
+            .env("XDG_CACHE_HOME", cache)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn notist lsp");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Some(msg) = read_message(&mut reader) {
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut server = Lsp {
+            child,
+            stdin,
+            messages: rx,
+        };
+        let root_uri = url::Url::from_directory_path(cwd).unwrap().to_string();
+        let init = server.request(
+            1,
+            "initialize",
+            json!({ "rootUri": root_uri, "capabilities": {} }),
+        );
+        assert!(init["result"].is_object(), "init failed: {init}");
+        server.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+        server
+    };
+
+    // 1. Before `notist fetch`, LSP MUST stay strictly offline (`CacheOnly`), report missing cache without fetching,
+    //    AND still provide hover/definition/completion for `notist/ssg` and `notist/ssg/book`!
+    let mut lsp_uncached = spawn_lsp_with_cache(&proj, &cache_dir);
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let diags_uncached = lsp_uncached.open(&doc_uri, 1, doc_text);
+    let diag_msgs: Vec<String> = diags_uncached["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["message"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        diag_msgs.iter().any(|m| m.contains("notist fetch")),
+        "expected uncached git dep hint mentioning `notist fetch`, got: {diag_msgs:?}"
+    );
+    // Confirm cache dir was NOT populated by LSP!
+    assert!(
+        !cache_dir.join("notist/git").exists(),
+        "LSP must never invoke git fetch during editing"
+    );
+
+    // Builtin hover on `Page` in `@!ssg.Page` (line 0, char 6)
+    let hover = lsp_uncached.request(
+        2,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 0, "character": 6}}),
+    );
+    let hover_val = hover["result"]["contents"]["value"].as_str().unwrap_or("");
+    assert!(hover_val.contains("struct Page"), "builtin hover: {hover_val}");
+
+    // Builtin goto-definition on `Page` -> `notist-builtin:///notist/ssg/lib.not`
+    let def = lsp_uncached.request(
+        3,
+        "textDocument/definition",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 0, "character": 6}}),
+    );
+    assert_eq!(
+        def["result"]["uri"],
+        json!("notist-builtin:///notist/ssg/lib.not"),
+        "builtin goto_definition: {def}"
+    );
+
+    // Builtin hover & goto-definition on `Collapsed` -> `notist-builtin:///notist/ssg/book.not`
+    // Line 5: `- @Collapsed[Part](sub/)` -> `Collapsed` starts at char 3
+    let book_hover = lsp_uncached.request(
+        31,
+        "textDocument/hover",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 5, "character": 4}}),
+    );
+    let book_hover_val = book_hover["result"]["contents"]["value"].as_str().unwrap_or("");
+    assert!(
+        book_hover_val.contains("struct Collapsed"),
+        "builtin book hover: {book_hover_val}"
+    );
+    let book_def = lsp_uncached.request(
+        32,
+        "textDocument/definition",
+        json!({"textDocument": {"uri": doc_uri}, "position": {"line": 5, "character": 4}}),
+    );
+    assert_eq!(
+        book_def["result"]["uri"],
+        json!("notist-builtin:///notist/ssg/book.not"),
+        "builtin book goto_definition: {book_def}"
+    );
+
+    // `#import ""` completion offers mounted `notist` submodules (`notist/ssg`, `notist/ssg/book`)
+    let imp_doc_path = proj.join("content/comp.md");
+    let imp_doc_uri = url::Url::from_file_path(&imp_doc_path).unwrap().to_string();
+    let _ = lsp_uncached.open(&imp_doc_uri, 1, "#import \"\"\n");
+    let comp = lsp_uncached.request(
+        4,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": imp_doc_uri}, "position": {"line": 0, "character": 9}}),
+    );
+    let labels: Vec<&str> = comp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"notist/ssg"), "labels: {labels:?}");
+    assert!(labels.contains(&"notist/ssg/book"), "labels: {labels:?}");
+    assert!(!labels.contains(&"notist/book"), "labels: {labels:?}");
+    drop(lsp_uncached);
+
+    // 2. Run `notist fetch`, then re-open LSP: cached git dependency resolves with zero errors
+    //    and `renderDocument` reports `/_notist/pkgs/<slug>/components/card.js` + deterministic tag!
+    let fetch_out = Command::new(env!("CARGO_BIN_EXE_notist"))
+        .current_dir(&proj)
+        .arg("fetch")
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(
+        fetch_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fetch_out.stderr)
+    );
+
+    let mut lsp_cached = spawn_lsp_with_cache(&proj, &cache_dir);
+    let diags_cached = lsp_cached.open(&doc_uri, 1, doc_text);
+    assert_eq!(
+        diags_cached["params"]["diagnostics"],
+        json!([]),
+        "expected clean diagnostics after fetch: {diags_cached}"
+    );
+
+    let norm_repo = notist::normalize_git_url(&repo_url);
+    let cards_id = notist::PackageId::git(&norm_repo, "cards");
+    let cards_slug = notist::package_slug(&cards_id, "cards");
+    let expected_tag = format!("notist-{cards_slug}-card");
+    let expected_entry = format!("_notist/pkgs/{cards_slug}/components/card.js");
+
+    let rendered = lsp_cached.request(
+        5,
+        "notist/renderDocument",
+        json!({ "uri": doc_uri }),
+    );
+    let comps = rendered["result"]["components"].as_array().unwrap();
+    assert_eq!(comps.len(), 1, "components: {comps:?}");
+    assert_eq!(comps[0]["tag"], json!(expected_tag));
+    assert_eq!(comps[0]["entryPath"], json!(expected_entry));
+    assert!(
+        rendered["result"]["html"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("<{expected_tag} "))
+    );
+
+    // `#import ""` completion after `notist fetch` includes cached dependency alias `cards`!
+    let _ = lsp_cached.open(&imp_doc_uri, 1, "#import \"\"\n");
+    let comp_cached = lsp_cached.request(
+        6,
+        "textDocument/completion",
+        json!({"textDocument": {"uri": imp_doc_uri}, "position": {"line": 0, "character": 9}}),
+    );
+    let cached_labels: Vec<&str> = comp_cached["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(cached_labels.contains(&"cards"), "labels: {cached_labels:?}");
+    assert!(cached_labels.contains(&"cards/theme"), "labels: {cached_labels:?}");
+    assert!(cached_labels.contains(&"cards/layout/grid"), "labels: {cached_labels:?}");
+    assert!(cached_labels.contains(&"notist/ssg"), "labels: {cached_labels:?}");
+    assert!(cached_labels.contains(&"notist/ssg/book"), "labels: {cached_labels:?}");
+}
+
+#[test]
+fn path_literals_work_end_to_end_in_lsp_render_eval_tokens_completion_hover_def_and_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::create_dir_all(root.join("components")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+
+    std::fs::write(
+        root.join("components/assembly.not"),
+        r#"fn view(source: Path, extra: Path = p"../assets/default.json") -> Block;
+
+fn helper() -> Path {
+    p"../assets/default.json"
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("components/view.js"),
+        "export default class AssemblyView extends HTMLElement {}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("docs/item-assembly.json.gz"), "gz").unwrap();
+    std::fs::write(root.join("docs/数据 #1?v=2 100%.json"), "{}").unwrap();
+    std::fs::write(root.join("assets/default.json"), "{}").unwrap();
+
+    let doc_path = root.join("docs/render-inventory.md");
+    let doc_src = r#"#import "../components/assembly.not" as assembly
+
+# Inventory
+
+#assembly.view(p"./item-assembly.json.gz")
+
+#assembly.view(p"./数据 #1?v=2 100%.json")
+"#;
+    std::fs::write(&doc_path, doc_src).unwrap();
+
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let mod_uri = url::Url::from_file_path(root.join("components/assembly.not"))
+        .unwrap()
+        .to_string();
+    let asset_uri = url::Url::from_file_path(root.join("docs/item-assembly.json.gz"))
+        .unwrap()
+        .to_string();
+
+    let mut server = Lsp::initialized(root);
+    let initial_diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(
+        initial_diags["params"]["diagnostics"],
+        json!([]),
+        "valid path literals should have zero diagnostics: {initial_diags}"
+    );
+
+    // 1. `notist/evalWidgets` rewrites Path props with `assetBaseUrl` (celestite-file://workspace/)
+    let eval_res = server.request(
+        10,
+        "notist/evalWidgets",
+        json!({
+            "uri": doc_uri,
+            "render": {
+                "assetBaseUrl": "celestite-file://workspace/"
+            }
+        }),
+    );
+    let widgets = eval_res["result"]["widgets"].as_array().unwrap();
+    assert_eq!(widgets.len(), 2, "widgets: {widgets:?}");
+    let w0_html = widgets[0]["html"].as_str().unwrap();
+    assert!(
+        w0_html.contains(r#"notist-source="celestite-file://workspace/docs/item-assembly.json.gz""#),
+        "w0_html: {w0_html}"
+    );
+    assert!(
+        w0_html.contains(r#"notist-extra="celestite-file://workspace/assets/default.json""#),
+        "w0_html: {w0_html}"
+    );
+    let w1_html = widgets[1]["html"].as_str().unwrap();
+    assert!(
+        w1_html.contains(r#"notist-source="celestite-file://workspace/docs/%E6%95%B0%E6%8D%AE%20%231%3Fv%3D2%20100%25.json""#),
+        "w1_html: {w1_html}"
+    );
+
+    // 2. `notist/renderDocument` with `assetBaseUrl` rewrites Path props; without it omits them.
+    let render_with_base = server.request(
+        11,
+        "notist/renderDocument",
+        json!({
+            "uri": doc_uri,
+            "render": { "assetBaseUrl": "celestite-file://workspace/" }
+        }),
+    );
+    let rendered_html = render_with_base["result"]["html"].as_str().unwrap();
+    assert!(
+        rendered_html.contains(r#"notist-source="celestite-file://workspace/docs/item-assembly.json.gz""#),
+        "rendered_html: {rendered_html}"
+    );
+
+    let render_without_base = server.request(
+        12,
+        "notist/renderDocument",
+        json!({ "uri": doc_uri }),
+    );
+    let no_base_html = render_without_base["result"]["html"].as_str().unwrap();
+    assert!(!no_base_html.contains("notist-source="), "no_base_html: {no_base_html}");
+    assert!(!no_base_html.contains("item-assembly.json.gz"), "no_base_html: {no_base_html}");
+
+    // 3. Semantic tokens emit distinct `"path"` token type (index 11) in both `.md` and `.not`.
+    let doc_tokens = server.request(
+        13,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": doc_uri } }),
+    );
+    let doc_data: Vec<u64> = doc_tokens["result"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert!(
+        doc_data.chunks_exact(5).any(|tok| tok[3] == 11),
+        "expected path semantic token (type 11) in doc: {doc_data:?}"
+    );
+
+    let mod_tokens = server.request(
+        14,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": mod_uri } }),
+    );
+    let mod_data: Vec<u64> = mod_tokens["result"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert!(
+        mod_data.chunks_exact(5).any(|tok| tok[3] == 11),
+        "expected path semantic token (type 11) in .not module: {mod_data:?}"
+    );
+
+    // 4. Hover on `p"./item-assembly.json.gz"` (line 4, col 20) shows workspace path + exists.
+    let hover = server.request(
+        15,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": doc_uri },
+            "position": { "line": 4, "character": 20 }
+        }),
+    );
+    let hover_val = hover["result"]["contents"]["value"].as_str().unwrap();
+    assert!(hover_val.contains("docs/item-assembly.json.gz"), "hover: {hover_val}");
+    assert!(hover_val.contains("exists"), "hover: {hover_val}");
+
+    // 5. Go to definition on `p"./item-assembly.json.gz"` jumps to the asset file URI.
+    let def = server.request(
+        16,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": doc_uri },
+            "position": { "line": 4, "character": 20 }
+        }),
+    );
+    assert_eq!(def["result"]["uri"], asset_uri, "def: {def}");
+
+    // 6. Completion inside `p"./"` (relative) and `p"/"` (root-relative).
+    let comp_src = "#import \"../components/assembly.not\" as assembly\n#assembly.view(p\"./\")\n#assembly.view(p\"/\")\n";
+    let _ = server.change(&doc_uri, 2, comp_src);
+
+    let rel_comp = server.request(
+        17,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": doc_uri },
+            "position": { "line": 1, "character": 19 }
+        }),
+    );
+    let rel_labels: Vec<&str> = rel_comp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(
+        rel_labels.contains(&"./item-assembly.json.gz"),
+        "rel_labels: {rel_labels:?}"
+    );
+    assert!(
+        rel_labels.contains(&"../assets/default.json"),
+        "rel_labels: {rel_labels:?}"
+    );
+
+    let root_comp = server.request(
+        18,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": doc_uri },
+            "position": { "line": 2, "character": 18 }
+        }),
+    );
+    let root_labels: Vec<&str> = root_comp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(
+        root_labels.contains(&"/docs/item-assembly.json.gz"),
+        "root_labels: {root_labels:?}"
+    );
+    assert!(
+        root_labels.contains(&"/assets/"),
+        "root_labels: {root_labels:?}"
+    );
+
+    // 7. Diagnostics: missing path -> warning (`notist:path`), escape root -> error (`notc:type`),
+    //    invalid URL scheme -> error (`notc:parse`), while `p"."` directory has no false warning.
+    let diag_src = concat!(
+        "#import \"../components/assembly.not\" as assembly\n",
+        "#assembly.view(p\"./missing.json\")\n",
+        "#assembly.view(p\"../../escape.json\")\n",
+        "#assembly.view(p\"https://example.com/a.json\")\n",
+        "#assembly.view(p\".\".join(\"item-assembly.json.gz\"))\n",
+    );
+    let diags_msg = server.change(&doc_uri, 3, diag_src);
+    let diags = diags_msg["params"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diags.iter().any(|d| d["source"] == "notist:path"
+            && d["severity"] == 2
+            && d["range"]["start"]["line"] == 1
+            && d["message"].as_str().unwrap_or("").contains("docs/missing.json")),
+        "expected missing path warning on line 1, got {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d["source"] == "notc:type"
+            && d["severity"] == 1
+            && d["range"]["start"]["line"] == 2
+            && d["message"].as_str().unwrap_or("").contains("escapes")),
+        "expected root escape error on line 2, got {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d["source"] == "notc:parse"
+            && d["severity"] == 1
+            && d["range"]["start"]["line"] == 3
+            && d["message"].as_str().unwrap_or("").contains("URL scheme")),
+        "expected parse error on line 3, got {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d["range"]["start"]["line"] == 4),
+        "p\".\" directory must not emit false missing diagnostic: {diags:?}"
+    );
+}
+
+#[test]
+fn lsp_validates_package_paths_and_resolves_package_preview_urls_in_render_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::create_dir_all(root.join("vendor/foo/components")).unwrap();
+    std::fs::create_dir_all(root.join("vendor/foo/assets")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+
+    std::fs::write(
+        root.join("Notist.toml"),
+        "[package]\nname = \"app\"\n\n[dependencies]\nfoo = { path = \"vendor/foo\" }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("vendor/foo/Notist.toml"), "[package]\nname = \"foo\"\n").unwrap();
+    let foo_lib_src = r#"fn widget(asset: Path) -> Block;
+
+fn render_card() -> Block {
+    let title = read_json(p"./data.json").get("title").as_string("");
+    let note = read_text(p"./text.txt");
+    blocks((
+        para(inlines((
+            text(title + "|" + note + " "),
+            image(p"./logo.png", "logo"),
+            text(" "),
+            link(p"/assets/doc.pdf")[Manual],
+        ))),
+        widget(p"./asset.bin"),
+    ))
+}
+"#;
+    let foo_lib_path = root.join("vendor/foo/lib.not");
+    std::fs::write(&foo_lib_path, foo_lib_src).unwrap();
+    std::fs::write(
+        root.join("vendor/foo/components/widget.js"),
+        "export default class FooWidget extends HTMLElement {}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("vendor/foo/data.json"), r#"{"title": "LSP Foo"}"#).unwrap();
+    std::fs::write(root.join("vendor/foo/text.txt"), "InMemory").unwrap();
+    std::fs::write(root.join("vendor/foo/logo.png"), "png").unwrap();
+    std::fs::write(root.join("vendor/foo/assets/doc.pdf"), "pdf").unwrap();
+    std::fs::write(root.join("vendor/foo/asset.bin"), "bin").unwrap();
+
+    let doc_path = root.join("docs/page.md");
+    let doc_src = "#import \"foo\" as foo\n\n# Demo\n\n#foo.render_card()\n";
+    std::fs::write(&doc_path, doc_src).unwrap();
+
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let foo_lib_uri = url::Url::from_file_path(&foo_lib_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized(root);
+
+    // 1. Opening package module `vendor/foo/lib.not` with valid package paths has ZERO diagnostics.
+    let lib_diags = server.open(&foo_lib_uri, 1, foo_lib_src);
+    assert_eq!(
+        lib_diags["params"]["diagnostics"],
+        json!([]),
+        "valid package paths must have zero diagnostics: {lib_diags}"
+    );
+
+    // 2. Adding a missing package path `p"./missing.png"` inside `vendor/foo/lib.not` produces a broken-path diagnostic!
+    let broken_lib = format!("{foo_lib_src}\nfn broken() -> Inline {{ image(p\"./missing.png\", \"x\") }}\n");
+    let broken_diags = server.change(&foo_lib_uri, 2, &broken_lib);
+    let broken_arr = broken_diags["params"]["diagnostics"].as_array().unwrap();
+    assert!(
+        broken_arr.iter().any(|d| d["source"] == "notist:path"
+            && d["message"].as_str().unwrap_or("").contains("missing.png")),
+        "expected broken-path diagnostic for missing package file, got {broken_arr:?}"
+    );
+    // Restore clean `vendor/foo/lib.not`.
+    let restored = server.change(&foo_lib_uri, 3, foo_lib_src);
+    assert_eq!(restored["params"]["diagnostics"], json!([]));
+
+    // 3. Consumer document `docs/page.md`: `notist/renderDocument` resolves `ResourcePath::Package`
+    //    to `<assetBaseUrl>/_notist/pkgs/<slug>/<rel>` cleanly!
+    let doc_diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(doc_diags["params"]["diagnostics"], json!([]));
+
+    let foo_id = notist::PackageId::path("vendor/foo");
+    let slug = notist::package_slug(&foo_id, "foo");
+
+    let rendered = server.request(
+        30,
+        "notist/renderDocument",
+        json!({
+            "uri": doc_uri,
+            "render": {
+                "assetBaseUrl": "celestite-file://workspace/"
+            }
+        }),
+    );
+    let html = rendered["result"]["html"].as_str().unwrap();
+    assert!(html.contains("LSP Foo|InMemory"), "html: {html}");
+    assert!(
+        html.contains(&format!(
+            r#"<img src="celestite-file://workspace/_notist/pkgs/{slug}/logo.png" alt="logo""#
+        )),
+        "html: {html}"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"href="celestite-file://workspace/_notist/pkgs/{slug}/assets/doc.pdf""#
+        )),
+        "html: {html}"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"notist-asset="celestite-file://workspace/_notist/pkgs/{slug}/asset.bin""#
+        )),
+        "html: {html}"
+    );
+
+    // Without `assetBaseUrl`, raw package paths are never leaked into HTML.
+    let rendered_no_base = server.request(
+        31,
+        "notist/renderDocument",
+        json!({ "uri": doc_uri }),
+    );
+    let no_base_html = rendered_no_base["result"]["html"].as_str().unwrap();
+    assert!(!no_base_html.contains("logo.png"), "no_base_html: {no_base_html}");
+    assert!(!no_base_html.contains("asset.bin"), "no_base_html: {no_base_html}");
+    assert!(!no_base_html.contains("doc.pdf"), "no_base_html: {no_base_html}");
 }

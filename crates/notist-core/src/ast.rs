@@ -1,5 +1,7 @@
 //! Source-level declarations and expressions, before name or type resolution.
 
+use crate::data::TypeId;
+
 /// Synthetic entry function name generated for `.not` document files.
 pub const DOC_ENTRY: &str = "__doc__";
 
@@ -56,8 +58,40 @@ pub struct Module {
 #[derive(Debug)]
 pub enum Decl {
     Import(Import),
+    Struct(StructDecl),
     Function(Function),
     Method(Method),
+}
+
+#[derive(Debug)]
+pub struct StructDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub kind: StructKind,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum StructKind {
+    Unit,
+    Tuple(Vec<TupleField>),
+    Named(Vec<NamedField>),
+}
+
+#[derive(Debug)]
+pub struct TupleField {
+    pub ty: Type,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct NamedField {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: Type,
+    pub default: Option<Expr>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -95,12 +129,17 @@ pub enum Type {
     Int,
     Float,
     String,
+    Path,
     Inline,
     Block,
-    Json,
+    Data,
     List(Box<Type>),
     Never,
     Param(String),
+    /// Unresolved qualified type path from parser (e.g. `meta.Agent`).
+    Named(Vec<String>),
+    /// Resolved nominal POD struct type.
+    Struct(TypeId),
     Function(Vec<Type>, Box<Type>),
 }
 
@@ -222,19 +261,22 @@ impl Expr {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum AttrLiteral {
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    String(String),
-    List(Vec<AttrLiteral>),
+/// A single `@...` or `@!...` annotation expression (`@Wide`, `@Tag("rust")`,
+/// `@Agent { human: true }`, `@Data { k: v }`, `@{ k: v }`).
+#[derive(Debug)]
+pub struct AttrExpr {
+    pub expr: Expr,
+    pub span: Span,
+    /// `true` when parsed from a declarative `.md` document (restricts calls
+    /// to pure POD struct/Data constructors rather than arbitrary functions).
+    pub declarative: bool,
 }
 
 #[derive(Debug)]
-pub struct AttrEntry {
-    pub key: String,
-    pub value: AttrLiteral,
+pub struct StructLiteralField {
+    pub name: String,
+    pub name_span: Span,
+    pub value: Expr,
     pub span: Span,
 }
 
@@ -250,10 +292,10 @@ pub enum TableAlign {
 
 #[derive(Debug)]
 pub enum InlinePiece {
-    /// Unattached inline attribute annotation `@(...)` waiting for the unified
+    /// Unattached inline attribute annotation waiting for the unified
     /// AST-level attribute attachment pass.
     Attr {
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         span: Span,
     },
     Text(String, Span),
@@ -274,7 +316,7 @@ pub enum InlinePiece {
     Math(String, Span),
     Expr(Box<Expr>, Span),
     Attributed {
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         target: Box<InlinePiece>,
         span: Span,
     },
@@ -282,60 +324,60 @@ pub enum InlinePiece {
 
 #[derive(Debug)]
 pub enum BlockPiece {
-    /// Unattached block-level attribute annotation `@(...)` waiting for the
+    /// Unattached block-level attribute annotation waiting for the
     /// unified AST-level attribute attachment pass.
     Attr {
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         span: Span,
     },
     Paragraph {
         inlines: Vec<InlinePiece>,
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         span: Span,
     },
     Heading {
         level: u8,
         title: Vec<InlinePiece>,
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         span: Span,
     },
     CodeBlock {
         lang: String,
         text: String,
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         span: Span,
     },
     List {
         ordered: bool,
         start: u64,
         items: Vec<Vec<BlockPiece>>,
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         span: Span,
     },
     Quote {
         body: Vec<BlockPiece>,
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         span: Span,
     },
     Divider {
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         span: Span,
     },
     Table {
         headers: Vec<Vec<InlinePiece>>,
         alignments: Vec<TableAlign>,
         rows: Vec<Vec<Vec<InlinePiece>>>,
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         span: Span,
     },
     Math {
         text: String,
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         span: Span,
     },
     Expr {
         expr: Box<Expr>,
-        attrs: Vec<AttrEntry>,
+        attrs: Vec<AttrExpr>,
         span: Span,
     },
 }
@@ -349,18 +391,31 @@ pub enum ExprKind {
     Int(i64),
     Float(f64),
     String(String),
+    Path(String),
     InlineLiteral(Vec<InlinePiece>),
     BlockLiteral(Vec<BlockPiece>),
+    /// Non-unwrapping document root wrapping top-level document annotations and body.
+    Document {
+        attrs: Vec<AttrExpr>,
+        body: Box<Expr>,
+    },
     ListLiteral(Vec<Expr>),
+    /// Named struct or anonymous `Data` dictionary construction:
+    /// `Agent { human: true }`, `meta.Agent {}`, `Data { k: v }`, `@{ k: v }`.
+    StructLiteral {
+        target: Box<Expr>,
+        fields: Vec<StructLiteralField>,
+    },
     For {
         binding: String,
         binding_span: Span,
         iterable: Box<Expr>,
         body: Box<Expr>,
     },
-    AttachAttrs(Vec<AttrEntry>, Box<Expr>),
+    AttachAttrs(Vec<AttrExpr>, Box<Expr>),
     Name(String),
     Member(Box<Expr>, String),
+    TupleIndex(Box<Expr>, usize, Span),
     Instantiate(Box<Expr>, Vec<Type>),
     Let(String, Box<Expr>, Box<Expr>),
     Seq(Box<Expr>, Box<Expr>),

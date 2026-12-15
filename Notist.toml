@@ -2,7 +2,11 @@
 members = ["examples/site", "examples/ssg-extensions"]
 
 [package]
-name = "notist"
+name = "notist-docs"
+
+[dependencies]
+grammar = { git = "https://github.com/AzurIce/notist-components" }
+pele = { git = "https://github.com/AzurIce/notist-components" }
 
 [site]
 title = "Notist"

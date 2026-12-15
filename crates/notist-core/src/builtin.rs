@@ -16,7 +16,9 @@ pub enum BuiltinFn {
     Raw,
     Math,
     Link,
+    LinkPath,
     Image,
+    ImagePath,
     Inlines,
     // Block constructors
     Para,
@@ -35,6 +37,7 @@ pub enum BuiltinFn {
     ReadJson,
     ReadText,
     Panic,
+    ToData,
     // Scalar methods
     IntToString,
     FloatToString,
@@ -45,17 +48,19 @@ pub enum BuiltinFn {
     StringContains,
     StringReplace,
     StringTrim,
+    // Path methods
+    PathJoin,
     // List methods
     ListLen,
-    // Json methods
-    JsonGet,
-    JsonAt,
-    JsonAsString,
-    JsonAsInt,
-    JsonAsBool,
-    JsonAsList,
-    JsonLen,
-    JsonIsNull,
+    // Data (and Json alias) methods
+    DataGet,
+    DataAt,
+    DataAsString,
+    DataAsInt,
+    DataAsBool,
+    DataAsList,
+    DataLen,
+    DataIsNull,
     // Inline methods
     InlinePlainText,
     InlineWithAttr,
@@ -100,6 +105,7 @@ impl DeclId {
     pub(crate) const NOTIST_READ_JSON: Self = Self { module: ModuleId::NOTIST, index: 22 };
     pub(crate) const NOTIST_READ_TEXT: Self = Self { module: ModuleId::NOTIST, index: 23 };
     pub(crate) const NOTIST_PANIC: Self = Self { module: ModuleId::NOTIST, index: 24 };
+    pub(crate) const NOTIST_DATA: Self = Self { module: ModuleId::NOTIST, index: 25 };
 }
 
 pub(crate) struct NotistBuiltins {
@@ -131,8 +137,16 @@ pub(crate) fn notist_direct_builtin(index: usize, type_args: &[Type]) -> Option<
             Type::Block => BuiltinFn::DisplayMath,
             _ => return None,
         },
-        7 => BuiltinFn::Link,
-        8 => BuiltinFn::Image,
+        7 => match type_args.first()? {
+            Type::String => BuiltinFn::Link,
+            Type::Path => BuiltinFn::LinkPath,
+            _ => return None,
+        },
+        8 => match type_args.first()? {
+            Type::String => BuiltinFn::Image,
+            Type::Path => BuiltinFn::ImagePath,
+            _ => return None,
+        },
         9 => BuiltinFn::Inlines,
         10 => BuiltinFn::Para,
         11 => BuiltinFn::Heading,
@@ -149,6 +163,7 @@ pub(crate) fn notist_direct_builtin(index: usize, type_args: &[Type]) -> Option<
         22 => BuiltinFn::ReadJson,
         23 => BuiltinFn::ReadText,
         24 => BuiltinFn::Panic,
+        25 => return None,
         _ => return None,
     })
 }
@@ -201,6 +216,44 @@ fn build_notist_builtins() -> NotistBuiltins {
         ],
         wildcard: Box::new(ModuleExpr::CompileError {
             message: "notist.math requires Inline or Block".into(),
+            span: Span::DUMMY,
+        }),
+    };
+
+    let string_or_path_where = WhereExpr::new(
+        WhereExprKind::Or(
+            Box::new(WhereExpr::new(
+                WhereExprKind::TypeEq(Param("T".into()), String),
+                Span::DUMMY,
+            )),
+            Box::new(WhereExpr::new(
+                WhereExprKind::TypeEq(Param("T".into()), Path),
+                Span::DUMMY,
+            )),
+        ),
+        Span::DUMMY,
+    );
+
+    let link_body = ModuleExpr::TypeMatch {
+        param_index: 0,
+        arms: vec![
+            (String, mono_body(BuiltinFn::Link, 2)),
+            (Path, mono_body(BuiltinFn::LinkPath, 2)),
+        ],
+        wildcard: Box::new(ModuleExpr::CompileError {
+            message: "notist.link requires String or Path".into(),
+            span: Span::DUMMY,
+        }),
+    };
+
+    let image_body = ModuleExpr::TypeMatch {
+        param_index: 0,
+        arms: vec![
+            (String, mono_body(BuiltinFn::Image, 2)),
+            (Path, mono_body(BuiltinFn::ImagePath, 2)),
+        ],
+        wildcard: Box::new(ModuleExpr::CompileError {
+            message: "notist.image requires String or Path".into(),
             span: Span::DUMMY,
         }),
     };
@@ -306,26 +359,26 @@ fn build_notist_builtins() -> NotistBuiltins {
         Spec {
             id: DeclId::NOTIST_LINK,
             name: "link",
-            display_sig: "fn link(target: String)[label: Inline] -> Inline",
-            type_params: vec![],
-            type_param_defaults: vec![],
-            params: vec![String],
+            display_sig: "fn link<T: Type = String>(target: T)[label: Inline] -> Inline\nwhere T == String || T == Path",
+            type_params: vec!["T".into()],
+            type_param_defaults: vec![Some(String)],
+            params: vec![Param("T".into())],
             default_slot: Some(Inline),
             returns: Inline,
-            where_clause: None,
-            body: mono_body(BuiltinFn::Link, 2),
+            where_clause: Some(string_or_path_where.clone()),
+            body: link_body,
         },
         Spec {
             id: DeclId::NOTIST_IMAGE,
             name: "image",
-            display_sig: "fn image(target: String, alt: String) -> Inline",
-            type_params: vec![],
-            type_param_defaults: vec![],
-            params: vec![String, String],
+            display_sig: "fn image<T: Type = String>(target: T, alt: String) -> Inline\nwhere T == String || T == Path",
+            type_params: vec!["T".into()],
+            type_param_defaults: vec![Some(String)],
+            params: vec![Param("T".into()), String],
             default_slot: None,
             returns: Inline,
-            where_clause: None,
-            body: mono_body(BuiltinFn::Image, 2),
+            where_clause: Some(string_or_path_where),
+            body: image_body,
         },
         Spec {
             id: DeclId::NOTIST_INLINES,
@@ -489,22 +542,22 @@ fn build_notist_builtins() -> NotistBuiltins {
         Spec {
             id: DeclId::NOTIST_READ_JSON,
             name: "read_json",
-            display_sig: "fn read_json(path: String) -> Json",
+            display_sig: "fn read_json(path: Path) -> Data",
             type_params: vec![],
             type_param_defaults: vec![],
-            params: vec![String],
+            params: vec![Path],
             default_slot: None,
-            returns: Json,
+            returns: Data,
             where_clause: None,
             body: mono_body(BuiltinFn::ReadJson, 1),
         },
         Spec {
             id: DeclId::NOTIST_READ_TEXT,
             name: "read_text",
-            display_sig: "fn read_text(path: String) -> String",
+            display_sig: "fn read_text(path: Path) -> String",
             type_params: vec![],
             type_param_defaults: vec![],
-            params: vec![String],
+            params: vec![Path],
             default_slot: None,
             returns: String,
             where_clause: None,
@@ -521,6 +574,22 @@ fn build_notist_builtins() -> NotistBuiltins {
             returns: Never,
             where_clause: None,
             body: mono_body(BuiltinFn::Panic, 1),
+        },
+        Spec {
+            id: DeclId::NOTIST_DATA,
+            name: "data",
+            display_sig: "fn data<T: Type>(value: T) -> Data",
+            type_params: vec!["T".into()],
+            type_param_defaults: vec![None],
+            params: vec![Param("T".into())],
+            default_slot: None,
+            returns: Data,
+            where_clause: None,
+            body: ModuleExpr::ToData(
+                Box::new(ModuleExpr::Local(0)),
+                Param("T".into()),
+                Span::DUMMY,
+            ),
         },
     ];
 
@@ -586,15 +655,16 @@ pub(crate) fn lookup_builtin_method(
         (String, "contains") => Some((BuiltinFn::StringContains, vec![String], Bool)),
         (String, "replace") => Some((BuiltinFn::StringReplace, vec![String, String], String)),
         (String, "trim") => Some((BuiltinFn::StringTrim, vec![], String)),
+        (Path, "join") => Some((BuiltinFn::PathJoin, vec![String], Path)),
         (List(_), "len") => Some((BuiltinFn::ListLen, vec![], Int)),
-        (Json, "get") => Some((BuiltinFn::JsonGet, vec![String], Json)),
-        (Json, "at") => Some((BuiltinFn::JsonAt, vec![Int], Json)),
-        (Json, "as_string") => Some((BuiltinFn::JsonAsString, vec![String], String)),
-        (Json, "as_int") => Some((BuiltinFn::JsonAsInt, vec![Int], Int)),
-        (Json, "as_bool") => Some((BuiltinFn::JsonAsBool, vec![Bool], Bool)),
-        (Json, "as_list") => Some((BuiltinFn::JsonAsList, vec![], List(Box::new(Json)))),
-        (Json, "len") => Some((BuiltinFn::JsonLen, vec![], Int)),
-        (Json, "is_null") => Some((BuiltinFn::JsonIsNull, vec![], Bool)),
+        (Data, "get") => Some((BuiltinFn::DataGet, vec![String], Data)),
+        (Data, "at") => Some((BuiltinFn::DataAt, vec![Int], Data)),
+        (Data, "as_string") => Some((BuiltinFn::DataAsString, vec![String], String)),
+        (Data, "as_int") => Some((BuiltinFn::DataAsInt, vec![Int], Int)),
+        (Data, "as_bool") => Some((BuiltinFn::DataAsBool, vec![Bool], Bool)),
+        (Data, "as_list") => Some((BuiltinFn::DataAsList, vec![], List(Box::new(Data)))),
+        (Data, "len") => Some((BuiltinFn::DataLen, vec![], Int)),
+        (Data, "is_null") => Some((BuiltinFn::DataIsNull, vec![], Bool)),
         (Inline, "plain_text") => Some((BuiltinFn::InlinePlainText, vec![], String)),
         (Inline, "with_attr") => Some((BuiltinFn::InlineWithAttr, vec![String, String], Inline)),
         (Inline, "attr_or") => Some((BuiltinFn::InlineAttrOr, vec![String, String], String)),
@@ -637,8 +707,9 @@ pub(crate) fn builtin_methods_for_type(
             "replace",
             "trim",
         ],
+        Type::Path => &["join"],
         Type::List(_) => &["len"],
-        Type::Json => &[
+        Type::Data => &[
             "get",
             "at",
             "as_string",

@@ -1,53 +1,20 @@
 //! Package identity, workspace membership and isolated publication directories
 //! loaded from `Notist.toml`.
 use super::{publish::Files, runner};
-use crate::{ReplacementRule, SiteConfig};
+use crate::{ResolvedReplacement, SiteConfig};
+use notist::manifest::{
+    ManifestCache, WorkspaceDiscovery, discover_workspace_with_cache, expand_workspace_members,
+    locate_manifest, read_manifest,
+};
+use notist::packages::{ResolveMode, ResolvedPackageEnv};
+use notist::project::ProjectContext;
 use notist::resources::normalize;
-use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
 };
-
-const OUTPUT: &str = "notist-output";
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    package: Option<Metadata>,
-    workspace: Option<Workspace>,
-    site: Option<toml::Table>,
-    #[serde(default)]
-    extensions: Vec<DocumentExtension>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DocumentExtension {
-    kind: String,
-    #[serde(default)]
-    imports: BTreeMap<String, PathBuf>,
-    from: String,
-    to: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Metadata {
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Workspace {
-    members: Vec<PathBuf>,
-    #[serde(default = "default_output")]
-    output: PathBuf,
-}
-fn default_output() -> PathBuf {
-    OUTPUT.into()
-}
 
 #[derive(Clone, Debug)]
 pub(super) struct Package {
@@ -58,12 +25,15 @@ pub(super) struct Package {
     output: Option<PathBuf>,
     output_override: Option<PathBuf>,
     params: BTreeMap<String, String>,
+    offline: bool,
+    drafts: bool,
 }
 
 pub(super) struct Prepared {
     pub files: Files,
     pub options: SiteConfig,
-    pub replacements: Vec<ReplacementRule>,
+    pub resolved_replacements: Vec<ResolvedReplacement>,
+    pub packages: Option<Arc<ResolvedPackageEnv>>,
 }
 
 struct Scope {
@@ -72,223 +42,44 @@ struct Scope {
     packages: Vec<Package>,
 }
 
-fn read(path: &Path) -> Result<Manifest, String> {
-    let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let value: toml::Value =
-        toml::from_str(&source).map_err(|e| format!("{}: {e}", path.display()))?;
-    if ["project", "book", "ssg"]
-        .iter()
-        .any(|key| value.get(key).is_some())
-        || value.get("site").is_some_and(toml::Value::is_array)
-    {
-        return Err(format!(
-            "{}: use [package] and optional [site]; project and publication target arrays are not supported",
-            path.display()
-        ));
-    }
-    let manifest: Manifest =
-        toml::from_str(&source).map_err(|e| format!("{}: {e}", path.display()))?;
-    if manifest.package.is_none() && (manifest.site.is_some() || !manifest.extensions.is_empty()) {
-        return Err("[site] and document extensions require [package]".into());
-    }
-    if manifest.package.is_none() && manifest.workspace.is_none() {
-        return Err("manifest requires [package] or [workspace]".into());
-    }
-    if let Some(package) = &manifest.package
-        && (package.name.is_empty()
-            || !package
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-    {
-        return Err("invalid package name: use ASCII letters, digits, '-' or '_'".into());
-    }
-    if manifest
-        .workspace
-        .as_ref()
-        .is_some_and(|w| w.output.as_os_str().is_empty())
-    {
-        return Err("workspace output must not be empty".into());
-    }
-    Ok(manifest)
-}
-
-fn resolve_extensions(
-    manifest_path: &Path,
-    extensions: &[DocumentExtension],
-) -> Result<Vec<ReplacementRule>, String> {
-    let base_dir = manifest_path.parent().unwrap_or(Path::new("."));
-    let mut rules = Vec::with_capacity(extensions.len());
-    for (idx, ext) in extensions.iter().enumerate() {
-        if ext.kind != "replace" {
-            return Err(format!(
-                "{}: extension #{idx}: unsupported kind `{}` (expected \"replace\")",
-                manifest_path.display(),
-                ext.kind
-            ));
-        }
-        let (from_module, from_name) =
-            resolve_extension_target(manifest_path, idx, "from", &ext.from, &ext.imports, base_dir)?;
-        let (to_module, to_name) =
-            resolve_extension_target(manifest_path, idx, "to", &ext.to, &ext.imports, base_dir)?;
-        rules.push(ReplacementRule {
-            from_module,
-            from_name,
-            to_module,
-            to_name,
-        });
-    }
-    Ok(rules)
-}
-
-fn resolve_extension_target(
-    manifest_path: &Path,
-    idx: usize,
-    field: &str,
-    spec: &str,
-    imports: &BTreeMap<String, PathBuf>,
-    base_dir: &Path,
-) -> Result<(Option<PathBuf>, String), String> {
-    let Some((alias, name)) = spec.split_once('.') else {
-        return Err(format!(
-            "{}: extension #{idx}: `{field}` must be `<module>.<function>`, got `{spec}`",
-            manifest_path.display()
-        ));
-    };
-    if alias.is_empty() || name.is_empty() || name.contains('.') {
-        return Err(format!(
-            "{}: extension #{idx}: invalid `{field}` target `{spec}`",
-            manifest_path.display()
-        ));
-    }
-    if alias == "notist" && !imports.contains_key("notist") {
-        return Ok((None, name.to_owned()));
-    }
-    let Some(rel_path) = imports.get(alias) else {
-        return Err(format!(
-            "{}: extension #{idx}: `{field}` references unknown import alias `{alias}`",
-            manifest_path.display()
-        ));
-    };
-    Ok((Some(normalize(&base_dir.join(rel_path))), name.to_owned()))
-}
-
 fn locate(config: Option<&Path>) -> Result<PathBuf, String> {
-    let path = match config {
-        Some(path) => path.to_path_buf(),
-        None => std::env::current_dir()
-            .map_err(|e| e.to_string())?
-            .ancestors()
-            .map(|p| p.join("Notist.toml"))
-            .find(|p| p.is_file())
-            .ok_or("no Notist.toml found in this directory or its ancestors")?,
-    };
-    std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))
+    let start = std::env::current_dir().map_err(|e| e.to_string())?;
+    locate_manifest(&start, config)?
+        .ok_or_else(|| "no Notist.toml found in this directory or its ancestors".to_owned())
 }
 
-// Only an explicit workspace owns members. Unrelated parent packages do not
-// supply settings, and their malformed manifests do not invalidate this package.
-fn workspace_for(manifest: &Path, local: &Manifest) -> Option<PathBuf> {
-    if local.workspace.is_some() {
-        return Some(manifest.into());
-    }
-    manifest
-        .parent()?
-        .ancestors()
-        .skip(1)
-        .find_map(|directory| {
-            let path = directory.join("Notist.toml");
-            let text = std::fs::read_to_string(&path).ok()?;
-            let value: toml::Value = toml::from_str(&text).ok()?;
-            value.get("workspace").map(|_| path)
-        })
-}
+fn discover(
+    current: &Path,
+    offline: bool,
+    manifest_cache: &mut ManifestCache,
+) -> Result<(Scope, WorkspaceDiscovery), String> {
+    let ws = discover_workspace_with_cache(current, manifest_cache)?;
+    let workspace = ws.workspace_manifest.clone();
+    let output_root = ws.output_root.clone();
 
-fn discover(current: &Path) -> Result<Scope, String> {
-    let local = read(current)?;
-    let workspace = workspace_for(current, &local);
-    let mut manifests = BTreeSet::new();
-    let output_root = if let Some(path) = &workspace {
-        let root = path.parent().unwrap();
-        let root_manifest = read(path)?;
-        let settings = root_manifest
-            .workspace
-            .ok_or("workspace configuration changed; retry")?;
-        for member in settings.members {
-            let candidate = root.join(member).join("Notist.toml");
-            let member = std::fs::canonicalize(&candidate)
-                .map_err(|e| format!("invalid workspace member {}: {e}", candidate.display()))?;
-            if !member.starts_with(root) {
-                return Err("workspace members must be inside the workspace root".into());
-            }
-            if !manifests.insert(member.clone()) {
-                return Err(format!("duplicate workspace member: {}", member.display()));
-            }
-            let member_manifest = read(&member)?;
-            if member != *path && member_manifest.workspace.is_some() {
-                return Err("nested workspaces are not supported".into());
-            }
-            if member_manifest.package.is_none() {
-                return Err(format!(
-                    "workspace member {} requires [package]",
-                    member.display()
-                ));
-            }
-        }
-        if root_manifest.package.is_some() {
-            manifests.insert(path.clone());
-        }
-        if current != path && !manifests.contains(current) {
-            return Err(format!(
-                "{} is not a member of workspace {}",
-                current.display(),
-                path.display()
-            ));
-        }
-        normalize(&root.join(settings.output))
-    } else {
-        manifests.insert(current.into());
-        current.parent().unwrap().join(OUTPUT)
-    };
-    let mut names = BTreeSet::new();
-    let mut packages = vec![];
-    for path in manifests {
-        let manifest = read(&path)?;
-        let name = manifest
-            .package
-            .ok_or("workspace member requires [package]")?
-            .name;
-        if !names.insert(name.clone()) {
-            return Err(format!("duplicate package name in workspace: {name}"));
-        }
-        let root = path.parent().unwrap().to_path_buf();
-        let output = manifest
-            .site
-            .map(|site| match site.get("output") {
-                None => Ok(output_root.join(&name)),
-                Some(toml::Value::String(path)) if !path.is_empty() => {
-                    Ok(normalize(&root.join(path)))
-                }
-                _ => Err("site output must be a nonempty path".to_owned()),
-            })
-            .transpose()?;
+    let mut packages = Vec::with_capacity(ws.packages.len());
+    for info in &ws.packages {
+        let output = info.site_output.clone();
         packages.push(Package {
-            manifest: path,
+            manifest: info.manifest_path.clone(),
             workspace: workspace.clone(),
-            name,
-            root,
+            name: info.name.clone(),
+            root: info.root.clone(),
             output,
             output_override: None,
             params: BTreeMap::new(),
+            offline,
+            drafts: false,
         });
     }
+
     let scope = Scope {
         workspace,
         output_root,
         packages,
     };
     scope.validate()?;
-    Ok(scope)
+    Ok((scope, ws))
 }
 
 impl Scope {
@@ -348,9 +139,12 @@ impl Package {
         output: Option<&Path>,
         name: Option<&str>,
         params: &BTreeMap<String, String>,
+        offline: bool,
+        drafts: bool,
     ) -> Result<Self, String> {
         let current = locate(config)?;
-        let mut scope = discover(&current)?;
+        let mut manifest_cache = ManifestCache::new();
+        let (mut scope, _) = discover(&current, offline, &mut manifest_cache)?;
         let index = scope
             .packages
             .iter()
@@ -371,6 +165,7 @@ impl Package {
             scope.validate()?;
         }
         scope.packages[index].params = params.clone();
+        scope.packages[index].drafts = drafts;
         Ok(scope.packages.remove(index))
     }
 
@@ -378,13 +173,12 @@ impl Package {
         let mut inputs = BTreeSet::from([self.manifest.clone()]);
         if let Some(path) = &self.workspace {
             inputs.insert(path.clone());
-            if let Ok(manifest) = read(path)
+            if let Ok(manifest) = read_manifest(path)
                 && let Some(workspace) = manifest.workspace
+                && let Some(ws_root) = path.parent()
+                && let Ok(members) = expand_workspace_members(ws_root, &workspace.members)
             {
-                for member in workspace.members {
-                    let path = normalize(&path.parent().unwrap().join(member).join("Notist.toml"));
-                    inputs.insert(std::fs::canonicalize(&path).unwrap_or(path));
-                }
+                inputs.extend(members);
             }
         }
         inputs
@@ -392,7 +186,8 @@ impl Package {
 
     /// Re-read membership, output ownership and package configuration on every build.
     pub(super) fn prepare(&self) -> Result<Prepared, String> {
-        let mut scope = discover(&self.manifest)?;
+        let mut manifest_cache = ManifestCache::new();
+        let (mut scope, ws_discovery) = discover(&self.manifest, self.offline, &mut manifest_cache)?;
         let fresh = scope
             .packages
             .iter_mut()
@@ -410,9 +205,10 @@ impl Package {
             .iter()
             .find(|p| p.manifest == self.manifest)
             .unwrap();
-        let manifest = read(&self.manifest)?;
+        let (canon_manifest, manifest) = manifest_cache.read(&self.manifest)?;
         let mut site = manifest
             .site
+            .clone()
             .ok_or("package has no [site] to build or serve")?;
         // The host owns the package-aware default; the SSG library has no package identity.
         let output = fresh
@@ -426,6 +222,9 @@ impl Package {
         let mut options: SiteConfig = toml::Value::Table(site)
             .try_into()
             .map_err(|e: toml::de::Error| format!("{}: {e}", self.manifest.display()))?;
+        if self.drafts {
+            options.include_drafts = true;
+        }
         options.params.extend(
             self.params
                 .iter()
@@ -444,18 +243,63 @@ impl Package {
                 relative.to_string_lossy().replace('\\', "/")
             ));
         }
-        let replacements = resolve_extensions(&self.manifest, &manifest.extensions)?;
+
+        let mode = if self.offline {
+            ResolveMode::Offline
+        } else {
+            ResolveMode::OnlineFetch
+        };
+        let project = ProjectContext::from_manifest(
+            canon_manifest,
+            manifest,
+            mode,
+            None,
+            Some(&ws_discovery),
+            &mut manifest_cache,
+        )?;
+        let resolved_replacements = project.replacements;
+        let packages = project.packages;
+
         let mut inputs = fresh.inputs();
         inputs.extend(scope.packages.iter().map(|p| p.manifest.clone()));
-        for rule in &replacements {
-            for mod_path in [&rule.from_module, &rule.to_module].into_iter().flatten() {
-                inputs.insert(mod_path.clone());
+        for rule in &resolved_replacements {
+            for p in rule.local_files() {
+                inputs.insert(p.clone());
+            }
+        }
+        if let Some(env) = &packages {
+            // Watch `Notist.lock`, external `path` package manifests, `.not`
+            // modules, and `path` package component asset files (`D6`).
+            inputs.insert(env.lock_path.clone());
+            for (pkg_id, pkg_manifest) in &env.package_manifests {
+                if pkg_id.as_str().starts_with("path+") {
+                    inputs.insert(pkg_manifest.clone());
+                }
+            }
+            for dep_mod in &env.dep_modules {
+                if dep_mod.pkg_id.as_str().starts_with("path+") {
+                    inputs.insert(dep_mod.fs_path.clone());
+                }
+            }
+            for (pkg_id, comps) in &env.package_components {
+                if !pkg_id.as_str().starts_with("path+") {
+                    continue;
+                }
+                let names: Vec<&str> = comps.by_name.keys().map(String::as_str).collect();
+                if let Ok(assets) = comps.collect_assets_for(&names) {
+                    for (rel, _) in assets {
+                        if let Some(fs_path) = env.package_fs_path(pkg_id, &rel) {
+                            inputs.insert(fs_path);
+                        }
+                    }
+                }
             }
         }
         Ok(Prepared {
             files: Files::new(&self.root).with_inputs(inputs),
             options,
-            replacements,
+            resolved_replacements,
+            packages,
         })
     }
 }
@@ -469,7 +313,35 @@ pub fn build(
     jobs: Option<std::num::NonZeroUsize>,
     params: &BTreeMap<String, String>,
 ) -> ExitCode {
-    run_site(config, output, all, names, jobs, params, false)
+    run_site(config, output, all, names, jobs, params, false, false, false)
+}
+
+/// Build one or more package sites configured via `Notist.toml`, with offline control.
+pub fn build_with_options(
+    config: Option<&Path>,
+    output: Option<&Path>,
+    all: bool,
+    names: &[String],
+    jobs: Option<std::num::NonZeroUsize>,
+    params: &BTreeMap<String, String>,
+    offline: bool,
+) -> ExitCode {
+    run_site(config, output, all, names, jobs, params, false, offline, false)
+}
+
+/// Build one or more package sites configured via `Notist.toml`, with offline and draft control.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_site_options(
+    config: Option<&Path>,
+    output: Option<&Path>,
+    all: bool,
+    names: &[String],
+    jobs: Option<std::num::NonZeroUsize>,
+    params: &BTreeMap<String, String>,
+    offline: bool,
+    drafts: bool,
+) -> ExitCode {
+    run_site(config, output, all, names, jobs, params, false, offline, drafts)
 }
 
 /// Dry-run check one or more package sites configured via `Notist.toml`.
@@ -480,9 +352,36 @@ pub fn check(
     jobs: Option<std::num::NonZeroUsize>,
     params: &BTreeMap<String, String>,
 ) -> ExitCode {
-    run_site(config, None, all, names, jobs, params, true)
+    run_site(config, None, all, names, jobs, params, true, false, false)
 }
 
+/// Dry-run check one or more package sites configured via `Notist.toml`, with offline control.
+pub fn check_with_options(
+    config: Option<&Path>,
+    all: bool,
+    names: &[String],
+    jobs: Option<std::num::NonZeroUsize>,
+    params: &BTreeMap<String, String>,
+    offline: bool,
+) -> ExitCode {
+    run_site(config, None, all, names, jobs, params, true, offline, false)
+}
+
+/// Dry-run check one or more package sites configured via `Notist.toml`, with offline and draft control.
+#[allow(clippy::too_many_arguments)]
+pub fn check_with_site_options(
+    config: Option<&Path>,
+    all: bool,
+    names: &[String],
+    jobs: Option<std::num::NonZeroUsize>,
+    params: &BTreeMap<String, String>,
+    offline: bool,
+    drafts: bool,
+) -> ExitCode {
+    run_site(config, None, all, names, jobs, params, true, offline, drafts)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_site(
     config: Option<&Path>,
     output: Option<&Path>,
@@ -491,10 +390,13 @@ fn run_site(
     jobs: Option<std::num::NonZeroUsize>,
     params: &BTreeMap<String, String>,
     dry_run: bool,
+    offline: bool,
+    drafts: bool,
 ) -> ExitCode {
     let result = (|| {
         let current = locate(config)?;
-        let mut scope = discover(&current)?;
+        let mut manifest_cache = ManifestCache::new();
+        let (mut scope, _) = discover(&current, offline, &mut manifest_cache)?;
         for name in names {
             let package = scope
                 .packages
@@ -505,7 +407,7 @@ fn run_site(
                 return Err(format!("package `{name}` has no [site] to build"));
             }
         }
-        let root_is_virtual = read(&current)?.package.is_none();
+        let root_is_virtual = manifest_cache.read(&current)?.1.package.is_none();
         let indices: Vec<_> = scope
             .packages
             .iter()
@@ -542,6 +444,7 @@ fn run_site(
         }
         for &index in &indices {
             scope.packages[index].params = params.clone();
+            scope.packages[index].drafts = drafts;
             scope.packages[index].prepare()?;
         }
         let executor = runner::executor(jobs)?;
@@ -563,5 +466,80 @@ fn run_site(
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn d6_watch_inputs_and_observed_reads_include_path_pkg_data_components_manifest_and_lock() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        std::fs::write(
+            root.join("Notist.toml"),
+            r#"[package]
+name = "site"
+
+[dependencies]
+pkg = { path = "./pkg" }
+
+[site]
+title = "Watch Test"
+content = "docs"
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("Notist.lock"), "version = 1\n").unwrap();
+        std::fs::create_dir_all(root.join("pkg/components")).unwrap();
+        std::fs::write(root.join("pkg/Notist.toml"), "[package]\nname = \"pkg\"\n").unwrap();
+        std::fs::write(root.join("pkg/data.txt"), "observed-data").unwrap();
+        std::fs::write(
+            root.join("pkg/lib.not"),
+            r#"
+fn card(label: String) -> Block;
+fn msg() -> Inline { text(read_text(p"/data.txt")) }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("pkg/components/card.js"),
+            "export default class Card extends HTMLElement {}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(
+            root.join("docs/index.md"),
+            "#import \"pkg\" as pkg\n\n#pkg.msg()\n\n#pkg.card(\"ok\")\n",
+        )
+        .unwrap();
+
+        let mut cache = ManifestCache::new();
+        let (scope, _) = discover(&root.join("Notist.toml"), true, &mut cache).unwrap();
+        assert_eq!(scope.packages.len(), 1);
+        let executor = runner::executor(None).unwrap();
+        let built = runner::assemble(&scope.packages[0], false, &executor).unwrap();
+        assert!(!built.artifact.pages.is_empty());
+
+        let observed: Vec<PathBuf> = built
+            .observed
+            .into_iter()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+        let has = |rel: &str| {
+            let expected = std::fs::canonicalize(root.join(rel)).unwrap();
+            observed.contains(&expected)
+        };
+        assert!(has("Notist.lock"), "Notist.lock missing: {observed:?}");
+        assert!(has("pkg/Notist.toml"), "pkg/Notist.toml missing: {observed:?}");
+        assert!(has("pkg/lib.not"), "pkg/lib.not missing: {observed:?}");
+        assert!(
+            has("pkg/components/card.js"),
+            "pkg/components/card.js missing: {observed:?}"
+        );
+        assert!(has("pkg/data.txt"), "pkg/data.txt missing: {observed:?}");
     }
 }

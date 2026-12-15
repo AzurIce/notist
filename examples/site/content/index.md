@@ -1,4 +1,5 @@
-@!(title: "Notist Site")
+#import "notist/ssg": Page
+@!Page { title: "Notist Site" }
 # Notist Site
 
 This site follows its source directory structure.

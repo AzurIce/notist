@@ -1,12 +1,15 @@
 use crate::ast::{
-    AttrEntry, AttrLiteral, BinaryOp, BlockPiece, Decl, Expr, ExprKind, Function, InlinePiece,
-    Method, Module, Param, Program, Span, TableAlign, Type, TypePattern, UnaryOp, WhereExpr,
-    WhereExprKind,
+    AttrExpr, BinaryOp, BlockPiece, Decl, Expr, ExprKind, Function, InlinePiece, Method, Module,
+    Param, Program, Span, StructDecl, StructKind, StructLiteralField, TableAlign, Type,
+    TypePattern, UnaryOp, WhereExpr, WhereExprKind,
 };
 use crate::builtin::{
     BuiltinFn, lookup_builtin_method, notist_builtins, notist_direct_builtin,
 };
-use crate::content::{AttrValue, Attrs};
+use crate::content::Attrs;
+use crate::data::TypeId;
+use crate::package::PackageImportContext;
+use crate::path::ResourcePath;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -20,6 +23,12 @@ impl ModuleId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DeclId {
+    pub(crate) module: ModuleId,
+    pub(crate) index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct StructId {
     pub(crate) module: ModuleId,
     pub(crate) index: usize,
 }
@@ -38,6 +47,8 @@ pub struct CheckedProgram {
     /// Top-level entry lookup, not a table of lexical bindings.
     pub(crate) function_names: HashMap<String, FunctionId>,
     pub(crate) functions: Vec<CheckedFunction>,
+    pub(crate) struct_schemas: HashMap<TypeId, StructSigKind>,
+    pub(crate) package_context: Option<Arc<PackageImportContext>>,
 }
 
 impl CheckedProgram {
@@ -65,36 +76,61 @@ pub(crate) struct CheckedFunction {
     pub(crate) body: CheckedExpr,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum CheckedExpr {
     Unit,
     Bool(bool),
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Path(ResourcePath),
     Local(usize),
     Function(FunctionId),
     Builtin(BuiltinFn, Span),
     InlineFragment(Vec<Self>, Attrs, Span),
     BlockFragment(Vec<Self>, Attrs, Span),
+    Document(Box<Self>, Vec<Self>, Span),
     BlockTable {
         headers: Vec<Self>,
         alignments: Arc<[TableAlign]>,
         rows: Vec<Vec<Self>>,
-        attrs: Attrs,
+        attrs: Vec<Self>,
         span: Span,
     },
     List(Vec<Self>),
+    DataDict(Vec<(Arc<str>, Self)>),
+    ToData(Box<Self>),
+    StructUnit(TypeId),
+    StructTuple(TypeId, Vec<Self>),
+    StructNamed(TypeId, Vec<(Arc<str>, Self)>),
+    FieldAccess(Box<Self>, usize, Type),
+    TupleIndex(Box<Self>, usize, Type),
+    TypedAttrs {
+        receiver: Box<Self>,
+        is_block: bool,
+        type_id: TypeId,
+    },
+    TypedAttrOr {
+        receiver: Box<Self>,
+        is_block: bool,
+        type_id: TypeId,
+        default: Box<Self>,
+    },
+    HasTypedAttr {
+        receiver: Box<Self>,
+        is_block: bool,
+        type_id: TypeId,
+    },
     For(Box<Self>, Box<Self>),
     CustomNode {
         is_block: bool,
         module: Arc<str>,
         name: Arc<str>,
-        props: Vec<(Arc<str>, Self)>,
-        default_slot: Option<Box<Self>>,
+        props: Vec<(Arc<str>, Self, Type)>,
+        default_slot: Option<(Box<Self>, Type)>,
         span: Span,
     },
-    AttachAttrs(Box<Self>, Attrs),
+    AttachAttrs(Box<Self>, Vec<Self>),
     Let(Box<Self>, Box<Self>),
     Seq(Box<Self>, Box<Self>),
     Unary(UnaryOp, Box<Self>),
@@ -113,19 +149,57 @@ pub(crate) enum ModuleExpr {
     Int(i64),
     Float(f64),
     String(Arc<str>),
+    Path(ResourcePath),
     Local(usize),
     Function(InstanceKey, Span),
     Builtin(BuiltinFn, Span),
     InlineFragment(Vec<Self>, Attrs, Span),
     BlockFragment(Vec<Self>, Attrs, Span),
+    Document(Box<Self>, Vec<Self>, Span),
     BlockTable {
         headers: Vec<Self>,
         alignments: Arc<[TableAlign]>,
         rows: Vec<Vec<Self>>,
-        attrs: Attrs,
+        attrs: Vec<Self>,
         span: Span,
     },
     List(Vec<Self>),
+    DataDict(Vec<(Arc<str>, Self)>),
+    ToData(Box<Self>, Type, Span),
+    StructUnit(TypeId),
+    StructTuple {
+        struct_id: StructId,
+        type_id: TypeId,
+        args: Vec<Self>,
+        span: Span,
+    },
+    StructNamed {
+        struct_id: StructId,
+        type_id: TypeId,
+        fields: Vec<(usize, Self)>,
+        span: Span,
+    },
+    FieldAccess(Box<Self>, usize, Type),
+    TupleIndex(Box<Self>, usize, Type),
+    TypedAttrs {
+        receiver: Box<Self>,
+        is_block: bool,
+        attr_ty: Type,
+        span: Span,
+    },
+    TypedAttrOr {
+        receiver: Box<Self>,
+        is_block: bool,
+        attr_ty: Type,
+        default: Box<Self>,
+        span: Span,
+    },
+    HasTypedAttr {
+        receiver: Box<Self>,
+        is_block: bool,
+        attr_ty: Type,
+        span: Span,
+    },
     For(Box<Self>, Box<Self>),
     CustomNode {
         return_ty: Type,
@@ -135,7 +209,7 @@ pub(crate) enum ModuleExpr {
         default_slot: Option<(Type, Box<Self>)>,
         span: Span,
     },
-    AttachAttrs(Box<Self>, Attrs),
+    AttachAttrs(Box<Self>, Vec<Self>),
     Let(Box<Self>, Box<Self>),
     Seq(Box<Self>, Box<Self>),
     Unary(UnaryOp, Box<Self>),
@@ -151,6 +225,43 @@ pub(crate) enum ModuleExpr {
         span: Span,
     },
     Call(Box<Self>, Vec<Self>, Option<Box<Self>>, Span),
+}
+
+#[derive(Debug)]
+pub(crate) struct CheckedStruct {
+    pub(crate) name: String,
+    pub(crate) span: Span,
+    pub(crate) field_spans: Vec<Span>,
+    pub(crate) kind: CheckedStructKind,
+}
+
+#[derive(Debug)]
+pub(crate) enum CheckedStructKind {
+    Unit,
+    Tuple {
+        defaults: Vec<Option<ModuleExpr>>,
+    },
+    Named {
+        fields: Vec<(Arc<str>, Option<ModuleExpr>)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StructSig {
+    pub(crate) type_id: TypeId,
+    pub(crate) kind: StructSigKind,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum StructSigKind {
+    Unit,
+    Tuple {
+        fields: Vec<Type>,
+        required: usize,
+    },
+    Named {
+        fields: Vec<(String, Type, bool)>,
+    },
 }
 
 #[derive(Debug)]
@@ -170,6 +281,7 @@ pub(crate) struct CheckedDecl {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Binding {
     Function(DeclId),
+    Struct(StructId),
     Namespace(ModuleId),
 }
 
@@ -224,6 +336,9 @@ pub(crate) struct InterfaceView<'a> {
     pub(crate) exports: &'a [HashMap<String, Binding>],
     pub(crate) signatures: &'a [Vec<FunctionSig>],
     pub(crate) extra_signatures: Option<&'a [FunctionSig]>,
+    pub(crate) structs: &'a [Vec<StructSig>],
+    pub(crate) extra_structs: Option<&'a [StructSig]>,
+    pub(crate) import_context: Option<&'a PackageImportContext>,
 }
 
 impl InterfaceView<'_> {
@@ -252,6 +367,45 @@ impl InterfaceView<'_> {
             &self.signatures[id.module.0][id.index]
         }
     }
+
+    pub(crate) fn struct_sig(&self, id: StructId) -> &StructSig {
+        if id.module.0 == self.structs.len() {
+            &self.extra_structs.expect("extra module structs")[id.index]
+        } else {
+            &self.structs[id.module.0][id.index]
+        }
+    }
+
+    pub(crate) fn struct_by_type_id(&self, type_id: &TypeId) -> Option<(StructId, &StructSig)> {
+        for (m_idx, mod_structs) in self.structs.iter().enumerate() {
+            for (s_idx, sig) in mod_structs.iter().enumerate() {
+                if sig.type_id == *type_id {
+                    return Some((
+                        StructId {
+                            module: ModuleId(m_idx),
+                            index: s_idx,
+                        },
+                        sig,
+                    ));
+                }
+            }
+        }
+        if let Some(extra) = self.extra_structs {
+            let m_idx = self.structs.len();
+            for (s_idx, sig) in extra.iter().enumerate() {
+                if sig.type_id == *type_id {
+                    return Some((
+                        StructId {
+                            module: ModuleId(m_idx),
+                            index: s_idx,
+                        },
+                        sig,
+                    ));
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -264,10 +418,42 @@ pub struct Diagnostic {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeError {
     DuplicateFunction,
+    DuplicateStruct,
     DuplicateMethod,
     DuplicateBinding(String),
     DuplicateParameter(String),
     DuplicateTypeParam(String),
+    ReservedTypeName(String),
+    NonPodStructField {
+        struct_name: String,
+        field: String,
+        ty: Type,
+    },
+    RecursiveStruct(String),
+    CyclicStructDefault {
+        cycle: Vec<String>,
+    },
+    NonPodType(Type),
+    DuplicateStructField(String),
+    UnknownStructField {
+        struct_name: String,
+        field: String,
+    },
+    MissingStructField {
+        struct_name: String,
+        field: String,
+    },
+    InvalidStructConstruction {
+        struct_name: String,
+        expected: &'static str,
+    },
+    InvalidTupleIndex {
+        receiver: Type,
+        index: usize,
+    },
+    NotStructType(Type),
+    InvalidAnnotationType(Type),
+    NonDeclarativeAnnotation,
     UnknownType(String),
     UnknownTypeParam(String),
     TypeArity { expected: usize, actual: usize },
@@ -286,8 +472,13 @@ pub enum TypeError {
     MethodDefaultSlot { method: String },
     FunctionValueDefaultSlot,
     InvalidImportPath(String),
+    InvalidPath {
+        raw: String,
+        message: String,
+    },
     InvalidImportAlias(String),
     MissingModule(String),
+    PackageResolve(String),
     ImportCycle(Vec<String>),
     UnknownExport { module: String, name: String },
     AmbiguousMethod { receiver: Type, method: String },
@@ -317,8 +508,15 @@ pub enum TypeError {
 /// Body-independent signature summary extracted from a single parsed module.
 pub(crate) struct ModuleInterface {
     pub(crate) signatures: Vec<FunctionSig>,
-    pub(crate) bindings: HashMap<String, Binding>,
+    pub(crate) structs: Vec<StructSig>,
     pub(crate) methods: HashMap<(Type, String), MethodSig>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+}
+
+/// Local declaration names collected in Pass 1a before import binding.
+pub(crate) struct LocalDecls {
+    pub(crate) bindings: HashMap<String, Binding>,
+    pub(crate) struct_type_ids: Vec<TypeId>,
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
@@ -327,17 +525,31 @@ pub(crate) struct ModuleInterface {
 /// Single-file convenience entry point; rejects `import` declarations.
 pub fn check(program: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
     let module_id = ModuleId(0);
-    let interface = collect_module_interface(module_id, &program.root, false);
-    let mut diagnostics = interface.diagnostics;
+    let paths = vec!["<root>".to_owned()];
+    let local = collect_local_decls(module_id, "<root>", &program.root, false);
+    let mut diagnostics = local.diagnostics;
+    let empty_exports: Vec<HashMap<String, Binding>> = Vec::new();
+    let empty_structs: Vec<Vec<StructSig>> = Vec::new();
+    let interface = resolve_module_interface(
+        module_id,
+        "<root>",
+        &program.root,
+        &local.bindings,
+        &local.struct_type_ids,
+        &paths,
+        &empty_exports,
+        &empty_structs,
+    );
+    diagnostics.extend(interface.diagnostics);
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
 
-    let exports = vec![interface.bindings.clone()];
+    let exports = vec![local.bindings.clone()];
     let signatures = vec![interface.signatures];
-    let paths = vec!["<root>".to_owned()];
+    let structs = vec![interface.structs];
     let scope = ModuleScope {
-        bindings: interface.bindings,
+        bindings: local.bindings,
         methods: interface.methods,
     };
     let view = InterfaceView {
@@ -345,15 +557,24 @@ pub fn check(program: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
         exports: &exports,
         signatures: &signatures,
         extra_signatures: None,
+        structs: &structs,
+        extra_structs: None,
+        import_context: None,
     };
 
-    let (checked_decls, body_diags) = check_module_bodies("<root>", &program.root, &scope, &view);
+    let (checked_decls, checked_structs, body_diags) =
+        check_module_bodies("<root>", &program.root, &scope, &view);
     diagnostics.extend(body_diags);
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
 
     let all_decls = vec![checked_decls];
+    let all_structs = vec![checked_structs];
+    let default_cycle_diags = check_struct_default_cycles(&all_structs);
+    if !default_cycle_diags.is_empty() {
+        return Err(default_cycle_diags.into_iter().map(|(_, d)| d).collect());
+    }
     let mut roots: Vec<(String, InstanceKey)> = Vec::new();
     for (name, binding) in &scope.bindings {
         if let Binding::Function(decl_id) = *binding
@@ -370,11 +591,286 @@ pub fn check(program: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
     }
     roots.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-    specialize_roots(&all_decls, &roots, &HashMap::new()).map_err(|errs| {
-        errs.into_iter()
-            .map(|(_, diag)| diag)
-            .collect::<Vec<_>>()
-    })
+    let mut prog = specialize_roots(&all_decls, &all_structs, &roots, &HashMap::new()).map_err(
+        |errs| {
+            errs.into_iter()
+                .map(|(_, diag)| diag)
+                .collect::<Vec<_>>()
+        },
+    )?;
+    prog.struct_schemas = collect_struct_schemas(&structs);
+    Ok(prog)
+}
+
+pub(crate) fn collect_struct_schemas(
+    structs: &[Vec<StructSig>],
+) -> HashMap<TypeId, StructSigKind> {
+    let mut map = HashMap::new();
+    for mod_structs in structs {
+        for sig in mod_structs {
+            map.insert(sig.type_id.clone(), sig.kind.clone());
+        }
+    }
+    map
+}
+
+/// Detect direct or indirect cycles in struct field default expressions
+/// (e.g. `struct A { x: Int = A {}.x }` or `A.x -> B.y -> A.x`) before
+/// specialization / lowering so default expansion can never overflow the stack.
+pub(crate) fn check_struct_default_cycles(
+    all_structs: &[Vec<CheckedStruct>],
+) -> Vec<(ModuleId, Diagnostic)> {
+    fn field_count(s: &CheckedStruct) -> usize {
+        match &s.kind {
+            CheckedStructKind::Unit => 0,
+            CheckedStructKind::Tuple { defaults } => defaults.len(),
+            CheckedStructKind::Named { fields } => fields.len(),
+        }
+    }
+
+    fn field_label(s: &CheckedStruct, field_idx: usize) -> String {
+        match &s.kind {
+            CheckedStructKind::Named { fields } => {
+                format!("{}.{}", s.name, fields[field_idx].0)
+            }
+            CheckedStructKind::Tuple { .. } => format!("{}.{field_idx}", s.name),
+            CheckedStructKind::Unit => s.name.clone(),
+        }
+    }
+
+    fn field_default(s: &CheckedStruct, field_idx: usize) -> Option<&ModuleExpr> {
+        match &s.kind {
+            CheckedStructKind::Unit => None,
+            CheckedStructKind::Tuple { defaults } => {
+                defaults.get(field_idx).and_then(|d| d.as_ref())
+            }
+            CheckedStructKind::Named { fields } => {
+                fields.get(field_idx).and_then(|(_, d)| d.as_ref())
+            }
+        }
+    }
+
+    fn collect_omitted_deps(
+        expr: &ModuleExpr,
+        all_structs: &[Vec<CheckedStruct>],
+        out: &mut Vec<(StructId, usize)>,
+    ) {
+        use ModuleExpr as M;
+        match expr {
+            M::Unit
+            | M::Bool(_)
+            | M::Int(_)
+            | M::Float(_)
+            | M::String(_)
+            | M::Path(_)
+            | M::Local(_)
+            | M::Function(_, _)
+            | M::Builtin(_, _)
+            | M::StructUnit(_)
+            | M::CompileError { .. } => {}
+            M::InlineFragment(items, _, _) | M::BlockFragment(items, _, _) | M::List(items) => {
+                for item in items {
+                    collect_omitted_deps(item, all_structs, out);
+                }
+            }
+            M::Document(body, attrs, _) => {
+                collect_omitted_deps(body, all_structs, out);
+                for a in attrs {
+                    collect_omitted_deps(a, all_structs, out);
+                }
+            }
+            M::BlockTable {
+                headers,
+                rows,
+                attrs,
+                ..
+            } => {
+                for c in headers {
+                    collect_omitted_deps(c, all_structs, out);
+                }
+                for row in rows {
+                    for c in row {
+                        collect_omitted_deps(c, all_structs, out);
+                    }
+                }
+                for a in attrs {
+                    collect_omitted_deps(a, all_structs, out);
+                }
+            }
+            M::DataDict(entries) => {
+                for (_, v) in entries {
+                    collect_omitted_deps(v, all_structs, out);
+                }
+            }
+            M::ToData(inner, _, _)
+            | M::FieldAccess(inner, _, _)
+            | M::TupleIndex(inner, _, _)
+            | M::TypedAttrs {
+                receiver: inner, ..
+            }
+            | M::HasTypedAttr {
+                receiver: inner, ..
+            }
+            | M::Unary(_, inner) => {
+                collect_omitted_deps(inner, all_structs, out);
+            }
+            M::TypedAttrOr {
+                receiver, default, ..
+            }
+            | M::For(receiver, default)
+            | M::Let(receiver, default)
+            | M::Seq(receiver, default)
+            | M::Binary(_, receiver, default) => {
+                collect_omitted_deps(receiver, all_structs, out);
+                collect_omitted_deps(default, all_structs, out);
+            }
+            M::If(c, t, e) => {
+                collect_omitted_deps(c, all_structs, out);
+                collect_omitted_deps(t, all_structs, out);
+                collect_omitted_deps(e, all_structs, out);
+            }
+            M::AttachAttrs(target, attrs) => {
+                collect_omitted_deps(target, all_structs, out);
+                for a in attrs {
+                    collect_omitted_deps(a, all_structs, out);
+                }
+            }
+            M::CustomNode {
+                props,
+                default_slot,
+                ..
+            } => {
+                for (_, _, v) in props {
+                    collect_omitted_deps(v, all_structs, out);
+                }
+                if let Some((_, v)) = default_slot {
+                    collect_omitted_deps(v, all_structs, out);
+                }
+            }
+            M::TypeMatch { arms, wildcard, .. } => {
+                for (_, arm) in arms {
+                    collect_omitted_deps(arm, all_structs, out);
+                }
+                collect_omitted_deps(wildcard, all_structs, out);
+            }
+            M::Call(callee, args, slot, _) => {
+                collect_omitted_deps(callee, all_structs, out);
+                for a in args {
+                    collect_omitted_deps(a, all_structs, out);
+                }
+                if let Some(s) = slot {
+                    collect_omitted_deps(s, all_structs, out);
+                }
+            }
+            M::StructTuple {
+                struct_id, args, ..
+            } => {
+                for a in args {
+                    collect_omitted_deps(a, all_structs, out);
+                }
+                if let Some(target) = all_structs
+                    .get(struct_id.module.0)
+                    .and_then(|m| m.get(struct_id.index))
+                {
+                    let total = field_count(target);
+                    for idx in args.len()..total {
+                        out.push((*struct_id, idx));
+                    }
+                }
+            }
+            M::StructNamed {
+                struct_id, fields, ..
+            } => {
+                for (_, v) in fields {
+                    collect_omitted_deps(v, all_structs, out);
+                }
+                if let Some(target) = all_structs
+                    .get(struct_id.module.0)
+                    .and_then(|m| m.get(struct_id.index))
+                {
+                    let total = field_count(target);
+                    for idx in 0..total {
+                        if !fields.iter().any(|(supplied, _)| *supplied == idx) {
+                            out.push((*struct_id, idx));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut state: HashMap<(StructId, usize), u8> = HashMap::new();
+    let mut stack: Vec<(StructId, usize, String)> = Vec::new();
+    let mut diagnostics: Vec<(ModuleId, Diagnostic)> = Vec::new();
+
+    fn dfs(
+        node: (StructId, usize),
+        all_structs: &[Vec<CheckedStruct>],
+        state: &mut HashMap<(StructId, usize), u8>,
+        stack: &mut Vec<(StructId, usize, String)>,
+        diagnostics: &mut Vec<(ModuleId, Diagnostic)>,
+    ) {
+        let Some(s) = all_structs
+            .get(node.0.module.0)
+            .and_then(|m| m.get(node.0.index))
+        else {
+            return;
+        };
+        let Some(def_expr) = field_default(s, node.1) else {
+            state.insert(node, 2);
+            return;
+        };
+        state.insert(node, 1);
+        stack.push((node.0, node.1, field_label(s, node.1)));
+
+        let mut deps = Vec::new();
+        collect_omitted_deps(def_expr, all_structs, &mut deps);
+        for dep in deps {
+            match state.get(&dep).copied().unwrap_or(0) {
+                1 => {
+                    let start = stack
+                        .iter()
+                        .position(|(sid, fidx, _)| (*sid, *fidx) == dep)
+                        .unwrap_or(0);
+                    let mut cycle: Vec<String> =
+                        stack[start..].iter().map(|(_, _, lbl)| lbl.clone()).collect();
+                    if let Some((_, _, first_lbl)) = stack.get(start) {
+                        cycle.push(first_lbl.clone());
+                    }
+                    let span = s.field_spans.get(node.1).copied().unwrap_or(s.span);
+                    diagnostics.push((
+                        node.0.module,
+                        Diagnostic {
+                            declaration: s.name.clone(),
+                            span,
+                            error: TypeError::CyclicStructDefault { cycle },
+                        },
+                    ));
+                }
+                0 => dfs(dep, all_structs, state, stack, diagnostics),
+                _ => {}
+            }
+        }
+
+        stack.pop();
+        state.insert(node, 2);
+    }
+
+    for (m_idx, mod_structs) in all_structs.iter().enumerate() {
+        for (s_idx, s) in mod_structs.iter().enumerate() {
+            let sid = StructId {
+                module: ModuleId(m_idx),
+                index: s_idx,
+            };
+            for f_idx in 0..field_count(s) {
+                if state.get(&(sid, f_idx)).copied().unwrap_or(0) == 0 {
+                    dfs((sid, f_idx), all_structs, &mut state, &mut stack, &mut diagnostics);
+                }
+            }
+        }
+    }
+
+    diagnostics
 }
 
 #[derive(Debug)]
@@ -393,6 +889,8 @@ pub(crate) struct LoweredDocument {
 struct DeclStore<'a> {
     shared: &'a [Vec<CheckedDecl>],
     extra: Option<&'a [CheckedDecl]>,
+    shared_structs: &'a [Vec<CheckedStruct>],
+    extra_structs: Option<&'a [CheckedStruct]>,
 }
 
 impl<'a> DeclStore<'a> {
@@ -405,6 +903,14 @@ impl<'a> DeclStore<'a> {
             &self.shared[id.module.0][id.index]
         }
     }
+
+    fn get_struct(self, id: StructId) -> &'a CheckedStruct {
+        if id.module.0 == self.shared_structs.len() {
+            &self.extra_structs.expect("extra module structs")[id.index]
+        } else {
+            &self.shared_structs[id.module.0][id.index]
+        }
+    }
 }
 
 struct LowerCtx<'a> {
@@ -413,8 +919,11 @@ struct LowerCtx<'a> {
     shared_mapping: Option<&'a HashMap<InstanceKey, FunctionId>>,
     id_offset: usize,
     mapping: HashMap<InstanceKey, FunctionId>,
+    call_sites: HashMap<InstanceKey, (ModuleId, String, Span)>,
     order: Vec<InstanceKey>,
     queue: VecDeque<InstanceKey>,
+    expanding_defaults: Vec<(StructId, usize, String)>,
+    lowered_defaults: HashMap<(StructId, usize), CheckedExpr>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -430,8 +939,11 @@ impl<'a> LowerCtx<'a> {
             shared_mapping,
             id_offset,
             mapping: HashMap::new(),
+            call_sites: HashMap::new(),
             order: Vec::new(),
             queue: VecDeque::new(),
+            expanding_defaults: Vec::new(),
+            lowered_defaults: HashMap::new(),
         }
     }
 
@@ -446,6 +958,14 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn intern(&mut self, key: InstanceKey) -> FunctionId {
+        self.intern_at(key, None)
+    }
+
+    fn intern_at(
+        &mut self,
+        key: InstanceKey,
+        caller: Option<(ModuleId, String, Span)>,
+    ) -> FunctionId {
         if let Some(&id) = self.shared_mapping.and_then(|m| m.get(&key)) {
             return id;
         }
@@ -455,11 +975,46 @@ impl<'a> LowerCtx<'a> {
                 let next = FunctionId(self.id_offset + self.order.len());
                 let key_clone = e.key().clone();
                 e.insert(next);
+                if let Some(site) = caller {
+                    self.call_sites.insert(key_clone.clone(), site);
+                }
                 self.order.push(key_clone.clone());
                 self.queue.push_back(key_clone);
                 next
             }
         }
+    }
+
+    fn lower_struct_default(
+        &mut self,
+        struct_id: StructId,
+        field_idx: usize,
+        label: String,
+        def_expr: &ModuleExpr,
+        use_span: Span,
+    ) -> Result<CheckedExpr, (Span, TypeError)> {
+        if let Some(cached) = self.lowered_defaults.get(&(struct_id, field_idx)) {
+            return Ok(cached.clone());
+        }
+        if let Some(pos) = self
+            .expanding_defaults
+            .iter()
+            .position(|(sid, fidx, _)| *sid == struct_id && *fidx == field_idx)
+        {
+            let mut cycle: Vec<String> = self.expanding_defaults[pos..]
+                .iter()
+                .map(|(_, _, lbl)| lbl.clone())
+                .collect();
+            cycle.push(label);
+            return Err((use_span, TypeError::CyclicStructDefault { cycle }));
+        }
+        self.expanding_defaults.push((struct_id, field_idx, label));
+        let res = lower_specialized_expr(self, None, def_expr, &[], &[]);
+        self.expanding_defaults.pop();
+        let lowered = res?;
+        self.lowered_defaults
+            .insert((struct_id, field_idx), lowered.clone());
+        Ok(lowered)
     }
 
     fn drain_queue(
@@ -535,14 +1090,28 @@ impl<'a> LowerCtx<'a> {
                     lowered_bodies[local_idx] = Some(function);
                 }
                 Err((span, error)) => {
-                    errors.push((
-                        instance.decl.module,
-                        Diagnostic {
-                            declaration: decl.name.clone(),
-                            span,
-                            error,
-                        },
-                    ));
+                    if (instance.decl.module == ModuleId::NOTIST || span.is_empty())
+                        && let Some((caller_mod, caller_decl, caller_span)) =
+                            self.call_sites.get(&instance).cloned()
+                    {
+                        errors.push((
+                            caller_mod,
+                            Diagnostic {
+                                declaration: caller_decl,
+                                span: caller_span,
+                                error,
+                            },
+                        ));
+                    } else {
+                        errors.push((
+                            instance.decl.module,
+                            Diagnostic {
+                                declaration: decl.name.clone(),
+                                span,
+                                error,
+                            },
+                        ));
+                    }
                 }
             }
         }
@@ -561,6 +1130,7 @@ impl<'a> LowerCtx<'a> {
 /// can reference by `FunctionId` without duplicating shared functions.
 pub(crate) fn specialize_shared_modules(
     decls: &[Vec<CheckedDecl>],
+    structs: &[Vec<CheckedStruct>],
     roots: &[InstanceKey],
     replacements: &HashMap<DeclId, DeclId>,
 ) -> Result<SharedLowered, Vec<(ModuleId, Diagnostic)>> {
@@ -568,6 +1138,8 @@ pub(crate) fn specialize_shared_modules(
         DeclStore {
             shared: decls,
             extra: None,
+            shared_structs: structs,
+            extra_structs: None,
         },
         replacements,
         None,
@@ -596,11 +1168,12 @@ pub(crate) fn specialize_shared_modules(
 /// and rejecting any reachable `compile_error(...)`.
 pub(crate) fn specialize_roots(
     decls: &[Vec<CheckedDecl>],
+    structs: &[Vec<CheckedStruct>],
     roots: &[(String, InstanceKey)],
     replacements: &HashMap<DeclId, DeclId>,
 ) -> Result<CheckedProgram, Vec<(ModuleId, Diagnostic)>> {
     let keys: Vec<InstanceKey> = roots.iter().map(|(_, key)| key.clone()).collect();
-    let lowered = specialize_shared_modules(decls, &keys, replacements)?;
+    let lowered = specialize_shared_modules(decls, structs, &keys, replacements)?;
     let mut function_names = HashMap::with_capacity(roots.len());
     for (entry_name, key) in roots {
         let resolved = replacements.get(&key.decl).copied().unwrap_or(key.decl);
@@ -613,6 +1186,8 @@ pub(crate) fn specialize_roots(
     Ok(CheckedProgram {
         function_names,
         functions: lowered.functions,
+        struct_schemas: HashMap::new(),
+        package_context: None,
     })
 }
 
@@ -622,14 +1197,18 @@ pub(crate) fn specialize_roots(
 /// generic instantiations are lowered into the returned `extra_functions`.
 pub(crate) fn specialize_document_against_shared(
     shared_decls: &[Vec<CheckedDecl>],
+    shared_structs: &[Vec<CheckedStruct>],
     shared_lowered: &SharedLowered,
     doc_decls: &[CheckedDecl],
+    doc_structs: &[CheckedStruct],
     root_key: InstanceKey,
     replacements: &HashMap<DeclId, DeclId>,
 ) -> Result<LoweredDocument, Vec<(ModuleId, Diagnostic)>> {
     let decls = DeclStore {
         shared: shared_decls,
         extra: Some(doc_decls),
+        shared_structs,
+        extra_structs: Some(doc_structs),
     };
     let mut ctx = LowerCtx::new(
         decls,
@@ -683,6 +1262,7 @@ fn lower_specialized_expr(
         M::Int(n) => C::Int(*n),
         M::Float(f) => C::Float(*f),
         M::String(s) => C::String(Arc::clone(s)),
+        M::Path(p) => C::Path(p.clone()),
         M::Local(slot) => C::Local(*slot),
         M::Function(key, span) => {
             let concrete_args: Vec<Type> = key
@@ -710,10 +1290,26 @@ fn lower_specialized_expr(
                     },
                 ));
             }
-            let id = ctx.intern(InstanceKey {
-                decl: resolved_decl,
-                type_args: concrete_args,
+            if resolved_decl == DeclId::NOTIST_DATA
+                && let Some(arg_ty) = concrete_args.first()
+                && !is_pod_type(arg_ty)
+            {
+                return Err((*span, TypeError::NonPodType(arg_ty.clone())));
+            }
+            let caller = current_owner.map(|owner| {
+                (
+                    owner.module,
+                    ctx.decls.get(owner).name.clone(),
+                    *span,
+                )
             });
+            let id = ctx.intern_at(
+                InstanceKey {
+                    decl: resolved_decl,
+                    type_args: concrete_args,
+                },
+                caller,
+            );
             C::Function(id)
         }
         M::Builtin(builtin, span) => C::Builtin(*builtin, *span),
@@ -742,6 +1338,21 @@ fn lower_specialized_expr(
                 )?);
             }
             C::BlockFragment(lowered, attrs.clone(), *span)
+        }
+        M::Document(body, attrs, span) => {
+            let lowered_body =
+                lower_specialized_expr(ctx, current_owner, body, type_params, type_args)?;
+            let mut lowered_attrs = Vec::with_capacity(attrs.len());
+            for attr in attrs {
+                lowered_attrs.push(lower_specialized_expr(
+                    ctx,
+                    current_owner,
+                    attr,
+                    type_params,
+                    type_args,
+                )?);
+            }
+            C::Document(Box::new(lowered_body), lowered_attrs, *span)
         }
         M::BlockTable {
             headers,
@@ -774,6 +1385,16 @@ fn lower_specialized_expr(
                 }
                 lowered_rows.push(lowered_row);
             }
+            let mut lowered_attrs = Vec::with_capacity(attrs.len());
+            for attr in attrs {
+                lowered_attrs.push(lower_specialized_expr(
+                    ctx,
+                    current_owner,
+                    attr,
+                    type_params,
+                    type_args,
+                )?);
+            }
             let resolved_table = ctx.resolve_decl(DeclId::NOTIST_TABLE, current_owner);
             if resolved_table != DeclId::NOTIST_TABLE {
                 let id = ctx.intern(InstanceKey {
@@ -787,17 +1408,17 @@ fn lower_specialized_expr(
                     None,
                     *span,
                 );
-                if attrs.is_empty() {
+                if lowered_attrs.is_empty() {
                     call
                 } else {
-                    C::AttachAttrs(Box::new(call), attrs.clone())
+                    C::AttachAttrs(Box::new(call), lowered_attrs)
                 }
             } else {
                 C::BlockTable {
                     headers: lowered_headers,
                     alignments: Arc::clone(alignments),
                     rows: lowered_rows,
-                    attrs: attrs.clone(),
+                    attrs: lowered_attrs,
                     span: *span,
                 }
             }
@@ -814,6 +1435,158 @@ fn lower_specialized_expr(
                 )?);
             }
             C::List(lowered)
+        }
+        M::DataDict(entries) => {
+            let mut lowered = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let lv = lower_specialized_expr(ctx, current_owner, v, type_params, type_args)?;
+                lowered.push((Arc::clone(k), lv));
+            }
+            C::DataDict(lowered)
+        }
+        M::ToData(inner, ty, span) => {
+            let concrete_ty = substitute_type(ty, type_params, type_args);
+            if !is_pod_type(&concrete_ty) {
+                return Err((*span, TypeError::NonPodType(concrete_ty)));
+            }
+            let lv = lower_specialized_expr(ctx, current_owner, inner, type_params, type_args)?;
+            C::ToData(Box::new(lv))
+        }
+        M::StructUnit(type_id) => C::StructUnit(type_id.clone()),
+        M::StructTuple {
+            struct_id,
+            type_id,
+            args,
+            span,
+        } => {
+            let checked_struct = ctx.decls.get_struct(*struct_id);
+            let CheckedStructKind::Tuple { defaults } = &checked_struct.kind else {
+                unreachable!("checked tuple struct")
+            };
+            let struct_name = checked_struct.name.clone();
+            let mut lowered_args = Vec::with_capacity(defaults.len());
+            for arg in args {
+                lowered_args.push(lower_specialized_expr(
+                    ctx,
+                    current_owner,
+                    arg,
+                    type_params,
+                    type_args,
+                )?);
+            }
+            for (offset, default_opt) in defaults[args.len()..].iter().enumerate() {
+                let field_idx = args.len() + offset;
+                let Some(def_expr) = default_opt else {
+                    unreachable!("checked tuple struct default")
+                };
+                let label = format!("{struct_name}.{field_idx}");
+                lowered_args.push(ctx.lower_struct_default(
+                    *struct_id,
+                    field_idx,
+                    label,
+                    def_expr,
+                    *span,
+                )?);
+            }
+            C::StructTuple(type_id.clone(), lowered_args)
+        }
+        M::StructNamed {
+            struct_id,
+            type_id,
+            fields,
+            span,
+        } => {
+            let checked_struct = ctx.decls.get_struct(*struct_id);
+            let CheckedStructKind::Named {
+                fields: decl_fields,
+            } = &checked_struct.kind
+            else {
+                unreachable!("checked named struct")
+            };
+            let struct_name = checked_struct.name.clone();
+            let mut lowered_fields = Vec::with_capacity(decl_fields.len());
+            for (idx, (name, default_opt)) in decl_fields.iter().enumerate() {
+                let val_expr = if let Some((_, supplied)) = fields.iter().find(|(i, _)| *i == idx) {
+                    lower_specialized_expr(ctx, current_owner, supplied, type_params, type_args)?
+                } else {
+                    let Some(def_expr) = default_opt else {
+                        unreachable!("checked named struct default")
+                    };
+                    let label = format!("{struct_name}.{name}");
+                    ctx.lower_struct_default(*struct_id, idx, label, def_expr, *span)?
+                };
+                lowered_fields.push((Arc::clone(name), val_expr));
+            }
+            C::StructNamed(type_id.clone(), lowered_fields)
+        }
+        M::FieldAccess(receiver, idx, field_ty) => {
+            let recv =
+                lower_specialized_expr(ctx, current_owner, receiver, type_params, type_args)?;
+            let concrete_ty = substitute_type(field_ty, type_params, type_args);
+            C::FieldAccess(Box::new(recv), *idx, concrete_ty)
+        }
+        M::TupleIndex(receiver, idx, field_ty) => {
+            let recv =
+                lower_specialized_expr(ctx, current_owner, receiver, type_params, type_args)?;
+            let concrete_ty = substitute_type(field_ty, type_params, type_args);
+            C::TupleIndex(Box::new(recv), *idx, concrete_ty)
+        }
+        M::TypedAttrs {
+            receiver,
+            is_block,
+            attr_ty,
+            span,
+        } => {
+            let concrete_ty = substitute_type(attr_ty, type_params, type_args);
+            let Type::Struct(type_id) = concrete_ty else {
+                return Err((*span, TypeError::NotStructType(concrete_ty)));
+            };
+            let recv =
+                lower_specialized_expr(ctx, current_owner, receiver, type_params, type_args)?;
+            C::TypedAttrs {
+                receiver: Box::new(recv),
+                is_block: *is_block,
+                type_id,
+            }
+        }
+        M::TypedAttrOr {
+            receiver,
+            is_block,
+            attr_ty,
+            default,
+            span,
+        } => {
+            let concrete_ty = substitute_type(attr_ty, type_params, type_args);
+            let Type::Struct(type_id) = concrete_ty else {
+                return Err((*span, TypeError::NotStructType(concrete_ty)));
+            };
+            let recv =
+                lower_specialized_expr(ctx, current_owner, receiver, type_params, type_args)?;
+            let def = lower_specialized_expr(ctx, current_owner, default, type_params, type_args)?;
+            C::TypedAttrOr {
+                receiver: Box::new(recv),
+                is_block: *is_block,
+                type_id,
+                default: Box::new(def),
+            }
+        }
+        M::HasTypedAttr {
+            receiver,
+            is_block,
+            attr_ty,
+            span,
+        } => {
+            let concrete_ty = substitute_type(attr_ty, type_params, type_args);
+            let Type::Struct(type_id) = concrete_ty else {
+                return Err((*span, TypeError::NotStructType(concrete_ty)));
+            };
+            let recv =
+                lower_specialized_expr(ctx, current_owner, receiver, type_params, type_args)?;
+            C::HasTypedAttr {
+                receiver: Box::new(recv),
+                is_block: *is_block,
+                type_id,
+            }
         }
         M::For(iterable, body) => C::For(
             Box::new(lower_specialized_expr(
@@ -852,7 +1625,7 @@ fn lower_specialized_expr(
                     return Err((*span, TypeError::InvalidExternParam(concrete_prop_ty)));
                 }
                 let lv = lower_specialized_expr(ctx, current_owner, v, type_params, type_args)?;
-                lowered_props.push((Arc::clone(k), lv));
+                lowered_props.push((Arc::clone(k), lv, concrete_prop_ty));
             }
             let lowered_slot = match default_slot {
                 Some((slot_ty, v)) => {
@@ -861,7 +1634,7 @@ fn lower_specialized_expr(
                         return Err((*span, TypeError::InvalidDefaultSlot(concrete_slot_ty)));
                     }
                     let lv = lower_specialized_expr(ctx, current_owner, v, type_params, type_args)?;
-                    Some(Box::new(lv))
+                    Some((Box::new(lv), concrete_slot_ty))
                 }
                 None => None,
             };
@@ -874,16 +1647,21 @@ fn lower_specialized_expr(
                 span: *span,
             }
         }
-        M::AttachAttrs(target, attrs) => C::AttachAttrs(
-            Box::new(lower_specialized_expr(
-                ctx,
-                current_owner,
-                target,
-                type_params,
-                type_args,
-            )?),
-            attrs.clone(),
-        ),
+        M::AttachAttrs(target, attrs) => {
+            let lowered_target =
+                lower_specialized_expr(ctx, current_owner, target, type_params, type_args)?;
+            let mut lowered_attrs = Vec::with_capacity(attrs.len());
+            for attr in attrs {
+                lowered_attrs.push(lower_specialized_expr(
+                    ctx,
+                    current_owner,
+                    attr,
+                    type_params,
+                    type_args,
+                )?);
+            }
+            C::AttachAttrs(Box::new(lowered_target), lowered_attrs)
+        }
         M::Let(init, body) => C::Let(
             Box::new(lower_specialized_expr(
                 ctx,
@@ -1009,17 +1787,56 @@ fn lower_specialized_expr(
     })
 }
 
-/// Layer 1 helper: extract signatures, local bindings, and local methods from a
-/// single parsed module without inspecting any function or method body.
-pub(crate) fn collect_module_interface(
+fn is_reserved_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Unit"
+            | "Bool"
+            | "Int"
+            | "Float"
+            | "String"
+            | "Path"
+            | "Inline"
+            | "Block"
+            | "Data"
+            | "Json"
+            | "List"
+            | "Never"
+    )
+}
+
+pub(crate) fn is_pod_type(ty: &Type) -> bool {
+    match ty {
+        Type::Unit
+        | Type::Bool
+        | Type::Int
+        | Type::Float
+        | Type::String
+        | Type::Path
+        | Type::Data
+        | Type::Struct(_) => true,
+        Type::List(elem) => is_pod_type(elem),
+        Type::Inline
+        | Type::Block
+        | Type::Never
+        | Type::Param(_)
+        | Type::Named(_)
+        | Type::Function(_, _) => false,
+    }
+}
+
+/// Pass 1a: collect local struct/function binding names and struct `TypeId`s
+/// for a single module without resolving imported types yet.
+pub(crate) fn collect_local_decls(
     module_id: ModuleId,
+    module_path: &str,
     module: &Module,
     allow_imports: bool,
-) -> ModuleInterface {
-    let mut signatures = Vec::new();
+) -> LocalDecls {
     let mut bindings = HashMap::new();
-    let mut methods = HashMap::new();
+    let mut struct_type_ids = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut fn_index = 0usize;
 
     for decl in &module.declarations {
         match decl {
@@ -1032,12 +1849,43 @@ pub(crate) fn collect_module_interface(
                     });
                 }
             }
+            Decl::Struct(s) => {
+                let id = StructId {
+                    module: module_id,
+                    index: struct_type_ids.len(),
+                };
+                let type_id = TypeId::new(module_path, s.name.as_str());
+                struct_type_ids.push(type_id);
+                if is_reserved_type_name(&s.name) {
+                    diagnostics.push(Diagnostic {
+                        declaration: s.name.clone(),
+                        span: s.name_span,
+                        error: TypeError::ReservedTypeName(s.name.clone()),
+                    });
+                } else if bindings
+                    .insert(s.name.clone(), Binding::Struct(id))
+                    .is_some()
+                {
+                    diagnostics.push(Diagnostic {
+                        declaration: s.name.clone(),
+                        span: s.name_span,
+                        error: TypeError::DuplicateStruct,
+                    });
+                }
+            }
             Decl::Function(function) => {
                 let id = DeclId {
                     module: module_id,
-                    index: signatures.len(),
+                    index: fn_index,
                 };
-                if bindings
+                fn_index += 1;
+                if is_reserved_type_name(&function.name) {
+                    diagnostics.push(Diagnostic {
+                        declaration: function.name.clone(),
+                        span: function.name_span,
+                        error: TypeError::ReservedTypeName(function.name.clone()),
+                    });
+                } else if bindings
                     .insert(function.name.clone(), Binding::Function(id))
                     .is_some()
                 {
@@ -1047,7 +1895,460 @@ pub(crate) fn collect_module_interface(
                         error: TypeError::DuplicateFunction,
                     });
                 }
+            }
+            Decl::Method(_) => {
+                fn_index += 1;
+            }
+        }
+    }
 
+    LocalDecls {
+        bindings,
+        struct_type_ids,
+        diagnostics,
+    }
+}
+
+fn resolve_ast_type_in_scope(
+    ty: &Type,
+    type_params: &[String],
+    bindings: &HashMap<String, Binding>,
+    local_module: ModuleId,
+    local_struct_type_ids: &[TypeId],
+    module_paths: &[String],
+    exports: &[HashMap<String, Binding>],
+    structs: &[Vec<StructSig>],
+) -> Result<Type, String> {
+    match ty {
+        Type::Unit
+        | Type::Bool
+        | Type::Int
+        | Type::Float
+        | Type::String
+        | Type::Path
+        | Type::Inline
+        | Type::Block
+        | Type::Data
+        | Type::Never
+        | Type::Struct(_) => Ok(ty.clone()),
+        Type::List(elem) => Ok(Type::List(Box::new(resolve_ast_type_in_scope(
+            elem,
+            type_params,
+            bindings,
+            local_module,
+            local_struct_type_ids,
+            module_paths,
+            exports,
+            structs,
+        )?))),
+        Type::Param(name) => {
+            if type_params.iter().any(|p| p == name) {
+                Ok(Type::Param(name.clone()))
+            } else if let Some(&Binding::Struct(sid)) = bindings.get(name) {
+                let type_id = if sid.module == local_module {
+                    local_struct_type_ids[sid.index].clone()
+                } else {
+                    structs[sid.module.0][sid.index].type_id.clone()
+                };
+                Ok(Type::Struct(type_id))
+            } else {
+                Err(name.clone())
+            }
+        }
+        Type::Named(segments) => {
+            let Some((first, rest)) = segments.split_first() else {
+                return Err(String::new());
+            };
+            let mut cur_mod = match bindings.get(first) {
+                Some(&Binding::Namespace(mid)) => mid,
+                _ => return Err(segments.join(".")),
+            };
+            for seg in &rest[..rest.len().saturating_sub(1)] {
+                let map = if cur_mod == ModuleId::NOTIST {
+                    &notist_builtins().exports
+                } else {
+                    &exports[cur_mod.0]
+                };
+                match map.get(seg) {
+                    Some(&Binding::Namespace(next)) => cur_mod = next,
+                    _ => return Err(segments.join(".")),
+                }
+            }
+            let last = rest.last().expect("Named always has >= 2 segments");
+            let map = if cur_mod == ModuleId::NOTIST {
+                &notist_builtins().exports
+            } else {
+                &exports[cur_mod.0]
+            };
+            match map.get(last) {
+                Some(&Binding::Struct(sid)) => {
+                    let type_id = if sid.module == local_module {
+                        local_struct_type_ids[sid.index].clone()
+                    } else {
+                        structs[sid.module.0][sid.index].type_id.clone()
+                    };
+                    Ok(Type::Struct(type_id))
+                }
+                _ => {
+                    let _ = module_paths;
+                    Err(segments.join("."))
+                }
+            }
+        }
+        Type::Function(params, ret) => {
+            let mut resolved_params = Vec::with_capacity(params.len());
+            for p in params {
+                resolved_params.push(resolve_ast_type_in_scope(
+                    p,
+                    type_params,
+                    bindings,
+                    local_module,
+                    local_struct_type_ids,
+                    module_paths,
+                    exports,
+                    structs,
+                )?);
+            }
+            let resolved_ret = resolve_ast_type_in_scope(
+                ret,
+                type_params,
+                bindings,
+                local_module,
+                local_struct_type_ids,
+                module_paths,
+                exports,
+                structs,
+            )?;
+            Ok(Type::Function(resolved_params, Box::new(resolved_ret)))
+        }
+    }
+}
+
+fn resolve_where_in_scope(
+    expr: &WhereExpr,
+    type_params: &[String],
+    bindings: &HashMap<String, Binding>,
+    local_module: ModuleId,
+    local_struct_type_ids: &[TypeId],
+    module_paths: &[String],
+    exports: &[HashMap<String, Binding>],
+    structs: &[Vec<StructSig>],
+) -> Result<WhereExpr, String> {
+    let kind = match &expr.kind {
+        WhereExprKind::Bool(b) => WhereExprKind::Bool(*b),
+        WhereExprKind::TypeEq(a, b) => WhereExprKind::TypeEq(
+            resolve_ast_type_in_scope(
+                a,
+                type_params,
+                bindings,
+                local_module,
+                local_struct_type_ids,
+                module_paths,
+                exports,
+                structs,
+            )?,
+            resolve_ast_type_in_scope(
+                b,
+                type_params,
+                bindings,
+                local_module,
+                local_struct_type_ids,
+                module_paths,
+                exports,
+                structs,
+            )?,
+        ),
+        WhereExprKind::TypeNe(a, b) => WhereExprKind::TypeNe(
+            resolve_ast_type_in_scope(
+                a,
+                type_params,
+                bindings,
+                local_module,
+                local_struct_type_ids,
+                module_paths,
+                exports,
+                structs,
+            )?,
+            resolve_ast_type_in_scope(
+                b,
+                type_params,
+                bindings,
+                local_module,
+                local_struct_type_ids,
+                module_paths,
+                exports,
+                structs,
+            )?,
+        ),
+        WhereExprKind::Not(inner) => WhereExprKind::Not(Box::new(resolve_where_in_scope(
+            inner,
+            type_params,
+            bindings,
+            local_module,
+            local_struct_type_ids,
+            module_paths,
+            exports,
+            structs,
+        )?)),
+        WhereExprKind::And(a, b) => WhereExprKind::And(
+            Box::new(resolve_where_in_scope(
+                a,
+                type_params,
+                bindings,
+                local_module,
+                local_struct_type_ids,
+                module_paths,
+                exports,
+                structs,
+            )?),
+            Box::new(resolve_where_in_scope(
+                b,
+                type_params,
+                bindings,
+                local_module,
+                local_struct_type_ids,
+                module_paths,
+                exports,
+                structs,
+            )?),
+        ),
+        WhereExprKind::Or(a, b) => WhereExprKind::Or(
+            Box::new(resolve_where_in_scope(
+                a,
+                type_params,
+                bindings,
+                local_module,
+                local_struct_type_ids,
+                module_paths,
+                exports,
+                structs,
+            )?),
+            Box::new(resolve_where_in_scope(
+                b,
+                type_params,
+                bindings,
+                local_module,
+                local_struct_type_ids,
+                module_paths,
+                exports,
+                structs,
+            )?),
+        ),
+    };
+    Ok(WhereExpr::new(kind, expr.span))
+}
+
+fn check_direct_struct_cycles(
+    local_structs: &[StructSig],
+    struct_spans: &[Span],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    // Only direct (non-List) value dependencies can form impossible infinite cycles.
+    let index_by_id: HashMap<&TypeId, usize> = local_structs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (&s.type_id, i))
+        .collect();
+
+    fn direct_deps<'a>(sig: &'a StructSig, index_by_id: &HashMap<&TypeId, usize>) -> Vec<usize> {
+        let mut out = Vec::new();
+        match &sig.kind {
+            StructSigKind::Unit => {}
+            StructSigKind::Tuple { fields, .. } => {
+                for ty in fields {
+                    if let Type::Struct(tid) = ty
+                        && let Some(&idx) = index_by_id.get(tid)
+                    {
+                        out.push(idx);
+                    }
+                }
+            }
+            StructSigKind::Named { fields } => {
+                for (_, ty, _) in fields {
+                    if let Type::Struct(tid) = ty
+                        && let Some(&idx) = index_by_id.get(tid)
+                    {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // Standard 3-color DFS (0 = unvisited, 1 = visiting, 2 = done).
+    let mut state = vec![0u8; local_structs.len()];
+    fn dfs(
+        u: usize,
+        local_structs: &[StructSig],
+        struct_spans: &[Span],
+        index_by_id: &HashMap<&TypeId, usize>,
+        state: &mut [u8],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        state[u] = 1;
+        for v in direct_deps(&local_structs[u], index_by_id) {
+            if state[v] == 1 {
+                diagnostics.push(Diagnostic {
+                    declaration: local_structs[u].type_id.name.to_string(),
+                    span: struct_spans[u],
+                    error: TypeError::RecursiveStruct(local_structs[u].type_id.name.to_string()),
+                });
+            } else if state[v] == 0 {
+                dfs(v, local_structs, struct_spans, index_by_id, state, diagnostics);
+            }
+        }
+        state[u] = 2;
+    }
+
+    for i in 0..local_structs.len() {
+        if state[i] == 0 {
+            dfs(
+                i,
+                local_structs,
+                struct_spans,
+                &index_by_id,
+                &mut state,
+                diagnostics,
+            );
+        }
+    }
+}
+
+/// Pass 1b: resolve all struct, function, and method signatures of a single
+/// module using its already-bound local+imported `bindings`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_module_interface(
+    module_id: ModuleId,
+    module_path: &str,
+    module: &Module,
+    bindings: &HashMap<String, Binding>,
+    local_struct_type_ids: &[TypeId],
+    module_paths: &[String],
+    exports: &[HashMap<String, Binding>],
+    other_structs: &[Vec<StructSig>],
+) -> ModuleInterface {
+    let mut signatures = Vec::new();
+    let mut structs = Vec::new();
+    let mut struct_spans = Vec::new();
+    let mut methods = HashMap::new();
+    let mut diagnostics = Vec::new();
+
+    for decl in &module.declarations {
+        match decl {
+            Decl::Import(_) => {}
+            Decl::Struct(s) => {
+                let type_id = TypeId::new(module_path, s.name.as_str());
+                struct_spans.push(s.name_span);
+                let kind = match &s.kind {
+                    StructKind::Unit => StructSigKind::Unit,
+                    StructKind::Tuple(fields) => {
+                        let mut resolved_fields = Vec::with_capacity(fields.len());
+                        let required = fields
+                            .iter()
+                            .rposition(|f| f.default.is_none())
+                            .map_or(0, |i| i + 1);
+                        for (idx, field) in fields.iter().enumerate() {
+                            match resolve_ast_type_in_scope(
+                                &field.ty,
+                                &[],
+                                bindings,
+                                module_id,
+                                local_struct_type_ids,
+                                module_paths,
+                                exports,
+                                other_structs,
+                            ) {
+                                Ok(rty) => {
+                                    if !is_pod_type(&rty) {
+                                        diagnostics.push(Diagnostic {
+                                            declaration: s.name.clone(),
+                                            span: field.span,
+                                            error: TypeError::NonPodStructField {
+                                                struct_name: s.name.clone(),
+                                                field: idx.to_string(),
+                                                ty: rty.clone(),
+                                            },
+                                        });
+                                    }
+                                    resolved_fields.push(rty);
+                                }
+                                Err(unknown) => {
+                                    diagnostics.push(Diagnostic {
+                                        declaration: s.name.clone(),
+                                        span: field.span,
+                                        error: TypeError::UnknownType(unknown),
+                                    });
+                                    resolved_fields.push(Type::Unit);
+                                }
+                            }
+                        }
+                        StructSigKind::Tuple {
+                            fields: resolved_fields,
+                            required,
+                        }
+                    }
+                    StructKind::Named(fields) => {
+                        let mut seen = HashSet::new();
+                        let mut resolved_fields = Vec::with_capacity(fields.len());
+                        for field in fields {
+                            if !seen.insert(field.name.as_str()) {
+                                diagnostics.push(Diagnostic {
+                                    declaration: s.name.clone(),
+                                    span: field.name_span,
+                                    error: TypeError::DuplicateStructField(field.name.clone()),
+                                });
+                            }
+                            match resolve_ast_type_in_scope(
+                                &field.ty,
+                                &[],
+                                bindings,
+                                module_id,
+                                local_struct_type_ids,
+                                module_paths,
+                                exports,
+                                other_structs,
+                            ) {
+                                Ok(rty) => {
+                                    if !is_pod_type(&rty) {
+                                        diagnostics.push(Diagnostic {
+                                            declaration: s.name.clone(),
+                                            span: field.span,
+                                            error: TypeError::NonPodStructField {
+                                                struct_name: s.name.clone(),
+                                                field: field.name.clone(),
+                                                ty: rty.clone(),
+                                            },
+                                        });
+                                    }
+                                    resolved_fields.push((
+                                        field.name.clone(),
+                                        rty,
+                                        field.default.is_some(),
+                                    ));
+                                }
+                                Err(unknown) => {
+                                    diagnostics.push(Diagnostic {
+                                        declaration: s.name.clone(),
+                                        span: field.span,
+                                        error: TypeError::UnknownType(unknown),
+                                    });
+                                    resolved_fields.push((
+                                        field.name.clone(),
+                                        Type::Unit,
+                                        field.default.is_some(),
+                                    ));
+                                }
+                            }
+                        }
+                        StructSigKind::Named {
+                            fields: resolved_fields,
+                        }
+                    }
+                };
+                structs.push(StructSig { type_id, kind });
+            }
+            Decl::Function(function) => {
                 let mut seen_tparams = HashSet::new();
                 let mut type_params = Vec::with_capacity(function.type_params.len());
                 let mut type_param_defaults = Vec::with_capacity(function.type_params.len());
@@ -1059,73 +2360,145 @@ pub(crate) fn collect_module_interface(
                             error: TypeError::DuplicateTypeParam(tp.name.clone()),
                         });
                     }
-                    if let Some(default_ty) = &tp.default
-                        && let Err(unknown) = validate_type(default_ty, &type_params)
-                    {
-                        diagnostics.push(Diagnostic {
-                            declaration: function.name.clone(),
-                            span: tp.span,
-                            error: TypeError::UnknownType(unknown),
-                        });
-                    }
+                    let resolved_default = match &tp.default {
+                        Some(default_ty) => match resolve_ast_type_in_scope(
+                            default_ty,
+                            &type_params,
+                            bindings,
+                            module_id,
+                            local_struct_type_ids,
+                            module_paths,
+                            exports,
+                            other_structs,
+                        ) {
+                            Ok(rty) => Some(rty),
+                            Err(unknown) => {
+                                diagnostics.push(Diagnostic {
+                                    declaration: function.name.clone(),
+                                    span: tp.span,
+                                    error: TypeError::UnknownType(unknown),
+                                });
+                                None
+                            }
+                        },
+                        None => None,
+                    };
                     type_params.push(tp.name.clone());
-                    type_param_defaults.push(tp.default.clone());
+                    type_param_defaults.push(resolved_default);
                 }
 
+                let mut resolved_params = Vec::with_capacity(function.parameters.len());
                 for param in &function.parameters {
-                    if let Err(unknown) = validate_type(&param.ty, &type_params) {
-                        diagnostics.push(Diagnostic {
-                            declaration: function.name.clone(),
-                            span: param.span,
-                            error: TypeError::UnknownType(unknown),
-                        });
+                    match resolve_ast_type_in_scope(
+                        &param.ty,
+                        &type_params,
+                        bindings,
+                        module_id,
+                        local_struct_type_ids,
+                        module_paths,
+                        exports,
+                        other_structs,
+                    ) {
+                        Ok(rty) => resolved_params.push(rty),
+                        Err(unknown) => {
+                            diagnostics.push(Diagnostic {
+                                declaration: function.name.clone(),
+                                span: param.span,
+                                error: TypeError::UnknownType(unknown),
+                            });
+                            resolved_params.push(param.ty.clone());
+                        }
                     }
                 }
-                if let Some(slot) = &function.default_slot {
-                    if let Err(unknown) = validate_type(&slot.ty, &type_params) {
+                let resolved_slot = match &function.default_slot {
+                    Some(slot) => match resolve_ast_type_in_scope(
+                        &slot.ty,
+                        &type_params,
+                        bindings,
+                        module_id,
+                        local_struct_type_ids,
+                        module_paths,
+                        exports,
+                        other_structs,
+                    ) {
+                        Ok(rty) => {
+                            if !matches!(rty, Type::Inline | Type::Block | Type::Param(_)) {
+                                diagnostics.push(Diagnostic {
+                                    declaration: function.name.clone(),
+                                    span: slot.span,
+                                    error: TypeError::InvalidDefaultSlot(rty.clone()),
+                                });
+                            }
+                            Some(rty)
+                        }
+                        Err(unknown) => {
+                            diagnostics.push(Diagnostic {
+                                declaration: function.name.clone(),
+                                span: slot.span,
+                                error: TypeError::UnknownType(unknown),
+                            });
+                            Some(slot.ty.clone())
+                        }
+                    },
+                    None => None,
+                };
+                let resolved_returns = match resolve_ast_type_in_scope(
+                    &function.returns,
+                    &type_params,
+                    bindings,
+                    module_id,
+                    local_struct_type_ids,
+                    module_paths,
+                    exports,
+                    other_structs,
+                ) {
+                    Ok(rty) => rty,
+                    Err(unknown) => {
                         diagnostics.push(Diagnostic {
                             declaration: function.name.clone(),
-                            span: slot.span,
+                            span: function.name_span,
                             error: TypeError::UnknownType(unknown),
                         });
-                    } else if !matches!(slot.ty, Type::Inline | Type::Block | Type::Param(_)) {
-                        diagnostics.push(Diagnostic {
-                            declaration: function.name.clone(),
-                            span: slot.span,
-                            error: TypeError::InvalidDefaultSlot(slot.ty.clone()),
-                        });
+                        function.returns.clone()
                     }
-                }
-                if let Err(unknown) = validate_type(&function.returns, &type_params) {
-                    diagnostics.push(Diagnostic {
-                        declaration: function.name.clone(),
-                        span: function.name_span,
-                        error: TypeError::UnknownType(unknown),
-                    });
-                }
-                if let Some(where_expr) = &function.where_clause
-                    && let Err(unknown) = validate_where(where_expr, &type_params)
-                {
-                    diagnostics.push(Diagnostic {
-                        declaration: function.name.clone(),
-                        span: where_expr.span,
-                        error: TypeError::UnknownType(unknown),
-                    });
-                }
+                };
+                let resolved_where = match &function.where_clause {
+                    Some(where_expr) => match resolve_where_in_scope(
+                        where_expr,
+                        &type_params,
+                        bindings,
+                        module_id,
+                        local_struct_type_ids,
+                        module_paths,
+                        exports,
+                        other_structs,
+                    ) {
+                        Ok(w) => Some(w),
+                        Err(unknown) => {
+                            diagnostics.push(Diagnostic {
+                                declaration: function.name.clone(),
+                                span: where_expr.span,
+                                error: TypeError::UnknownType(unknown),
+                            });
+                            None
+                        }
+                    },
+                    None => None,
+                };
 
                 signatures.push(FunctionSig {
                     name: function.name.clone(),
                     type_params,
                     type_param_defaults,
-                    parameters: function.parameters.iter().map(|p| p.ty.clone()).collect(),
+                    parameters: resolved_params,
                     required: required_param_count(&function.parameters),
-                    default_slot: function.default_slot.as_ref().map(|s| s.ty.clone()),
+                    default_slot: resolved_slot,
                     default_slot_required: function
                         .default_slot
                         .as_ref()
                         .is_some_and(|s| s.default.is_none()),
-                    returns: function.returns.clone(),
-                    where_clause: function.where_clause.clone(),
+                    returns: resolved_returns,
+                    where_clause: resolved_where,
                 });
             }
             Decl::Method(method) => {
@@ -1134,42 +2507,80 @@ pub(crate) fn collect_module_interface(
                     index: signatures.len(),
                 };
                 let decl_name = method_declaration_name(method);
-                if let Err(unknown) = validate_type(&method.receiver_type, &[]) {
-                    diagnostics.push(Diagnostic {
-                        declaration: decl_name.clone(),
-                        span: method.name_span,
-                        error: TypeError::UnknownType(unknown),
-                    });
-                }
-                for param in &method.parameters {
-                    if let Err(unknown) = validate_type(&param.ty, &[]) {
+                let resolved_receiver = match resolve_ast_type_in_scope(
+                    &method.receiver_type,
+                    &[],
+                    bindings,
+                    module_id,
+                    local_struct_type_ids,
+                    module_paths,
+                    exports,
+                    other_structs,
+                ) {
+                    Ok(rty) => rty,
+                    Err(unknown) => {
                         diagnostics.push(Diagnostic {
                             declaration: decl_name.clone(),
-                            span: param.span,
+                            span: method.name_span,
                             error: TypeError::UnknownType(unknown),
                         });
+                        method.receiver_type.clone()
+                    }
+                };
+                let mut resolved_params = Vec::with_capacity(method.parameters.len());
+                for param in &method.parameters {
+                    match resolve_ast_type_in_scope(
+                        &param.ty,
+                        &[],
+                        bindings,
+                        module_id,
+                        local_struct_type_ids,
+                        module_paths,
+                        exports,
+                        other_structs,
+                    ) {
+                        Ok(rty) => resolved_params.push(rty),
+                        Err(unknown) => {
+                            diagnostics.push(Diagnostic {
+                                declaration: decl_name.clone(),
+                                span: param.span,
+                                error: TypeError::UnknownType(unknown),
+                            });
+                            resolved_params.push(param.ty.clone());
+                        }
                     }
                 }
-                if let Err(unknown) = validate_type(&method.returns, &[]) {
-                    diagnostics.push(Diagnostic {
-                        declaration: decl_name.clone(),
-                        span: method.name_span,
-                        error: TypeError::UnknownType(unknown),
-                    });
-                }
+                let resolved_returns = match resolve_ast_type_in_scope(
+                    &method.returns,
+                    &[],
+                    bindings,
+                    module_id,
+                    local_struct_type_ids,
+                    module_paths,
+                    exports,
+                    other_structs,
+                ) {
+                    Ok(rty) => rty,
+                    Err(unknown) => {
+                        diagnostics.push(Diagnostic {
+                            declaration: decl_name.clone(),
+                            span: method.name_span,
+                            error: TypeError::UnknownType(unknown),
+                        });
+                        method.returns.clone()
+                    }
+                };
 
-                let key = (method.receiver_type.clone(), method.name.clone());
-                let parameters: Vec<Type> =
-                    method.parameters.iter().map(|p| p.ty.clone()).collect();
+                let key = (resolved_receiver.clone(), method.name.clone());
                 let required = required_param_count(&method.parameters);
                 if methods
                     .insert(
                         key,
                         MethodSig {
                             id,
-                            parameters: parameters.clone(),
+                            parameters: resolved_params.clone(),
                             required,
-                            returns: method.returns.clone(),
+                            returns: resolved_returns.clone(),
                         },
                     )
                     .is_some()
@@ -1180,9 +2591,9 @@ pub(crate) fn collect_module_interface(
                         error: TypeError::DuplicateMethod,
                     });
                 }
-                let mut full_params = Vec::with_capacity(1 + parameters.len());
-                full_params.push(method.receiver_type.clone());
-                full_params.extend(parameters);
+                let mut full_params = Vec::with_capacity(1 + resolved_params.len());
+                full_params.push(resolved_receiver);
+                full_params.extend(resolved_params);
                 signatures.push(FunctionSig {
                     name: decl_name,
                     type_params: Vec::new(),
@@ -1191,16 +2602,18 @@ pub(crate) fn collect_module_interface(
                     required: 1 + required,
                     default_slot: None,
                     default_slot_required: false,
-                    returns: method.returns.clone(),
+                    returns: resolved_returns,
                     where_clause: None,
                 });
             }
         }
     }
 
+    check_direct_struct_cycles(&structs, &struct_spans, &mut diagnostics);
+
     ModuleInterface {
         signatures,
-        bindings,
+        structs,
         methods,
         diagnostics,
     }
@@ -1236,49 +2649,6 @@ fn arity_mismatch(
                 actual,
             },
         )
-    }
-}
-
-fn validate_type(ty: &Type, type_params: &[String]) -> Result<(), String> {
-    match ty {
-        Type::Unit
-        | Type::Bool
-        | Type::Int
-        | Type::Float
-        | Type::String
-        | Type::Inline
-        | Type::Block
-        | Type::Json
-        | Type::Never => Ok(()),
-        Type::List(elem) => validate_type(elem, type_params),
-        Type::Param(name) => {
-            if type_params.iter().any(|p| p == name) {
-                Ok(())
-            } else {
-                Err(name.clone())
-            }
-        }
-        Type::Function(params, ret) => {
-            for p in params {
-                validate_type(p, type_params)?;
-            }
-            validate_type(ret, type_params)
-        }
-    }
-}
-
-fn validate_where(expr: &WhereExpr, type_params: &[String]) -> Result<(), String> {
-    match &expr.kind {
-        WhereExprKind::Bool(_) => Ok(()),
-        WhereExprKind::TypeEq(a, b) | WhereExprKind::TypeNe(a, b) => {
-            validate_type(a, type_params)?;
-            validate_type(b, type_params)
-        }
-        WhereExprKind::Not(inner) => validate_where(inner, type_params),
-        WhereExprKind::And(a, b) | WhereExprKind::Or(a, b) => {
-            validate_where(a, type_params)?;
-            validate_where(b, type_params)
-        }
     }
 }
 
@@ -1333,10 +2703,13 @@ pub(crate) fn substitute_type(ty: &Type, params: &[String], args: &[Type]) -> Ty
         | Type::Int
         | Type::Float
         | Type::String
+        | Type::Path
         | Type::Inline
         | Type::Block
-        | Type::Json
-        | Type::Never => ty.clone(),
+        | Type::Data
+        | Type::Never
+        | Type::Struct(_)
+        | Type::Named(_) => ty.clone(),
         Type::List(elem) => Type::List(Box::new(substitute_type(elem, params, args))),
         Type::Param(name) => params
             .iter()
@@ -1359,10 +2732,13 @@ fn substitute_map(ty: &Type, subst: &HashMap<String, Type>) -> Type {
         | Type::Int
         | Type::Float
         | Type::String
+        | Type::Path
         | Type::Inline
         | Type::Block
-        | Type::Json
-        | Type::Never => ty.clone(),
+        | Type::Data
+        | Type::Never
+        | Type::Struct(_)
+        | Type::Named(_) => ty.clone(),
         Type::List(elem) => Type::List(Box::new(substitute_map(elem, subst))),
         Type::Param(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
         Type::Function(ps, ret) => Type::Function(
@@ -1438,6 +2814,7 @@ pub(crate) struct SemanticSink {
     pub(crate) method_refs: Vec<(Span, DeclId)>,
     pub(crate) builtin_method_refs: Vec<(Span, Type, String, Vec<Type>, Type)>,
     pub(crate) doc_links: Vec<(Span, String)>,
+    pub(crate) path_literals: Vec<(Span, ResourcePath)>,
 }
 
 /// Check a standalone expression against a module scope and interface view,
@@ -1493,15 +2870,15 @@ pub(crate) fn check_standalone_expr_expected(
         })
 }
 
-/// Layer 2: check every function and method body in a single module using only
-/// its resolved `ModuleScope` and project `InterfaceView` (never reading other
-/// modules' bodies).
+/// Layer 2: check every struct default, function, and method body in a single
+/// module using only its resolved `ModuleScope` and project `InterfaceView`
+/// (never reading other modules' bodies).
 pub(crate) fn check_module_bodies(
     module_path: &str,
     module: &Module,
     scope: &ModuleScope,
     view: &InterfaceView<'_>,
-) -> (Vec<CheckedDecl>, Vec<Diagnostic>) {
+) -> (Vec<CheckedDecl>, Vec<CheckedStruct>, Vec<Diagnostic>) {
     check_module_bodies_inner(module_path, None, module, scope, view, None)
 }
 
@@ -1514,9 +2891,9 @@ pub(crate) fn check_module_bodies_with_sink(
     module: &Module,
     scope: &ModuleScope,
     view: &InterfaceView<'_>,
-) -> (Vec<CheckedDecl>, Vec<Diagnostic>, SemanticSink) {
+) -> (Vec<CheckedDecl>, Vec<CheckedStruct>, Vec<Diagnostic>, SemanticSink) {
     let mut sink = SemanticSink::default();
-    let (checked, diagnostics) = check_module_bodies_inner(
+    let (checked, structs, diagnostics) = check_module_bodies_inner(
         module_path,
         Some(source),
         module,
@@ -1524,7 +2901,7 @@ pub(crate) fn check_module_bodies_with_sink(
         view,
         Some(&mut sink),
     );
-    (checked, diagnostics, sink)
+    (checked, structs, diagnostics, sink)
 }
 
 fn check_module_bodies_inner(
@@ -1534,13 +2911,35 @@ fn check_module_bodies_inner(
     scope: &ModuleScope,
     view: &InterfaceView<'_>,
     mut sink: Option<&mut SemanticSink>,
-) -> (Vec<CheckedDecl>, Vec<Diagnostic>) {
+) -> (Vec<CheckedDecl>, Vec<CheckedStruct>, Vec<Diagnostic>) {
     let mut checked = Vec::new();
+    let mut checked_structs = Vec::new();
     let mut diagnostics = Vec::new();
 
     for decl in &module.declarations {
-        let (declaration, result) = match decl {
+        match decl {
             Decl::Import(_) => continue,
+            Decl::Struct(struct_decl) => {
+                let mut checker = Checker {
+                    module_path,
+                    source,
+                    scope,
+                    view,
+                    type_params: &[],
+                    type_subst: HashMap::new(),
+                    locals: HashMap::new(),
+                    depth: 0,
+                    sink: sink.as_deref_mut(),
+                };
+                match checker.struct_decl(struct_decl) {
+                    Ok(cs) => checked_structs.push(cs),
+                    Err((span, error)) => diagnostics.push(Diagnostic {
+                        declaration: struct_decl.name.clone(),
+                        span,
+                        error,
+                    }),
+                }
+            }
             Decl::Function(function) => {
                 let tparams: Vec<String> = function
                     .type_params
@@ -1558,7 +2957,14 @@ fn check_module_bodies_inner(
                     depth: 0,
                     sink: sink.as_deref_mut(),
                 };
-                (function.name.clone(), checker.function(function))
+                match checker.function(function) {
+                    Ok(decl) => checked.push(decl),
+                    Err((span, error)) => diagnostics.push(Diagnostic {
+                        declaration: function.name.clone(),
+                        span,
+                        error,
+                    }),
+                }
             }
             Decl::Method(method) => {
                 let mut checker = Checker {
@@ -1572,20 +2978,19 @@ fn check_module_bodies_inner(
                     depth: 0,
                     sink: sink.as_deref_mut(),
                 };
-                (method_declaration_name(method), checker.method(method))
+                match checker.method(method) {
+                    Ok(decl) => checked.push(decl),
+                    Err((span, error)) => diagnostics.push(Diagnostic {
+                        declaration: method_declaration_name(method),
+                        span,
+                        error,
+                    }),
+                }
             }
-        };
-        match result {
-            Ok(decl) => checked.push(decl),
-            Err((span, error)) => diagnostics.push(Diagnostic {
-                declaration,
-                span,
-                error,
-            }),
         }
     }
 
-    (checked, diagnostics)
+    (checked, checked_structs, diagnostics)
 }
 
 pub(crate) fn method_declaration_name(method: &Method) -> String {
@@ -1599,12 +3004,15 @@ pub fn format_type(ty: &Type) -> String {
         Type::Int => "Int".into(),
         Type::Float => "Float".into(),
         Type::String => "String".into(),
+        Type::Path => "Path".into(),
         Type::Inline => "Inline".into(),
         Type::Block => "Block".into(),
-        Type::Json => "Json".into(),
+        Type::Data => "Data".into(),
         Type::List(elem) => format!("List<{}>", format_type(elem)),
         Type::Never => "Never".into(),
         Type::Param(name) => name.clone(),
+        Type::Named(segments) => segments.join("."),
+        Type::Struct(id) => id.name.to_string(),
         Type::Function(parameters, returns) => {
             let params = parameters
                 .iter()
@@ -1619,10 +3027,59 @@ pub fn format_type(ty: &Type) -> String {
 pub fn format_type_error(error: &TypeError) -> String {
     match error {
         TypeError::DuplicateFunction => "duplicate function declaration".into(),
+        TypeError::DuplicateStruct => "duplicate struct declaration".into(),
         TypeError::DuplicateMethod => "duplicate method declaration for receiver type".into(),
         TypeError::DuplicateBinding(name) => format!("duplicate binding `{name}`"),
         TypeError::DuplicateParameter(name) => format!("duplicate parameter `{name}`"),
         TypeError::DuplicateTypeParam(name) => format!("duplicate type parameter `{name}`"),
+        TypeError::ReservedTypeName(name) => format!("`{name}` is a reserved built-in type name"),
+        TypeError::NonPodStructField {
+            struct_name,
+            field,
+            ty,
+        } => format!(
+            "struct `{struct_name}` field `{field}` has non-POD type `{}`; struct fields must be POD types",
+            format_type(ty)
+        ),
+        TypeError::RecursiveStruct(name) => {
+            format!("recursive POD struct `{name}` has infinite size")
+        }
+        TypeError::CyclicStructDefault { cycle } => {
+            format!(
+                "cyclic struct field default expression: {}",
+                cycle.join(" -> ")
+            )
+        }
+        TypeError::NonPodType(ty) => format!(
+            "type `{}` is not a POD type and cannot be converted to `Data`",
+            format_type(ty)
+        ),
+        TypeError::DuplicateStructField(name) => format!("duplicate field `{name}`"),
+        TypeError::UnknownStructField { struct_name, field } => {
+            format!("struct `{struct_name}` has no field `{field}`")
+        }
+        TypeError::MissingStructField { struct_name, field } => {
+            format!("missing required field `{field}` in `{struct_name}`")
+        }
+        TypeError::InvalidStructConstruction {
+            struct_name,
+            expected,
+        } => format!("invalid construction of struct `{struct_name}`: expected {expected}"),
+        TypeError::InvalidTupleIndex { receiver, index } => format!(
+            "cannot access tuple index `.{index}` on type `{}`",
+            format_type(receiver)
+        ),
+        TypeError::NotStructType(ty) => format!(
+            "typed attribute query requires a struct type, found `{}`",
+            format_type(ty)
+        ),
+        TypeError::InvalidAnnotationType(ty) => format!(
+            "annotation must evaluate to a POD struct or `Data`, found `{}`",
+            format_type(ty)
+        ),
+        TypeError::NonDeclarativeAnnotation => {
+            "only literals and pure POD struct/Data constructors are allowed in Markdown annotations".into()
+        }
         TypeError::UnknownType(name) => format!("unknown type `{name}`"),
         TypeError::UnknownTypeParam(name) => format!("unknown type parameter `{name}`"),
         TypeError::TypeArity { expected, actual } => {
@@ -1670,10 +3127,12 @@ pub fn format_type_error(error: &TypeError) -> String {
             "cannot pass a trailing default content slot `[...]` to a function value".into()
         }
         TypeError::InvalidImportPath(path) => format!("invalid relative import path `{path}`"),
+        TypeError::InvalidPath { raw, message } => format!("invalid path `{raw}`: {message}"),
         TypeError::InvalidImportAlias(alias) => {
             format!("cannot derive valid module alias from `{alias}`")
         }
         TypeError::MissingModule(path) => format!("missing imported module `{path}`"),
+        TypeError::PackageResolve(msg) => msg.clone(),
         TypeError::ImportCycle(cycle) => format!("import cycle: {}", cycle.join(" -> ")),
         TypeError::UnknownExport { module, name } => {
             format!("module `{module}` does not export `{name}`")
@@ -1743,6 +3202,63 @@ struct Checker<'a> {
 impl<'a> Checker<'a> {
     fn resolve_ty(&self, ty: &Type) -> Type {
         substitute_map(ty, &self.type_subst)
+    }
+
+    fn resolve_surface_ty(&self, ty: &Type) -> Result<Type, String> {
+        let resolved = match ty {
+            Type::Unit
+            | Type::Bool
+            | Type::Int
+            | Type::Float
+            | Type::String
+            | Type::Path
+            | Type::Inline
+            | Type::Block
+            | Type::Data
+            | Type::Never
+            | Type::Struct(_) => ty.clone(),
+            Type::List(elem) => Type::List(Box::new(self.resolve_surface_ty(elem)?)),
+            Type::Param(name) => {
+                if self.type_params.iter().any(|p| p == name) {
+                    Type::Param(name.clone())
+                } else if let Some(&Binding::Struct(sid)) = self.scope.bindings.get(name) {
+                    Type::Struct(self.view.struct_sig(sid).type_id.clone())
+                } else {
+                    return Err(name.clone());
+                }
+            }
+            Type::Named(segments) => {
+                let Some((first, rest)) = segments.split_first() else {
+                    return Err(String::new());
+                };
+                let mut cur_mod = match self.scope.bindings.get(first) {
+                    Some(&Binding::Namespace(mid)) => mid,
+                    None if first == "notist" => ModuleId::NOTIST,
+                    _ => return Err(segments.join(".")),
+                };
+                for seg in &rest[..rest.len().saturating_sub(1)] {
+                    match self.view.module_exports(cur_mod).get(seg) {
+                        Some(&Binding::Namespace(next)) => cur_mod = next,
+                        _ => return Err(segments.join(".")),
+                    }
+                }
+                let last = rest.last().expect("Named always has >= 2 segments");
+                match self.view.module_exports(cur_mod).get(last) {
+                    Some(&Binding::Struct(sid)) => {
+                        Type::Struct(self.view.struct_sig(sid).type_id.clone())
+                    }
+                    _ => return Err(segments.join(".")),
+                }
+            }
+            Type::Function(params, ret) => {
+                let mut ps = Vec::with_capacity(params.len());
+                for p in params {
+                    ps.push(self.resolve_surface_ty(p)?);
+                }
+                Type::Function(ps, Box::new(self.resolve_surface_ty(ret)?))
+            }
+        };
+        Ok(self.resolve_ty(&resolved))
     }
 
     fn is_recording(&self) -> bool {
@@ -1817,10 +3333,136 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn record_struct_target_chain(&mut self, expr: &Expr, struct_id: StructId) {
+        if self.sink.is_none() {
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Name(_) => {
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.binding_refs
+                        .push((expr.span, Binding::Struct(struct_id)));
+                }
+            }
+            ExprKind::Member(base, member) => {
+                self.record_namespace_chain(base);
+                let span = self.member_span(base.span.end, member, expr.span);
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.binding_refs.push((span, Binding::Struct(struct_id)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn struct_decl(&mut self, s: &'a StructDecl) -> Result<CheckedStruct, (Span, TypeError)> {
+        let mut first_err: Option<(Span, TypeError)> = None;
+        let mut field_spans = Vec::new();
+        let kind = match &s.kind {
+            StructKind::Unit => CheckedStructKind::Unit,
+            StructKind::Tuple(fields) => {
+                let mut defaults = Vec::with_capacity(fields.len());
+                for field in fields {
+                    field_spans.push(field.span);
+                    let field_ty = match self.resolve_surface_ty(&field.ty) {
+                        Ok(ty) => ty,
+                        Err(unknown) => {
+                            let err = (field.span, TypeError::UnknownType(unknown));
+                            if !self.is_recording() {
+                                return Err(err);
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            Type::Unit
+                        }
+                    };
+                    let def = match &field.default {
+                        Some(expr) => match self.expect_expr(expr, &field_ty) {
+                            Ok(checked) => Some(checked),
+                            Err(err) => {
+                                if !self.is_recording() {
+                                    return Err(err);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    defaults.push(def);
+                }
+                CheckedStructKind::Tuple { defaults }
+            }
+            StructKind::Named(fields) => {
+                let mut out_fields = Vec::with_capacity(fields.len());
+                for field in fields {
+                    field_spans.push(field.span);
+                    let field_ty = match self.resolve_surface_ty(&field.ty) {
+                        Ok(ty) => ty,
+                        Err(unknown) => {
+                            let err = (field.span, TypeError::UnknownType(unknown));
+                            if !self.is_recording() {
+                                return Err(err);
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            Type::Unit
+                        }
+                    };
+                    let def = match &field.default {
+                        Some(expr) => match self.expect_expr(expr, &field_ty) {
+                            Ok(checked) => Some(checked),
+                            Err(err) => {
+                                if !self.is_recording() {
+                                    return Err(err);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    out_fields.push((Arc::from(field.name.as_str()), def));
+                }
+                CheckedStructKind::Named { fields: out_fields }
+            }
+        };
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(CheckedStruct {
+            name: s.name.clone(),
+            span: s.name_span,
+            field_spans,
+            kind,
+        })
+    }
+
     fn function(&mut self, function: &'a Function) -> Result<CheckedDecl, (Span, TypeError)> {
         let mut defaults = Vec::with_capacity(function.parameters.len());
+        let mut resolved_param_tys = Vec::with_capacity(function.parameters.len());
         let mut first_err: Option<(Span, TypeError)> = None;
         for param in &function.parameters {
+            let param_ty = match self.resolve_surface_ty(&param.ty) {
+                Ok(ty) => ty,
+                Err(unknown) => {
+                    let err = (param.span, TypeError::UnknownType(unknown));
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    param.ty.clone()
+                }
+            };
+            resolved_param_tys.push(param_ty.clone());
             if self.locals.contains_key(param.name.as_str()) {
                 if !self.is_recording() {
                     return Err((param.span, TypeError::DuplicateParameter(param.name.clone())));
@@ -1833,7 +3475,7 @@ impl<'a> Checker<'a> {
             // Check the default before binding this parameter, so a default can
             // only refer to parameters declared before it.
             let default = match &param.default {
-                Some(expr) => match self.expect_expr(expr, &param.ty) {
+                Some(expr) => match self.expect_expr(expr, &param_ty) {
                     Ok(checked) => Some(checked),
                     Err(err) => {
                         if !self.is_recording() {
@@ -1850,19 +3492,32 @@ impl<'a> Checker<'a> {
             defaults.push(default);
             if let Some(sink) = self.sink.as_deref_mut() {
                 sink.local_scopes
-                    .push((function.span, param.name.clone(), param.ty.clone()));
+                    .push((function.span, param.name.clone(), param_ty.clone()));
                 sink.local_defs
-                    .push((param.span, param.name.clone(), param.ty.clone(), false));
+                    .push((param.span, param.name.clone(), param_ty.clone(), false));
             }
-            self.locals.insert(
-                param.name.as_str(),
-                (self.depth, param.ty.clone(), param.span),
-            );
+            self.locals
+                .insert(param.name.as_str(), (self.depth, param_ty, param.span));
             self.depth += 1;
         }
         let mut default_slot_default = None;
         let mut default_slot_local = None;
+        let mut resolved_slot_ty = None;
         if let Some(slot) = &function.default_slot {
+            let slot_ty = match self.resolve_surface_ty(&slot.ty) {
+                Ok(ty) => ty,
+                Err(unknown) => {
+                    let err = (slot.span, TypeError::UnknownType(unknown));
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    slot.ty.clone()
+                }
+            };
+            resolved_slot_ty = Some(slot_ty.clone());
             if self.locals.contains_key(slot.name.as_str()) {
                 if !self.is_recording() {
                     return Err((slot.span, TypeError::DuplicateParameter(slot.name.clone())));
@@ -1873,7 +3528,7 @@ impl<'a> Checker<'a> {
             } else {
                 // Default expression for the slot may reference any regular parameter.
                 default_slot_default = match &slot.default {
-                    Some(expr) => match self.expect_expr(expr, &slot.ty) {
+                    Some(expr) => match self.expect_expr(expr, &slot_ty) {
                         Ok(checked) => Some(checked),
                         Err(err) => {
                             if !self.is_recording() {
@@ -1889,18 +3544,34 @@ impl<'a> Checker<'a> {
                 };
                 if let Some(sink) = self.sink.as_deref_mut() {
                     sink.local_scopes
-                        .push((function.span, slot.name.clone(), slot.ty.clone()));
+                        .push((function.span, slot.name.clone(), slot_ty.clone()));
                     sink.local_defs
-                        .push((slot.span, slot.name.clone(), slot.ty.clone(), false));
+                        .push((slot.span, slot.name.clone(), slot_ty.clone(), false));
                 }
-                default_slot_local = Some((slot.ty.clone(), self.depth));
+                default_slot_local = Some((slot_ty.clone(), self.depth));
                 self.locals
-                    .insert(slot.name.as_str(), (self.depth, slot.ty.clone(), slot.span));
+                    .insert(slot.name.as_str(), (self.depth, slot_ty, slot.span));
                 self.depth += 1;
             }
         }
+        let resolved_returns = match self.resolve_surface_ty(&function.returns) {
+            Ok(ty) => ty,
+            Err(unknown) => {
+                let err = (function.name_span, TypeError::UnknownType(unknown));
+                if !self.is_recording() {
+                    return Err(err);
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                function.returns.clone()
+            }
+        };
+        let resolved_where = function.where_clause.as_ref().and_then(|w| {
+            self.resolve_where_expr(w).ok()
+        });
         let body = match &function.body {
-            Some(expr) => match self.expect_expr(expr, &function.returns) {
+            Some(expr) => match self.expect_expr(expr, &resolved_returns) {
                 Ok(checked) => checked,
                 Err(err) => return Err(first_err.unwrap_or(err)),
             },
@@ -1908,30 +3579,35 @@ impl<'a> Checker<'a> {
                 if let Some(err) = first_err {
                     return Err(err);
                 }
-                if !matches!(function.returns, Type::Inline | Type::Block | Type::Param(_)) {
+                if !matches!(resolved_returns, Type::Inline | Type::Block | Type::Param(_)) {
                     return Err((
                         function.name_span,
-                        TypeError::InvalidExternReturn(function.returns.clone()),
+                        TypeError::InvalidExternReturn(resolved_returns),
                     ));
                 }
                 let mut props = Vec::with_capacity(function.parameters.len());
-                for (slot, param) in function.parameters.iter().enumerate() {
-                    if contains_function_type(&param.ty) {
+                for (slot, (param, param_ty)) in function
+                    .parameters
+                    .iter()
+                    .zip(&resolved_param_tys)
+                    .enumerate()
+                {
+                    if contains_function_type(param_ty) {
                         return Err((
                             param.span,
-                            TypeError::InvalidExternParam(param.ty.clone()),
+                            TypeError::InvalidExternParam(param_ty.clone()),
                         ));
                     }
                     props.push((
                         Arc::from(param.name.as_str()),
-                        param.ty.clone(),
+                        param_ty.clone(),
                         ModuleExpr::Local(slot),
                     ));
                 }
                 let custom_default_slot = default_slot_local
                     .map(|(ty, local)| (ty, Box::new(ModuleExpr::Local(local))));
                 ModuleExpr::CustomNode {
-                    return_ty: function.returns.clone(),
+                    return_ty: resolved_returns.clone(),
                     module: Arc::from(self.module_path),
                     name: Arc::from(function.name.as_str()),
                     props,
@@ -1946,10 +3622,10 @@ impl<'a> Checker<'a> {
         Ok(CheckedDecl {
             name: function.name.clone(),
             type_params: self.type_params.to_vec(),
-            params: function.parameters.iter().map(|p| p.ty.clone()).collect(),
-            default_slot: function.default_slot.as_ref().map(|s| s.ty.clone()),
-            returns: function.returns.clone(),
-            where_clause: function.where_clause.clone(),
+            params: resolved_param_tys,
+            default_slot: resolved_slot_ty,
+            returns: resolved_returns,
+            where_clause: resolved_where,
             required: required_param_count(&function.parameters),
             defaults,
             default_slot_default,
@@ -1957,29 +3633,79 @@ impl<'a> Checker<'a> {
         })
     }
 
+    fn resolve_where_expr(&self, expr: &WhereExpr) -> Result<WhereExpr, String> {
+        let kind = match &expr.kind {
+            WhereExprKind::Bool(b) => WhereExprKind::Bool(*b),
+            WhereExprKind::TypeEq(a, b) => {
+                WhereExprKind::TypeEq(self.resolve_surface_ty(a)?, self.resolve_surface_ty(b)?)
+            }
+            WhereExprKind::TypeNe(a, b) => {
+                WhereExprKind::TypeNe(self.resolve_surface_ty(a)?, self.resolve_surface_ty(b)?)
+            }
+            WhereExprKind::Not(inner) => {
+                WhereExprKind::Not(Box::new(self.resolve_where_expr(inner)?))
+            }
+            WhereExprKind::And(a, b) => WhereExprKind::And(
+                Box::new(self.resolve_where_expr(a)?),
+                Box::new(self.resolve_where_expr(b)?),
+            ),
+            WhereExprKind::Or(a, b) => WhereExprKind::Or(
+                Box::new(self.resolve_where_expr(a)?),
+                Box::new(self.resolve_where_expr(b)?),
+            ),
+        };
+        Ok(WhereExpr::new(kind, expr.span))
+    }
+
     fn method(&mut self, method: &'a Method) -> Result<CheckedDecl, (Span, TypeError)> {
+        let mut first_err: Option<(Span, TypeError)> = None;
+        let receiver_ty = match self.resolve_surface_ty(&method.receiver_type) {
+            Ok(ty) => ty,
+            Err(unknown) => {
+                let err = (method.name_span, TypeError::UnknownType(unknown));
+                if !self.is_recording() {
+                    return Err(err);
+                }
+                first_err = Some(err);
+                method.receiver_type.clone()
+            }
+        };
         if let Some(sink) = self.sink.as_deref_mut() {
             sink.local_scopes.push((
                 method.span,
                 method.receiver_name.clone(),
-                method.receiver_type.clone(),
+                receiver_ty.clone(),
             ));
             sink.local_defs.push((
                 method.receiver_span,
                 method.receiver_name.clone(),
-                method.receiver_type.clone(),
+                receiver_ty.clone(),
                 false,
             ));
         }
         self.locals.insert(
             method.receiver_name.as_str(),
-            (self.depth, method.receiver_type.clone(), method.receiver_span),
+            (self.depth, receiver_ty.clone(), method.receiver_span),
         );
         self.depth += 1;
         let mut defaults = Vec::with_capacity(1 + method.parameters.len());
         defaults.push(None);
-        let mut first_err: Option<(Span, TypeError)> = None;
+        let mut resolved_param_tys = Vec::with_capacity(method.parameters.len());
         for param in &method.parameters {
+            let param_ty = match self.resolve_surface_ty(&param.ty) {
+                Ok(ty) => ty,
+                Err(unknown) => {
+                    let err = (param.span, TypeError::UnknownType(unknown));
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    param.ty.clone()
+                }
+            };
+            resolved_param_tys.push(param_ty.clone());
             if self.locals.contains_key(param.name.as_str()) {
                 if !self.is_recording() {
                     return Err((param.span, TypeError::DuplicateParameter(param.name.clone())));
@@ -1990,7 +3716,7 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let default = match &param.default {
-                Some(expr) => match self.expect_expr(expr, &param.ty) {
+                Some(expr) => match self.expect_expr(expr, &param_ty) {
                     Ok(checked) => Some(checked),
                     Err(err) => {
                         if !self.is_recording() {
@@ -2007,32 +3733,43 @@ impl<'a> Checker<'a> {
             defaults.push(default);
             if let Some(sink) = self.sink.as_deref_mut() {
                 sink.local_scopes
-                    .push((method.span, param.name.clone(), param.ty.clone()));
+                    .push((method.span, param.name.clone(), param_ty.clone()));
                 sink.local_defs
-                    .push((param.span, param.name.clone(), param.ty.clone(), false));
+                    .push((param.span, param.name.clone(), param_ty.clone(), false));
             }
-            self.locals.insert(
-                param.name.as_str(),
-                (self.depth, param.ty.clone(), param.span),
-            );
+            self.locals
+                .insert(param.name.as_str(), (self.depth, param_ty, param.span));
             self.depth += 1;
         }
-        let body = match self.expect_expr(&method.body, &method.returns) {
+        let resolved_returns = match self.resolve_surface_ty(&method.returns) {
+            Ok(ty) => ty,
+            Err(unknown) => {
+                let err = (method.name_span, TypeError::UnknownType(unknown));
+                if !self.is_recording() {
+                    return Err(err);
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                method.returns.clone()
+            }
+        };
+        let body = match self.expect_expr(&method.body, &resolved_returns) {
             Ok(checked) => checked,
             Err(err) => return Err(first_err.unwrap_or(err)),
         };
         if let Some(err) = first_err {
             return Err(err);
         }
-        let mut full_params = Vec::with_capacity(1 + method.parameters.len());
-        full_params.push(method.receiver_type.clone());
-        full_params.extend(method.parameters.iter().map(|p| p.ty.clone()));
+        let mut full_params = Vec::with_capacity(1 + resolved_param_tys.len());
+        full_params.push(receiver_ty);
+        full_params.extend(resolved_param_tys);
         Ok(CheckedDecl {
             name: method_declaration_name(method),
             type_params: Vec::new(),
             params: full_params,
             default_slot: None,
-            returns: method.returns.clone(),
+            returns: resolved_returns,
             where_clause: None,
             required: 1 + required_param_count(&method.parameters),
             defaults,
@@ -2052,7 +3789,7 @@ impl<'a> Checker<'a> {
                 }
                 match self.scope.bindings.get(name) {
                     Some(Binding::Namespace(module_id)) => Ok(Some(*module_id)),
-                    Some(Binding::Function(_)) => Ok(None),
+                    Some(Binding::Function(_) | Binding::Struct(_)) => Ok(None),
                     None if name == "notist" => Ok(Some(ModuleId::NOTIST)),
                     None => Ok(None),
                 }
@@ -2063,7 +3800,7 @@ impl<'a> Checker<'a> {
                 };
                 match self.view.module_exports(module_id).get(member) {
                     Some(Binding::Namespace(next)) => Ok(Some(*next)),
-                    Some(Binding::Function(_)) => Ok(None),
+                    Some(Binding::Function(_) | Binding::Struct(_)) => Ok(None),
                     None => Err((
                         expr.span,
                         TypeError::UnknownExport {
@@ -2071,6 +3808,32 @@ impl<'a> Checker<'a> {
                             name: member.clone(),
                         },
                     )),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Resolve a direct struct target (`Name` or namespace `Member`), returning
+    /// `Ok(None)` if shadowed by a local or not a static struct target.
+    fn resolve_struct_target(&self, expr: &Expr) -> Result<Option<StructId>, (Span, TypeError)> {
+        match &expr.kind {
+            ExprKind::Name(name) => {
+                if self.locals.contains_key(name.as_str()) {
+                    return Ok(None);
+                }
+                match self.scope.bindings.get(name) {
+                    Some(Binding::Struct(id)) => Ok(Some(*id)),
+                    _ => Ok(None),
+                }
+            }
+            ExprKind::Member(base, member) => {
+                let Some(module_id) = self.resolve_namespace(base)? else {
+                    return Ok(None);
+                };
+                match self.view.module_exports(module_id).get(member) {
+                    Some(Binding::Struct(id)) => Ok(Some(*id)),
+                    _ => Ok(None),
                 }
             }
             _ => Ok(None),
@@ -2087,6 +3850,7 @@ impl<'a> Checker<'a> {
                 }
                 match self.scope.bindings.get(name) {
                     Some(Binding::Function(id)) => Ok(Some(*id)),
+                    Some(Binding::Struct(_)) => Ok(None),
                     Some(Binding::Namespace(_)) => {
                         Err((expr.span, TypeError::NamespaceAsValue(name.clone())))
                     }
@@ -2105,6 +3869,7 @@ impl<'a> Checker<'a> {
                 };
                 match self.view.module_exports(module_id).get(member) {
                     Some(Binding::Function(id)) => Ok(Some(*id)),
+                    Some(Binding::Struct(_)) => Ok(None),
                     Some(Binding::Namespace(_)) => {
                         Err((expr.span, TypeError::NamespaceAsValue(member.clone())))
                     }
@@ -2138,10 +3903,10 @@ impl<'a> Checker<'a> {
         }
         let mut type_args = Vec::with_capacity(sig.type_params.len());
         for ty in raw_type_args {
-            if let Err(unknown) = validate_type(ty, self.type_params) {
-                return Err((span, TypeError::UnknownType(unknown)));
+            match self.resolve_surface_ty(ty) {
+                Ok(resolved) => type_args.push(resolved),
+                Err(unknown) => return Err((span, TypeError::UnknownType(unknown))),
             }
-            type_args.push(self.resolve_ty(ty));
         }
         for idx in raw_type_args.len()..sig.type_params.len() {
             if let Some(default_ty) = &sig.type_param_defaults[idx] {
@@ -2340,6 +4105,13 @@ impl<'a> Checker<'a> {
         };
         if let Some(err) = first_err {
             return Err(err);
+        }
+        if decl_id == DeclId::NOTIST_DATA
+            && let Some(arg_ty) = type_args.first()
+            && !contains_param(arg_ty)
+            && !is_pod_type(arg_ty)
+        {
+            return Err((call_span, TypeError::NonPodType(arg_ty.clone())));
         }
         let returns = substitute_type(&sig.returns, &sig.type_params, &type_args);
         Ok((
@@ -2542,6 +4314,13 @@ impl<'a> Checker<'a> {
             ));
         }
 
+        if decl_id == DeclId::NOTIST_DATA
+            && let Some(arg_ty) = type_args.first()
+            && !contains_param(arg_ty)
+            && !is_pod_type(arg_ty)
+        {
+            return Err((call_span, TypeError::NonPodType(arg_ty.clone())));
+        }
         let returns = substitute_type(&sig.returns, &sig.type_params, &type_args);
         Ok((
             ModuleExpr::Call(
@@ -2558,6 +4337,521 @@ impl<'a> Checker<'a> {
             ),
             returns,
         ))
+    }
+
+    #[inline(never)]
+    fn check_tuple_struct_call(
+        &mut self,
+        struct_id: StructId,
+        arguments: &'a [Expr],
+        slot: Option<&'a Expr>,
+        call_span: Span,
+    ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
+        let sig = self.view.struct_sig(struct_id).clone();
+        if let Some(slot_expr) = slot {
+            self.visit_args_for_sink(arguments);
+            self.visit_slot_for_sink(Some(slot_expr));
+            return Err((
+                slot_expr.span,
+                TypeError::UnexpectedDefaultSlot {
+                    function: sig.type_id.name.to_string(),
+                },
+            ));
+        }
+        match sig.kind {
+            StructSigKind::Unit => {
+                self.visit_args_for_sink(arguments);
+                Err((
+                    call_span,
+                    TypeError::InvalidStructConstruction {
+                        struct_name: sig.type_id.name.to_string(),
+                        expected: "unit struct name without `()`",
+                    },
+                ))
+            }
+            StructSigKind::Named { .. } => {
+                self.visit_args_for_sink(arguments);
+                Err((
+                    call_span,
+                    TypeError::InvalidStructConstruction {
+                        struct_name: sig.type_id.name.to_string(),
+                        expected: "struct literal `{ ... }`",
+                    },
+                ))
+            }
+            StructSigKind::Tuple { fields, required } => {
+                if arguments.len() < required || arguments.len() > fields.len() {
+                    self.visit_args_for_sink(arguments);
+                    return Err(arity_mismatch(required, fields.len(), arguments.len(), call_span));
+                }
+                let mut checked_args = Vec::with_capacity(arguments.len());
+                let mut first_err: Option<(Span, TypeError)> = None;
+                for (arg, ty) in arguments.iter().zip(&fields) {
+                    match self.expect_expr(arg, ty) {
+                        Ok(c) => checked_args.push(c),
+                        Err(err) => {
+                            if !self.is_recording() {
+                                return Err(err);
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                let ty = Type::Struct(sig.type_id.clone());
+                Ok((
+                    ModuleExpr::StructTuple {
+                        struct_id,
+                        type_id: sig.type_id,
+                        args: checked_args,
+                        span: call_span,
+                    },
+                    ty,
+                ))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn check_struct_literal(
+        &mut self,
+        target: &'a Expr,
+        fields: &'a [StructLiteralField],
+        span: Span,
+    ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
+        // Anonymous `Data { k: v, ... }` dict literal (and `@{ k: v }` sugar).
+        if let ExprKind::Name(name) = &target.kind
+            && name == "Data"
+            && !self.locals.contains_key("Data")
+        {
+            let mut seen = HashSet::new();
+            let mut checked_entries = Vec::with_capacity(fields.len());
+            let mut first_err: Option<(Span, TypeError)> = None;
+            for field in fields {
+                if !seen.insert(field.name.as_str()) {
+                    let err = (
+                        field.name_span,
+                        TypeError::DuplicateStructField(field.name.clone()),
+                    );
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                match self.expression(&field.value, None) {
+                    Ok((checked_val, val_ty)) => {
+                        if !contains_param(&val_ty) && !is_pod_type(&val_ty) {
+                            let err = (field.value.span, TypeError::NonPodType(val_ty));
+                            if !self.is_recording() {
+                                return Err(err);
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        } else {
+                            // Always lower through `ToData` with original type & span so
+                            // generic instantiations re-check POD validity at specialization.
+                            let wrapped = ModuleExpr::ToData(
+                                Box::new(checked_val),
+                                val_ty,
+                                field.value.span,
+                            );
+                            checked_entries.push((Arc::from(field.name.as_str()), wrapped));
+                        }
+                    }
+                    Err(err) => {
+                        if !self.is_recording() {
+                            return Err(err);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            return Ok((ModuleExpr::DataDict(checked_entries), Type::Data));
+        }
+
+        let Some(struct_id) = self.resolve_struct_target(target)? else {
+            self.record_namespace_chain(target);
+            for field in fields {
+                if self.is_recording() {
+                    let _ = self.expression(&field.value, None);
+                }
+            }
+            let name = match &target.kind {
+                ExprKind::Name(n) => n.clone(),
+                ExprKind::Member(_, m) => m.clone(),
+                _ => "<expr>".to_owned(),
+            };
+            return Err((target.span, TypeError::UnknownType(name)));
+        };
+        self.record_struct_target_chain(target, struct_id);
+        let sig = self.view.struct_sig(struct_id).clone();
+        let StructSigKind::Named {
+            fields: decl_fields,
+        } = sig.kind
+        else {
+            for field in fields {
+                if self.is_recording() {
+                    let _ = self.expression(&field.value, None);
+                }
+            }
+            let expected = match sig.kind {
+                StructSigKind::Unit => "unit struct name without `{}`",
+                StructSigKind::Tuple { .. } => "tuple constructor `(...)`",
+                StructSigKind::Named { .. } => unreachable!(),
+            };
+            return Err((
+                span,
+                TypeError::InvalidStructConstruction {
+                    struct_name: sig.type_id.name.to_string(),
+                    expected,
+                },
+            ));
+        };
+
+        let mut supplied = vec![false; decl_fields.len()];
+        let mut checked_fields = Vec::with_capacity(fields.len());
+        let mut first_err: Option<(Span, TypeError)> = None;
+        for field in fields {
+            let Some((idx, (_, expected_ty, _))) = decl_fields
+                .iter()
+                .enumerate()
+                .find(|(_, (name, _, _))| name == &field.name)
+            else {
+                if self.is_recording() {
+                    let _ = self.expression(&field.value, None);
+                }
+                let err = (
+                    field.name_span,
+                    TypeError::UnknownStructField {
+                        struct_name: sig.type_id.name.to_string(),
+                        field: field.name.clone(),
+                    },
+                );
+                if !self.is_recording() {
+                    return Err(err);
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            };
+            if supplied[idx] {
+                let err = (
+                    field.name_span,
+                    TypeError::DuplicateStructField(field.name.clone()),
+                );
+                if !self.is_recording() {
+                    return Err(err);
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            supplied[idx] = true;
+            match self.expect_expr(&field.value, expected_ty) {
+                Ok(checked_val) => checked_fields.push((idx, checked_val)),
+                Err(err) => {
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        for (idx, (field_name, _, has_default)) in decl_fields.iter().enumerate() {
+            if !supplied[idx] && !has_default {
+                let err = (
+                    span,
+                    TypeError::MissingStructField {
+                        struct_name: sig.type_id.name.to_string(),
+                        field: field_name.clone(),
+                    },
+                );
+                if !self.is_recording() {
+                    return Err(err);
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        let ty = Type::Struct(sig.type_id.clone());
+        Ok((
+            ModuleExpr::StructNamed {
+                struct_id,
+                type_id: sig.type_id,
+                fields: checked_fields,
+                span,
+            },
+            ty,
+        ))
+    }
+
+    fn check_declarative_calls(&self, expr: &Expr) -> Result<(), (Span, TypeError)> {
+        match &expr.kind {
+            ExprKind::Call(callee, args, None) => {
+                if self.resolve_struct_target(callee)?.is_none() {
+                    return Err((expr.span, TypeError::NonDeclarativeAnnotation));
+                }
+                for arg in args {
+                    self.check_declarative_calls(arg)?;
+                }
+                Ok(())
+            }
+            ExprKind::MethodCall(receiver, method_name, args, None) => {
+                if let Some(module_id) = self.resolve_namespace(receiver)?
+                    && matches!(
+                        self.view.module_exports(module_id).get(method_name),
+                        Some(Binding::Struct(_))
+                    )
+                {
+                    for arg in args {
+                        self.check_declarative_calls(arg)?;
+                    }
+                    Ok(())
+                } else {
+                    Err((expr.span, TypeError::NonDeclarativeAnnotation))
+                }
+            }
+            ExprKind::StructLiteral { fields, .. } => {
+                for field in fields {
+                    self.check_declarative_calls(&field.value)?;
+                }
+                Ok(())
+            }
+            ExprKind::ListLiteral(items) => {
+                for item in items {
+                    self.check_declarative_calls(item)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_attr_exprs(
+        &mut self,
+        attrs: &'a [AttrExpr],
+    ) -> Result<Vec<ModuleExpr>, (Span, TypeError)> {
+        let mut out = Vec::with_capacity(attrs.len());
+        let mut first_err: Option<(Span, TypeError)> = None;
+        for attr in attrs {
+            if attr.declarative
+                && let Err(err) = self.check_declarative_calls(&attr.expr)
+            {
+                if !self.is_recording() {
+                    return Err(err);
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+            match self.expression(&attr.expr, None) {
+                Ok((checked, ty)) => match ty {
+                    Type::Data | Type::Struct(_) => out.push(checked),
+                    other => {
+                        let err = (attr.span, TypeError::InvalidAnnotationType(other));
+                        if !self.is_recording() {
+                            return Err(err);
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                },
+                Err(err) => {
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn check_typed_attr_method(
+        &mut self,
+        receiver: &'a Expr,
+        method_name: &str,
+        raw_type_args: &[Type],
+        arguments: &'a [Expr],
+        slot: Option<&'a Expr>,
+        call_span: Span,
+    ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
+        if let Some(slot_expr) = slot {
+            self.visit_args_for_sink(arguments);
+            self.visit_slot_for_sink(Some(slot_expr));
+            return Err((
+                slot_expr.span,
+                TypeError::MethodDefaultSlot {
+                    method: method_name.to_owned(),
+                },
+            ));
+        }
+        let (recv_expr, recv_ty) = match self.expression(receiver, None) {
+            Ok(res) => res,
+            Err(err) => {
+                self.visit_args_for_sink(arguments);
+                return Err(err);
+            }
+        };
+        let is_block = match recv_ty {
+            Type::Block => true,
+            Type::Inline => false,
+            other => {
+                self.visit_args_for_sink(arguments);
+                return Err((
+                    call_span,
+                    TypeError::UnknownMethod {
+                        receiver: other,
+                        method: method_name.to_owned(),
+                    },
+                ));
+            }
+        };
+        if raw_type_args.len() != 1 {
+            self.visit_args_for_sink(arguments);
+            return Err((
+                call_span,
+                TypeError::TypeArity {
+                    expected: 1,
+                    actual: raw_type_args.len(),
+                },
+            ));
+        }
+        let attr_ty = match self.resolve_surface_ty(&raw_type_args[0]) {
+            Ok(ty) => ty,
+            Err(unknown) => {
+                self.visit_args_for_sink(arguments);
+                return Err((call_span, TypeError::UnknownType(unknown)));
+            }
+        };
+        if !matches!(attr_ty, Type::Struct(_) | Type::Param(_)) {
+            self.visit_args_for_sink(arguments);
+            return Err((call_span, TypeError::NotStructType(attr_ty)));
+        }
+        let method_span = self.member_span(receiver.span.end, method_name, call_span);
+        match method_name {
+            "attrs" => {
+                if !arguments.is_empty() {
+                    self.visit_args_for_sink(arguments);
+                    return Err((
+                        call_span,
+                        TypeError::Arity {
+                            expected: 0,
+                            actual: arguments.len(),
+                        },
+                    ));
+                }
+                let ret_ty = Type::List(Box::new(attr_ty.clone()));
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.builtin_method_refs.push((
+                        method_span,
+                        recv_ty,
+                        format!("attrs<{}>", format_type(&attr_ty)),
+                        vec![],
+                        ret_ty.clone(),
+                    ));
+                }
+                Ok((
+                    ModuleExpr::TypedAttrs {
+                        receiver: Box::new(recv_expr),
+                        is_block,
+                        attr_ty,
+                        span: call_span,
+                    },
+                    ret_ty,
+                ))
+            }
+            "attr_or" => {
+                if arguments.len() != 1 {
+                    self.visit_args_for_sink(arguments);
+                    return Err((
+                        call_span,
+                        TypeError::Arity {
+                            expected: 1,
+                            actual: arguments.len(),
+                        },
+                    ));
+                }
+                let checked_default = self.expect_expr(&arguments[0], &attr_ty)?;
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.builtin_method_refs.push((
+                        method_span,
+                        recv_ty,
+                        format!("attr_or<{}>", format_type(&attr_ty)),
+                        vec![attr_ty.clone()],
+                        attr_ty.clone(),
+                    ));
+                }
+                Ok((
+                    ModuleExpr::TypedAttrOr {
+                        receiver: Box::new(recv_expr),
+                        is_block,
+                        attr_ty: attr_ty.clone(),
+                        default: Box::new(checked_default),
+                        span: call_span,
+                    },
+                    attr_ty,
+                ))
+            }
+            "has_attr" => {
+                if !arguments.is_empty() {
+                    self.visit_args_for_sink(arguments);
+                    return Err((
+                        call_span,
+                        TypeError::Arity {
+                            expected: 0,
+                            actual: arguments.len(),
+                        },
+                    ));
+                }
+                if let Some(sink) = self.sink.as_deref_mut() {
+                    sink.builtin_method_refs.push((
+                        method_span,
+                        recv_ty,
+                        format!("has_attr<{}>", format_type(&attr_ty)),
+                        vec![],
+                        Type::Bool,
+                    ));
+                }
+                Ok((
+                    ModuleExpr::HasTypedAttr {
+                        receiver: Box::new(recv_expr),
+                        is_block,
+                        attr_ty,
+                        span: call_span,
+                    },
+                    Type::Bool,
+                ))
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn expression(
@@ -2581,11 +4875,61 @@ impl<'a> Checker<'a> {
             ExprKind::Int(n) => (M::Int(*n), Type::Int),
             ExprKind::Float(f) => (M::Float(*f), Type::Float),
             ExprKind::String(s) => (M::String(Arc::from(s.as_str())), Type::String),
+            ExprKind::Path(raw) => {
+                if raw.is_empty() {
+                    // Already diagnosed by the parser during path literal validation.
+                    (
+                        M::Path(ResourcePath::from_canonical("").expect("empty root is canonical")),
+                        Type::Path,
+                    )
+                } else {
+                    let resolved = match self.view.import_context {
+                        Some(ctx) => ResourcePath::resolve_with_context(self.module_path, raw, ctx),
+                        None => ResourcePath::resolve(self.module_path, raw),
+                    };
+                    match resolved {
+                        Ok(resolved) => {
+                            if let Some(sink) = self.sink.as_deref_mut() {
+                                sink.path_literals.push((expr.span, resolved.clone()));
+                            }
+                            (M::Path(resolved), Type::Path)
+                        }
+                        Err(err) => {
+                            return Err((
+                                expr.span,
+                                TypeError::InvalidPath {
+                                    raw: raw.clone(),
+                                    message: err.to_string(),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
             ExprKind::InlineLiteral(pieces) => {
                 (self.check_inline_pieces(pieces, expr.span)?, Type::Inline)
             }
             ExprKind::BlockLiteral(pieces) => {
                 (self.check_block_pieces(pieces, expr.span)?, Type::Block)
+            }
+            ExprKind::Document { attrs, body } => {
+                let checked_attrs = match self.check_attr_exprs(attrs) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        if self.is_recording() {
+                            let _ = self.expect_expr(body, &Type::Block);
+                        }
+                        return Err(err);
+                    }
+                };
+                let checked_body = self.expect_expr(body, &Type::Block)?;
+                (
+                    M::Document(Box::new(checked_body), checked_attrs, expr.span),
+                    Type::Block,
+                )
+            }
+            ExprKind::StructLiteral { target, fields } => {
+                self.check_struct_literal(target, fields, expr.span)?
             }
             ExprKind::ListLiteral(items) => {
                 let expected_elem = expected.and_then(|ty| match self.resolve_ty(ty) {
@@ -2694,12 +5038,20 @@ impl<'a> Checker<'a> {
                 )
             }
             ExprKind::AttachAttrs(attrs, target) => {
+                let checked_attrs = match self.check_attr_exprs(attrs) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        if self.is_recording() {
+                            let _ = self.expression(target, expected);
+                        }
+                        return Err(err);
+                    }
+                };
                 let (checked, ty) = self.expression(target, expected)?;
-                let lowered = lower_attrs(attrs);
-                if lowered.is_empty() {
+                if checked_attrs.is_empty() {
                     (checked, ty)
                 } else {
-                    (M::AttachAttrs(Box::new(checked), lowered), ty)
+                    (M::AttachAttrs(Box::new(checked), checked_attrs), ty)
                 }
             }
             ExprKind::CompileError(message) => (
@@ -2753,6 +5105,33 @@ impl<'a> Checker<'a> {
                                 ),
                             )
                         }
+                        Binding::Struct(sid) => {
+                            let sig = self.view.struct_sig(sid);
+                            match &sig.kind {
+                                StructSigKind::Unit => (
+                                    M::StructUnit(sig.type_id.clone()),
+                                    Type::Struct(sig.type_id.clone()),
+                                ),
+                                StructSigKind::Tuple { .. } => {
+                                    return Err((
+                                        expr.span,
+                                        TypeError::InvalidStructConstruction {
+                                            struct_name: sig.type_id.name.to_string(),
+                                            expected: "tuple constructor `(...)`",
+                                        },
+                                    ));
+                                }
+                                StructSigKind::Named { .. } => {
+                                    return Err((
+                                        expr.span,
+                                        TypeError::InvalidStructConstruction {
+                                            struct_name: sig.type_id.name.to_string(),
+                                            expected: "struct literal `{ ... }`",
+                                        },
+                                    ));
+                                }
+                            }
+                        }
                         Binding::Namespace(_) => {
                             return Err((expr.span, TypeError::NamespaceAsValue(name.clone())));
                         }
@@ -2767,58 +5146,27 @@ impl<'a> Checker<'a> {
                     return Err((expr.span, TypeError::UnknownName(name.clone())));
                 }
             }
-            ExprKind::Member(base, member) => {
-                if let Some(module_id) = self.resolve_namespace(base)? {
-                    self.record_namespace_chain(base);
-                    let member_span = self.member_span(base.span.end, member, expr.span);
-                    match self.view.module_exports(module_id).get(member).copied() {
-                        Some(binding @ Binding::Function(id)) => {
-                            if let Some(sink) = self.sink.as_deref_mut() {
-                                sink.binding_refs.push((member_span, binding));
-                            }
-                            let sig = self.view.signature(id);
-                            if !sig.type_params.is_empty() {
-                                return Err((
-                                    expr.span,
-                                    TypeError::TypeArgsRequired {
-                                        function: sig.name.clone(),
-                                        expected: sig.type_params.len(),
-                                    },
-                                ));
-                            }
-                            (
-                                M::Function(
-                                    InstanceKey {
-                                        decl: id,
-                                        type_args: Vec::new(),
-                                    },
-                                    expr.span,
-                                ),
-                                Type::Function(
-                                    sig.value_param_types(),
-                                    Box::new(sig.returns.clone()),
-                                ),
-                            )
-                        }
-                        Some(binding @ Binding::Namespace(_)) => {
-                            if let Some(sink) = self.sink.as_deref_mut() {
-                                sink.binding_refs.push((member_span, binding));
-                            }
-                            return Err((expr.span, TypeError::NamespaceAsValue(member.clone())));
-                        }
-                        None => {
-                            return Err((
-                                expr.span,
-                                TypeError::UnknownExport {
-                                    module: self.view.module_path(module_id).to_owned(),
-                                    name: member.clone(),
-                                },
-                            ));
-                        }
-                    }
+            ExprKind::Member(base, member) => self.check_member(base, member, expr.span)?,
+            ExprKind::TupleIndex(base, index, _idx_span) => {
+                let (base_expr, ty) = self.expression(base, None)?;
+                if let Type::Struct(type_id) = &ty
+                    && let Some((_, sig)) = self.view.struct_by_type_id(type_id)
+                    && let StructSigKind::Tuple { fields, .. } = &sig.kind
+                    && let Some(field_ty) = fields.get(*index)
+                {
+                    let field_ty = field_ty.clone();
+                    (
+                        M::TupleIndex(Box::new(base_expr), *index, field_ty.clone()),
+                        field_ty,
+                    )
                 } else {
-                    let (_, ty) = self.expression(base, None)?;
-                    return Err((expr.span, TypeError::NotNamespace(ty)));
+                    return Err((
+                        expr.span,
+                        TypeError::InvalidTupleIndex {
+                            receiver: ty,
+                            index: *index,
+                        },
+                    ));
                 }
             }
             ExprKind::Instantiate(target, raw_type_args) => {
@@ -2967,16 +5315,19 @@ impl<'a> Checker<'a> {
                 for arm in arms {
                     match &arm.pattern {
                         TypePattern::Type(raw_pat_ty) => {
-                            if let Err(unknown) = validate_type(raw_pat_ty, self.type_params) {
-                                if !self.is_recording() {
-                                    return Err((arm.span, TypeError::UnknownType(unknown)));
+                            let pat_ty = match self.resolve_surface_ty(raw_pat_ty) {
+                                Ok(ty) => ty,
+                                Err(unknown) => {
+                                    if !self.is_recording() {
+                                        return Err((arm.span, TypeError::UnknownType(unknown)));
+                                    }
+                                    if first_err.is_none() {
+                                        first_err =
+                                            Some((arm.span, TypeError::UnknownType(unknown)));
+                                    }
+                                    continue;
                                 }
-                                if first_err.is_none() {
-                                    first_err = Some((arm.span, TypeError::UnknownType(unknown)));
-                                }
-                                continue;
-                            }
-                            let pat_ty = self.resolve_ty(raw_pat_ty);
+                            };
                             if !seen_patterns.insert(pat_ty.clone()) {
                                 if !self.is_recording() {
                                     return Err((arm.span, TypeError::DuplicateMatchPattern(pat_ty)));
@@ -3095,327 +5446,483 @@ impl<'a> Checker<'a> {
                 )
             }
             ExprKind::Call(callee, arguments, slot) => {
-                let slot_ref = slot.as_deref();
-                let target_res = self.resolve_function_target(callee);
-                match target_res {
-                    Ok(Some(decl_id)) => {
-                        self.record_function_target_chain(callee, decl_id);
-                        let has_tparams = !self.view.signature(decl_id).type_params.is_empty();
-                        if has_tparams {
-                            self.call_generic_function(decl_id, arguments, slot_ref, expr.span)?
-                        } else {
-                            self.call_plain_function(decl_id, arguments, slot_ref, expr.span)?
-                        }
-                    }
-                    Err(err) => {
-                        self.record_namespace_chain(callee);
-                        self.visit_args_for_sink(arguments);
-                        self.visit_slot_for_sink(slot_ref);
-                        return Err(err);
-                    }
-                    Ok(None) => {
-                        if let ExprKind::Instantiate(target, raw_type_args) = &callee.kind {
-                            match self.resolve_function_target(target) {
-                                Ok(Some(decl_id)) => {
-                                    self.record_function_target_chain(target, decl_id);
-                                    self.call_instantiated_function(
-                                        decl_id,
-                                        raw_type_args,
-                                        arguments,
-                                        slot_ref,
-                                        expr.span,
-                                    )?
-                                }
-                                Err(err) => {
-                                    self.record_namespace_chain(target);
-                                    self.visit_args_for_sink(arguments);
-                                    self.visit_slot_for_sink(slot_ref);
-                                    return Err(err);
-                                }
-                                Ok(None) => {
-                                    if let Some(slot_expr) = slot_ref {
-                                        self.visit_args_for_sink(arguments);
-                                        self.visit_slot_for_sink(Some(slot_expr));
-                                        return Err((
-                                            slot_expr.span,
-                                            TypeError::FunctionValueDefaultSlot,
-                                        ));
-                                    }
-                                    let (checked_callee, ty) = match self.expression(callee, None) {
-                                        Ok(res) => res,
-                                        Err(err) => {
-                                            self.visit_args_for_sink(arguments);
-                                            return Err(err);
-                                        }
-                                    };
-                                    let Type::Function(parameters, returns) = ty else {
-                                        self.visit_args_for_sink(arguments);
-                                        return Err((callee.span, TypeError::NotCallable(ty)));
-                                    };
-                                    if parameters.len() != arguments.len() {
-                                        self.visit_args_for_sink(arguments);
-                                        return Err((
-                                            expr.span,
-                                            TypeError::Arity {
-                                                expected: parameters.len(),
-                                                actual: arguments.len(),
-                                            },
-                                        ));
-                                    }
-                                    let arguments = arguments
-                                        .iter()
-                                        .zip(&parameters)
-                                        .map(|(arg, ty)| self.expect_expr(arg, ty))
-                                        .collect::<Result<_, _>>()?;
-                                    (
-                                        M::Call(Box::new(checked_callee), arguments, None, expr.span),
-                                        *returns,
-                                    )
-                                }
-                            }
-                        } else {
-                            if let Some(slot_expr) = slot_ref {
-                                self.visit_args_for_sink(arguments);
-                                self.visit_slot_for_sink(Some(slot_expr));
-                                return Err((slot_expr.span, TypeError::FunctionValueDefaultSlot));
-                            }
-                            let (checked_callee, ty) = match self.expression(callee, None) {
-                                Ok(res) => res,
-                                Err(err) => {
-                                    self.visit_args_for_sink(arguments);
-                                    return Err(err);
-                                }
-                            };
-                            let Type::Function(parameters, returns) = ty else {
-                                self.visit_args_for_sink(arguments);
-                                return Err((callee.span, TypeError::NotCallable(ty)));
-                            };
-                            if parameters.len() != arguments.len() {
-                                self.visit_args_for_sink(arguments);
-                                return Err((
-                                    expr.span,
-                                    TypeError::Arity {
-                                        expected: parameters.len(),
-                                        actual: arguments.len(),
-                                    },
-                                ));
-                            }
-                            let mut checked_args = Vec::with_capacity(arguments.len());
-                            let mut first_err: Option<(Span, TypeError)> = None;
-                            for (arg, ty) in arguments.iter().zip(&parameters) {
-                                match self.expect_expr(arg, ty) {
-                                    Ok(c) => checked_args.push(c),
-                                    Err(err) => {
-                                        if !self.is_recording() {
-                                            return Err(err);
-                                        }
-                                        if first_err.is_none() {
-                                            first_err = Some(err);
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(err) = first_err {
-                                return Err(err);
-                            }
-                            (
-                                M::Call(Box::new(checked_callee), checked_args, None, expr.span),
-                                *returns,
-                            )
-                        }
-                    }
-                }
+                self.check_call(callee, arguments, slot.as_deref(), expr.span)?
             }
             ExprKind::MethodCall(receiver, method_name, arguments, slot) => {
-                let slot_ref = slot.as_deref();
-                let method_span = self.member_span(receiver.span.end, method_name, expr.span);
-                let ns_res = self.resolve_namespace(receiver);
-                match ns_res {
-                    Ok(Some(module_id)) => {
-                        self.record_namespace_chain(receiver);
-                        match self.view.module_exports(module_id).get(method_name).copied() {
-                            Some(binding @ Binding::Function(id)) => {
-                                if let Some(sink) = self.sink.as_deref_mut() {
-                                    sink.binding_refs.push((method_span, binding));
-                                }
-                                let has_tparams = !self.view.signature(id).type_params.is_empty();
-                                if has_tparams {
-                                    self.call_generic_function(id, arguments, slot_ref, expr.span)?
-                                } else {
-                                    self.call_plain_function(id, arguments, slot_ref, expr.span)?
-                                }
-                            }
-                            Some(binding @ Binding::Namespace(_)) => {
-                                if let Some(sink) = self.sink.as_deref_mut() {
-                                    sink.binding_refs.push((method_span, binding));
-                                }
-                                self.visit_args_for_sink(arguments);
-                                self.visit_slot_for_sink(slot_ref);
-                                return Err((
-                                    expr.span,
-                                    TypeError::NamespaceAsValue(method_name.clone()),
-                                ));
-                            }
-                            None => {
-                                self.visit_args_for_sink(arguments);
-                                self.visit_slot_for_sink(slot_ref);
-                                return Err((
-                                    expr.span,
-                                    TypeError::UnknownExport {
-                                        module: self.view.module_path(module_id).to_owned(),
-                                        name: method_name.clone(),
-                                    },
-                                ));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        self.record_namespace_chain(receiver);
-                        self.visit_args_for_sink(arguments);
-                        self.visit_slot_for_sink(slot_ref);
-                        return Err(err);
-                    }
-                    Ok(None) => {
-                        if let Some(slot_expr) = slot_ref {
-                            let _ = self.expression(receiver, None);
-                            self.visit_args_for_sink(arguments);
-                            self.visit_slot_for_sink(Some(slot_expr));
-                            return Err((
-                                slot_expr.span,
-                                TypeError::MethodDefaultSlot {
-                                    method: method_name.clone(),
-                                },
-                            ));
-                        }
-                        let (receiver_expr, receiver_ty) = match self.expression(receiver, None) {
-                            Ok(res) => res,
-                            Err(err) => {
-                                self.visit_args_for_sink(arguments);
-                                return Err(err);
-                            }
-                        };
-                        if let Some(entry) = self
-                            .scope
-                            .methods
-                            .get(&(receiver_ty.clone(), method_name.clone()))
-                            .cloned()
-                        {
-                            if let Some(sink) = self.sink.as_deref_mut() {
-                                sink.method_refs.push((method_span, entry.id));
-                            }
-                            if arguments.len() < entry.required
-                                || arguments.len() > entry.parameters.len()
-                            {
-                                self.visit_args_for_sink(arguments);
-                                return Err(arity_mismatch(
-                                    entry.required,
-                                    entry.parameters.len(),
-                                    arguments.len(),
-                                    expr.span,
-                                ));
-                            }
-                            let mut call_args = Vec::with_capacity(1 + arguments.len());
-                            call_args.push(receiver_expr);
-                            let mut first_err: Option<(Span, TypeError)> = None;
-                            for (arg, ty) in arguments.iter().zip(&entry.parameters) {
-                                match self.expect_expr(arg, ty) {
-                                    Ok(c) => call_args.push(c),
-                                    Err(err) => {
-                                        if !self.is_recording() {
-                                            return Err(err);
-                                        }
-                                        if first_err.is_none() {
-                                            first_err = Some(err);
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(err) = first_err {
-                                return Err(err);
-                            }
-                            (
-                                M::Call(
-                                    Box::new(M::Function(
-                                        InstanceKey {
-                                            decl: entry.id,
-                                            type_args: Vec::new(),
-                                        },
-                                        expr.span,
-                                    )),
-                                    call_args,
-                                    None,
-                                    expr.span,
-                                ),
-                                entry.returns,
-                            )
-                        } else if let Some((builtin, params, returns)) =
-                            lookup_builtin_method(&receiver_ty, method_name)
-                        {
-                            if let Some(sink) = self.sink.as_deref_mut() {
-                                sink.builtin_method_refs.push((
-                                    method_span,
-                                    receiver_ty.clone(),
-                                    method_name.clone(),
-                                    params.clone(),
-                                    returns.clone(),
-                                ));
-                            }
-                            if params.len() != arguments.len() {
-                                self.visit_args_for_sink(arguments);
-                                return Err((
-                                    expr.span,
-                                    TypeError::Arity {
-                                        expected: params.len(),
-                                        actual: arguments.len(),
-                                    },
-                                ));
-                            }
-                            let mut call_args = Vec::with_capacity(1 + arguments.len());
-                            call_args.push(receiver_expr);
-                            let mut first_err: Option<(Span, TypeError)> = None;
-                            for (arg, ty) in arguments.iter().zip(&params) {
-                                match self.expect_expr(arg, ty) {
-                                    Ok(c) => call_args.push(c),
-                                    Err(err) => {
-                                        if !self.is_recording() {
-                                            return Err(err);
-                                        }
-                                        if first_err.is_none() {
-                                            first_err = Some(err);
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(err) = first_err {
-                                return Err(err);
-                            }
-                            (
-                                M::Call(
-                                    Box::new(M::Builtin(builtin, expr.span)),
-                                    call_args,
-                                    None,
-                                    expr.span,
-                                ),
-                                returns,
-                            )
-                        } else {
-                            self.visit_args_for_sink(arguments);
-                            return Err((
-                                expr.span,
-                                TypeError::UnknownMethod {
-                                    receiver: receiver_ty,
-                                    method: method_name.clone(),
-                                },
-                            ));
-                        }
-                    }
-                }
+                self.check_method_call(receiver, method_name, arguments, slot.as_deref(), expr.span)?
             }
         };
         if let Some(sink) = self.sink.as_deref_mut() {
             sink.expr_types.push((expr.span, ty.clone()));
         }
         Ok((checked, ty))
+    }
+
+    #[inline(never)]
+    fn check_member(
+        &mut self,
+        base: &'a Expr,
+        member: &String,
+        span: Span,
+    ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
+        use ModuleExpr as M;
+        if let Some(module_id) = self.resolve_namespace(base)? {
+            self.record_namespace_chain(base);
+            let member_span = self.member_span(base.span.end, member, span);
+            match self.view.module_exports(module_id).get(member).copied() {
+                Some(binding @ Binding::Function(id)) => {
+                    if let Some(sink) = self.sink.as_deref_mut() {
+                        sink.binding_refs.push((member_span, binding));
+                    }
+                    let sig = self.view.signature(id);
+                    if !sig.type_params.is_empty() {
+                        return Err((
+                            span,
+                            TypeError::TypeArgsRequired {
+                                function: sig.name.clone(),
+                                expected: sig.type_params.len(),
+                            },
+                        ));
+                    }
+                    Ok((
+                        M::Function(
+                            InstanceKey {
+                                decl: id,
+                                type_args: Vec::new(),
+                            },
+                            span,
+                        ),
+                        Type::Function(
+                            sig.value_param_types(),
+                            Box::new(sig.returns.clone()),
+                        ),
+                    ))
+                }
+                Some(binding @ Binding::Struct(sid)) => {
+                    if let Some(sink) = self.sink.as_deref_mut() {
+                        sink.binding_refs.push((member_span, binding));
+                    }
+                    let sig = self.view.struct_sig(sid);
+                    match &sig.kind {
+                        StructSigKind::Unit => Ok((
+                            M::StructUnit(sig.type_id.clone()),
+                            Type::Struct(sig.type_id.clone()),
+                        )),
+                        StructSigKind::Tuple { .. } => Err((
+                            span,
+                            TypeError::InvalidStructConstruction {
+                                struct_name: sig.type_id.name.to_string(),
+                                expected: "tuple constructor `(...)`",
+                            },
+                        )),
+                        StructSigKind::Named { .. } => Err((
+                            span,
+                            TypeError::InvalidStructConstruction {
+                                struct_name: sig.type_id.name.to_string(),
+                                expected: "struct literal `{ ... }`",
+                            },
+                        )),
+                    }
+                }
+                Some(binding @ Binding::Namespace(_)) => {
+                    if let Some(sink) = self.sink.as_deref_mut() {
+                        sink.binding_refs.push((member_span, binding));
+                    }
+                    Err((span, TypeError::NamespaceAsValue(member.clone())))
+                }
+                None => Err((
+                    span,
+                    TypeError::UnknownExport {
+                        module: self.view.module_path(module_id).to_owned(),
+                        name: member.clone(),
+                    },
+                )),
+            }
+        } else {
+            let (base_expr, ty) = self.expression(base, None)?;
+            if let Type::Struct(type_id) = &ty
+                && let Some((_, sig)) = self.view.struct_by_type_id(type_id)
+            {
+                if let StructSigKind::Named { fields } = &sig.kind
+                    && let Some((idx, (_, field_ty, _))) = fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (name, _, _))| name == member)
+                {
+                    let field_ty = field_ty.clone();
+                    Ok((
+                        M::FieldAccess(Box::new(base_expr), idx, field_ty.clone()),
+                        field_ty,
+                    ))
+                } else {
+                    Err((
+                        span,
+                        TypeError::UnknownStructField {
+                            struct_name: sig.type_id.name.to_string(),
+                            field: member.clone(),
+                        },
+                    ))
+                }
+            } else {
+                Err((span, TypeError::NotNamespace(ty)))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn check_call(
+        &mut self,
+        callee: &'a Expr,
+        arguments: &'a [Expr],
+        slot_ref: Option<&'a Expr>,
+        span: Span,
+    ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
+        use ModuleExpr as M;
+        if let Ok(Some(struct_id)) = self.resolve_struct_target(callee) {
+            self.record_struct_target_chain(callee, struct_id);
+            return self.check_tuple_struct_call(struct_id, arguments, slot_ref, span);
+        }
+        let target_res = self.resolve_function_target(callee);
+        match target_res {
+            Ok(Some(decl_id)) => {
+                self.record_function_target_chain(callee, decl_id);
+                let has_tparams = !self.view.signature(decl_id).type_params.is_empty();
+                if has_tparams {
+                    self.call_generic_function(decl_id, arguments, slot_ref, span)
+                } else {
+                    self.call_plain_function(decl_id, arguments, slot_ref, span)
+                }
+            }
+            Err(err) => {
+                self.record_namespace_chain(callee);
+                self.visit_args_for_sink(arguments);
+                self.visit_slot_for_sink(slot_ref);
+                Err(err)
+            }
+            Ok(None) => {
+                if let ExprKind::Instantiate(target, raw_type_args) = &callee.kind {
+                    match self.resolve_function_target(target) {
+                        Ok(Some(decl_id)) => {
+                            self.record_function_target_chain(target, decl_id);
+                            self.call_instantiated_function(
+                                decl_id,
+                                raw_type_args,
+                                arguments,
+                                slot_ref,
+                                span,
+                            )
+                        }
+                        Err(err) => {
+                            self.record_namespace_chain(target);
+                            self.visit_args_for_sink(arguments);
+                            self.visit_slot_for_sink(slot_ref);
+                            Err(err)
+                        }
+                        Ok(None) => {
+                            if let ExprKind::Member(receiver, method_name) = &target.kind
+                                && matches!(
+                                    method_name.as_str(),
+                                    "attrs" | "attr_or" | "has_attr"
+                                )
+                            {
+                                self.check_typed_attr_method(
+                                    receiver,
+                                    method_name,
+                                    raw_type_args,
+                                    arguments,
+                                    slot_ref,
+                                    span,
+                                )
+                            } else {
+                                if let Some(slot_expr) = slot_ref {
+                                    self.visit_args_for_sink(arguments);
+                                    self.visit_slot_for_sink(Some(slot_expr));
+                                    return Err((
+                                        slot_expr.span,
+                                        TypeError::FunctionValueDefaultSlot,
+                                    ));
+                                }
+                                let (checked_callee, ty) = match self.expression(callee, None) {
+                                    Ok(res) => res,
+                                    Err(err) => {
+                                        self.visit_args_for_sink(arguments);
+                                        return Err(err);
+                                    }
+                                };
+                                let Type::Function(parameters, returns) = ty else {
+                                    self.visit_args_for_sink(arguments);
+                                    return Err((callee.span, TypeError::NotCallable(ty)));
+                                };
+                                if parameters.len() != arguments.len() {
+                                    self.visit_args_for_sink(arguments);
+                                    return Err((
+                                        span,
+                                        TypeError::Arity {
+                                            expected: parameters.len(),
+                                            actual: arguments.len(),
+                                        },
+                                    ));
+                                }
+                                let arguments = arguments
+                                    .iter()
+                                    .zip(&parameters)
+                                    .map(|(arg, ty)| self.expect_expr(arg, ty))
+                                    .collect::<Result<_, _>>()?;
+                                Ok((
+                                    M::Call(Box::new(checked_callee), arguments, None, span),
+                                    *returns,
+                                ))
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(slot_expr) = slot_ref {
+                        self.visit_args_for_sink(arguments);
+                        self.visit_slot_for_sink(Some(slot_expr));
+                        return Err((slot_expr.span, TypeError::FunctionValueDefaultSlot));
+                    }
+                    let (checked_callee, ty) = match self.expression(callee, None) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            self.visit_args_for_sink(arguments);
+                            return Err(err);
+                        }
+                    };
+                    let Type::Function(parameters, returns) = ty else {
+                        self.visit_args_for_sink(arguments);
+                        return Err((callee.span, TypeError::NotCallable(ty)));
+                    };
+                    if parameters.len() != arguments.len() {
+                        self.visit_args_for_sink(arguments);
+                        return Err((
+                            span,
+                            TypeError::Arity {
+                                expected: parameters.len(),
+                                actual: arguments.len(),
+                            },
+                        ));
+                    }
+                    let mut checked_args = Vec::with_capacity(arguments.len());
+                    let mut first_err: Option<(Span, TypeError)> = None;
+                    for (arg, ty) in arguments.iter().zip(&parameters) {
+                        match self.expect_expr(arg, ty) {
+                            Ok(c) => checked_args.push(c),
+                            Err(err) => {
+                                if !self.is_recording() {
+                                    return Err(err);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                    Ok((
+                        M::Call(Box::new(checked_callee), checked_args, None, span),
+                        *returns,
+                    ))
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn check_method_call(
+        &mut self,
+        receiver: &'a Expr,
+        method_name: &String,
+        arguments: &'a [Expr],
+        slot_ref: Option<&'a Expr>,
+        span: Span,
+    ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
+        use ModuleExpr as M;
+        let method_span = self.member_span(receiver.span.end, method_name, span);
+        let ns_res = self.resolve_namespace(receiver);
+        match ns_res {
+            Ok(Some(module_id)) => {
+                self.record_namespace_chain(receiver);
+                match self.view.module_exports(module_id).get(method_name).copied() {
+                    Some(binding @ Binding::Function(id)) => {
+                        if let Some(sink) = self.sink.as_deref_mut() {
+                            sink.binding_refs.push((method_span, binding));
+                        }
+                        let has_tparams = !self.view.signature(id).type_params.is_empty();
+                        if has_tparams {
+                            self.call_generic_function(id, arguments, slot_ref, span)
+                        } else {
+                            self.call_plain_function(id, arguments, slot_ref, span)
+                        }
+                    }
+                    Some(binding @ Binding::Struct(sid)) => {
+                        if let Some(sink) = self.sink.as_deref_mut() {
+                            sink.binding_refs.push((method_span, binding));
+                        }
+                        self.check_tuple_struct_call(sid, arguments, slot_ref, span)
+                    }
+                    Some(binding @ Binding::Namespace(_)) => {
+                        if let Some(sink) = self.sink.as_deref_mut() {
+                            sink.binding_refs.push((method_span, binding));
+                        }
+                        self.visit_args_for_sink(arguments);
+                        self.visit_slot_for_sink(slot_ref);
+                        Err((span, TypeError::NamespaceAsValue(method_name.clone())))
+                    }
+                    None => {
+                        self.visit_args_for_sink(arguments);
+                        self.visit_slot_for_sink(slot_ref);
+                        Err((
+                            span,
+                            TypeError::UnknownExport {
+                                module: self.view.module_path(module_id).to_owned(),
+                                name: method_name.clone(),
+                            },
+                        ))
+                    }
+                }
+            }
+            Err(err) => {
+                self.record_namespace_chain(receiver);
+                self.visit_args_for_sink(arguments);
+                self.visit_slot_for_sink(slot_ref);
+                Err(err)
+            }
+            Ok(None) => {
+                if let Some(slot_expr) = slot_ref {
+                    let _ = self.expression(receiver, None);
+                    self.visit_args_for_sink(arguments);
+                    self.visit_slot_for_sink(Some(slot_expr));
+                    return Err((
+                        slot_expr.span,
+                        TypeError::MethodDefaultSlot {
+                            method: method_name.clone(),
+                        },
+                    ));
+                }
+                let (receiver_expr, receiver_ty) = match self.expression(receiver, None) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        self.visit_args_for_sink(arguments);
+                        return Err(err);
+                    }
+                };
+                if let Some(entry) = self
+                    .scope
+                    .methods
+                    .get(&(receiver_ty.clone(), method_name.clone()))
+                    .cloned()
+                {
+                    if let Some(sink) = self.sink.as_deref_mut() {
+                        sink.method_refs.push((method_span, entry.id));
+                    }
+                    if arguments.len() < entry.required || arguments.len() > entry.parameters.len()
+                    {
+                        self.visit_args_for_sink(arguments);
+                        return Err(arity_mismatch(
+                            entry.required,
+                            entry.parameters.len(),
+                            arguments.len(),
+                            span,
+                        ));
+                    }
+                    let mut call_args = Vec::with_capacity(1 + arguments.len());
+                    call_args.push(receiver_expr);
+                    let mut first_err: Option<(Span, TypeError)> = None;
+                    for (arg, ty) in arguments.iter().zip(&entry.parameters) {
+                        match self.expect_expr(arg, ty) {
+                            Ok(c) => call_args.push(c),
+                            Err(err) => {
+                                if !self.is_recording() {
+                                    return Err(err);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                    Ok((
+                        M::Call(
+                            Box::new(M::Function(
+                                InstanceKey {
+                                    decl: entry.id,
+                                    type_args: Vec::new(),
+                                },
+                                span,
+                            )),
+                            call_args,
+                            None,
+                            span,
+                        ),
+                        entry.returns,
+                    ))
+                } else if let Some((builtin, params, returns)) =
+                    lookup_builtin_method(&receiver_ty, method_name)
+                {
+                    if let Some(sink) = self.sink.as_deref_mut() {
+                        sink.builtin_method_refs.push((
+                            method_span,
+                            receiver_ty.clone(),
+                            method_name.clone(),
+                            params.clone(),
+                            returns.clone(),
+                        ));
+                    }
+                    if params.len() != arguments.len() {
+                        self.visit_args_for_sink(arguments);
+                        return Err((
+                            span,
+                            TypeError::Arity {
+                                expected: params.len(),
+                                actual: arguments.len(),
+                            },
+                        ));
+                    }
+                    let mut call_args = Vec::with_capacity(1 + arguments.len());
+                    call_args.push(receiver_expr);
+                    let mut first_err: Option<(Span, TypeError)> = None;
+                    for (arg, ty) in arguments.iter().zip(&params) {
+                        match self.expect_expr(arg, ty) {
+                            Ok(c) => call_args.push(c),
+                            Err(err) => {
+                                if !self.is_recording() {
+                                    return Err(err);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                    Ok((
+                        M::Call(
+                            Box::new(M::Builtin(builtin, span)),
+                            call_args,
+                            None,
+                            span,
+                        ),
+                        returns,
+                    ))
+                } else {
+                    self.visit_args_for_sink(arguments);
+                    Err((
+                        span,
+                        TypeError::UnknownMethod {
+                            receiver: receiver_ty,
+                            method: method_name.clone(),
+                        },
+                    ))
+                }
+            }
+        }
     }
 
     fn call_notist(
@@ -3533,7 +6040,7 @@ impl<'a> Checker<'a> {
                 let checked_label = self.check_inline_pieces(label, *span)?;
                 Ok(Self::call_notist_slot(
                     DeclId::NOTIST_LINK,
-                    Vec::new(),
+                    vec![Type::String],
                     vec![M::String(Arc::from(target.as_str()))],
                     checked_label,
                     *span,
@@ -3541,7 +6048,7 @@ impl<'a> Checker<'a> {
             }
             InlinePiece::Image { target, alt, span } => Ok(Self::call_notist(
                 DeclId::NOTIST_IMAGE,
-                Vec::new(),
+                vec![Type::String],
                 vec![
                     M::String(Arc::from(target.as_str())),
                     M::String(Arc::from(alt.as_str())),
@@ -3556,12 +6063,12 @@ impl<'a> Checker<'a> {
             )),
             InlinePiece::Expr(expr, _) => self.expect_expr(expr, &Type::Inline),
             InlinePiece::Attributed { attrs, target, .. } => {
+                let checked_attrs = self.check_attr_exprs(attrs)?;
                 let inner = self.check_inline_piece(target)?;
-                let lowered = lower_attrs(attrs);
-                if lowered.is_empty() {
+                if checked_attrs.is_empty() {
                     Ok(inner)
                 } else {
-                    Ok(M::AttachAttrs(Box::new(inner), lowered))
+                    Ok(M::AttachAttrs(Box::new(inner), checked_attrs))
                 }
             }
         }
@@ -3702,11 +6209,12 @@ impl<'a> Checker<'a> {
                     }
                     checked_rows.push(checked_row);
                 }
+                let checked_attrs = self.check_attr_exprs(attrs)?;
                 return Ok(M::BlockTable {
                     headers: checked_headers,
                     alignments: Arc::from(alignments.as_slice()),
                     rows: checked_rows,
-                    attrs: lower_attrs(attrs),
+                    attrs: checked_attrs,
                     span: *span,
                 });
             }
@@ -3743,11 +6251,11 @@ impl<'a> Checker<'a> {
                 (block_expr, attrs)
             }
         };
-        let lowered = lower_attrs(attrs);
-        if lowered.is_empty() {
+        let checked_attrs = self.check_attr_exprs(attrs)?;
+        if checked_attrs.is_empty() {
             Ok(base)
         } else {
-            Ok(M::AttachAttrs(Box::new(base), lowered))
+            Ok(M::AttachAttrs(Box::new(base), checked_attrs))
         }
     }
 
@@ -3854,30 +6362,6 @@ impl<'a> Checker<'a> {
     }
 }
 
-fn lower_attr_literal(literal: &AttrLiteral) -> AttrValue {
-    match literal {
-        AttrLiteral::Bool(b) => AttrValue::Bool(*b),
-        AttrLiteral::Int(n) => AttrValue::Int(*n),
-        AttrLiteral::Float(f) => AttrValue::Float(*f),
-        AttrLiteral::String(s) => AttrValue::String(Arc::from(s.as_str())),
-        AttrLiteral::List(items) => {
-            let lowered: Vec<AttrValue> = items.iter().map(lower_attr_literal).collect();
-            AttrValue::List(Arc::from(lowered))
-        }
-    }
-}
-
-fn lower_attrs(entries: &[AttrEntry]) -> Attrs {
-    if entries.is_empty() {
-        return Attrs::empty();
-    }
-    let pairs = entries
-        .iter()
-        .map(|entry| (Arc::from(entry.key.as_str()), lower_attr_literal(&entry.value)))
-        .collect();
-    Attrs::from_entries(pairs)
-}
-
 fn supports_equality(ty: &Type) -> bool {
     match ty {
         Type::Unit
@@ -3885,11 +6369,13 @@ fn supports_equality(ty: &Type) -> bool {
         | Type::Int
         | Type::Float
         | Type::String
+        | Type::Path
         | Type::Inline
         | Type::Block
-        | Type::Json => true,
+        | Type::Data
+        | Type::Struct(_) => true,
         Type::List(elem) => supports_equality(elem),
-        Type::Never | Type::Param(_) | Type::Function(_, _) => false,
+        Type::Never | Type::Param(_) | Type::Named(_) | Type::Function(_, _) => false,
     }
 }
 
@@ -4000,8 +6486,9 @@ fn where_implies(from_w: &WhereExpr, to_w: &WhereExpr, params: &[String]) -> boo
         Type::Float,
         Type::Bool,
         Type::String,
+        Type::Path,
         Type::Unit,
-        Type::Json,
+        Type::Data,
         Type::List(Box::new(Type::Never)),
     ];
     collect_where_concrete_types(from_w, &mut candidates);

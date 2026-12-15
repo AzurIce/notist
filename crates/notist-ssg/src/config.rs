@@ -33,6 +33,8 @@ pub struct SiteConfig {
     pub mounts: Vec<Mount>,
     /// Copy every non-document content file. Disable for mixed/private source trees.
     pub copy_content_assets: bool,
+    /// Include pages annotated with `@!Page { draft: true }` in the build.
+    pub include_drafts: bool,
     pub styles: Vec<PathBuf>,
     pub scripts: Vec<PathBuf>,
     /// Build-time template parameters, exposed as `site.params`.
@@ -58,6 +60,7 @@ impl Default for SiteConfig {
             directory_urls: false,
             mounts: Vec::new(),
             copy_content_assets: true,
+            include_drafts: false,
             styles: Vec::new(),
             scripts: Vec::new(),
             params: BTreeMap::new(),

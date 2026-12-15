@@ -1,24 +1,88 @@
 //! Serialization and selector queries over evaluated `notist-core` content trees.
 
-use notist_core::{AttrValue, Block, BlockKind, CustomNode, CustomValue, Inline, InlineKind, Span};
+use notist_core::{
+    Block, BlockKind, CustomNode, CustomValue, Data, Inline, InlineKind, ResourcePath,
+    ResourceRoot, Span, StructFields,
+};
 use serde_json::{Map, Value, json};
 
-fn attr_value_json(v: &AttrValue) -> Value {
+fn resource_path_json(p: &ResourcePath) -> Value {
+    match p.root() {
+        ResourceRoot::Workspace => Value::String(p.rel().to_owned()),
+        ResourceRoot::Package(pkg) => {
+            let mut map = Map::new();
+            map.insert("package".into(), Value::String(pkg.as_str().to_owned()));
+            map.insert("path".into(), Value::String(p.rel().to_owned()));
+            Value::Object(map)
+        }
+    }
+}
+
+fn data_json(v: &Data) -> Value {
     match v {
-        AttrValue::Bool(b) => Value::Bool(*b),
-        AttrValue::Int(n) => json!(n),
-        AttrValue::Float(f) => json!(f),
-        AttrValue::String(s) => Value::String(s.to_string()),
-        AttrValue::List(items) => Value::Array(items.iter().map(attr_value_json).collect()),
+        Data::Unit => Value::Null,
+        Data::Bool(b) => Value::Bool(*b),
+        Data::Int(n) => json!(n),
+        Data::Float(f) => json!(f),
+        Data::String(s) => Value::String(s.to_string()),
+        Data::Path(p) => resource_path_json(p),
+        Data::List(items) => Value::Array(items.iter().map(data_json).collect()),
+        Data::Dict(entries) => {
+            let mut map = Map::new();
+            for (k, v) in entries.iter() {
+                map.insert(k.to_string(), data_json(v));
+            }
+            Value::Object(map)
+        }
+        Data::Struct(type_id, fields) => {
+            let mut map = Map::new();
+            map.insert("$type".into(), Value::String(type_id.canonical()));
+            match fields {
+                StructFields::Unit => {
+                    map.insert("kind".into(), Value::String("unit".into()));
+                    map.insert("fields".into(), Value::Null);
+                }
+                StructFields::Tuple(items) => {
+                    map.insert("kind".into(), Value::String("tuple".into()));
+                    map.insert(
+                        "fields".into(),
+                        Value::Array(items.iter().map(data_json).collect()),
+                    );
+                }
+                StructFields::Named(entries) => {
+                    map.insert("kind".into(), Value::String("named".into()));
+                    let mut f = Map::new();
+                    for (k, v) in entries.iter() {
+                        f.insert(k.to_string(), data_json(v));
+                    }
+                    map.insert("fields".into(), Value::Object(f));
+                }
+            }
+            Value::Object(map)
+        }
     }
 }
 
 fn attrs_json(attrs: &notist_core::Attrs) -> Value {
     let mut map = Map::new();
-    for (k, v) in attrs.entries() {
-        map.insert(k.to_string(), attr_value_json(v));
+    for (k, v) in attrs.dict_entries() {
+        map.insert(k.to_string(), data_json(&v));
     }
     Value::Object(map)
+}
+
+fn typed_annotations_json(attrs: &notist_core::Attrs) -> Option<Value> {
+    let items: Vec<Value> = attrs
+        .items()
+        .iter()
+        .filter(|d| matches!(d, Data::Struct(_, _)))
+        .map(data_json)
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(Value::Array(items))
+    }
 }
 
 fn span_json(span: Span) -> Value {
@@ -42,9 +106,11 @@ fn custom_value_json(value: &CustomValue, source: &str) -> Value {
         CustomValue::Int(n) => json!(n),
         CustomValue::Float(f) => json!(f),
         CustomValue::String(s) => Value::String(s.to_string()),
+        CustomValue::Path(p) => resource_path_json(p),
+        CustomValue::Data(d) => data_json(d),
         CustomValue::Inline(inline) => serialize_inline(inline, source),
         CustomValue::Block(block) => serialize_block(block, source),
-        CustomValue::List(items) => Value::Array(
+        CustomValue::DataList(items) | CustomValue::ContentList(items) => Value::Array(
             items
                 .iter()
                 .map(|item| custom_value_json(item, source))
@@ -71,14 +137,15 @@ pub fn inline_ctor_name(kind: &InlineKind) -> &str {
         InlineKind::Underline(_) => "underline",
         InlineKind::Raw(_) => "raw",
         InlineKind::Math(_) => "math",
-        InlineKind::Link { .. } => "link",
-        InlineKind::Image { .. } => "image",
+        InlineKind::Link { .. } | InlineKind::LinkPath { .. } => "link",
+        InlineKind::Image { .. } | InlineKind::ImagePath { .. } => "image",
         InlineKind::Custom(custom) => custom.name.as_ref(),
     }
 }
 
 pub fn block_ctor_name(kind: &BlockKind) -> &str {
     match kind {
+        BlockKind::Document(_) => "document",
         BlockKind::Fragment(_) => "fragment",
         BlockKind::Paragraph(_) => "paragraph",
         BlockKind::Heading { .. } => "heading",
@@ -102,6 +169,9 @@ pub fn serialize_inline(inline: &Inline, source: &str) -> Value {
     obj.insert("ctor".into(), json!(inline_ctor_name(&node.kind)));
     obj.insert("level".into(), json!("inline"));
     obj.insert("attrs".into(), attrs_json(&node.attrs));
+    if let Some(annotations) = typed_annotations_json(&node.attrs) {
+        obj.insert("annotations".into(), annotations);
+    }
     obj.insert("span".into(), span_json(node.span));
     obj.insert("text".into(), json!(source_slice(source, node.span)));
     match &node.kind {
@@ -127,8 +197,16 @@ pub fn serialize_inline(inline: &Inline, source: &str) -> Value {
             obj.insert("target".into(), json!(target.as_ref()));
             obj.insert("children".into(), Value::Array(vec![serialize_inline(label, source)]));
         }
+        InlineKind::LinkPath { target, label } => {
+            obj.insert("target".into(), resource_path_json(target));
+            obj.insert("children".into(), Value::Array(vec![serialize_inline(label, source)]));
+        }
         InlineKind::Image { target, alt } => {
             obj.insert("target".into(), json!(target.as_ref()));
+            obj.insert("alt".into(), json!(alt.as_ref()));
+        }
+        InlineKind::ImagePath { target, alt } => {
+            obj.insert("target".into(), resource_path_json(target));
             obj.insert("alt".into(), json!(alt.as_ref()));
         }
         InlineKind::Custom(custom) => {
@@ -149,9 +227,15 @@ pub fn serialize_block(block: &Block, source: &str) -> Value {
     obj.insert("ctor".into(), json!(block_ctor_name(&node.kind)));
     obj.insert("level".into(), json!("block"));
     obj.insert("attrs".into(), attrs_json(&node.attrs));
+    if let Some(annotations) = typed_annotations_json(&node.attrs) {
+        obj.insert("annotations".into(), annotations);
+    }
     obj.insert("span".into(), span_json(node.span));
     obj.insert("text".into(), json!(source_slice(source, node.span)));
     match &node.kind {
+        BlockKind::Document(body) => {
+            obj.insert("children".into(), Value::Array(vec![serialize_block(body, source)]));
+        }
         BlockKind::Fragment(items) => {
             obj.insert(
                 "children".into(),
@@ -243,15 +327,15 @@ pub fn serialize_block(block: &Block, source: &str) -> Value {
 }
 
 fn matches_attr_id(attrs: &notist_core::Attrs, needle: &str) -> bool {
-    matches!(attrs.get("id"), Some(AttrValue::String(id)) if id.as_ref() == needle)
+    matches!(attrs.get("id"), Some(Data::String(id)) if id.as_ref() == needle)
 }
 
 fn matches_attr_tag(attrs: &notist_core::Attrs, needle: &str) -> bool {
     match attrs.get("tags").or_else(|| attrs.get("tag")) {
-        Some(AttrValue::String(s)) => s.split(',').map(str::trim).any(|t| t == needle),
-        Some(AttrValue::List(items)) => items
+        Some(Data::String(s)) => s.split(',').map(str::trim).any(|t| t == needle),
+        Some(Data::List(items)) => items
             .iter()
-            .any(|v| matches!(v, AttrValue::String(s) if s.as_ref() == needle)),
+            .any(|v| matches!(v, Data::String(s) if s.as_ref() == needle)),
         _ => false,
     }
 }
@@ -294,7 +378,7 @@ fn collect_inline_matches(
         | InlineKind::Underline(inner) => {
             collect_inline_matches(inner, kind, needle, source, out);
         }
-        InlineKind::Link { label, .. } => {
+        InlineKind::Link { label, .. } | InlineKind::LinkPath { label, .. } => {
             collect_inline_matches(label, kind, needle, source, out);
         }
         InlineKind::Custom(custom) => {
@@ -305,7 +389,11 @@ fn collect_inline_matches(
                 collect_custom_value_matches(slot, kind, needle, source, out);
             }
         }
-        InlineKind::Text(_) | InlineKind::Raw(_) | InlineKind::Math(_) | InlineKind::Image { .. } => {}
+        InlineKind::Text(_)
+        | InlineKind::Raw(_)
+        | InlineKind::Math(_)
+        | InlineKind::Image { .. }
+        | InlineKind::ImagePath { .. } => {}
     }
 }
 
@@ -340,7 +428,8 @@ fn collect_block_matches(
         BlockKind::Paragraph(inline) | BlockKind::Heading { title: inline, .. } => {
             collect_inline_matches(inline, kind, needle, source, out);
         }
-        BlockKind::Callout { body, .. }
+        BlockKind::Document(body)
+        | BlockKind::Callout { body, .. }
         | BlockKind::Quote(body)
         | BlockKind::Div(body)
         | BlockKind::SectionBox(body) => {
@@ -382,7 +471,7 @@ fn collect_custom_value_matches(
     match value {
         CustomValue::Inline(inl) => collect_inline_matches(inl, kind, needle, source, out),
         CustomValue::Block(blk) => collect_block_matches(blk, kind, needle, source, out),
-        CustomValue::List(items) => {
+        CustomValue::DataList(items) | CustomValue::ContentList(items) => {
             for item in items.iter() {
                 collect_custom_value_matches(item, kind, needle, source, out);
             }
@@ -407,7 +496,7 @@ mod tests {
 
     #[test]
     fn query_selects_by_id_tag_ctor_and_level_on_notc_block() {
-        let source = "@(id: \"x\", tags: \"a, b\")_目标_\n\n**粗**\n";
+        let source = "@{ id: \"x\", tags: \"a, b\" }_目标_\n\n**粗**\n";
         let project = notist_core::check_project(&[("test.md", source)]).expect("checks");
         let block = project.eval_document("test.md").expect("evaluates");
 

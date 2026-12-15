@@ -690,3 +690,635 @@ content = "content"
     failure(run(root, &["build"]), "missing.not");
     failure(run(root, &["check", "content/index.md"]), "missing.not");
 }
+
+fn run_with_env(root: &Path, args: &[&str], env: &[(&str, &Path)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_notist"));
+    cmd.current_dir(root).args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+fn git_ok(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Notist Test")
+        .env("GIT_AUTHOR_EMAIL", "test@notist.example")
+        .env("GIT_COMMITTER_NAME", "Notist Test")
+        .env("GIT_COMMITTER_EMAIL", "test@notist.example")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed:\n{}\n{}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn make_bare_repo(parent: &Path, name: &str, files: &[(&str, &str)]) -> (std::path::PathBuf, String) {
+    let work = parent.join(format!("{name}-work"));
+    let bare = parent.join(format!("{name}.git"));
+    std::fs::create_dir_all(&work).unwrap();
+    for (rel, text) in files {
+        write(&work, rel, text);
+    }
+    git_ok(&work, &["init", "-b", "main"]);
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "initial"]);
+    let sha = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(
+        parent,
+        &[
+            "clone",
+            "--bare",
+            work.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    (bare, sha)
+}
+
+#[test]
+fn workspace_globs_path_dependencies_and_extension_package_specifier() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    write(
+        root,
+        "Notist.toml",
+        "[workspace]\nmembers = [\"modules/*\", \"site\"]\n",
+    );
+    write(
+        root,
+        "modules/katex/Notist.toml",
+        "[package]\nname = \"katex\"\n",
+    );
+    write(
+        root,
+        "modules/katex/lib.not",
+        "fn math<C: Type = Inline>(text: String) -> C where C == Inline || C == Block;\n",
+    );
+    write(
+        root,
+        "modules/katex/components/math.js",
+        "import './shared.js'; export default class KatexMath extends HTMLElement {}\n",
+    );
+    write(
+        root,
+        "modules/katex/components/shared.js",
+        "export const FONT = 'katex';\n",
+    );
+    write(
+        root,
+        "modules/katex/tests/leak_check.js",
+        "throw new Error('must not publish');\n",
+    );
+
+    write(
+        root,
+        "site/Notist.toml",
+        r#"
+[package]
+name = "site"
+
+[dependencies]
+katex = { path = "../modules/katex" }
+
+[[extensions]]
+kind = "replace"
+imports = { katex = "katex" }
+from = "notist.math"
+to = "katex.math"
+
+[site]
+content = "content"
+"#,
+    );
+    write(
+        root,
+        "site/content/index.md",
+        "# Title\n\nFormula $e^{i\\pi} + 1 = 0$.\n",
+    );
+
+    success(run(&root.join("site"), &["check"]));
+    success(run(&root.join("site"), &["build"]));
+
+    let out_site = root.join("notist-output/site");
+    let pkg_root = std::fs::canonicalize(root.join("modules/katex")).unwrap();
+    let ws_root = std::fs::canonicalize(root).unwrap();
+    let pkg_id = notist::PackageId::path(&pkg_root.strip_prefix(&ws_root).unwrap().to_string_lossy().replace('\\', "/"));
+    let slug = notist::package_slug(&pkg_id, "katex");
+    let expected_tag = format!("notist-{slug}-math");
+
+    let html = std::fs::read_to_string(out_site.join("index.html")).unwrap();
+    assert!(
+        html.contains(&format!("<{expected_tag} ")),
+        "expected <{expected_tag}> in site html: {html}"
+    );
+    assert!(
+        out_site
+            .join(format!("_notist/pkgs/{slug}/components/math.js"))
+            .is_file()
+    );
+    assert!(
+        out_site
+            .join(format!("_notist/pkgs/{slug}/components/shared.js"))
+            .is_file()
+    );
+    assert!(
+        !out_site
+            .join(format!("_notist/pkgs/{slug}/tests/leak_check.js"))
+            .exists()
+    );
+
+    // `html` command also mounts `/_notist/pkgs/<slug>/...`
+    success(run(
+        &root.join("site"),
+        &["html", "content/index.md", "--out-dir", "single-html"],
+    ));
+    let single_dir = root.join("site/single-html");
+    let single_html = std::fs::read_to_string(single_dir.join("index.html")).unwrap();
+    assert!(single_html.contains(&format!("<{expected_tag} ")));
+    assert!(
+        single_dir
+            .join(format!("_notist/pkgs/{slug}/components/math.js"))
+            .is_file()
+    );
+
+    // Path dependencies are live-read without caching: breaking the signature is noticed immediately
+    write(
+        root,
+        "modules/katex/lib.not",
+        "fn math(wrong: Int) -> Inline;\n",
+    );
+    failure(run(&root.join("site"), &["check"]), "math");
+}
+
+#[test]
+fn git_dependencies_workspace_discovery_lockfile_fetch_update_and_offline() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repos_dir = root.join("repos");
+    let cache_dir = root.join("xdg-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let env = [("XDG_CACHE_HOME", cache_dir.as_path())];
+
+    // Bare repo 1: Cargo-style multi-package workspace (`pkgs/*`)
+    let (bare1, sha1_v1) = make_bare_repo(
+        &repos_dir,
+        "suite",
+        &[
+            (
+                "Notist.toml",
+                "[workspace]\nmembers = [\"pkgs/*\"]\n",
+            ),
+            (
+                "pkgs/pele/Notist.toml",
+                "[package]\nname = \"pele\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "pkgs/pele/lib.not",
+                "\
+struct Card { label: String = \"default\" }
+fn show_card(c: Card) -> Block;
+fn badge_v() -> Inline { text(\"v1\") }
+",
+            ),
+            (
+                "pkgs/pele/components/show_card.js",
+                "export default class ShowCard extends HTMLElement {}\n",
+            ),
+            (
+                "pkgs/wrapper/Notist.toml",
+                "[package]\nname = \"wrapper\"\n\n[dependencies]\npele_inner = { path = \"../pele\" }\n",
+            ),
+            (
+                "pkgs/wrapper/lib.not",
+                "\
+import \"pele_inner\" as pi;
+fn accept(c: pi.Card) -> Block { pi.show_card(c) }
+",
+            ),
+        ],
+    );
+
+    // Bare repo 2: non-workspace repo resolved via `subdir = "plugins/badge"`
+    let (bare2, sha2) = make_bare_repo(
+        &repos_dir,
+        "extras",
+        &[
+            (
+                "plugins/badge/lib.not",
+                "fn pill(text: String) -> Inline;\n",
+            ),
+            (
+                "plugins/badge/components/pill/index.js",
+                "export default class Pill extends HTMLElement {}\n",
+            ),
+        ],
+    );
+
+    let url1 = url::Url::from_directory_path(&bare1).unwrap().to_string();
+    let url2 = url::Url::from_directory_path(&bare2).unwrap().to_string();
+
+    let proj = root.join("consumer");
+    write(
+        &proj,
+        "Notist.toml",
+        &format!(
+            r#"
+[package]
+name = "consumer"
+
+[dependencies]
+diag = {{ git = "{url1}", branch = "main", package = "pele" }}
+wrapper = {{ git = "{url1}", branch = "main" }}
+badge = {{ git = "{url2}", rev = "{sha2}", subdir = "plugins/badge" }}
+
+[site]
+content = "content"
+"#
+        ),
+    );
+    write(
+        &proj,
+        "content/index.md",
+        r#"
+#import "diag" as diag
+#import "wrapper" as wrap
+#import "badge" as badge
+
+# Version #diag.badge_v() #badge.pill("ok")
+
+#wrap.accept(diag.Card { label: "canonical-struct" })
+"#,
+    );
+
+    // 1. `--offline` fails before `fetch`
+    failure(
+        run_with_env(&proj, &["--offline", "build"], &env),
+        "Notist.lock",
+    );
+
+    // 2. `notist fetch` generates `Notist.lock` with exact 40-char SHA & populates XDG cache
+    success(run_with_env(&proj, &["fetch"], &env));
+    let lock_text = std::fs::read_to_string(proj.join("Notist.lock")).unwrap();
+    assert!(lock_text.contains(&sha1_v1), "lock: {lock_text}");
+    assert!(lock_text.contains(&sha2), "lock: {lock_text}");
+
+    // 3. Offline `check`, `build`, and `html` work cleanly from cache + Notist.lock
+    success(run_with_env(&proj, &["--offline", "check"], &env));
+    success(run_with_env(&proj, &["--offline", "build"], &env));
+    success(run_with_env(
+        &proj,
+        &["--offline", "html", "content/index.md", "--out-dir", "html-out"],
+        &env,
+    ));
+
+    let built_html = std::fs::read_to_string(proj.join("notist-output/consumer/index.html")).unwrap();
+    assert!(built_html.contains("Version v1"), "html: {built_html}");
+    let norm_url1 = notist::normalize_git_url(&url1);
+    let norm_url2 = notist::normalize_git_url(&url2);
+    let pele_id = notist::PackageId::git(&norm_url1, "pele");
+    let pele_slug = notist::package_slug(&pele_id, "pele");
+    let card_tag = format!("notist-{pele_slug}-show-card");
+    assert!(built_html.contains(&format!("<{card_tag} ")), "html: {built_html}");
+    assert!(
+        proj.join(format!(
+            "notist-output/consumer/_notist/pkgs/{pele_slug}/components/show_card.js"
+        ))
+        .is_file()
+    );
+
+    let badge_id = notist::PackageId::git(&norm_url2, "plugins/badge");
+    let badge_slug = notist::package_slug(&badge_id, "badge");
+    assert!(
+        proj.join(format!(
+            "notist-output/consumer/_notist/pkgs/{badge_slug}/components/pill/index.js"
+        ))
+        .is_file()
+    );
+
+    // 4. Advance upstream `bare1` `main` branch (`v1` -> `v2`)
+    let work1 = repos_dir.join("suite-work");
+    write(
+        &work1,
+        "pkgs/pele/lib.not",
+        "\
+struct Card { label: String = \"default\" }
+fn show_card(c: Card) -> Block;
+fn badge_v() -> Inline { text(\"v2\") }
+",
+    );
+    git_ok(&work1, &["add", "."]);
+    git_ok(&work1, &["commit", "-m", "bump to v2"]);
+    let sha1_v2 = git_ok(&work1, &["rev-parse", "HEAD"]);
+    git_ok(&work1, &["push", &url1, "main"]);
+    assert_ne!(sha1_v1, sha1_v2);
+
+    // Normal `build` stays PINNED to locked `sha1_v1`!
+    success(run_with_env(&proj, &["build"], &env));
+    let pinned_html =
+        std::fs::read_to_string(proj.join("notist-output/consumer/index.html")).unwrap();
+    assert!(pinned_html.contains("Version v1"), "pinned: {pinned_html}");
+
+    // `notist update --offline` is rejected
+    failure(
+        run_with_env(&proj, &["--offline", "update"], &env),
+        "--offline",
+    );
+
+    // `notist update diag` moves lockfile to `sha1_v2` and rebuilt output renders `v2`!
+    success(run_with_env(&proj, &["update", "diag"], &env));
+    let updated_lock = std::fs::read_to_string(proj.join("Notist.lock")).unwrap();
+    assert!(updated_lock.contains(&sha1_v2), "lock: {updated_lock}");
+    success(run_with_env(&proj, &["--offline", "build"], &env));
+    let updated_html =
+        std::fs::read_to_string(proj.join("notist-output/consumer/index.html")).unwrap();
+    assert!(updated_html.contains("Version v2"), "updated: {updated_html}");
+}
+
+#[test]
+fn cli_unified_submodules_notist_protocols_and_reserved_name_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repos_dir = root.join("repos");
+    let cache_dir = root.join("xdg-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let env = [("XDG_CACHE_HOME", cache_dir.as_path())];
+
+    // Git package with extensionless submodules (`sub.not`, `nested/lib.not`, and ambiguous `dup`).
+    let (bare_ui, _) = make_bare_repo(
+        &repos_dir,
+        "uikit",
+        &[
+            ("Notist.toml", "[package]\nname = \"uikit\"\n"),
+            ("lib.not", "fn root_fn() -> Inline { text(\"git-root\") }\n"),
+            ("sub.not", "fn sub_fn() -> Inline { text(\"git-sub\") }\n"),
+            (
+                "nested/lib.not",
+                "fn nested_fn() -> Inline { text(\"git-nested\") }\n",
+            ),
+            ("dup.not", "fn pick() -> Inline { text(\"dup-file\") }\n"),
+            ("dup/lib.not", "fn pick() -> Inline { text(\"dup-dir\") }\n"),
+        ],
+    );
+    let git_url = url::Url::from_directory_path(&bare_ui).unwrap().to_string();
+
+    // Local path package with extensionless submodules.
+    write(
+        root,
+        "local-ui/Notist.toml",
+        "[package]\nname = \"local-ui\"\n",
+    );
+    write(
+        root,
+        "local-ui/lib.not",
+        "fn root_fn() -> Inline { text(\"path-root\") }\n",
+    );
+    write(
+        root,
+        "local-ui/card.not",
+        "fn card_fn() -> Inline { text(\"path-card\") }\n",
+    );
+    write(
+        root,
+        "local-ui/layout/grid/lib.not",
+        "fn grid_fn() -> Inline { text(\"path-grid\") }\n",
+    );
+
+    let site = root.join("site");
+    write(
+        &site,
+        "Notist.toml",
+        &format!(
+            r#"
+[package]
+name = "site"
+
+[dependencies]
+git_ui = {{ git = "{git_url}", branch = "main", package = "uikit" }}
+path_ui = {{ path = "../local-ui" }}
+
+[site]
+content = "content"
+"#
+        ),
+    );
+    write(
+        &site,
+        "content/index.md",
+        r#"
+@!Page { title: "Unified Submodules" }
+#import "notist/ssg": Page
+#import "notist/ssg/book": Collapsed
+#import "git_ui" as gu
+#import "git_ui/sub" as gsub
+#import "git_ui/nested" as gnest
+#import "git_ui/dup.not" as gdup_f
+#import "git_ui/dup/lib.not" as gdup_d
+#import "path_ui/card" as pcard
+#import "path_ui/layout/grid" as pgrid
+
+- @Collapsed [Home](index.md)
+
+#gu.root_fn()|#gsub.sub_fn()|#gnest.nested_fn()|#gdup_f.pick()|#gdup_d.pick()|#pcard.card_fn()|#pgrid.grid_fn()
+"#,
+    );
+
+    success(run_with_env(&site, &["fetch"], &env));
+    success(run_with_env(&site, &["--offline", "check"], &env));
+    success(run_with_env(&site, &["--offline", "build"], &env));
+    let html = std::fs::read_to_string(site.join("notist-output/site/index.html")).unwrap();
+    assert!(
+        html.contains("git-root|git-sub|git-nested|dup-file|dup-dir|path-card|path-grid"),
+        "unexpected html: {html}"
+    );
+
+    // Ambiguous extensionless submodule `git_ui/dup` fails cleanly in both `check` and `build`.
+    write(
+        &site,
+        "content/ambiguous.md",
+        "#import \"git_ui/dup\" as d\n\n#d.pick()\n",
+    );
+    failure(
+        run_with_env(&site, &["--offline", "check", "content/ambiguous.md"], &env),
+        "ambiguous",
+    );
+    std::fs::remove_file(site.join("content/ambiguous.md")).unwrap();
+
+    // Legacy removed `notist/book` fails cleanly.
+    write(
+        &site,
+        "content/legacy.md",
+        "#import \"notist/book\": Collapsed\n\nHi\n",
+    );
+    failure(
+        run_with_env(&site, &["--offline", "check", "content/legacy.md"], &env),
+        "notist/book",
+    );
+    std::fs::remove_file(site.join("content/legacy.md")).unwrap();
+
+    // Reserved package name `"notist"` is rejected in `[package].name` and `[dependencies]`.
+    let bad_pkg = root.join("bad-pkg");
+    write(&bad_pkg, "Notist.toml", "[package]\nname = \"notist\"\n");
+    write(&bad_pkg, "index.md", "# Hi\n");
+    failure(run(&bad_pkg, &["check", "index.md"]), "reserved");
+
+    let bad_dep = root.join("bad-dep");
+    write(
+        &bad_dep,
+        "Notist.toml",
+        "[package]\nname = \"app\"\n\n[dependencies]\nnotist = { path = \"../local-ui\" }\n",
+    );
+    write(&bad_dep, "index.md", "# Hi\n");
+    failure(run(&bad_dep, &["check", "index.md"]), "reserved");
+}
+
+#[test]
+fn cli_html_and_build_emit_only_referenced_package_assets_and_serde_roundtrips_resource_paths() {
+    // 1. Verify lossless serde JSON round-trip for Workspace & Package ResourcePaths.
+    let ws = notist::ResourcePath::from_canonical("docs/banner.png").unwrap();
+    let ws_json = serde_json::to_string(&ws).unwrap();
+    assert_eq!(ws_json, r#""docs/banner.png""#);
+    assert_eq!(serde_json::from_str::<notist::ResourcePath>(&ws_json).unwrap(), ws);
+
+    let pkg_id = notist::PackageId::git("https://example.com/org/foo", "foo");
+    let pkg_path = notist::ResourcePath::from_package_canonical(pkg_id.clone(), "assets/logo.png").unwrap();
+    let pkg_json = serde_json::to_string(&pkg_path).unwrap();
+    assert_eq!(
+        pkg_json,
+        r#"{"package":"git+https://example.com/org/foo#foo","path":"assets/logo.png"}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<notist::ResourcePath>(&pkg_json).unwrap(),
+        pkg_path
+    );
+    assert_ne!(ws, pkg_path);
+
+    // 2. Consumer workspace calling package `foo` via `notist check`, `notist html`, and `notist build`.
+    let temp = tempfile::tempdir().unwrap();
+    let ws_root = temp.path();
+
+    write(
+        ws_root,
+        "Notist.toml",
+        "\
+[package]
+name = \"consumer\"
+
+[dependencies]
+foo = { path = \"vendor/foo\" }
+
+[site]
+title = \"Consumer\"
+content = \"content\"
+",
+    );
+    write(ws_root, "vendor/foo/Notist.toml", "[package]\nname = \"foo\"\n");
+    write(
+        ws_root,
+        "vendor/foo/lib.not",
+        r#"
+fn widget(asset: Path) -> Block;
+
+fn render_all() -> Block {
+    let label = read_json(p"./data.json").get("label").as_string("");
+    let note = read_text(p"./text.txt");
+    blocks((
+        para(inlines((
+            text(label + ":" + note + " "),
+            image(p"./logo.png", "logo"),
+            text(" "),
+            link(p"/docs/guide.pdf")[Guide],
+        ))),
+        widget(p"./asset.bin"),
+    ))
+}
+"#,
+    );
+    write(
+        ws_root,
+        "vendor/foo/components/widget.js",
+        "export default class FooWidget extends HTMLElement {}\n",
+    );
+    write(ws_root, "vendor/foo/data.json", r#"{"label": "CLI-JSON"}"#);
+    write(ws_root, "vendor/foo/text.txt", "CLI-TEXT");
+    write(ws_root, "vendor/foo/logo.png", "png-data");
+    write(ws_root, "vendor/foo/docs/guide.pdf", "pdf-data");
+    write(ws_root, "vendor/foo/asset.bin", "bin-data");
+    write(ws_root, "vendor/foo/tests/private.txt", "do-not-leak");
+    write(ws_root, "vendor/foo/README.md", "# Do not leak");
+
+    write(
+        ws_root,
+        "content/index.md",
+        "#import \"foo\" as foo\n\n# Demo\n\n#foo.render_all()\n",
+    );
+
+    // `notist check` passes with 0 errors.
+    success(run(ws_root, &["check", "content/index.md"]));
+
+    // `notist html` emits ONLY referenced package assets + component JS and rewrites URLs cleanly.
+    let html_out = ws_root.join("html-out");
+    success(run(
+        ws_root,
+        &[
+            "html",
+            "content/index.md",
+            "--out-dir",
+            html_out.to_str().unwrap(),
+        ],
+    ));
+
+    let foo_id = notist::PackageId::path("vendor/foo");
+    let slug = notist::package_slug(&foo_id, "foo");
+    let index_html = std::fs::read_to_string(html_out.join("index.html")).unwrap();
+    assert!(index_html.contains("CLI-JSON:CLI-TEXT"), "{index_html}");
+    assert!(
+        index_html.contains(&format!(
+            r#"<img src="_notist/pkgs/{slug}/logo.png" alt="logo""#
+        )),
+        "{index_html}"
+    );
+    assert!(
+        index_html.contains(&format!(
+            r#"<a href="_notist/pkgs/{slug}/docs/guide.pdf">Guide</a>"#
+        )),
+        "{index_html}"
+    );
+    assert!(
+        index_html.contains(&format!(
+            r#"notist-asset="_notist/pkgs/{slug}/asset.bin""#
+        )),
+        "{index_html}"
+    );
+
+    for expected in [
+        format!("_notist/pkgs/{slug}/components/widget.js"),
+        format!("_notist/pkgs/{slug}/logo.png"),
+        format!("_notist/pkgs/{slug}/docs/guide.pdf"),
+        format!("_notist/pkgs/{slug}/asset.bin"),
+    ] {
+        assert!(
+            html_out.join(&expected).is_file(),
+            "expected emitted html asset `{expected}`"
+        );
+    }
+    for forbidden in [
+        format!("_notist/pkgs/{slug}/tests/private.txt"),
+        format!("_notist/pkgs/{slug}/README.md"),
+        format!("_notist/pkgs/{slug}/data.json"),
+        format!("_notist/pkgs/{slug}/text.txt"),
+    ] {
+        assert!(
+            !html_out.join(&forbidden).exists(),
+            "unreferenced package file leaked in `notist html`: `{forbidden}`"
+        );
+    }
+}

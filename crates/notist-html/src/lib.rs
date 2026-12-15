@@ -10,9 +10,11 @@ mod url;
 
 pub use escape::{escape_attribute, escape_text};
 pub use render::{
-    DefaultRenderHooks, RenderHooks, collect_custom_nodes, has_html_wrapper_attrs, render_block,
-    render_block_to, render_document, render_document_with_components, render_inline,
-    render_inline_to, write_common_attrs,
+    DefaultRenderHooks, DocumentHeading, RenderHooks, VisibleAnchors, collect_custom_nodes,
+    collect_document_headings, collect_resource_paths, collect_resource_paths_with_spans,
+    collect_visible_anchors, collect_visible_explicit_ids, has_html_wrapper_attrs,
+    is_allowed_html_attr_name, render_block, render_block_to, render_document,
+    render_document_with_components, render_inline, render_inline_to, write_common_attrs,
 };
 pub use url::is_safe_url;
 
@@ -45,6 +47,18 @@ pub fn sanitize_tag_part(raw: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Compute the deterministic `<pkg-slug>` (`<sanitized-name>-<8-hex>`) from
+/// a canonical [`notist_core::PackageId`] and package name.
+pub fn package_slug(pkg_id: &notist_core::PackageId, pkg_name: &str) -> String {
+    notist_core::package_slug(pkg_id, pkg_name)
+}
+
+/// Compute the deterministic Custom Element tag (`notist-<pkg-slug>-<kebab-name>`)
+/// for a package Web Component.
+pub fn package_component_tag(pkg_slug: &str, name: &str) -> String {
+    format!("notist-{pkg_slug}-{}", sanitize_tag_part(name))
 }
 
 /// Compute the canonical custom element tag (`notist-<module-dir>-<name>`) for

@@ -20,7 +20,7 @@ use rushdown::text::BasicReader;
 use rushdown::util::{resolve_entity_references, resolve_numeric_references};
 
 use crate::ast::{
-    AttrEntry, BlockPiece, Decl, Expr, ExprKind, InlinePiece, Program, Span, TableAlign,
+    AttrExpr, BlockPiece, Decl, Expr, ExprKind, InlinePiece, Program, Span, TableAlign,
 };
 use crate::attrs::{attach_block_attrs, attach_inline_attrs};
 use crate::editor::{EditorDocument, EditorFrontend};
@@ -28,8 +28,8 @@ use crate::frontend::{DocumentFrontend, build_document_module, embedded};
 use crate::lexer::ParseDiagnostic;
 use crate::markdown::math::{MathBlock, MathBlockParser, MathInline, MathInlineParser};
 use crate::markdown::notist_ext::{
-    NotistBlock, NotistBlockKind, NotistBlockParser, NotistInline, NotistInlineParser,
-    find_balanced_delim,
+    AttrScan, NotistBlock, NotistBlockKind, NotistBlockParser, NotistInline, NotistInlineParser,
+    scan_attr_end,
 };
 use crate::markdown::wikilink::{WikiLink, WikiLinkParser};
 use crate::parser::{ParseResult, parse_embedded_expr, parse_embedded_postfix};
@@ -67,6 +67,7 @@ pub fn parse_markdown_document(source: &str) -> ParseResult {
         root,
         span_map: SpanMap::Identity,
         depth: 0,
+        declarative: true,
         declarations: Vec::new(),
         doc_attrs: Vec::new(),
         diagnostics: Vec::new(),
@@ -119,6 +120,7 @@ pub(crate) fn parse_content_literal(
             root,
             span_map: SpanMap::DedentedLines(line_map),
             depth,
+            declarative: false,
             declarations: Vec::new(),
             doc_attrs: Vec::new(),
             diagnostics: Vec::new(),
@@ -149,6 +151,7 @@ pub(crate) fn parse_content_literal(
                 max_len: inner.len(),
             },
             depth,
+            declarative: false,
             declarations: Vec::new(),
             doc_attrs: Vec::new(),
             diagnostics: Vec::new(),
@@ -340,8 +343,9 @@ struct Lowerer<'a> {
     root: NodeRef,
     span_map: SpanMap,
     depth: usize,
+    declarative: bool,
     declarations: Vec<Decl>,
-    doc_attrs: Vec<AttrEntry>,
+    doc_attrs: Vec<AttrExpr>,
     diagnostics: Vec<ParseDiagnostic>,
 }
 
@@ -393,31 +397,35 @@ impl<'a> Lowerer<'a> {
                         let mapped_start = self.span_map.map_offset(nb_start);
                         match nb.kind {
                             NotistBlockKind::DocAttr => {
-                                if let Some((attrs, _)) = embedded::parse_doc_attr_list(
+                                if let Some(attr) = embedded::parse_doc_attr_expr(
                                     &text,
                                     0,
                                     mapped_start,
+                                    self.declarative,
+                                    self.depth,
                                     &mut self.diagnostics,
                                 ) {
                                     if parent == self.root {
-                                        self.doc_attrs.extend(attrs);
+                                        self.doc_attrs.push(attr);
                                     } else {
                                         self.diagnostics.push(ParseDiagnostic {
                                             span: nb_span,
-                                            message: "document attribute `@!(...)` is only valid at top level".into(),
+                                            message: "document attribute `@!...` is only valid at top level".into(),
                                         });
                                     }
                                 }
                             }
                             NotistBlockKind::BlockAttr => {
-                                if let Some((attrs, _)) = embedded::parse_attr_list(
+                                if let Some(attr) = embedded::parse_attr_expr(
                                     &text,
                                     0,
                                     mapped_start,
+                                    self.declarative,
+                                    self.depth,
                                     &mut self.diagnostics,
                                 ) {
                                     blocks.push(BlockPiece::Attr {
-                                        attrs,
+                                        attrs: vec![attr],
                                         span: nb_span,
                                     });
                                 }
@@ -452,34 +460,45 @@ impl<'a> Lowerer<'a> {
                             }
                             NotistBlockKind::AttributedCall => {
                                 let bytes = text.as_bytes();
-                                if let Some((attrs, next_i)) = embedded::parse_attr_list(
-                                    &text,
-                                    0,
-                                    mapped_start,
-                                    &mut self.diagnostics,
-                                ) {
-                                    let mut pos = next_i;
-                                    while pos < bytes.len()
-                                        && matches!(bytes[pos], b' ' | b'\t')
-                                    {
-                                        pos += 1;
+                                if let AttrScan::Complete(attr_end) =
+                                    scan_attr_end(bytes, 0, false, true)
+                                {
+                                    let attr_text = &text[..attr_end];
+                                    if let Some(attr) = embedded::parse_attr_expr(
+                                        attr_text,
+                                        0,
+                                        mapped_start,
+                                        self.declarative,
+                                        self.depth,
+                                        &mut self.diagnostics,
+                                    ) {
+                                        let mut pos = attr_end;
+                                        while pos < bytes.len()
+                                            && matches!(bytes[pos], b' ' | b'\t')
+                                        {
+                                            pos += 1;
+                                        }
+                                        if bytes.get(pos) == Some(&b'#')
+                                            && let Some(expr) = self.parse_hash_expr_slice(
+                                                &text[pos + 1..],
+                                                nb_start + pos + 1,
+                                            )
+                                        {
+                                            blocks.push(BlockPiece::Attr {
+                                                attrs: vec![attr],
+                                                span: self
+                                                    .span_map
+                                                    .map_span(nb_start, nb_start + attr_end),
+                                            });
+                                            blocks.push(BlockPiece::Expr {
+                                                expr: Box::new(expr),
+                                                attrs: Vec::new(),
+                                                span: self
+                                                    .span_map
+                                                    .map_span(nb_start + pos, nb_end),
+                                            });
+                                        }
                                     }
-                                    if bytes.get(pos) == Some(&b'#')
-                                        && let Some(expr) = self
-                                            .parse_hash_expr_slice(&text[pos + 1..], nb_start + pos + 1)
-                                    {
-                                        blocks.push(BlockPiece::Attr {
-                                            attrs,
-                                            span: self.span_map.map_span(nb_start, nb_start + next_i),
-                                        });
-                                        blocks.push(BlockPiece::Expr {
-                                            expr: Box::new(expr),
-                                            attrs: Vec::new(),
-                                            span: self.span_map.map_span(nb_start + pos, nb_end),
-                                        });
-                                    }
-                                } else {
-                                    let _ = find_balanced_delim(bytes, 1, b'(', b')');
                                 }
                             }
                         }
@@ -691,15 +710,17 @@ impl<'a> Lowerer<'a> {
                         match ni {
                             NotistInline::Attr { text, start } => {
                                 let mapped = self.span_map.map_offset(*start);
-                                if let Some((attrs, end_rel)) = embedded::parse_attr_list(
+                                if let Some(attr) = embedded::parse_attr_expr(
                                     text,
                                     0,
                                     mapped,
+                                    self.declarative,
+                                    self.depth,
                                     &mut self.diagnostics,
                                 ) {
                                     pieces.push(InlinePiece::Attr {
-                                        attrs,
-                                        span: self.span_map.map_span(*start, *start + end_rel),
+                                        attrs: vec![attr],
+                                        span: self.span_map.map_span(*start, *start + text.len()),
                                     });
                                 }
                             }

@@ -84,9 +84,16 @@ impl Plan {
                     }
                 }
             }
-            for rule in &prepared.replacements {
-                for mod_path in [&rule.from_module, &rule.to_module].into_iter().flatten() {
+            for rule in &prepared.resolved_replacements {
+                for mod_path in rule.local_files() {
                     plan.files.insert(normalize(&target.root.join(mod_path)));
+                }
+            }
+            // Include `Notist.lock`, external `path` package manifests, `.not`
+            // modules, and `path` package component assets discovered in `prepare()`.
+            for input in prepared.files.observed() {
+                if !plan.output(&input) {
+                    plan.files.insert(input);
                 }
             }
         }
@@ -312,6 +319,8 @@ mod tests {
             None,
             None,
             &Default::default(),
+            false,
+            false,
         )
         .unwrap()
     }

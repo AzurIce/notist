@@ -90,7 +90,7 @@ fn replaces_notist_math_with_extern_component_across_markup_calls_and_standalone
     let root = replaced
         .eval_checked_document(&checked_doc, &NoDataHost)
         .expect("standalone doc should eval");
-    let BlockKind::Fragment(blocks) = &root.node().kind else {
+    let BlockKind::Fragment(blocks) = &root.doc_body().node().kind else {
         panic!("expected root fragment, got {root}");
     };
     assert_eq!(blocks.len(), 3);
@@ -183,7 +183,7 @@ fn wrapper_not_function_can_replace_notist_math_and_call_original_without_recurs
         .expect("replacement should succeed");
 
     let root = replaced.eval_document("doc.md").expect("doc should eval");
-    let BlockKind::Fragment(blocks) = &root.node().kind else {
+    let BlockKind::Fragment(blocks) = &root.doc_body().node().kind else {
         panic!("expected fragment");
     };
     // Paragraph has Strong(Math("x"))
@@ -262,7 +262,7 @@ fn replaces_user_module_component_and_is_immune_to_lexical_shadowing() {
     let Value::Block(root) = replaced.run("helper.not", "demo").expect("demo should run") else {
         panic!("expected Block");
     };
-    let BlockKind::Fragment(blocks) = &root.node().kind else {
+    let BlockKind::Fragment(blocks) = &root.doc_body().node().kind else {
         panic!("expected fragment");
     };
     // First block: local `math("local")` stayed `Text("shadow")`, while `$real_math$` became `katex.not::math`.

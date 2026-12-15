@@ -150,9 +150,11 @@ fn format_value(value: Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Float(f) => f.to_string(),
         Value::String(s) => format!("{s:?}"),
+        Value::Path(p) => format!("p{:?}", p.as_str()),
         Value::Inline(inline) => inline.to_string(),
         Value::Block(block) => block.to_string(),
-        Value::Json(json) => json.to_string(),
+        Value::Data(data) => data.to_string(),
+        Value::Struct(st) => st.to_data().to_string(),
         Value::List(items) => {
             let rendered: Vec<String> = items.iter().cloned().map(format_value).collect();
             if rendered.len() == 1 {

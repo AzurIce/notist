@@ -10,18 +10,22 @@
 use crate::ast::{BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Import, ImportKind, InlinePiece, Module, Span, Type};
 use crate::builtin::notist_builtins;
 use crate::check::{
-    Binding, CheckedDecl, CheckedExpr, CheckedFunction, CheckedProgram, DeclId, FunctionSig,
-    InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleInterface, ModuleScope, SemanticSink,
-    SharedLowered, SignatureMismatch, TypeError, check_module_bodies,
-    check_module_bodies_with_sink, check_standalone_expr, check_standalone_expr_expected,
-    collect_module_interface, format_type_error, specialize_document_against_shared,
-    specialize_roots, specialize_shared_modules, validate_replacement_signatures,
+    Binding, CheckedDecl, CheckedExpr, CheckedFunction, CheckedProgram, CheckedStruct, DeclId,
+    FunctionSig, InstanceKey, InterfaceView, MethodSig, ModuleId, ModuleInterface, ModuleScope,
+    SemanticSink, SharedLowered, SignatureMismatch, StructSig, StructSigKind, TypeError,
+    check_module_bodies, check_module_bodies_with_sink, check_standalone_expr,
+    check_standalone_expr_expected, check_struct_default_cycles, collect_local_decls,
+    collect_struct_schemas, format_type_error, resolve_module_interface,
+    specialize_document_against_shared, specialize_roots, specialize_shared_modules,
+    validate_replacement_signatures,
 };
 use crate::content::{Block, Inline};
+use crate::data::TypeId;
 use crate::editor::WidgetSlotKind;
 use crate::eval::{EvalLimits, ExecutionError, Value, eval_expr_with_shared_limits};
 use crate::frontend::{embedded, parse_markdown_document};
 use crate::lexer::ParseDiagnostic;
+use crate::package::{PackageId, PackageImportContext, is_canonical_package_module};
 use crate::parser::{parse_expr, parse_file};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -247,9 +251,13 @@ struct CheckedProjectInner {
     module_ids: HashMap<String, ModuleId>,
     exports: Vec<HashMap<String, Binding>>,
     signatures: Vec<Vec<FunctionSig>>,
+    structs: Vec<Vec<StructSig>>,
+    struct_schemas: HashMap<TypeId, StructSigKind>,
     local_methods: Vec<HashMap<(Type, String), MethodSig>>,
     scopes: Vec<ModuleScope>,
     decls: Vec<Vec<CheckedDecl>>,
+    checked_structs: Vec<Vec<CheckedStruct>>,
+    import_context: Arc<PackageImportContext>,
 }
 
 /// Checked multi-module semantic result. All modules and declarations have been
@@ -306,6 +314,15 @@ fn build_shared_roots(
                 decl: DeclId::NOTIST_DISPLAY_MATH,
                 type_args: Vec::new(),
             });
+        } else if from_id == DeclId::NOTIST_LINK || from_id == DeclId::NOTIST_IMAGE {
+            roots.push(InstanceKey {
+                decl: from_id,
+                type_args: vec![Type::String],
+            });
+            roots.push(InstanceKey {
+                decl: from_id,
+                type_args: vec![Type::Path],
+            });
         } else if from_id.module == ModuleId::NOTIST
             && notist_builtins().decls[from_id.index].type_params.is_empty()
         {
@@ -331,10 +348,12 @@ fn resolve_replacement_endpoint<'a>(
                 &builtins.signatures[id.index],
                 format!("notist.{name}"),
             )),
-            Some(Binding::Namespace(_)) => Err(ReplacementErrorKind::NotFunction {
-                module: "notist".into(),
-                name: name.to_owned(),
-            }),
+            Some(Binding::Namespace(_) | Binding::Struct(_)) => {
+                Err(ReplacementErrorKind::NotFunction {
+                    module: "notist".into(),
+                    name: name.to_owned(),
+                })
+            }
             None => Err(ReplacementErrorKind::UnknownExport {
                 module: "notist".into(),
                 name: name.to_owned(),
@@ -342,7 +361,7 @@ fn resolve_replacement_endpoint<'a>(
         };
     }
 
-    let mod_path = normalize_path(raw_module).unwrap_or_else(|| raw_module.to_owned());
+    let mod_path = normalize_module_key(raw_module).unwrap_or_else(|| raw_module.to_owned());
     let Some(&mod_id) = inner.module_ids.get(&mod_path) else {
         return Err(ReplacementErrorKind::UnknownModule { module: mod_path });
     };
@@ -355,10 +374,12 @@ fn resolve_replacement_endpoint<'a>(
             };
             Ok((id, sig, format!("{mod_path}::{name}")))
         }
-        Some(Binding::Namespace(_)) => Err(ReplacementErrorKind::NotFunction {
-            module: mod_path,
-            name: name.to_owned(),
-        }),
+        Some(Binding::Namespace(_) | Binding::Struct(_)) => {
+            Err(ReplacementErrorKind::NotFunction {
+                module: mod_path,
+                name: name.to_owned(),
+            })
+        }
         None => Err(ReplacementErrorKind::UnknownExport {
             module: mod_path,
             name: name.to_owned(),
@@ -461,8 +482,13 @@ impl CheckedProject {
         }
 
         let roots = build_shared_roots(&inner.decls, &effective);
-        let shared_lowered =
-            specialize_shared_modules(&inner.decls, &roots, &effective).map_err(|spec_errs| {
+        let shared_lowered = specialize_shared_modules(
+            &inner.decls,
+            &inner.checked_structs,
+            &roots,
+            &effective,
+        )
+        .map_err(|spec_errs| {
                 let last_index = specs.len().saturating_sub(1);
                 spec_errs
                     .into_iter()
@@ -495,7 +521,7 @@ impl CheckedProject {
         entry: &str,
     ) -> Result<CheckedProgram, ExecutionError> {
         let inner = &self.inner;
-        let normalized = normalize_path(module_path)
+        let normalized = normalize_module_key(module_path)
             .ok_or_else(|| ExecutionError::UnknownEntry(format!("{module_path}::{entry}")))?;
         let Some(&module_id) = inner.module_ids.get(&normalized) else {
             return Err(ExecutionError::UnknownEntry(format!(
@@ -523,8 +549,16 @@ impl CheckedProject {
                 type_args: Vec::new(),
             },
         )];
-        specialize_roots(&inner.decls, &roots, &self.replacements)
-            .map_err(|_| ExecutionError::UnknownEntry(entry.into()))
+        let mut program = specialize_roots(
+            &inner.decls,
+            &inner.checked_structs,
+            &roots,
+            &self.replacements,
+        )
+        .map_err(|_| ExecutionError::UnknownEntry(entry.into()))?;
+        program.struct_schemas = collect_struct_schemas(&inner.structs);
+        program.package_context = Some(Arc::clone(&inner.import_context));
+        Ok(program)
     }
 
     /// Lower the reachable subgraph for `(module_path, entry)` and execute it.
@@ -537,9 +571,9 @@ impl CheckedProject {
         &self,
         module_path: &str,
         entry: &str,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
     ) -> Result<Value, ExecutionError> {
-        let normalized = normalize_path(module_path)
+        let normalized = normalize_module_key(module_path)
             .ok_or_else(|| ExecutionError::UnknownEntry(format!("{module_path}::{entry}")))?;
         self.lower_entry(module_path, entry)?
             .run_with_host(entry, &normalized, host)
@@ -561,7 +595,7 @@ impl CheckedProject {
         module_path: &str,
         entry: &str,
         args: &[Value],
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
     ) -> Result<Value, ExecutionError> {
         self.call_with_options(module_path, entry, args, host, EvalLimits::default())
     }
@@ -572,10 +606,10 @@ impl CheckedProject {
         module_path: &str,
         entry: &str,
         args: &[Value],
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<Value, ExecutionError> {
-        let normalized = normalize_path(module_path)
+        let normalized = normalize_module_key(module_path)
             .ok_or_else(|| ExecutionError::UnknownEntry(format!("{module_path}::{entry}")))?;
         self.lower_entry(module_path, entry)?
             .call_with_options(entry, args, &normalized, host, limits)
@@ -595,7 +629,7 @@ impl CheckedProject {
     pub fn eval_document_with_host(
         &self,
         document_path: &str,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
     ) -> Result<Block, ExecutionError> {
         self.eval_document_with_options(document_path, host, EvalLimits::default())
     }
@@ -604,7 +638,7 @@ impl CheckedProject {
     pub fn eval_document_with_options(
         &self,
         document_path: &str,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<Block, ExecutionError> {
         match self.call_with_options(document_path, DOC_ENTRY, &[], host, limits)? {
@@ -627,7 +661,7 @@ impl CheckedProject {
         doc_module: &Module,
     ) -> Result<CheckedDocument, Vec<ProjectDiagnostic>> {
         let inner = &self.inner;
-        let doc_path_norm = normalize_path(doc_path).unwrap_or_else(|| doc_path.to_owned());
+        let doc_path_norm = normalize_module_key(doc_path).unwrap_or_else(|| doc_path.to_owned());
         let doc_id = ModuleId(inner.module_paths.len());
         let bound = bind_standalone_document(
             &doc_path_norm,
@@ -636,7 +670,9 @@ impl CheckedProject {
             &inner.module_paths,
             &inner.module_ids,
             &inner.exports,
+            &inner.structs,
             &inner.local_methods,
+            &inner.import_context,
         );
         let mut diagnostics = bound.diagnostics;
         let interface = bound.interface;
@@ -650,8 +686,11 @@ impl CheckedProject {
             exports: &inner.exports,
             signatures: &inner.signatures,
             extra_signatures: Some(&interface.signatures),
+            structs: &inner.structs,
+            extra_structs: Some(&interface.structs),
+            import_context: Some(&inner.import_context),
         };
-        let (doc_decls, body_diags) =
+        let (doc_decls, doc_structs, body_diags) =
             check_module_bodies(&doc_path_norm, doc_module, &scope, &view);
         if !body_diags.is_empty() {
             for diag in body_diags {
@@ -684,8 +723,10 @@ impl CheckedProject {
         };
         let lowered = specialize_document_against_shared(
             &inner.decls,
+            &inner.checked_structs,
             &self.shared_lowered,
             &doc_decls,
+            &doc_structs,
             root_key,
             &self.replacements,
         )
@@ -722,7 +763,7 @@ impl CheckedProject {
     pub fn eval_checked_document(
         &self,
         doc: &CheckedDocument,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
     ) -> Result<Block, ExecutionError> {
         self.eval_checked_document_with_limits(doc, host, EvalLimits::default())
     }
@@ -731,15 +772,17 @@ impl CheckedProject {
     pub fn eval_checked_document_with_limits(
         &self,
         doc: &CheckedDocument,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<Block, ExecutionError> {
         match eval_expr_with_shared_limits(
             &self.shared_lowered.functions,
             &doc.extra_functions,
+            &self.inner.struct_schemas,
             &doc.entry_body,
             &doc.doc_path,
             host,
+            Some(&self.inner.import_context),
             limits,
         )? {
             Value::Block(block) => Ok(block),
@@ -757,7 +800,7 @@ impl CheckedProject {
         &self,
         expr_source: &str,
         in_module: Option<&str>,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<Value, DocumentError> {
         let expr_label = in_module.unwrap_or("<expr>");
@@ -780,7 +823,7 @@ impl CheckedProject {
         };
         let (scope, doc_path) = match in_module {
             Some(path) => {
-                let norm = normalize_path(path).unwrap_or_else(|| path.to_owned());
+                let norm = normalize_module_key(path).unwrap_or_else(|| path.to_owned());
                 let Some(&id) = inner.module_ids.get(&norm) else {
                     return Err(DocumentError::Execution(ExecutionError::UnknownEntry(norm)));
                 };
@@ -794,6 +837,9 @@ impl CheckedProject {
             exports: &inner.exports,
             signatures: &inner.signatures,
             extra_signatures: None,
+            structs: &inner.structs,
+            extra_structs: None,
+            import_context: Some(&inner.import_context),
         };
         let (checked_expr, ret_ty) =
             check_standalone_expr(&doc_path, &parsed_expr, scope, &view).map_err(|diag| {
@@ -823,8 +869,10 @@ impl CheckedProject {
         let doc_decls = [synth_decl];
         let lowered = specialize_document_against_shared(
             &inner.decls,
+            &inner.checked_structs,
             &self.shared_lowered,
             &doc_decls,
+            &[],
             InstanceKey {
                 decl: DeclId {
                     module: doc_id,
@@ -860,9 +908,11 @@ impl CheckedProject {
         eval_expr_with_shared_limits(
             &self.shared_lowered.functions,
             &lowered.extra_functions,
+            &self.inner.struct_schemas,
             &lowered.entry_body,
             &doc_path,
             host,
+            Some(&self.inner.import_context),
             limits,
         )
         .map_err(DocumentError::Execution)
@@ -874,7 +924,7 @@ impl CheckedProject {
         &self,
         doc_path: &str,
         doc_module: &Module,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
     ) -> Result<Block, DocumentError> {
         let checked = self
             .check_standalone_document(doc_path, doc_module)
@@ -893,10 +943,10 @@ impl CheckedProject {
         doc_imports: &[Import],
         snippet: &str,
         kind: WidgetSlotKind,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<WidgetValue, DocumentError> {
-        let doc_path_norm = normalize_path(doc_path).unwrap_or_else(|| doc_path.to_owned());
+        let doc_path_norm = normalize_module_key(doc_path).unwrap_or_else(|| doc_path.to_owned());
         let is_block = matches!(
             kind,
             WidgetSlotKind::NotistBlockExpr | WidgetSlotKind::MathBlock | WidgetSlotKind::Table
@@ -991,15 +1041,15 @@ impl CheckedProject {
         doc_imports: &[Import],
         expr: &Expr,
         is_block: bool,
-        host: &dyn crate::json::DataHost,
+        host: &dyn crate::data::DataHost,
         limits: EvalLimits,
     ) -> Result<WidgetValue, DocumentError> {
         let inner = &self.inner;
-        let doc_path_norm = normalize_path(doc_path).unwrap_or_else(|| doc_path.to_owned());
+        let doc_path_norm = normalize_module_key(doc_path).unwrap_or_else(|| doc_path.to_owned());
 
         let mut resolved_edges: Vec<(&Import, ModuleId)> = Vec::new();
         for import in doc_imports {
-            if let Ok(target_path) = resolve_import_path(&doc_path_norm, &import.path)
+            if let Ok(target_path) = inner.import_context.resolve_import(&doc_path_norm, &import.path)
                 && let Some(&id) = inner.module_ids.get(&target_path)
             {
                 resolved_edges.push((import, id));
@@ -1024,6 +1074,9 @@ impl CheckedProject {
             exports: &inner.exports,
             signatures: &inner.signatures,
             extra_signatures: None,
+            structs: &inner.structs,
+            extra_structs: None,
+            import_context: Some(&inner.import_context),
         };
         let checked_expr =
             check_standalone_expr_expected(&doc_path_norm, expr, &expected, &scope, &view)
@@ -1054,8 +1107,10 @@ impl CheckedProject {
         let doc_decls = [synth_decl];
         let lowered = specialize_document_against_shared(
             &inner.decls,
+            &inner.checked_structs,
             &self.shared_lowered,
             &doc_decls,
+            &[],
             InstanceKey {
                 decl: DeclId {
                     module: doc_id,
@@ -1091,9 +1146,11 @@ impl CheckedProject {
         let value = eval_expr_with_shared_limits(
             &self.shared_lowered.functions,
             &lowered.extra_functions,
+            &self.inner.struct_schemas,
             &lowered.entry_body,
             &doc_path_norm,
             host,
+            Some(&self.inner.import_context),
             limits,
         )
         .map_err(DocumentError::Execution)?;
@@ -1113,7 +1170,10 @@ fn extract_doc_body_expr(module: Module) -> Option<Expr> {
         if let Decl::Function(f) = decl
             && f.name == DOC_ENTRY
         {
-            return f.body;
+            return f.body.map(|expr| match expr.kind {
+                ExprKind::Document { body, .. } => *body,
+                _ => expr,
+            });
         }
     }
     None
@@ -1125,7 +1185,8 @@ fn extract_wrapped_inline_pieces(module: Module, prefix: &str, suffix: &str) -> 
     };
     let blocks = match body.kind {
         ExprKind::BlockLiteral(b) => b,
-        ExprKind::AttachAttrs(_, inner) => match inner.kind {
+        ExprKind::Document { body: inner, .. } | ExprKind::AttachAttrs(_, inner) => match inner.kind
+        {
             ExprKind::BlockLiteral(b) => b,
             _ => return Vec::new(),
         },
@@ -1166,18 +1227,26 @@ fn extract_wrapped_inline_pieces(module: Module, prefix: &str, suffix: &str) -> 
 /// the built-in `notist` prelude with no external `DataHost`.
 pub fn eval_expr(source: &str) -> Result<Value, DocumentError> {
     let empty = check_parsed_modules(&[]).expect("empty module set always checks");
-    empty.eval_expr_with_options(source, None, &crate::json::NoDataHost, EvalLimits::default())
+    empty.eval_expr_with_options(source, None, &crate::data::NoDataHost, EvalLimits::default())
 }
 
 /// Parse and statically check an explicit in-memory set of `(path, source)`
 /// files (`.not` modules and Markdown documents). Relative `import` paths are
 /// resolved lexically against each file's normalized path.
 pub fn check_project(files: &[(&str, &str)]) -> Result<CheckedProject, Vec<ProjectDiagnostic>> {
+    check_project_with_context(files, Arc::new(PackageImportContext::default()))
+}
+
+/// Same as [`check_project`], resolving imports according to `import_context`.
+pub fn check_project_with_context(
+    files: &[(&str, &str)],
+    import_context: Arc<PackageImportContext>,
+) -> Result<CheckedProject, Vec<ProjectDiagnostic>> {
     let mut parsed_modules = Vec::with_capacity(files.len());
     let mut diagnostics = Vec::new();
 
     for &(raw_path, source) in files {
-        let path = normalize_path(raw_path).unwrap_or_else(|| raw_path.to_owned());
+        let path = normalize_module_key(raw_path).unwrap_or_else(|| raw_path.to_owned());
         let parsed = parse_file(raw_path, source);
         for diag in parsed.diagnostics {
             diagnostics.push(ProjectDiagnostic {
@@ -1192,7 +1261,7 @@ pub fn check_project(files: &[(&str, &str)]) -> Result<CheckedProject, Vec<Proje
         .iter()
         .map(|(path, module)| (path.as_str(), module))
         .collect();
-    match check_parsed_modules(&borrowed) {
+    match check_parsed_modules_with_context(&borrowed, import_context) {
         Ok(project) if diagnostics.is_empty() => Ok(project),
         Ok(_) => Err(diagnostics),
         Err(type_diags) => {
@@ -1210,6 +1279,7 @@ pub(crate) struct ResolvedModuleGraph<'a> {
     pub(crate) module_ids: HashMap<String, ModuleId>,
     pub(crate) exports: Vec<HashMap<String, Binding>>,
     pub(crate) signatures: Vec<Vec<FunctionSig>>,
+    pub(crate) structs: Vec<Vec<StructSig>>,
     pub(crate) local_methods: Vec<HashMap<(Type, String), MethodSig>>,
     pub(crate) scopes: Vec<ModuleScope>,
     pub(crate) resolved_imports: Vec<Vec<(&'a Import, ModuleId)>>,
@@ -1222,18 +1292,19 @@ pub(crate) fn resolve_module_graph<'a>(
     module_paths: Vec<String>,
     module_ids: HashMap<String, ModuleId>,
     modules: &[&'a Module],
+    import_context: &PackageImportContext,
 ) -> ResolvedModuleGraph<'a> {
     let count = modules.len();
     let mut diagnostics = Vec::new();
-    let mut signatures: Vec<Vec<FunctionSig>> = Vec::with_capacity(count);
     let mut local_bindings: Vec<HashMap<String, Binding>> = Vec::with_capacity(count);
-    let mut local_methods: Vec<HashMap<(Type, String), MethodSig>> = Vec::with_capacity(count);
+    let mut local_struct_type_ids: Vec<Vec<crate::data::TypeId>> = Vec::with_capacity(count);
     let mut resolved_imports: Vec<Vec<(&'a Import, ModuleId)>> = Vec::with_capacity(count);
 
+    // Pass 1a: collect local struct/fn names and resolve import graph edges.
     for (index, &module) in modules.iter().enumerate() {
         let module_id = ModuleId(index);
-        let interface = collect_module_interface(module_id, module, true);
-        for diag in interface.diagnostics {
+        let local = collect_local_decls(module_id, &module_paths[index], module, true);
+        for diag in local.diagnostics {
             diagnostics.push(ProjectDiagnostic {
                 module: module_paths[index].clone(),
                 kind: ProjectDiagnosticKind::Type {
@@ -1243,14 +1314,13 @@ pub(crate) fn resolve_module_graph<'a>(
                 },
             });
         }
-        signatures.push(interface.signatures);
-        local_bindings.push(interface.bindings);
-        local_methods.push(interface.methods);
+        local_bindings.push(local.bindings);
+        local_struct_type_ids.push(local.struct_type_ids);
 
         let mut edges = Vec::new();
         for decl in &module.declarations {
             if let Decl::Import(import) = decl {
-                match resolve_import_path(&module_paths[index], &import.path) {
+                match import_context.resolve_import(&module_paths[index], &import.path) {
                     Ok(target_path) => match module_ids.get(&target_path) {
                         Some(&target_id) => edges.push((import, target_id)),
                         None => diagnostics.push(ProjectDiagnostic {
@@ -1280,22 +1350,56 @@ pub(crate) fn resolve_module_graph<'a>(
         resilient_topological_order(&module_paths, &resolved_imports, &mut diagnostics);
 
     let mut exports: Vec<HashMap<String, Binding>> = vec![HashMap::new(); count];
+    let mut signatures: Vec<Vec<FunctionSig>> = vec![Vec::new(); count];
+    let mut structs: Vec<Vec<StructSig>> = vec![Vec::new(); count];
+    let mut local_methods: Vec<HashMap<(Type, String), MethodSig>> = vec![HashMap::new(); count];
     let mut scopes: Vec<Option<ModuleScope>> = (0..count).map(|_| None).collect();
 
+    // Pass 1b (topological order): bind imported bindings first, then resolve
+    // all struct fields / fn signatures / method signatures (with canonical
+    // `Type::Struct(TypeId)`), then merge imported methods.
     for module_id in topo_order {
         let idx = module_id.0;
-        let scope = bind_module_imports(
+        let bindings = bind_import_bindings(
             &module_paths[idx],
             std::mem::take(&mut local_bindings[idx]),
-            &local_methods[idx],
             &resolved_imports[idx],
             &module_paths,
             &exports,
+            &mut diagnostics,
+        );
+        let interface = resolve_module_interface(
+            module_id,
+            &module_paths[idx],
+            modules[idx],
+            &bindings,
+            &local_struct_type_ids[idx],
+            &module_paths,
+            &exports,
+            &structs,
+        );
+        for diag in interface.diagnostics {
+            diagnostics.push(ProjectDiagnostic {
+                module: module_paths[idx].clone(),
+                kind: ProjectDiagnosticKind::Type {
+                    declaration: diag.declaration,
+                    span: diag.span,
+                    error: diag.error,
+                },
+            });
+        }
+        let methods = bind_import_methods(
+            &module_paths[idx],
+            &interface.methods,
+            &resolved_imports[idx],
             &local_methods,
             &mut diagnostics,
         );
-        exports[idx] = scope.bindings.clone();
-        scopes[idx] = Some(scope);
+        exports[idx] = bindings.clone();
+        signatures[idx] = interface.signatures;
+        structs[idx] = interface.structs;
+        local_methods[idx] = interface.methods;
+        scopes[idx] = Some(ModuleScope { bindings, methods });
     }
 
     let scopes = scopes
@@ -1308,6 +1412,7 @@ pub(crate) fn resolve_module_graph<'a>(
         module_ids,
         exports,
         signatures,
+        structs,
         local_methods,
         scopes,
         resolved_imports,
@@ -1335,11 +1440,13 @@ pub(crate) fn bind_standalone_document<'a>(
     shared_paths: &[String],
     shared_ids: &HashMap<String, ModuleId>,
     shared_exports: &[HashMap<String, Binding>],
+    shared_structs: &[Vec<StructSig>],
     shared_local_methods: &[HashMap<(Type, String), MethodSig>],
+    import_context: &PackageImportContext,
 ) -> StandaloneBinding<'a> {
     let mut diagnostics = Vec::new();
-    let mut interface = collect_module_interface(doc_id, doc_module, true);
-    for diag in std::mem::take(&mut interface.diagnostics) {
+    let local = collect_local_decls(doc_id, doc_path_norm, doc_module, true);
+    for diag in local.diagnostics {
         diagnostics.push(ProjectDiagnostic {
             module: doc_path_norm.to_owned(),
             kind: ProjectDiagnosticKind::Type {
@@ -1355,7 +1462,7 @@ pub(crate) fn bind_standalone_document<'a>(
         let Decl::Import(import) = decl else {
             continue;
         };
-        match resolve_import_path(doc_path_norm, &import.path) {
+        match import_context.resolve_import(doc_path_norm, &import.path) {
             Ok(target_path) => match shared_ids.get(&target_path) {
                 Some(&id) => resolved_edges.push((import, id)),
                 None => diagnostics.push(ProjectDiagnostic {
@@ -1378,14 +1485,38 @@ pub(crate) fn bind_standalone_document<'a>(
         }
     }
 
-    let bindings = std::mem::take(&mut interface.bindings);
-    let scope = bind_module_imports(
+    let bindings = bind_import_bindings(
         doc_path_norm,
-        bindings,
-        &interface.methods,
+        local.bindings,
         &resolved_edges,
         shared_paths,
         shared_exports,
+        &mut diagnostics,
+    );
+    let mut interface = resolve_module_interface(
+        doc_id,
+        doc_path_norm,
+        doc_module,
+        &bindings,
+        &local.struct_type_ids,
+        shared_paths,
+        shared_exports,
+        shared_structs,
+    );
+    for diag in std::mem::take(&mut interface.diagnostics) {
+        diagnostics.push(ProjectDiagnostic {
+            module: doc_path_norm.to_owned(),
+            kind: ProjectDiagnosticKind::Type {
+                declaration: diag.declaration,
+                span: diag.span,
+                error: diag.error,
+            },
+        });
+    }
+    let methods = bind_import_methods(
+        doc_path_norm,
+        &interface.methods,
+        &resolved_edges,
         shared_local_methods,
         &mut diagnostics,
     );
@@ -1393,7 +1524,7 @@ pub(crate) fn bind_standalone_document<'a>(
     StandaloneBinding {
         interface,
         resolved_edges,
-        scope,
+        scope: ModuleScope { bindings, methods },
         diagnostics,
     }
 }
@@ -1409,31 +1540,34 @@ pub(crate) struct AnalyzedShared<'a> {
     pub(crate) module_ids: HashMap<String, ModuleId>,
     pub(crate) exports: Vec<HashMap<String, Binding>>,
     pub(crate) signatures: Vec<Vec<FunctionSig>>,
+    pub(crate) structs: Vec<Vec<StructSig>>,
     pub(crate) local_methods: Vec<HashMap<(Type, String), MethodSig>>,
     pub(crate) scopes: Vec<ModuleScope>,
     pub(crate) resolved_imports: Vec<Vec<(&'a Import, ModuleId)>>,
     pub(crate) decls: Vec<Vec<CheckedDecl>>,
+    pub(crate) checked_structs: Vec<Vec<CheckedStruct>>,
     pub(crate) sinks: Vec<SemanticSink>,
     pub(crate) diagnostics: Vec<ProjectDiagnostic>,
     pub(crate) shared_lowered: Option<SharedLowered>,
-    pub(crate) kept_indices: Vec<usize>,
+    pub(crate) kept_sources: Vec<&'a str>,
+    pub(crate) kept_modules: Vec<&'a Module>,
 }
 
 /// Run resilient Layer-1 graph resolution, Layer-2 body checking (with optional
 /// [`SemanticSink`] capture), and conditional shared monomorphization.
-pub(crate) fn analyze_shared_modules<'a>(
-    modules: &[(&str, &str, &'a Module)],
+pub(crate) fn analyze_shared_modules_with_context<'a>(
+    modules: &[(&str, &'a str, &'a Module)],
     collect_sinks: bool,
+    import_context: &PackageImportContext,
 ) -> AnalyzedShared<'a> {
     let mut module_paths = Vec::with_capacity(modules.len());
     let mut module_ids = HashMap::with_capacity(modules.len());
     let mut diagnostics = Vec::new();
-    let mut module_refs = Vec::with_capacity(modules.len());
-    let mut kept_sources = Vec::with_capacity(modules.len());
-    let mut kept_indices = Vec::with_capacity(modules.len());
+    let mut module_refs: Vec<&'a Module> = Vec::with_capacity(modules.len());
+    let mut kept_sources: Vec<&'a str> = Vec::with_capacity(modules.len());
 
-    for (orig_idx, &(raw_path, source, module)) in modules.iter().enumerate() {
-        let path = normalize_path(raw_path).unwrap_or_else(|| raw_path.to_owned());
+    for &(raw_path, source, module) in modules {
+        let path = normalize_module_key(raw_path).unwrap_or_else(|| raw_path.to_owned());
         if module_ids.contains_key(&path) {
             diagnostics.push(ProjectDiagnostic {
                 module: path.clone(),
@@ -1450,28 +1584,31 @@ pub(crate) fn analyze_shared_modules<'a>(
         module_paths.push(path);
         module_refs.push(module);
         kept_sources.push(source);
-        kept_indices.push(orig_idx);
     }
 
     let dup_clean = diagnostics.is_empty();
-    let graph = resolve_module_graph(module_paths, module_ids, &module_refs);
+    let graph = resolve_module_graph(module_paths, module_ids, &module_refs, import_context);
     let graph_clean = graph.diagnostics.is_empty();
     diagnostics.extend(graph.diagnostics);
 
-    // Layer 2: check every module's function/method bodies independently.
+    // Layer 2: check every module's struct defaults, function, and method bodies independently.
     let view = InterfaceView {
         module_paths: &graph.module_paths,
         exports: &graph.exports,
         signatures: &graph.signatures,
         extra_signatures: None,
+        structs: &graph.structs,
+        extra_structs: None,
+        import_context: Some(import_context),
     };
     let mut decls = Vec::with_capacity(module_refs.len());
+    let mut checked_structs = Vec::with_capacity(module_refs.len());
     let mut sinks = Vec::with_capacity(if collect_sinks { module_refs.len() } else { 0 });
     let mut all_bodies_clean = true;
 
     for (index, &module) in module_refs.iter().enumerate() {
-        let (checked_decls, body_diags) = if collect_sinks {
-            let (d, diags, sink) = check_module_bodies_with_sink(
+        let (checked_decls, mod_structs, body_diags) = if collect_sinks {
+            let (d, s, diags, sink) = check_module_bodies_with_sink(
                 &graph.module_paths[index],
                 kept_sources[index],
                 module,
@@ -1479,7 +1616,7 @@ pub(crate) fn analyze_shared_modules<'a>(
                 &view,
             );
             sinks.push(sink);
-            (d, diags)
+            (d, s, diags)
         } else {
             check_module_bodies(
                 &graph.module_paths[index],
@@ -1502,6 +1639,22 @@ pub(crate) fn analyze_shared_modules<'a>(
             });
         }
         decls.push(checked_decls);
+        checked_structs.push(mod_structs);
+    }
+
+    let default_cycle_diags = check_struct_default_cycles(&checked_structs);
+    if !default_cycle_diags.is_empty() {
+        all_bodies_clean = false;
+        for (module_id, diag) in default_cycle_diags {
+            diagnostics.push(ProjectDiagnostic {
+                module: module_label(&graph.module_paths, module_id),
+                kind: ProjectDiagnosticKind::Type {
+                    declaration: diag.declaration,
+                    span: diag.span,
+                    error: diag.error,
+                },
+            });
+        }
     }
 
     // Pre-lower concrete monomorphic shared declarations once when the shared
@@ -1509,7 +1662,7 @@ pub(crate) fn analyze_shared_modules<'a>(
     let shared_lowered = if dup_clean && graph_clean && all_bodies_clean {
         let empty_replacements = HashMap::new();
         let mono_roots = build_shared_roots(&decls, &empty_replacements);
-        match specialize_shared_modules(&decls, &mono_roots, &empty_replacements) {
+        match specialize_shared_modules(&decls, &checked_structs, &mono_roots, &empty_replacements) {
             Ok(lowered) => Some(lowered),
             Err(spec_errors) => {
                 for (module_id, diag) in spec_errors {
@@ -1534,14 +1687,17 @@ pub(crate) fn analyze_shared_modules<'a>(
         module_ids: graph.module_ids,
         exports: graph.exports,
         signatures: graph.signatures,
+        structs: graph.structs,
         local_methods: graph.local_methods,
         scopes: graph.scopes,
         resolved_imports: graph.resolved_imports,
         decls,
+        checked_structs,
         sinks,
         diagnostics,
         shared_lowered,
-        kept_indices,
+        kept_sources,
+        kept_modules: module_refs,
     }
 }
 
@@ -1550,44 +1706,66 @@ pub(crate) fn analyze_shared_modules<'a>(
 pub fn check_parsed_modules(
     modules: &[(&str, &Module)],
 ) -> Result<CheckedProject, Vec<ProjectDiagnostic>> {
-    let inputs: Vec<(&str, &str, &Module)> = modules.iter().map(|&(p, m)| (p, "", m)).collect();
-    let analyzed = analyze_shared_modules(&inputs, false);
-    if !analyzed.diagnostics.is_empty() {
-        return Err(analyzed.diagnostics);
+    check_parsed_modules_with_context(modules, Arc::new(PackageImportContext::default()))
+}
+
+/// Same as [`check_parsed_modules`], resolving package imports via `import_context`.
+pub fn check_parsed_modules_with_context(
+    modules: &[(&str, &Module)],
+    import_context: Arc<PackageImportContext>,
+) -> Result<CheckedProject, Vec<ProjectDiagnostic>> {
+    let (mounted_notist, mut parse_diags) = parse_mounted_notist_modules(&import_context);
+    let mut seen: std::collections::HashSet<String> = modules
+        .iter()
+        .map(|&(p, _)| normalize_module_key(p).unwrap_or_else(|| p.to_owned()))
+        .collect();
+    let mut inputs: Vec<(&str, &str, &Module)> =
+        Vec::with_capacity(modules.len() + mounted_notist.len());
+    for &(p, m) in modules {
+        inputs.push((p, "", m));
+    }
+    for (path, src, module) in &mounted_notist {
+        if seen.insert(path.clone()) {
+            inputs.push((path.as_str(), src.as_ref(), module));
+        }
+    }
+    let analyzed = analyze_shared_modules_with_context(&inputs, false, &import_context);
+    if !parse_diags.is_empty() || !analyzed.diagnostics.is_empty() {
+        parse_diags.extend(analyzed.diagnostics);
+        return Err(parse_diags);
     }
     let shared_lowered = analyzed
         .shared_lowered
         .expect("clean shared modules always produce SharedLowered");
 
+    let struct_schemas = collect_struct_schemas(&analyzed.structs);
     Ok(CheckedProject {
         inner: Arc::new(CheckedProjectInner {
             module_paths: analyzed.module_paths,
             module_ids: analyzed.module_ids,
             exports: analyzed.exports,
             signatures: analyzed.signatures,
+            structs: analyzed.structs,
+            struct_schemas,
             local_methods: analyzed.local_methods,
             scopes: analyzed.scopes,
             decls: analyzed.decls,
+            checked_structs: analyzed.checked_structs,
+            import_context,
         }),
         replacements: HashMap::new(),
         shared_lowered,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bind_module_imports(
+fn bind_import_bindings(
     module_path: &str,
     mut bindings: HashMap<String, Binding>,
-    local_methods: &HashMap<(Type, String), MethodSig>,
     resolved_imports: &[(&Import, ModuleId)],
     all_module_paths: &[String],
     all_exports: &[HashMap<String, Binding>],
-    all_local_methods: &[HashMap<(Type, String), MethodSig>],
     diagnostics: &mut Vec<ProjectDiagnostic>,
-) -> ModuleScope {
-    let mut methods = local_methods.clone();
-    let mut imported_method_sources: HashMap<(Type, String), ModuleId> = HashMap::new();
-
+) -> HashMap<String, Binding> {
     for &(import, target_id) in resolved_imports {
         let target_exports = &all_exports[target_id.0];
         match &import.kind {
@@ -1664,7 +1842,21 @@ fn bind_module_imports(
                 }
             }
         }
+    }
+    bindings
+}
 
+fn bind_import_methods(
+    module_path: &str,
+    local_methods: &HashMap<(Type, String), MethodSig>,
+    resolved_imports: &[(&Import, ModuleId)],
+    all_local_methods: &[HashMap<(Type, String), MethodSig>],
+    diagnostics: &mut Vec<ProjectDiagnostic>,
+) -> HashMap<(Type, String), MethodSig> {
+    let mut methods = local_methods.clone();
+    let mut imported_method_sources: HashMap<(Type, String), ModuleId> = HashMap::new();
+
+    for &(import, target_id) in resolved_imports {
         let mut target_methods: Vec<(&(Type, String), &MethodSig)> =
             all_local_methods[target_id.0].iter().collect();
         target_methods.sort_by(|((_, a), _), ((_, b), _)| a.cmp(b));
@@ -1693,6 +1885,35 @@ fn bind_module_imports(
         }
     }
 
+    methods
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_module_imports(
+    module_path: &str,
+    bindings: HashMap<String, Binding>,
+    local_methods: &HashMap<(Type, String), MethodSig>,
+    resolved_imports: &[(&Import, ModuleId)],
+    all_module_paths: &[String],
+    all_exports: &[HashMap<String, Binding>],
+    all_local_methods: &[HashMap<(Type, String), MethodSig>],
+    diagnostics: &mut Vec<ProjectDiagnostic>,
+) -> ModuleScope {
+    let bindings = bind_import_bindings(
+        module_path,
+        bindings,
+        resolved_imports,
+        all_module_paths,
+        all_exports,
+        diagnostics,
+    );
+    let methods = bind_import_methods(
+        module_path,
+        local_methods,
+        resolved_imports,
+        all_local_methods,
+        diagnostics,
+    );
     ModuleScope { bindings, methods }
 }
 
@@ -1807,27 +2028,40 @@ fn resilient_topological_order(
     order
 }
 
-/// Normalize a relative POSIX-style virtual module path (collapsing `.` and `..`).
-/// Returns `None` for empty paths, absolute paths, or paths escaping the root.
-pub fn normalize_path(path: &str) -> Option<String> {
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
-        return None;
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
+pub(crate) fn parse_mounted_notist_modules(
+    import_context: &PackageImportContext,
+) -> (Vec<(String, Arc<str>, Module)>, Vec<ProjectDiagnostic>) {
+    let notist_id = PackageId::notist();
+    let mut parsed_modules = Vec::with_capacity(import_context.notist_modules.len());
+    let mut diagnostics = Vec::new();
+    for (rel_path, source) in &import_context.notist_modules {
+        let mod_path = notist_id.module_path(rel_path);
+        let parsed = parse_file(&mod_path, source);
+        for diag in parsed.diagnostics {
+            diagnostics.push(ProjectDiagnostic {
+                module: mod_path.clone(),
+                kind: ProjectDiagnosticKind::Parse(diag),
+            });
         }
+        parsed_modules.push((mod_path, Arc::clone(source), parsed.program.root));
     }
-    if parts.is_empty() {
-        None
+    (parsed_modules, diagnostics)
+}
+
+pub fn normalize_module_key(path: &str) -> Option<String> {
+    if is_canonical_package_module(path) {
+        Some(path.to_owned())
     } else {
-        Some(parts.join("/"))
+        normalize_path(path)
     }
+}
+
+/// Normalize a relative POSIX-style virtual module path (collapsing `.` and `..`).
+/// Routes through the single canonical relative-path validator so leading `/`,
+/// backslashes, control chars, escapes above root, and post-normalization URL
+/// schemes or Windows drive prefixes are all rejected uniformly.
+pub fn normalize_path(path: &str) -> Option<String> {
+    crate::path::normalize_relative_path(path).ok()
 }
 
 /// Resolve a relative import path against a normalized importing module path.
@@ -1873,6 +2107,18 @@ fn is_valid_binding_ident(name: &str) -> bool {
     }
     !matches!(
         name,
-        "import" | "as" | "fn" | "where" | "match" | "let" | "if" | "else" | "true" | "false"
+        "import"
+            | "as"
+            | "struct"
+            | "fn"
+            | "where"
+            | "match"
+            | "let"
+            | "for"
+            | "in"
+            | "if"
+            | "else"
+            | "true"
+            | "false"
     )
 }

@@ -11,10 +11,30 @@ from pathlib import Path
 
 
 def annotation(**values):
-    return "@!(" + ", ".join(
-        f"{key}: {json.dumps(value, ensure_ascii=False)}"
-        for key, value in values.items()
-    ) + ")\n\n"
+    page_keys = ("title", "template", "draft")
+    page_fields = {k: values[k] for k in page_keys if k in values}
+    extra_fields = {k: v for k, v in values.items() if k not in page_keys}
+    lines = []
+    if page_fields:
+        lines.append('#import "notist/ssg": Page')
+        lines.append(
+            "@!Page { "
+            + ", ".join(
+                f"{key}: {json.dumps(value, ensure_ascii=False)}"
+                for key, value in page_fields.items()
+            )
+            + " }"
+        )
+    if extra_fields:
+        lines.append(
+            "@!{"
+            + ", ".join(
+                f"{key}: {json.dumps(value, ensure_ascii=False)}"
+                for key, value in extra_fields.items()
+            )
+            + "}"
+        )
+    return "\n".join(lines) + "\n\n"
 
 
 def generate(request, manifest_path):

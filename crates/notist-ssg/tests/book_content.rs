@@ -37,15 +37,15 @@ fn text_inputs_become_body_content_without_becoming_published_assets_or_componen
     let mut vault = Vault::new(resources(&[
         (
             "README.md",
-            "#import \"./views/lib.not\" as view\n\n# Home\n\n#view.show(\"./private/input.txt\")",
+            "#import \"./views/lib.not\" as view\n\n# Home\n\n#view.show(p\"./private/input.txt\")",
         ),
         (
             "two.md",
-            "#import \"./views/lib.not\" as view\n\n# Two\n\n#view.show(\"./private/input.txt\")",
+            "#import \"./views/lib.not\" as view\n\n# Two\n\n#view.show(p\"./private/input.txt\")",
         ),
         (
             "views/lib.not",
-            "fn show(source: String) -> Block { para(text(read_text(source))) }",
+            "fn show(source: Path) -> Block { para(text(read_text(source))) }",
         ),
         ("private/input.txt", "正文 <script> & private"),
     ]));
@@ -63,8 +63,8 @@ fn text_inputs_become_body_content_without_becoming_published_assets_or_componen
 
 #[test]
 fn structured_inputs_are_shared_static_and_never_published() {
-    let page = "#import \"./views/lib.not\" as view\n#view.show(\"./private/items.json\")";
-    let module = "fn show(source: String) -> Block { let root = read_json(source); para(text(root.get(\"name\").as_string(\"\"))) }";
+    let page = "#import \"./views/lib.not\" as view\n#view.show(p\"./private/items.json\")";
+    let module = "fn show(source: Path) -> Block { let root = read_json(source); para(text(root.get(\"name\").as_string(\"\"))) }";
     let mut vault = Vault::new(resources(&[
         ("README.md", page),
         ("two.md", page),
@@ -176,7 +176,7 @@ fn default_theme_escapes_titles_and_encodes_explicit_outline_ids() {
         ),
         (
             "中文 文档.md",
-            "@(id: \"中文 &?#/\")\n# Native & title\n\nNative body",
+            "@{ id: \"中文 &?#/\" }\n# Native & title\n\nNative body",
         ),
     ]);
     let home = html(&site, "index.html");
@@ -425,7 +425,7 @@ fn colliding_readmes_and_file_directory_routes_fail() {
 fn explicit_section_ids_and_duplicate_slugs_use_one_outline() {
     let site = render(&[(
         "README.md",
-        "@(id: \"hello\")\n# Custom\n\n## Hello\n\n## Hello\n\n[Link](#hello-3)",
+        "@{ id: \"hello\" }\n# Custom\n\n## Hello\n\n## Hello\n\n[Link](#hello-3)",
     )]);
     let page = &site.pages[0];
     assert_eq!(
@@ -807,9 +807,9 @@ fn document_annotations_reach_page_navigation_and_breadcrumb_templates() {
     let mut vault = Vault::new(resources(&[
         (
             "README.md",
-            "@!(model_id: \"<home> & root\")\n@!(enabled: false)\n@!(rank: 7)\n@!(tags: (\"one\", \"two\"))\n# Home\n\n@(heading_only: \"private\")\n## Topic",
+            "@!{ model_id: \"<home> & root\" }\n@!{ enabled: false }\n@!{ rank: 7 }\n@!{ tags: (\"one\", \"two\") }\n# Home\n\n@{ heading_only: \"private\" }\n## Topic",
         ),
-        ("child.md", "@!(model_id: \"child\")\n# Child"),
+        ("child.md", "@!{ model_id: \"child\" }\n# Child"),
         (
             "SUMMARY.md",
             "- [Named home](README.md)\n  - [Child](child.md)\n- Future\n",

@@ -1,5 +1,5 @@
 use notist_core::{
-    AttrValue, BlockKind, InlineKind, MarkdownFrontend, TableAlign, parse_file_with_frontends,
+    BlockKind, Data, InlineKind, MarkdownFrontend, TableAlign, parse_file_with_frontends,
     parse_markdown_document,
 };
 
@@ -14,7 +14,7 @@ fn tag(label: String) -> Inline {
 }
 "#;
     let md = r#"
-@!(title: "MD Title", draft: false)
+@!{ title: "MD Title", draft: false }
 #import "./ui.not" as ui
 
 # Heading One
@@ -51,9 +51,9 @@ $$
 
     assert_eq!(
         doc.node().attrs.get("title"),
-        Some(&AttrValue::String("MD Title".into()))
+        Some(&Data::String("MD Title".into()))
     );
-    assert_eq!(doc.node().attrs.get("draft"), Some(&AttrValue::Bool(false)));
+    assert_eq!(doc.node().attrs.get("draft"), Some(&Data::Bool(false)));
 
     let plain = doc.plain_text();
     assert!(plain.contains("Heading One"), "plain: {plain}");
@@ -79,12 +79,12 @@ fn markdown_supports_inline_and_block_attrs_plus_mid_doc_import_and_ide_analysis
     let md = r#"
 # Summary
 
-- @(collapsed: true)Section Group
+- @{ collapsed: true }Section Group
   - [Intro](./intro.md)
 
 #import "./ui.not" as ui
 
-@(id: "sec-1")
+@{ id: "sec-1" }
 ## Details #ui.badge("v2")
 "#;
     let parsed_md = parse_file_with_frontends("doc.md", md, &[&MarkdownFrontend]);
@@ -97,7 +97,7 @@ fn markdown_supports_inline_and_block_attrs_plus_mid_doc_import_and_ide_analysis
     ])
     .expect("checks cleanly");
     let doc = project.eval_document("doc.md").expect("evaluates");
-    let BlockKind::Fragment(children) = &doc.node().kind else {
+    let BlockKind::Fragment(children) = &doc.doc_body().node().kind else {
         panic!("expected fragment");
     };
     let BlockKind::List { items, .. } = &children[1].node().kind else {
@@ -111,7 +111,7 @@ fn markdown_supports_inline_and_block_attrs_plus_mid_doc_import_and_ide_analysis
     };
     assert_eq!(
         label.node().attrs.get("collapsed"),
-        Some(&AttrValue::Bool(true))
+        Some(&Data::Bool(true))
     );
     assert_eq!(label.plain_text().trim(), "Section Group");
 
@@ -142,7 +142,7 @@ Some ~~removed~~ text.
     let project = notist_core::check_parsed_modules(&[("post.md", &parsed.program.root)])
         .expect("checks cleanly");
     let doc = project.eval_document("post.md").expect("evaluates");
-    let BlockKind::Fragment(children) = &doc.node().kind else {
+    let BlockKind::Fragment(children) = &doc.doc_body().node().kind else {
         panic!("expected fragment");
     };
     let BlockKind::Paragraph(inl) = &children[0].node().kind else {
@@ -186,14 +186,14 @@ Some ~~removed~~ text.
 #[test]
 fn markdown_supports_hash_content_literals_for_block_and_inline_grouping() {
     let md = r#"
-@(agents: "keep")
+@{ agents: "keep" }
 #[
 First paragraph.
 
 Second paragraph.
 ]
 
-Inline @(class: "badge")#[**hi**] and #[chained].with_attr("role", "note").
+Inline @{ class: "badge" }#[**hi**] and #[chained].with_attr("role", "note").
 "#;
     let parsed = parse_markdown_document(md);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -201,7 +201,7 @@ Inline @(class: "badge")#[**hi**] and #[chained].with_attr("role", "note").
         .expect("checks cleanly");
     let doc = project.eval_document("doc.md").expect("evaluates");
 
-    let BlockKind::Fragment(children) = &doc.node().kind else {
+    let BlockKind::Fragment(children) = &doc.doc_body().node().kind else {
         panic!("expected root fragment, got {doc}");
     };
     assert_eq!(children.len(), 2);
@@ -209,14 +209,14 @@ Inline @(class: "badge")#[**hi**] and #[chained].with_attr("role", "note").
     // 1. Block-level `#[...]` preserves its annotated fragment shell.
     assert_eq!(
         children[0].node().attrs.get("agents"),
-        Some(&AttrValue::String("keep".into()))
+        Some(&Data::String("keep".into()))
     );
     let BlockKind::Fragment(grouped) = &children[0].node().kind else {
         panic!("expected grouped block fragment, got {}", children[0]);
     };
     assert_eq!(grouped.len(), 2);
 
-    // 2. Inline-level `#[...]` with `@(...)` and chained `.with_attr(...)`.
+    // 2. Inline-level `#[...]` with `@{ ... }` and chained `.with_attr(...)`.
     let BlockKind::Paragraph(para) = &children[1].node().kind else {
         panic!("expected paragraph, got {}", children[1]);
     };
@@ -226,13 +226,13 @@ Inline @(class: "badge")#[**hi**] and #[chained].with_attr("role", "note").
     assert!(
         inlines
             .iter()
-            .any(|node| node.node().attrs.get("class") == Some(&AttrValue::String("badge".into()))),
+            .any(|node| node.node().attrs.get("class") == Some(&Data::String("badge".into()))),
         "expected inline badge group in {para}"
     );
     assert!(
         inlines
             .iter()
-            .any(|node| node.node().attrs.get("role") == Some(&AttrValue::String("note".into()))),
+            .any(|node| node.node().attrs.get("role") == Some(&Data::String("note".into()))),
         "expected chained .with_attr inline group in {para}"
     );
 }

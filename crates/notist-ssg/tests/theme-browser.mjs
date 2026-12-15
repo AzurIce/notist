@@ -1,12 +1,12 @@
 // Real-browser smoke tests, without npm dependencies (Node 22+ and Chromium).
-// Build the grammar module WASM first (modules/grammar/justfile), then:
+// Ensure packages are fetched (`cargo run -p notist-cli -- fetch`), then:
 // cargo build -p notist-cli && node crates/notist-ssg/tests/theme-browser.mjs
 // Optional: CHROMIUM, NOTIST_BIN, THEME_SCREENSHOT_DIR.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -26,13 +26,14 @@ try {
   await mkdir(join(vault, 'notes'), { recursive: true });
   await mkdir(join(vault, '_logs'), { recursive: true });
   await mkdir(join(vault, 'empty'), { recursive: true });
-  await writeFile(join(vault, 'Notist.toml'), `[package]\nname = "field-notes"\n[site]\ncontent = "."\ntitle = "Field Notes"\ntheme = "builtins.book"\ndirectory_urls = true\ncopy_content_assets = false\nextensions.builtins.book = { select = true }\nstyles = ["custom/first.css", "custom/last.css"]\nscripts = ["custom/first.js", "custom/last.js"]\n`);
+  await writeFile(join(vault, 'Notist.toml'), `[package]\nname = "field-notes"\n[dependencies]\ngrammar = { git = "https://github.com/AzurIce/notist-components" }\n[site]\ncontent = "."\ntitle = "Field Notes"\ntheme = "builtins.book"\ndirectory_urls = true\ncopy_content_assets = false\nextensions.builtins.book = { select = true }\nstyles = ["custom/first.css", "custom/last.css"]\nscripts = ["custom/first.js", "custom/last.js"]\n`);
+  await copyFile(join(repository, 'Notist.lock'), join(vault, 'Notist.lock'));
   await mkdir(join(vault, 'custom'), { recursive: true });
   await writeFile(join(vault, 'custom/first.css'), ':root[data-brand="custom"] { --accent: #6d28d9; }');
   await writeFile(join(vault, 'custom/last.css'), ':root[data-brand="custom"] { --accent: #7040b8; }');
   await writeFile(join(vault, 'custom/first.js'), 'window.readerExtensions = ["first"]; window.themeReady = document.documentElement.classList.contains("js");');
   await writeFile(join(vault, 'custom/last.js'), 'window.readerExtensions.push("last");');
-  await writeFile(join(vault, 'lib.not'), `import ${JSON.stringify(relative(vault, join(repository, 'modules/grammar/lib.not')))} as grammar;`);
+  await writeFile(join(vault, 'lib.not'), `import "grammar" as grammar;`);
   await writeFile(join(vault, 'README.md'), `# 文字、代码与思考
 
 好的工具让表达变得自然。这里记录关于语言、软件与写作的思考：让技术清晰，也让文字保有自己的节奏。
@@ -109,7 +110,7 @@ ${paragraph}
 
 Read the [native document](native.md#中文%20%26%3F%23%2F) or return [home](../README.md).
 `);
-  await writeFile(join(vault, 'notes/native.md'), `@(id: "中文 &?#/")
+  await writeFile(join(vault, 'notes/native.md'), `@{ id: "中文 &?#/" }
 # 原生文档与特殊锚点
 
 这是一个原生 Notist 页面，用来验证中文排版与锚点定位。
@@ -128,14 +129,14 @@ hello, notist
 text(text: String) -> InlineContent
 \`\`\`
 
-#import "${relative(vault, join(repository, 'modules/grammar/lib.not'))}" as grammar;\n#grammar.diagram(r#"""
+#import "grammar" as grammar;\n#grammar.diagram(r#"""
 lex Token -> \`word\` | \`(\` Token \`)\`;
 syntax PlainText -> Token;
 """#)
 `);
   await writeFile(join(vault, 'plain.md'), 'A page without headings still has a complete reading surface.');
   await writeFile(join(vault, 'notes/README.md'), '# Notes\n\nWriting and examples.');
-  const grammarImport = `#import ${JSON.stringify(relative(vault, join(repository, 'modules/grammar/lib.not')))} as grammar;`;
+  const grammarImport = '#import "grammar" as grammar;';
   const brokenGrammar = 'syntax Broken -> (';
   const unsafeGrammar = 'syntax Safe -> `<script>globalThis.grammarInjected = true</script>`;';
   await writeFile(join(vault, 'broken.md'), `# Invalid grammar\n\n${grammarImport}\n#grammar.diagram(${JSON.stringify(brokenGrammar)})`);
@@ -145,7 +146,9 @@ syntax PlainText -> Token;
     const suffix = String(index).padStart(2, '0');
     await writeFile(join(vault, `_logs/more${suffix}.md`), `# Archive ${suffix}\n\nAnother log entry.`);
   }
-  await writeFile(join(vault, 'SUMMARY.md'), `# Summary
+  await writeFile(join(vault, 'SUMMARY.md'), `#import "notist/ssg/book": Collapsed
+
+# Summary
 
 [Home](README.md)
 
@@ -168,7 +171,7 @@ syntax PlainText -> Token;
 
 # Archive
 
-- @(collapsed: true)[History](_logs/)
+- @Collapsed[History](_logs/)
 - [Empty](empty/)
 `);
   const build = spawnSync(process.env.NOTIST_BIN || join(repository, 'target/debug/notist'), ['build', '--config', join(vault, 'Notist.toml'), '--out-dir', output], { encoding: 'utf8' });

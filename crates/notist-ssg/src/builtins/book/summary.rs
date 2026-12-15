@@ -4,7 +4,7 @@
 //! document title, prefix/suffix links, part headings, chapter lists
 //! and separators follow mdBook's SUMMARY structure. Directory discovery,
 //! unlinked chapters and collapsed branches extend the chapter-list syntax.
-use notist_core::{AttrValue, Block, BlockKind, Inline, InlineKind};
+use notist_core::{Block, BlockKind, Inline, InlineKind};
 use crate::{Diagnostic, Phase, TextRange};
 use notist::{Resources, resources::ResourceKind};
 use std::{
@@ -102,8 +102,8 @@ fn collect_inline_links<'a>(inline: &'a Inline, out: &mut Vec<&'a Inline>, has_i
         | InlineKind::Underline(inner) => {
             collect_inline_links(inner, out, has_image);
         }
-        InlineKind::Link { .. } => out.push(inline),
-        InlineKind::Image { .. } => {
+        InlineKind::Link { .. } | InlineKind::LinkPath { .. } => out.push(inline),
+        InlineKind::Image { .. } | InlineKind::ImagePath { .. } => {
             if has_image.is_none() {
                 *has_image = Some(to_range(inline.node().span));
             }
@@ -115,6 +115,7 @@ fn collect_inline_links<'a>(inline: &'a Inline, out: &mut Vec<&'a Inline>, has_i
 /// Transparent containers carry no structure of their own.
 fn flatten<'a>(block: &'a Block, blocks: &mut Vec<&'a Block>) {
     match &block.node().kind {
+        BlockKind::Document(body) => flatten(body, blocks),
         BlockKind::Fragment(children) => {
             for child in children.iter() {
                 flatten(child, blocks);
@@ -229,27 +230,15 @@ fn entry(item: &Block, errors: &mut Vec<Diagnostic>) -> Option<Entry> {
         unreachable!()
     };
 
-    let collapsed_attr = label_node
-        .node()
-        .attrs
-        .get("collapsed")
-        .or_else(|| {
-            inline_children(label_inline)
-                .into_iter()
-                .find(|child| !is_blank_inline(child))
-                .and_then(|child| child.node().attrs.get("collapsed"))
-        });
-    let collapsed = match collapsed_attr {
-        None => false,
-        Some(AttrValue::Bool(value)) => *value,
-        Some(_) => {
-            errors.push(diagnostic(
-                item_span,
-                "structure entry `collapsed` must be a boolean",
-            ));
-            false
-        }
-    };
+    let first_non_blank = inline_children(label_inline)
+        .into_iter()
+        .find(|child| !is_blank_inline(child));
+    let collapsed_id = crate::book_collapsed_type_id();
+    let collapsed = item.node().attrs.has_typed(&collapsed_id)
+        || label_node.node().attrs.has_typed(&collapsed_id)
+        || first_non_blank
+            .as_ref()
+            .is_some_and(|child| child.node().attrs.has_typed(&collapsed_id));
 
     let (label, target) = interpret_label(label_inline, to_range(label_node.node().span), errors)?;
     let children = nested

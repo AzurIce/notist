@@ -57,7 +57,7 @@ fn branch_open(output: &str, title: &str) -> bool {
 fn markdown_summary_discovers_directories_and_supports_collapsed_branches() {
     for marker in ["-", "*", "+"] {
         let summary = format!(
-            "# Summary\n\n[Home](README.md)\n\n# Archive\n\n{marker} @(collapsed: true)[History](_logs/)\n{marker} [Pinned](_logs/entry10.md)\n"
+            "#import \"notist/ssg/book\": Collapsed\n\n# Summary\n\n[Home](README.md)\n\n# Archive\n\n{marker} @Collapsed[History](_logs/)\n{marker} [Pinned](_logs/entry10.md)\n"
         );
         let site = render(&[
             ("README.md", "# Home"),
@@ -150,7 +150,7 @@ fn collapsed_branches_open_only_for_current_descendants_and_other_branches_defau
         ("_logs/2026/new.md", "# New"),
         (
             "SUMMARY.md",
-            "- [Home](README.md)\n- [Guide](guide/)\n- @(collapsed: true)[History](_logs/)\n  - @(collapsed: true)[Year](_logs/2026/)",
+            "#import \"notist/ssg/book\": Collapsed\n\n- [Home](README.md)\n- [Guide](guide/)\n- @Collapsed[History](_logs/)\n  - @Collapsed[Year](_logs/2026/)",
         ),
     ]);
     let home = html(&site, "index.html");
@@ -180,7 +180,7 @@ fn collapsing_applies_to_explicit_pages_unlinked_chapters_and_drafts_without_cha
         ("e.md", "# E"),
         (
             "SUMMARY.md",
-            "- [Home](README.md)\n- @(collapsed: true)[A](a.md)\n  - [B](b.md)\n- @(collapsed: true)\n  Group\n  - [C](c.md)\n- @(collapsed: true)[Draft]()\n  - [D](d.md)\n- @(collapsed: false)[Open group]()\n  - [E](e.md)",
+            "#import \"notist/ssg/book\": Collapsed\n\n- [Home](README.md)\n- @Collapsed[A](a.md)\n  - [B](b.md)\n- @Collapsed\n  Group\n  - [C](c.md)\n- @Collapsed[Draft]()\n  - [D](d.md)\n- [Open group]()\n  - [E](e.md)",
         ),
     ];
     let site = render(&files);
@@ -207,31 +207,15 @@ fn collapsing_applies_to_explicit_pages_unlinked_chapters_and_drafts_without_cha
 }
 
 #[test]
-fn collapsed_annotations_require_booleans() {
-    for label in [
-        "@(collapsed: \"true\")[History](_logs/)",
-        "@(collapsed: 1)\n  Group",
-    ] {
-        let source = format!("- [Home](README.md)\n- {label}\n  - [A](_logs/a.md)");
-        let error = fail(&[
-            ("README.md", "# Home"),
-            ("_logs/a.md", "# A"),
-            ("SUMMARY.md", &source),
-        ]);
-        let Error::Diagnostics(errors) = error else {
-            panic!("expected source diagnostics: {error}")
-        };
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.path == Path::new("/vault/SUMMARY.md")
-                    && error
-                        .diagnostic
-                        .message
-                        .contains("`collapsed` must be a boolean")),
-            "{errors:?}"
-        );
-    }
+fn legacy_anonymous_collapsed_keys_are_ignored_in_favor_of_typed_protocol() {
+    let summary = "- [Home](README.md)\n- @{ collapsed: true }[History](_logs/)\n  - [A](_logs/a.md)";
+    let site = render(&[
+        ("README.md", "# Home"),
+        ("_logs/a.md", "# A"),
+        ("SUMMARY.md", summary),
+    ]);
+    // Legacy anonymous `@{ collapsed: true }` is ignored; branch remains open by default.
+    assert!(branch_open(&html(&site, "index.html"), "History"));
 }
 
 #[test]
@@ -275,7 +259,7 @@ fn declared_structure_orders_pages_and_chapters_without_pages() {
 
 #[test]
 fn plain_list_entries_keep_labels_and_hierarchy_in_both_summary_formats() {
-    let native = "# 目录\n\n- [架构](architecture.md)\n- 玩法设计\n  - [Demo 策划案](gameplay/demo.md)\n  - [多层地形与物流规则](gameplay/rules.md)\n- 资产与表现\n  - 模型\n    - [建筑模型管线](assets/models.md)\n- 测试与发布\n  - [综合工厂验收](testing/check.md)\n\n---\n\n# 附录\n\n- @(collapsed: true)Notist 组件\n  - [组件](components/widget.md)\n- 空章节\n- [草稿]()";
+    let native = "#import \"notist/ssg/book\": Collapsed\n\n# 目录\n\n- [架构](architecture.md)\n- 玩法设计\n  - [Demo 策划案](gameplay/demo.md)\n  - [多层地形与物流规则](gameplay/rules.md)\n- 资产与表现\n  - 模型\n    - [建筑模型管线](assets/models.md)\n- 测试与发布\n  - [综合工厂验收](testing/check.md)\n\n---\n\n# 附录\n\n- @Collapsed\n  Notist 组件\n  - [组件](components/widget.md)\n- 空章节\n- [草稿]()";
     let markdown = native
         .replace("# 目录", "# 目录")
         .replace("# 附录", "# 附录");
@@ -320,12 +304,12 @@ fn plain_list_entries_keep_labels_and_hierarchy_in_both_summary_formats() {
 fn root_page_keeps_its_declared_peers_children_and_position() {
     for (summary, navigation, titles) in [
         (
-            "- @(collapsed: true)[Home](README.md)\n  - [Intro](intro.md)\n- Guide\n  - [Start](guide/start.md)\n- [Last](last.md)",
+            "#import \"notist/ssg/book\": Collapsed\n\n- @Collapsed[Home](README.md)\n  - [Intro](intro.md)\n- Guide\n  - [Start](guide/start.md)\n- [Last](last.md)",
             "[Home:(Intro)][Guide:(Start)][Last:]",
             vec!["Home body", "Intro body", "Start body", "Last body"],
         ),
         (
-            "- Guide\n  - [Start](guide/start.md)\n- @(collapsed: true)[Home](README.md)\n  - [Intro](intro.md)\n- [Last](last.md)",
+            "#import \"notist/ssg/book\": Collapsed\n\n- Guide\n  - [Start](guide/start.md)\n- @Collapsed[Home](README.md)\n  - [Intro](intro.md)\n- [Last](last.md)",
             "[Guide:(Start)][Home:(Intro)][Last:]",
             vec!["Start body", "Home body", "Intro body", "Last body"],
         ),
@@ -1039,4 +1023,53 @@ fn handwritten_numbers_are_preserved_in_navigation_and_breadcrumbs() {
             ["Home", "Guide body", "Deep body", "9. Archive"]
         );
     }
+}
+
+#[test]
+fn builtin_notist_ssg_book_collapsed_annotation_works_in_summary_and_rejects_legacy_notist_book() {
+    let summary = "\
+#import \"notist/ssg/book\": Collapsed
+#import \"notist/ssg/book\" as b
+
+# Summary
+
+[Home](README.md)
+
+- @Collapsed[History](_logs/)
+- @b.Collapsed[Notes](_notes/)
+- @{ collapsed: true }[Archive](_archive/)
+";
+    let site = render(&[
+        ("README.md", "# Home"),
+        ("_logs/entry1.md", "# One"),
+        ("_notes/note1.md", "# Note One"),
+        ("_archive/old.md", "# Old"),
+        ("SUMMARY.md", summary),
+    ]);
+    let index = html(&site, "index.html");
+    assert!(!branch_open(&index, "History"));
+    assert!(!branch_open(&index, "Notes"));
+    // Legacy anonymous `@{ collapsed: true }` is ignored by SSG book protocol.
+    assert!(branch_open(&index, "Archive"));
+    assert!(branch_open(&html(&site, "_logs/entry1/index.html"), "History"));
+    assert!(branch_open(&html(&site, "_notes/note1/index.html"), "Notes"));
+    assert!(branch_open(&html(&site, "_archive/old/index.html"), "Archive"));
+
+    // Legacy removed `"notist/book"` produces a clean missing-module error.
+    let legacy_summary = "\
+#import \"notist/book\": Collapsed
+
+# Summary
+
+- @Collapsed[History](_logs/)
+";
+    let err = fail(&[
+        ("README.md", "# Home"),
+        ("_logs/entry1.md", "# One"),
+        ("SUMMARY.md", legacy_summary),
+    ]);
+    assert!(
+        err.to_string().contains("notist/book"),
+        "expected missing module error for legacy notist/book, got: {err}"
+    );
 }

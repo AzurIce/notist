@@ -1,6 +1,6 @@
 // Inline / Block content types, flank-based `[...]` literals, trailing `[...]`
 // call sugar, generic `<C: Type>` polymorphism with `where` + `match C`,
-// `@(...)` attributes, `sectionize()`, and bottom-up immutable tree rewriting.
+// `@{ ... }` attributes, `sectionize()`, and bottom-up immutable tree rewriting.
 
 fn decorate<C: Type>[content: C] -> C
 where C == Inline || C == Block
@@ -29,10 +29,10 @@ fn build_doc() -> Block {
     ];
 
     [
-        @(id: "intro")
+        @{ id: "intro" }
         # Welcome to #badge
 
-        Write prose with **bold**, *italic*, and @(tag: "key")[docs](https://notist.dev).
+        Write prose with **bold**, *italic*, and @{ tag: "key" }[docs](https://notist.dev).
 
         #note
 

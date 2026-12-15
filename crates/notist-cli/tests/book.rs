@@ -680,12 +680,12 @@ fn book_and_site_rebuilds_refresh_runtime_data_and_missing_results() {
         write(
             root,
             page,
-            &format!("#import \"{import}\" as view\n#view.show(\"{data_arg}\")"),
+            &format!("#import \"{import}\" as view\n#view.show(p\"{data_arg}\")"),
         );
         write(
             root,
             "view.not",
-            r#"fn show(path: String) -> Inline {
+            r#"fn show(path: Path) -> Inline {
             text(read_json(path).get("name").as_string("missing"))
         }"#,
         );

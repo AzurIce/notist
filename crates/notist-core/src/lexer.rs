@@ -10,6 +10,7 @@ pub struct ParseDiagnostic {
 pub(crate) enum TokenKind {
     Import,
     As,
+    Struct,
     Fn,
     Where,
     Match,
@@ -24,6 +25,7 @@ pub(crate) enum TokenKind {
     Int,
     Float,
     String,
+    Path,
     Content,
     LParen,
     RParen,
@@ -58,6 +60,7 @@ impl TokenKind {
         match self {
             Self::Import => "`import`",
             Self::As => "`as`",
+            Self::Struct => "`struct`",
             Self::Fn => "`fn`",
             Self::Where => "`where`",
             Self::Match => "`match`",
@@ -72,6 +75,7 @@ impl TokenKind {
             Self::Int => "integer literal",
             Self::Float => "float literal",
             Self::String => "string literal",
+            Self::Path => "path literal",
             Self::Content => "content literal",
             Self::LParen => "`(`",
             Self::RParen => "`)`",
@@ -176,6 +180,9 @@ fn lex_inner(source: &str, mut comments: Option<&mut Vec<Span>>) -> (Vec<Token>,
             b'r' if i + 1 < len && bytes[i + 1] == b'#' => {
                 i = scan_raw_string(bytes, i, &mut tokens, &mut diagnostics);
             }
+            b'p' if i + 1 < len && bytes[i + 1] == b'"' => {
+                i = scan_path_literal(bytes, i, &mut tokens, &mut diagnostics);
+            }
             b'(' => push_single(&mut tokens, TokenKind::LParen, &mut i),
             b')' => push_single(&mut tokens, TokenKind::RParen, &mut i),
             b'{' => push_single(&mut tokens, TokenKind::LBrace, &mut i),
@@ -237,9 +244,11 @@ fn lex_inner(source: &str, mut comments: Option<&mut Vec<Span>>) -> (Vec<Token>,
                 while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                 }
-                // Only treat `.` as a decimal point when immediately followed by a digit,
-                // so `41.inc()` lexes as Int + Dot + Ident.
-                if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                // Only treat `.` as a decimal point when immediately followed by a digit
+                // AND NOT immediately after a `.` token, so `41.inc()` lexes as Int + Dot + Ident
+                // and chained tuple index `a.0.1` lexes as Ident + Dot + Int + Dot + Int.
+                let after_dot = tokens.last().is_some_and(|t| t.kind == TokenKind::Dot);
+                if !after_dot && i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
                     i += 1;
                     while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                         i += 1;
@@ -264,6 +273,7 @@ fn lex_inner(source: &str, mut comments: Option<&mut Vec<Span>>) -> (Vec<Token>,
                 let kind = match &source[start..i] {
                     "import" => TokenKind::Import,
                     "as" => TokenKind::As,
+                    "struct" => TokenKind::Struct,
                     "fn" => TokenKind::Fn,
                     "where" => TokenKind::Where,
                     "match" => TokenKind::Match,
@@ -388,6 +398,43 @@ fn scan_escaped_string(
     i
 }
 
+fn scan_path_literal(
+    bytes: &[u8],
+    start: usize,
+    tokens: &mut Vec<Token>,
+    diagnostics: &mut Vec<ParseDiagnostic>,
+) -> usize {
+    let len = bytes.len();
+    let mut i = start + 2; // skip `p"`
+    let mut closed = false;
+    while i < len {
+        match bytes[i] {
+            b'\\' if i + 1 < len && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' => {
+                i += 2;
+            }
+            b'"' => {
+                i += 1;
+                closed = true;
+                break;
+            }
+            b'\n' | b'\r' => break,
+            _ => i += 1,
+        }
+    }
+    if closed {
+        tokens.push(Token {
+            kind: TokenKind::Path,
+            span: span(start, i),
+        });
+    } else {
+        diagnostics.push(ParseDiagnostic {
+            span: span(start, i),
+            message: "unterminated path literal".into(),
+        });
+    }
+    i
+}
+
 fn scan_raw_string(
     bytes: &[u8],
     start: usize,
@@ -457,13 +504,14 @@ fn scan_content_literal(
     let mut i = start + 1;
     let mut depth = 1usize;
     let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
 
     while i < len && depth > 0 {
         match bytes[i] {
             b'\\' if i + 1 < len => {
                 i += 2;
             }
-            b'`' if paren_depth == 0 => {
+            b'`' if paren_depth == 0 && brace_depth == 0 => {
                 let tick_start = i;
                 while i < len && bytes[i] == b'`' {
                     i += 1;
@@ -488,8 +536,16 @@ fn scan_content_literal(
                 paren_depth = paren_depth.saturating_sub(1);
                 i += 1;
             }
-            b'"' if paren_depth > 0 => {
-                // Skip string literals inside embedded `#call("]")` / `@(k: "]")`.
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' if paren_depth > 0 || brace_depth > 0 => {
+                // Skip string literals inside embedded `#call("]")`, `@{ k: "]" }`, `@Agent { prompt: "]" }`.
                 i += 1;
                 while i < len {
                     match bytes[i] {

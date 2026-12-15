@@ -59,6 +59,16 @@ pub trait RenderHooks {
         }
     }
 
+    /// Render a `WikiLink` inline node (`[[target]]` / `[[target|label]]`).
+    /// Defaults to delegating to [`Self::render_link`]; workspace-aware renderers
+    /// (LSP preview, SSG) override this to resolve extensionless shortest-unique-suffix targets.
+    fn render_wikilink(&mut self, target: &str, label: &Inline, attrs: &Attrs, out: &mut String)
+    where
+        Self: Sized,
+    {
+        self.render_link(target, label, attrs, out);
+    }
+
     /// Render a `LinkPath` inline node whose target is a typed [`ResourcePath`].
     /// Resolves `target` through [`Self::resolve_path`] + [`Self::is_safe_resolved_url`],
     /// never leaking raw internal paths when unmapped.
@@ -203,6 +213,7 @@ pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
             | InlineKind::Strike(inner)
             | InlineKind::Underline(inner)
             | InlineKind::Link { label: inner, .. }
+            | InlineKind::WikiLink { label: inner, .. }
             | InlineKind::LinkPath { label: inner, .. } => walk_inline(inner, out),
             InlineKind::Custom(custom) => {
                 out.insert((custom.module.to_string(), custom.name.to_string()));
@@ -332,7 +343,8 @@ pub fn collect_resource_paths_with_spans(block: &Block) -> Vec<(ResourcePath, Sp
             | InlineKind::Emph(inner)
             | InlineKind::Strike(inner)
             | InlineKind::Underline(inner)
-            | InlineKind::Link { label: inner, .. } => walk_inline(inner, out),
+            | InlineKind::Link { label: inner, .. }
+            | InlineKind::WikiLink { label: inner, .. } => walk_inline(inner, out),
             InlineKind::LinkPath { target, label } => {
                 out.push((target.clone(), span));
                 walk_inline(label, out);
@@ -460,7 +472,7 @@ fn collect_visible_ids_inline(inline: &Inline, out: &mut Vec<(String, Span)>) {
             }
             collect_visible_ids_inline(inner, out);
         }
-        InlineKind::Link { target, label } => {
+        InlineKind::Link { target, label } | InlineKind::WikiLink { target, label } => {
             if is_safe_url(target)
                 && let Some(Data::String(id)) = node.attrs.get("id")
             {
@@ -638,6 +650,7 @@ fn collect_headings_inline(
         | InlineKind::Strike(inner)
         | InlineKind::Underline(inner)
         | InlineKind::Link { label: inner, .. }
+        | InlineKind::WikiLink { label: inner, .. }
         | InlineKind::LinkPath { label: inner, .. } => {
             collect_headings_inline(inner, used, out);
         }
@@ -1232,6 +1245,9 @@ pub fn render_inline_to<H: RenderHooks>(inline: &Inline, hooks: &mut H, out: &mu
         }
         InlineKind::Link { target, label } => {
             hooks.render_link(target, label, &node.attrs, out);
+        }
+        InlineKind::WikiLink { target, label } => {
+            hooks.render_wikilink(target, label, &node.attrs, out);
         }
         InlineKind::LinkPath { target, label } => {
             hooks.render_link_path(target, label, &node.attrs, out);

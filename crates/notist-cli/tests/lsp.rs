@@ -54,7 +54,7 @@ impl Lsp {
         );
         assert_eq!(
             init["result"]["capabilities"]["completionProvider"]["triggerCharacters"],
-            json!(["#", "@", ".", "/", "\""])
+            json!(["#", "@", ".", "/", "\"", "(", "["])
         );
         assert_eq!(init["result"]["capabilities"]["textDocumentSync"], json!(2));
         assert_eq!(init["result"]["capabilities"]["referencesProvider"], json!(true));
@@ -2601,5 +2601,297 @@ fn startup_work_done_progress_reports_multi_project_indexing_and_empty_workspace
     assert_eq!(
         empty_progress.last().unwrap()["message"],
         json!("Indexed 0 files")
+    );
+}
+
+#[test]
+fn wikilink_resolution_disambiguation_quickfixes_preview_and_completions_in_lsp() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let draft_rel = "scopes/学校/研究生毕设/history/2026-06 开题/Rua/毕设Draft.md";
+    let draft_path = root.join(draft_rel);
+    std::fs::create_dir_all(draft_path.parent().unwrap()).unwrap();
+    let draft_src = "# 毕设开题\n\n## 三个关键问题\n\n正文内容。\n\n## System Overview\n";
+    std::fs::write(&draft_path, draft_src).unwrap();
+
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+    std::fs::write(root.join("a/README.md"), "# Folder A\n").unwrap();
+    std::fs::write(root.join("b/README.md"), "# Folder B\n").unwrap();
+    std::fs::write(root.join("assets/arch.png"), b"\x89PNG").unwrap();
+
+    let index_path = root.join("notes/index.md");
+    let index_src = concat!(
+        "# 笔记索引\n\n",
+        "参考 [[毕设Draft#三个关键问题]] 和 [[Rua/毕设Draft|开题]] 与 [[a/README]]。\n",
+        "冲突 [[README]]。\n",
+        "资产 [[arch.png]] 与错误 [[arch]]。\n",
+    );
+    std::fs::write(&index_path, index_src).unwrap();
+
+    let index_uri = url::Url::from_file_path(&index_path).unwrap().to_string();
+    let draft_uri = url::Url::from_file_path(&draft_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized_with_capabilities(
+        root,
+        json!({ "window": { "workDoneProgress": true } }),
+    );
+    // Wait for initial vault indexing to complete so all vault docs are loaded.
+    loop {
+        let msg = server.until(|m| m["method"] == "$/progress");
+        if msg["params"]["value"]["kind"] == "end" {
+            break;
+        }
+    }
+
+    let diags_msg = server.open(&index_uri, 1, index_src);
+    let diags = diags_msg["params"]["diagnostics"].as_array().unwrap();
+    // Expect ONLY 2 warnings: ambiguous `[[README]]` and broken `[[arch]]`!
+    // `[[毕设Draft#三个关键问题]]`, `[[Rua/毕设Draft|开题]]`, `[[a/README]]`, and `[[arch.png]]`
+    // must produce ZERO warnings!
+    let messages: Vec<&str> = diags
+        .iter()
+        .filter_map(|d| d["message"].as_str())
+        .collect();
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected exactly 2 warnings (ambiguous README + broken arch), got: {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("ambiguous wikilink `README`")),
+        "expected ambiguity warning: {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("broken wikilink `arch`")),
+        "expected broken wikilink warning for extensionless non-doc asset: {messages:?}"
+    );
+
+    // 1. Goto-definition on `[[毕设Draft#三个关键问题]]` (line 2, char 6) -> exact heading line 2 of `毕设Draft.md`
+    let def = server.request(
+        10,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": index_uri },
+            "position": { "line": 2, "character": 6 }
+        }),
+    );
+    assert_eq!(def["result"]["uri"], draft_uri, "def: {def:?}");
+    assert_eq!(def["result"]["range"]["start"]["line"], 2, "def: {def:?}");
+
+    // 2. References (backlinks) on `## 三个关键问题` (line 2, char 4) in `毕设Draft.md`
+    let _ = server.open(&draft_uri, 1, draft_src);
+    let refs = server.request(
+        11,
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": draft_uri },
+            "position": { "line": 2, "character": 4 },
+            "context": { "includeDeclaration": false }
+        }),
+    );
+    let ref_arr = refs["result"].as_array().unwrap();
+    assert_eq!(ref_arr.len(), 1, "expected 1 backlink, got: {ref_arr:?}");
+    assert_eq!(ref_arr[0]["uri"], index_uri);
+    assert_eq!(ref_arr[0]["range"]["start"]["line"], 2);
+
+    // 3. Code Actions (Quick Fixes) on ambiguous `[[README]]` (line 3, char 5..9)
+    let actions = server.request(
+        12,
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": index_uri },
+            "range": {
+                "start": { "line": 3, "character": 5 },
+                "end": { "line": 3, "character": 9 }
+            },
+            "context": { "diagnostics": [] }
+        }),
+    );
+    let action_arr = actions["result"].as_array().unwrap();
+    let new_texts: Vec<&str> = action_arr
+        .iter()
+        .filter_map(|a| a["edit"]["changes"][&index_uri][0]["newText"].as_str())
+        .collect();
+    assert!(
+        new_texts.contains(&"a/README") && new_texts.contains(&"b/README"),
+        "expected a/README & b/README quick fixes, got: {action_arr:?}"
+    );
+
+    // 4. `notist/renderDocument` resolves WikiLink href instead of leaving raw `href="毕设Draft#..."`
+    let rendered = server.request(
+        13,
+        "notist/renderDocument",
+        json!({ "uri": index_uri }),
+    );
+    let html = rendered["result"]["html"].as_str().expect("rendered html");
+    assert!(
+        html.contains("../scopes/学校/研究生毕设/history/2026-06 开题/Rua/毕设Draft.md#三个关键问题"),
+        "expected resolved relative href for wikilink in preview HTML: {html}"
+    );
+    assert!(
+        !html.contains("href=\"毕设Draft"),
+        "raw unresolved wikilink target must not appear in href: {html}"
+    );
+
+    // 5. LSP completions: `[[`, `[[毕设`, `[[毕设Draft#`, `](`, and negative prose guards (`[`, `(`)
+    let comp_src = concat!(
+        "Empty [[]]\n",
+        "Prefix [[毕设]]\n",
+        "Anchor [[毕设Draft#]]\n",
+        "MdLink ![图]()\n",
+        "MdAnchor [a](../a/README.md#)\n",
+        "Prose [link text\n",
+        "Paren (note\n",
+        "Call foo(\n",
+    );
+    server.send(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": index_uri, "version": 2 },
+            "contentChanges": [{ "text": comp_src }]
+        }
+    }));
+    let _ = server.diagnostics(&index_uri, 2);
+
+    // 5a. Empty `[[` (line 0, char 8 -> between `[[` and `]]`)
+    let c0 = server.request(
+        20,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": index_uri },
+            "position": { "line": 0, "character": 8 }
+        }),
+    );
+    let c0_items = c0["result"].as_array().unwrap();
+    let c0_labels: Vec<&str> = c0_items
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(c0_labels.contains(&"毕设Draft"), "c0_labels: {c0_labels:?}");
+    assert!(c0_labels.contains(&"a/README"), "c0_labels: {c0_labels:?}");
+    assert!(c0_labels.contains(&"b/README"), "c0_labels: {c0_labels:?}");
+    assert!(c0_labels.contains(&"arch.png"), "c0_labels: {c0_labels:?}");
+    // Confirm edit range does not eat `]]` (end character stays 8)
+    let draft_item = c0_items.iter().find(|i| i["label"] == "毕设Draft").unwrap();
+    assert_eq!(draft_item["textEdit"]["range"]["start"]["character"], 8);
+    assert_eq!(draft_item["textEdit"]["range"]["end"]["character"], 8);
+
+    // 5b. Chinese prefix `[[毕设` (line 1, char 11 -> before `]]`)
+    let c1 = server.request(
+        21,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": index_uri },
+            "position": { "line": 1, "character": 11 }
+        }),
+    );
+    let c1_labels: Vec<&str> = c1["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert_eq!(c1_labels, vec!["毕设Draft"]);
+
+    // 5c. WikiLink `#` anchor `[[毕设Draft#` (line 2, char 17 -> before `]]`)
+    let c2 = server.request(
+        22,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": index_uri },
+            "position": { "line": 2, "character": 17 }
+        }),
+    );
+    let c2_labels: Vec<&str> = c2["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(c2_labels.contains(&"三个关键问题"), "c2_labels: {c2_labels:?}");
+    assert!(c2_labels.contains(&"system-overview"), "c2_labels: {c2_labels:?}");
+
+    // 5d. Markdown `![图](` (line 3, char 12 -> before `)`) includes workspace assets & docs
+    let c3 = server.request(
+        23,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": index_uri },
+            "position": { "line": 3, "character": 12 }
+        }),
+    );
+    let c3_labels: Vec<&str> = c3["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(c3_labels.contains(&"../assets/arch.png"), "c3_labels: {c3_labels:?}");
+    assert!(c3_labels.contains(&"../a/README.md"), "c3_labels: {c3_labels:?}");
+
+    // 5e. Markdown `#` anchor `[a](../a/README.md#` (line 4, char 28 -> before `)`)
+    let c4 = server.request(
+        24,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": index_uri },
+            "position": { "line": 4, "character": 28 }
+        }),
+    );
+    let c4_labels: Vec<&str> = c4["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(c4_labels.contains(&"folder-a"), "c4_labels: {c4_labels:?}");
+
+    // 5f. Strict context guard: plain `[` and plain `(` in Markdown prose return EMPTY completions!
+    for (req_id, line, ch, desc) in [
+        (25, 5, 7, "plain `[`"),
+        (26, 5, 16, "plain `[link text`"),
+        (27, 6, 7, "prose `(`"),
+        (28, 7, 9, "plain `foo(`"),
+    ] {
+        let resp = server.request(
+            req_id,
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": index_uri },
+                "position": { "line": line, "character": ch }
+            }),
+        );
+        let arr = resp["result"].as_array().unwrap();
+        assert!(
+            arr.is_empty(),
+            "expected empty completions for {desc} at ({line},{ch}), got: {arr:?}"
+        );
+    }
+
+    // 6. CLI `notist check` on a workspace project resolves nested WikiLinks cleanly
+    //    (both single-file `notist check notes/clean_wiki.md` with Notist.toml and directory `notist check .`).
+    let clean_doc = root.join("notes/clean_wiki.md");
+    std::fs::write(&clean_doc, "# Clean\n\nSee [[毕设Draft#三个关键问题]].\n").unwrap();
+    std::fs::write(root.join("Notist.toml"), "[package]\nname = \"vault\"\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_notist"))
+        .arg("check")
+        .arg(&clean_doc)
+        .current_dir(root)
+        .output()
+        .expect("run notist check");
+    assert!(
+        out.status.success(),
+        "notist check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).trim().is_empty(),
+        "expected zero warnings from notist check on valid wikilink, got: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

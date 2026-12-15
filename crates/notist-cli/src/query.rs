@@ -137,7 +137,9 @@ pub fn inline_ctor_name(kind: &InlineKind) -> &str {
         InlineKind::Underline(_) => "underline",
         InlineKind::Raw(_) => "raw",
         InlineKind::Math(_) => "math",
-        InlineKind::Link { .. } | InlineKind::LinkPath { .. } => "link",
+        InlineKind::Link { .. } | InlineKind::WikiLink { .. } | InlineKind::LinkPath { .. } => {
+            "link"
+        }
         InlineKind::Image { .. } | InlineKind::ImagePath { .. } => "image",
         InlineKind::Custom(custom) => custom.name.as_ref(),
     }
@@ -193,7 +195,7 @@ pub fn serialize_inline(inline: &Inline, source: &str) -> Value {
         InlineKind::Raw(code) | InlineKind::Math(code) => {
             obj.insert("value".into(), json!(code.as_ref()));
         }
-        InlineKind::Link { target, label } => {
+        InlineKind::Link { target, label } | InlineKind::WikiLink { target, label } => {
             obj.insert("target".into(), json!(target.as_ref()));
             obj.insert("children".into(), Value::Array(vec![serialize_inline(label, source)]));
         }
@@ -378,7 +380,9 @@ fn collect_inline_matches(
         | InlineKind::Underline(inner) => {
             collect_inline_matches(inner, kind, needle, source, out);
         }
-        InlineKind::Link { label, .. } | InlineKind::LinkPath { label, .. } => {
+        InlineKind::Link { label, .. }
+        | InlineKind::WikiLink { label, .. }
+        | InlineKind::LinkPath { label, .. } => {
             collect_inline_matches(label, kind, needle, source, out);
         }
         InlineKind::Custom(custom) => {

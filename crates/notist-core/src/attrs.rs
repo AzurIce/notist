@@ -183,10 +183,12 @@ pub(crate) fn attach_inline_attrs(
                     InlinePiece::Link {
                         target,
                         label,
+                        kind,
                         span,
                     } => InlinePiece::Link {
                         target,
                         label: attach_inline_attrs(label, diagnostics),
+                        kind,
                         span,
                     },
                     InlinePiece::Attributed {

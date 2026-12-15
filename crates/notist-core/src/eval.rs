@@ -1745,6 +1745,15 @@ fn eval_builtin(
                 span,
             ))
         }
+        BuiltinFn::WikiLink => {
+            let target = take_string(&mut args);
+            let label = take_inline(&mut args);
+            Value::Inline(Inline::new(
+                InlineKind::WikiLink { target, label },
+                Attrs::empty(),
+                span,
+            ))
+        }
         BuiltinFn::LinkPath => {
             let target = take_path(&mut args);
             let label = take_inline(&mut args);

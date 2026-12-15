@@ -22,12 +22,13 @@ pub mod package;
 mod parser;
 pub mod path;
 pub mod text;
+pub mod wikilink;
 
 pub use ast::{
     AttrExpr, BinaryOp, BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Function, Import, ImportKind,
-    ImportMember, InlinePiece, Method, Module, NamedField, Param, Program, Span, StructDecl,
-    StructKind, StructLiteralField, TableAlign, TupleField, Type, TypeMatchArm, TypeParam,
-    TypePattern, UnaryOp, WhereExpr, WhereExprKind,
+    ImportMember, InlinePiece, LinkKind, Method, Module, NamedField, Param, Program, Span,
+    StructDecl, StructKind, StructLiteralField, TableAlign, TupleField, Type, TypeMatchArm,
+    TypeParam, TypePattern, UnaryOp, WhereExpr, WhereExprKind,
 };
 pub use builtin::BuiltinFn;
 pub use check::{
@@ -71,3 +72,11 @@ pub use path::{
     validate_path_literal,
 };
 pub use text::{LineIndex, Utf16OffsetMap, Utf16Position, Utf16Range, heading_slug};
+pub use wikilink::{
+    DOCUMENT_FRONTEND_EXTENSIONS, WikiLinkResolution, format_wikilink_ambiguity_message,
+    has_document_extension, has_document_extension_in, is_document_extension,
+    is_document_extension_in, matches_segment_suffix, resolve_document_anchor,
+    resolve_wikilink_target, resolve_wikilink_target_with_extensions, shortest_unique_wikilink,
+    shortest_unique_wikilink_with_extensions, split_wikilink_raw, strip_document_extension,
+    strip_document_extension_with,
+};

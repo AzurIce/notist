@@ -102,7 +102,9 @@ fn collect_inline_links<'a>(inline: &'a Inline, out: &mut Vec<&'a Inline>, has_i
         | InlineKind::Underline(inner) => {
             collect_inline_links(inner, out, has_image);
         }
-        InlineKind::Link { .. } | InlineKind::LinkPath { .. } => out.push(inline),
+        InlineKind::Link { .. } | InlineKind::WikiLink { .. } | InlineKind::LinkPath { .. } => {
+            out.push(inline)
+        }
         InlineKind::Image { .. } | InlineKind::ImagePath { .. } => {
             if has_image.is_none() {
                 *has_image = Some(to_range(inline.node().span));
@@ -159,7 +161,11 @@ fn interpret_label(
                 .into_iter()
                 .filter(|child| !is_blank_inline(child))
                 .collect();
-            if meaningful.len() != 1 || !matches!(meaningful[0].node().kind, InlineKind::Link { .. })
+            if meaningful.len() != 1
+                || !matches!(
+                    meaningful[0].node().kind,
+                    InlineKind::Link { .. } | InlineKind::WikiLink { .. }
+                )
             {
                 errors.push(diagnostic(
                     para_span,
@@ -167,7 +173,9 @@ fn interpret_label(
                 ));
                 return None;
             }
-            let InlineKind::Link { target, label } = &link.node().kind else {
+            let (InlineKind::Link { target, label } | InlineKind::WikiLink { target, label }) =
+                &link.node().kind
+            else {
                 unreachable!()
             };
             let label_text = label.plain_text().trim().to_owned();
@@ -315,9 +323,12 @@ pub(crate) fn interpret(document: &Block) -> Result<Vec<Entry>, Vec<Diagnostic>>
                     .filter(|child| !is_blank_inline(child))
                     .collect();
                 if links.is_empty()
-                    || links
-                        .iter()
-                        .any(|link| !matches!(link.node().kind, InlineKind::Link { .. }))
+                    || links.iter().any(|link| {
+                        !matches!(
+                            link.node().kind,
+                            InlineKind::Link { .. } | InlineKind::WikiLink { .. }
+                        )
+                    })
                 {
                     errors.push(diagnostic(
                         block_span,
@@ -328,7 +339,9 @@ pub(crate) fn interpret(document: &Block) -> Result<Vec<Entry>, Vec<Diagnostic>>
                 suffix |= chapters_started;
                 for link in links {
                     let link_span = to_range(link.node().span);
-                    let InlineKind::Link { target, label } = &link.node().kind else {
+                    let (InlineKind::Link { target, label }
+                    | InlineKind::WikiLink { target, label }) = &link.node().kind
+                    else {
                         unreachable!()
                     };
                     if target.ends_with('/') {

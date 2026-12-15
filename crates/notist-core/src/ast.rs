@@ -290,6 +290,15 @@ pub enum TableAlign {
     Right,
 }
 
+/// Distinguishes standard Markdown links (`[label](target)`) from `[[target]]` WikiLinks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LinkKind {
+    #[default]
+    Markdown,
+    WikiLink,
+}
+
 #[derive(Debug)]
 pub enum InlinePiece {
     /// Unattached inline attribute annotation waiting for the unified
@@ -306,6 +315,7 @@ pub enum InlinePiece {
     Link {
         target: String,
         label: Vec<InlinePiece>,
+        kind: LinkKind,
         span: Span,
     },
     Image {

@@ -18,21 +18,25 @@ use std::sync::{Arc, Mutex};
 
 use comemo::{Track, Tracked, memoize, track};
 use notist_core::{
-    Block, CheckedProject, CoreDiagnostic, Data, DataHost, Decl, DiagnosticPhase, DocumentError,
-    EditorDocument, EvalLimits, Import, LineIndex, ModuleOrigin, PackageId, PackageImportContext,
-    ParseResult, ProjectDiagnosticKind, ReplacementErrorKind, ReplacementSpec, ResourcePath,
-    ResourceRoot, Span, TypeError, Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue,
-    check_project_with_context, format_replacement_error,
+    Block, CheckedProject, CoreDiagnostic, DOCUMENT_FRONTEND_EXTENSIONS, Data, DataHost, Decl,
+    DiagnosticPhase, DocumentError, EditorDocument, EvalLimits, Import, LineIndex, LinkKind,
+    ModuleOrigin, PackageId, PackageImportContext, ParseResult, ProjectDiagnosticKind,
+    ReplacementErrorKind, ReplacementSpec, ResourcePath, ResourceRoot, Span, TypeError,
+    Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue, WikiLinkResolution,
+    check_project_with_context, format_replacement_error, has_document_extension, heading_slug,
     ide::{
         CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
         HoverInfo, LinkWarning, SemanticToken, SharedIdeModules, SignatureHelpInfo,
-        SingleDocAnalysis, SymbolKind, WorkspaceAnalysis, check_document_images,
-        check_document_links, check_document_paths_with_context,
+        SingleDocAnalysis, StaticLink, SymbolKind, WorkspaceAnalysis, check_document_images,
+        check_document_links_with_extensions, check_document_paths_with_context,
         extract_document_summary_with_context, is_valid_anchor_id, is_valid_ident,
         relative_posix_path, resolve_local_link_target,
     },
     normalize_module_key, normalize_path, parse_document, parse_file,
-    parse_markdown_editor_decor,
+    parse_markdown_editor_decor, resolve_document_anchor, resolve_wikilink_target,
+    resolve_wikilink_target_with_extensions, shortest_unique_wikilink,
+    shortest_unique_wikilink_with_extensions, split_wikilink_raw,
+    strip_document_extension_with,
 };
 
 static NEXT_FILE_REV: AtomicU64 = AtomicU64::new(1);
@@ -159,6 +163,19 @@ impl WorkspaceWorld {
             .files
             .keys()
             .filter(|p| is_source_path(p))
+            .cloned()
+            .collect();
+        Arc::from(paths)
+    }
+
+    fn all_workspace_files(&self) -> Arc<[String]> {
+        let _ = self.manifest_rev;
+        let _ = self.package_context.rev;
+        let pkg_ctx = &self.package_context.ctx;
+        let paths: Vec<String> = self
+            .files
+            .keys()
+            .filter(|p| !pkg_ctx.is_external_or_builtin_module(p))
             .cloned()
             .collect();
         Arc::from(paths)
@@ -633,6 +650,39 @@ impl WorkspaceSession {
             .collect()
     }
 
+    /// Return all normalized workspace file paths in sorted order, strictly
+    /// excluding canonical external/builtin package module keys.
+    pub fn workspace_files(&self) -> Vec<String> {
+        let pkg_ctx = &self.world.package_context.ctx;
+        self.world
+            .files
+            .keys()
+            .filter(|p| !pkg_ctx.is_external_or_builtin_module(p))
+            .cloned()
+            .collect()
+    }
+
+    /// Resolve a static Markdown or WikiLink from `from_path` against this
+    /// workspace's registered files, returning `Some((target_rel, anchor))`
+    /// when uniquely resolved.
+    pub fn resolve_static_link_target(
+        &self,
+        from_path: &str,
+        link: &StaticLink,
+    ) -> Option<(String, Option<String>)> {
+        let norm = normalize_virtual_path(from_path);
+        match link.kind {
+            LinkKind::Markdown => resolve_local_link_target(&norm, &link.target)?.ok(),
+            LinkKind::WikiLink => {
+                let ws_files = self.workspace_files();
+                match resolve_wikilink_target(&norm, &link.target, &ws_files) {
+                    WikiLinkResolution::Resolved { target, anchor } => Some((target, anchor)),
+                    _ => None,
+                }
+            }
+        }
+    }
+
     /// Return normalized relative `.not` import paths reachable from `path`
     /// that have not yet been loaded into this session.
     pub fn list_missing_imports(&self, path: &str) -> Vec<String> {
@@ -703,6 +753,34 @@ impl WorkspaceSession {
         path: &str,
         extra_exists: impl Fn(&str) -> bool,
     ) -> Vec<LinkWarning> {
+        self.file_link_warnings_with_options(
+            path,
+            &[],
+            DOCUMENT_FRONTEND_EXTENSIONS,
+            extra_exists,
+        )
+    }
+
+    /// Parameterized version of [`Self::file_link_warnings`] accepting an
+    /// explicit list of registered document frontend extensions.
+    pub fn file_link_warnings_with_extensions(
+        &self,
+        path: &str,
+        doc_extensions: &[&str],
+        extra_exists: impl Fn(&str) -> bool,
+    ) -> Vec<LinkWarning> {
+        self.file_link_warnings_with_options(path, &[], doc_extensions, extra_exists)
+    }
+
+    /// Per-file link & anchor warnings supplying additional workspace-relative
+    /// paths (e.g. non-source assets on disk) for cross-folder WikiLink resolution.
+    pub fn file_link_warnings_with_options(
+        &self,
+        path: &str,
+        extra_paths: &[String],
+        doc_extensions: &[&str],
+        extra_exists: impl Fn(&str) -> bool,
+    ) -> Vec<LinkWarning> {
         let norm = normalize_virtual_path(path);
         if norm.ends_with(".not") {
             return Vec::new();
@@ -715,9 +793,26 @@ impl WorkspaceSession {
             return Vec::new();
         }
 
+        let ws_files = self.workspace_files_with_extra(extra_paths);
         let mut target_summaries: HashMap<String, Arc<DocumentSummary>> = HashMap::new();
         for link in &summary.links {
-            if let Some(Ok((target_rel, _))) = resolve_local_link_target(&norm, &link.target)
+            let resolved_target = match link.kind {
+                LinkKind::Markdown => {
+                    resolve_local_link_target(&norm, &link.target)
+                        .and_then(|res| res.ok())
+                        .map(|(t, _)| t)
+                }
+                LinkKind::WikiLink => match resolve_wikilink_target_with_extensions(
+                    &norm,
+                    &link.target,
+                    &ws_files,
+                    doc_extensions,
+                ) {
+                    WikiLinkResolution::Resolved { target, .. } => Some(target),
+                    _ => None,
+                },
+            };
+            if let Some(target_rel) = resolved_target
                 && !target_summaries.contains_key(&target_rel)
                 && !target_rel.ends_with(".not")
                 && let Some(target_summary) = memo_document_summary(tracked, &target_rel)
@@ -726,12 +821,35 @@ impl WorkspaceSession {
             }
         }
 
-        check_document_links(
+        check_document_links_with_extensions(
             &norm,
             &summary.links,
+            &ws_files,
+            doc_extensions,
             |target_rel| target_summaries.get(target_rel).map(|s| &s.anchors),
             |target_rel| self.world.files.contains_key(target_rel) || extra_exists(target_rel),
         )
+    }
+
+    fn workspace_files_with_extra(&self, extra_paths: &[String]) -> Vec<String> {
+        if extra_paths.is_empty() {
+            return self.workspace_files();
+        }
+        let pkg_ctx = &self.world.package_context.ctx;
+        let mut set: BTreeSet<String> = self
+            .world
+            .files
+            .keys()
+            .filter(|p| !pkg_ctx.is_external_or_builtin_module(p))
+            .cloned()
+            .collect();
+        for extra in extra_paths {
+            let norm_extra = normalize_virtual_path(extra);
+            if !norm_extra.is_empty() && !pkg_ctx.is_external_or_builtin_module(&norm_extra) {
+                set.insert(norm_extra);
+            }
+        }
+        set.into_iter().collect()
     }
 
     /// Per-file incremental static image diagnostics for `path`.
@@ -840,6 +958,17 @@ impl WorkspaceSession {
         path: &str,
         extra_exists: impl Fn(&str) -> bool,
     ) -> Vec<WorkspaceDiagnostic> {
+        self.check_file_with_extra_paths(path, &[], extra_exists)
+    }
+
+    /// Unified per-file static diagnostics supplying additional workspace-relative
+    /// asset paths for cross-folder WikiLink resolution (e.g. `[[arch.png]]`).
+    pub fn check_file_with_extra_paths(
+        &self,
+        path: &str,
+        extra_paths: &[String],
+        extra_exists: impl Fn(&str) -> bool,
+    ) -> Vec<WorkspaceDiagnostic> {
         let norm = normalize_virtual_path(path);
         if !self.world.files.contains_key(&norm) {
             return Vec::new();
@@ -861,7 +990,12 @@ impl WorkspaceSession {
         }
 
         if !norm.ends_with(".not") {
-            for warn in self.file_link_warnings(&norm, &extra_exists) {
+            for warn in self.file_link_warnings_with_options(
+                &norm,
+                extra_paths,
+                DOCUMENT_FRONTEND_EXTENSIONS,
+                &extra_exists,
+            ) {
                 out.push(WorkspaceDiagnostic {
                     module: norm.clone(),
                     span: warn.span,
@@ -1115,6 +1249,7 @@ impl WorkspaceSession {
                         span: matched_anchors[0].1,
                     });
                 }
+                let ws_files = self.workspace_files();
                 for candidate in self.source_paths() {
                     if candidate.ends_with(".not") {
                         continue;
@@ -1123,12 +1258,15 @@ impl WorkspaceSession {
                         continue;
                     };
                     for link in &cand_summary.links {
-                        if let Some(Ok((target_rel, anchor))) =
-                            resolve_local_link_target(&candidate, &link.target)
+                        if let Some((target_rel, anchor)) =
+                            resolve_link_with_workspace(&candidate, link, &ws_files)
                             && target_rel == norm
                         {
                             let matches = match anchor.as_deref() {
-                                Some(a) => anchor_ids.contains(a),
+                                Some(a) => {
+                                    anchor_ids.contains(a)
+                                        || anchor_ids.contains(heading_slug(a).as_str())
+                                }
                                 None => is_doc_title,
                             };
                             if matches {
@@ -1156,9 +1294,34 @@ impl WorkspaceSession {
             return Vec::new();
         };
 
-        // If a Markdown link pointed at another `.md` file / heading, return its backlinks too.
+        // If a Markdown/WikiLink pointed at another `.md` file / heading, return its backlinks too.
         if !target.module.ends_with(".not") {
-            return self.file_references(&target.module, target.span.start, include_declaration);
+            let mut refs =
+                self.file_references(&target.module, target.span.start, include_declaration);
+            if refs.is_empty() && target.span == Span::new(0, 0) {
+                let ws_files = self.workspace_files();
+                for candidate in self.source_paths() {
+                    if candidate.ends_with(".not") {
+                        continue;
+                    }
+                    let Some(cand_summary) = memo_document_summary(tracked, &candidate) else {
+                        continue;
+                    };
+                    for link in &cand_summary.links {
+                        if let Some((target_rel, None)) =
+                            resolve_link_with_workspace(&candidate, link, &ws_files)
+                            && target_rel == target.module
+                        {
+                            refs.push(ReferenceLocation {
+                                module: candidate.clone(),
+                                span: link.span,
+                            });
+                        }
+                    }
+                }
+                dedup_references(&mut refs);
+            }
+            return refs;
         }
 
         let mut refs = Vec::new();
@@ -1352,6 +1515,7 @@ impl WorkspaceSession {
                     span: decl_value_span,
                     new_text: new_name.to_owned(),
                 });
+                let ws_files = self.workspace_files();
                 for cand in self.source_paths() {
                     if cand.ends_with(".not") {
                         continue;
@@ -1363,8 +1527,8 @@ impl WorkspaceSession {
                         continue;
                     };
                     for link in &cand_summary.links {
-                        if let Some(Ok((t_rel, Some(anchor)))) =
-                            resolve_local_link_target(&cand, &link.target)
+                        if let Some((t_rel, Some(anchor))) =
+                            resolve_link_with_workspace(&cand, link, &ws_files)
                             && t_rel == target_module
                             && anchor == anchor_id
                             && let Some(frag_span) =
@@ -1402,17 +1566,126 @@ impl WorkspaceSession {
     }
 
     /// Quick-fix code actions overlapping `range` in `path` (auto-import for
-    /// unresolved module namespaces and exported `.not` functions).
+    /// unresolved module namespaces / exported `.not` functions, and WikiLink
+    /// disambiguation / close-match quick fixes).
     pub fn file_code_actions(&self, path: &str, range: Span) -> Vec<CodeActionSuggestion> {
+        self.file_code_actions_with_extensions(path, range, DOCUMENT_FRONTEND_EXTENSIONS)
+    }
+
+    /// Parameterized version of [`Self::file_code_actions`] accepting an explicit
+    /// list of registered document frontend extensions.
+    pub fn file_code_actions_with_extensions(
+        &self,
+        path: &str,
+        range: Span,
+        doc_extensions: &[&str],
+    ) -> Vec<CodeActionSuggestion> {
         let norm = normalize_virtual_path(path);
         let Some(file) = self.world.files.get(&norm) else {
             return Vec::new();
         };
         let tracked = self.world.track();
         let is_not = norm.ends_with(".not");
-        let already_imported: BTreeSet<String> = memo_document_summary(tracked, &norm)
+        let doc_summary = memo_document_summary(tracked, &norm);
+        let already_imported: BTreeSet<String> = doc_summary
+            .as_ref()
             .map(|s| s.imports.iter().cloned().collect())
             .unwrap_or_default();
+
+        let mut actions = Vec::new();
+        let mut seen_titles = BTreeSet::new();
+
+        // 0. WikiLink disambiguation & close-match Quick Fixes for document files.
+        if !is_not
+            && let Some(summary) = &doc_summary
+        {
+            let ws_files = self.workspace_files();
+            for link in &summary.links {
+                if link.kind != LinkKind::WikiLink {
+                    continue;
+                }
+                if !(link.span.start <= range.end && range.start <= link.span.end) {
+                    continue;
+                }
+                let Some(path_span) = extract_wikilink_path_span(&file.text, link.span) else {
+                    continue;
+                };
+                match resolve_wikilink_target_with_extensions(
+                    &norm,
+                    &link.target,
+                    &ws_files,
+                    doc_extensions,
+                ) {
+                    WikiLinkResolution::Ambiguous { candidates, .. } => {
+                        for cand in candidates {
+                            let replacement = shortest_unique_wikilink_with_extensions(
+                                &cand,
+                                &ws_files,
+                                doc_extensions,
+                            );
+                            let title = format!("Replace wikilink with `{replacement}` ({cand})");
+                            if seen_titles.insert(title.clone()) {
+                                actions.push(CodeActionSuggestion {
+                                    title,
+                                    is_preferred: false,
+                                    edits: vec![TextReplacement {
+                                        module: norm.clone(),
+                                        span: path_span,
+                                        new_text: replacement,
+                                    }],
+                                });
+                            }
+                        }
+                    }
+                    WikiLinkResolution::NotFound { .. } => {
+                        let (raw_path, _) = split_wikilink_raw(&link.target);
+                        let raw_lower = raw_path.to_lowercase();
+                        if !raw_lower.is_empty() {
+                            let mut suggestions: Vec<(String, String)> = ws_files
+                                .iter()
+                                .filter(|f| f.as_str() != norm && !f.ends_with(".not"))
+                                .filter_map(|f| {
+                                    let stem_or_full =
+                                        strip_document_extension_with(f, doc_extensions)
+                                            .unwrap_or(f.as_str());
+                                    let basename =
+                                        stem_or_full.rsplit('/').next().unwrap_or(stem_or_full);
+                                    if basename.to_lowercase() == raw_lower
+                                        || stem_or_full.to_lowercase().ends_with(&format!("/{raw_lower}"))
+                                    {
+                                        let replacement = shortest_unique_wikilink_with_extensions(
+                                            f,
+                                            &ws_files,
+                                            doc_extensions,
+                                        );
+                                        Some((replacement, f.clone()))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            suggestions.sort();
+                            suggestions.truncate(5);
+                            for (replacement, cand) in suggestions {
+                                let title = format!("Replace wikilink with `{replacement}` ({cand})");
+                                if seen_titles.insert(title.clone()) {
+                                    actions.push(CodeActionSuggestion {
+                                        title,
+                                        is_preferred: false,
+                                        edits: vec![TextReplacement {
+                                            module: norm.clone(),
+                                            span: path_span,
+                                            new_text: replacement,
+                                        }],
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    WikiLinkResolution::Resolved { .. } | WikiLinkResolution::Invalid(_) => {}
+                }
+            }
+        }
 
         let mut missing_names: Vec<String> = Vec::new();
         for diag in self.file_diagnostics(&norm) {
@@ -1431,7 +1704,7 @@ impl WorkspaceSession {
             }
         }
         if missing_names.is_empty() {
-            return Vec::new();
+            return actions;
         }
 
         let (insert_offset, extra_blank_line) = find_import_insert_position(&file.text, is_not);
@@ -1442,8 +1715,6 @@ impl WorkspaceSession {
             .filter(|p| p.ends_with(".not") && p != &norm)
             .collect();
 
-        let mut actions = Vec::new();
-        let mut seen_titles = BTreeSet::new();
         for missing in &missing_names {
             // 1. Module alias matches (e.g. `modules/pele/lib.not` -> `pele`, `lib/ui.not` -> `ui`)
             for cand in &not_files {
@@ -1563,12 +1834,13 @@ impl WorkspaceSession {
                     });
                 }
             }
-            // 2b. Cursor on a link `[...](...#anchor)` pointing to an explicit `@(id: "...")`
+            // 2b. Cursor on a link `[...](...#anchor)` or `[[...#anchor]]` pointing to an explicit `@(id: "...")`
+            let ws_files = self.workspace_files();
             for link in &summary.links {
                 if !link.span.is_empty()
                     && link.span.contains_inclusive(byte_offset)
-                    && let Some(Ok((target_rel, Some(anchor_id)))) =
-                        resolve_local_link_target(&norm, &link.target)
+                    && let Some((target_rel, Some(anchor_id))) =
+                        resolve_link_with_workspace(&norm, link, &ws_files)
                     && let Some(target_file) = self.world.files.get(&target_rel)
                     && let Some(target_summary) = memo_document_summary(tracked, &target_rel)
                     && let Some(&entry_span) = target_summary.explicit_anchor_spans.get(&anchor_id)
@@ -1822,6 +2094,141 @@ impl WorkspaceSession {
             }
         }
 
+        // 1.5. WikiLink `[[<target>]]` and `[[<target>#<anchor>]]` completion
+        if !norm.ends_with(".not")
+            && let Some(dest_start_rel) = find_active_wikilink(before)
+        {
+            let dest_start = line_start + dest_start_rel;
+            let dest_before = &source[dest_start..offset];
+            let after = &source[offset..line_end];
+            let pkg_ctx = &self.world.package_context.ctx;
+
+            let mut ws_set: BTreeSet<String> = self
+                .world
+                .files
+                .keys()
+                .filter(|p| !pkg_ctx.is_external_or_builtin_module(p))
+                .cloned()
+                .collect();
+            for extra in extra_paths {
+                let norm_extra = normalize_virtual_path(extra);
+                if !norm_extra.is_empty() && !pkg_ctx.is_external_or_builtin_module(&norm_extra) {
+                    ws_set.insert(norm_extra);
+                }
+            }
+            let all_workspace_files: Vec<String> = ws_set.into_iter().collect();
+
+            if let Some(hash_rel) = dest_before.find('#') {
+                // WikiLink `#anchor` completion
+                let target_part = &dest_before[..hash_rel];
+                let anchor_start = dest_start + hash_rel + 1;
+                let partial = &dest_before[hash_rel + 1..];
+                let anchor_end = find_wikilink_anchor_end(after, offset);
+                let replace_span = Span::new(anchor_start as u32, anchor_end as u32);
+
+                let target_doc = if target_part.trim().is_empty() {
+                    norm.to_owned()
+                } else {
+                    match resolve_wikilink_target(norm, target_part, &all_workspace_files) {
+                        WikiLinkResolution::Resolved { target, .. } => target,
+                        _ => return Some(Vec::new()),
+                    }
+                };
+                let Some(summary) = memo_document_summary(tracked, &target_doc) else {
+                    return Some(Vec::new());
+                };
+                let partial_lower = partial.to_lowercase();
+                let partial_slug = (!partial.is_empty()).then(|| heading_slug(partial));
+                let mut items: Vec<(bool, String)> = summary
+                    .anchors
+                    .keys()
+                    .filter_map(|id| {
+                        let id_lower = id.to_lowercase();
+                        let is_prefix = id.starts_with(partial)
+                            || id_lower.starts_with(&partial_lower)
+                            || partial_slug
+                                .as_deref()
+                                .is_some_and(|s| id_lower.starts_with(s));
+                        if partial.is_empty()
+                            || is_prefix
+                            || id_lower.contains(&partial_lower)
+                            || partial_slug
+                                .as_deref()
+                                .is_some_and(|s| id_lower.contains(s))
+                        {
+                            Some((!is_prefix, id.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                items.sort();
+                return Some(
+                    items
+                        .into_iter()
+                        .map(|(_, id)| CompletionCandidate {
+                            label: id,
+                            kind: CompletionKind::Anchor,
+                            detail: Some(format!("anchor in {target_doc}")),
+                            replace_span,
+                        })
+                        .collect(),
+                );
+            } else {
+                // WikiLink target completion (shortest unique suffix)
+                let partial = dest_before;
+                let path_end = find_wikilink_path_end(after, offset);
+                let replace_span = Span::new(dest_start as u32, path_end as u32);
+                let partial_lower = partial.to_lowercase();
+                let mut candidates: Vec<(bool, bool, bool, String, String)> = all_workspace_files
+                    .iter()
+                    .filter(|p| {
+                        p.as_str() != norm
+                            && !p.ends_with(".not")
+                            && !is_manifest_filename(p)
+                    })
+                    .filter_map(|full| {
+                        let is_doc = has_document_extension(full) || is_source_path(full);
+                        let shortest = shortest_unique_wikilink(full, &all_workspace_files);
+                        let short_lower = shortest.to_lowercase();
+                        let full_lower = full.to_lowercase();
+                        let is_short_prefix =
+                            !partial.is_empty() && short_lower.starts_with(&partial_lower);
+                        let is_full_prefix =
+                            !partial.is_empty() && full_lower.starts_with(&partial_lower);
+                        if partial.is_empty()
+                            || is_short_prefix
+                            || is_full_prefix
+                            || short_lower.contains(&partial_lower)
+                            || full_lower.contains(&partial_lower)
+                        {
+                            Some((
+                                !is_doc,
+                                !is_short_prefix,
+                                !is_full_prefix,
+                                shortest,
+                                full.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                candidates.sort();
+                return Some(
+                    candidates
+                        .into_iter()
+                        .map(|(_, _, _, label, full)| CompletionCandidate {
+                            label,
+                            kind: CompletionKind::File,
+                            detail: Some(full),
+                            replace_span,
+                        })
+                        .collect(),
+                );
+            }
+        }
+
         // 2. Markdown link path `[label](<path>` and anchor `[label](<path>#<anchor>`
         if !norm.ends_with(".not")
             && let Some(rel_open) = before.rfind("](")
@@ -1850,14 +2257,23 @@ impl WorkspaceSession {
                         return Some(Vec::new());
                     };
                     let partial_lower = partial.to_lowercase();
+                    let partial_slug = (!partial.is_empty()).then(|| heading_slug(partial));
                     let mut items: Vec<(bool, String)> = summary
                         .anchors
                         .keys()
                         .filter_map(|id| {
-                            let is_prefix = id.starts_with(partial);
+                            let id_lower = id.to_lowercase();
+                            let is_prefix = id.starts_with(partial)
+                                || id_lower.starts_with(&partial_lower)
+                                || partial_slug
+                                    .as_deref()
+                                    .is_some_and(|s| id_lower.starts_with(s));
                             if partial.is_empty()
                                 || is_prefix
-                                || id.to_lowercase().contains(&partial_lower)
+                                || id_lower.contains(&partial_lower)
+                                || partial_slug
+                                    .as_deref()
+                                    .is_some_and(|s| id_lower.contains(s))
                             {
                                 Some((!is_prefix, id.clone()))
                             } else {
@@ -1888,16 +2304,44 @@ impl WorkspaceSession {
                         .map_or(dest_end, |i| offset + i);
                     let replace_span = Span::new(dest_start as u32, path_end as u32);
                     let partial_lower = partial.to_lowercase();
-                    let mut candidates: Vec<(bool, String, String)> = self
-                        .source_paths()
+                    let pkg_ctx = &self.world.package_context.ctx;
+
+                    let mut all_targets: BTreeSet<String> = self
+                        .world
+                        .files
+                        .keys()
+                        .filter(|p| {
+                            !pkg_ctx.is_external_or_builtin_module(p)
+                                && p.as_str() != norm
+                                && !is_manifest_filename(p)
+                        })
+                        .cloned()
+                        .collect();
+                    for extra in extra_paths {
+                        let norm_extra = normalize_virtual_path(extra);
+                        if !norm_extra.is_empty()
+                            && norm_extra != norm
+                            && !pkg_ctx.is_external_or_builtin_module(&norm_extra)
+                            && !is_manifest_filename(&norm_extra)
+                        {
+                            all_targets.insert(norm_extra);
+                        }
+                    }
+
+                    let mut candidates: Vec<(bool, String, String)> = all_targets
                         .into_iter()
-                        .filter(|p| p != norm)
                         .filter_map(|p| {
                             let rel = relative_posix_path(norm, &p);
-                            let is_prefix = rel.starts_with(partial);
+                            let rel_lower = rel.to_lowercase();
+                            let stripped_lower = rel_lower.strip_prefix("./").unwrap_or(&rel_lower);
+                            let is_prefix = rel.starts_with(partial)
+                                || rel_lower.starts_with(&partial_lower)
+                                || (!partial.starts_with("./")
+                                    && stripped_lower.starts_with(&partial_lower));
                             if partial.is_empty()
                                 || is_prefix
-                                || rel.to_lowercase().contains(&partial_lower)
+                                || rel_lower.contains(&partial_lower)
+                                || p.to_lowercase().contains(&partial_lower)
                             {
                                 Some((!is_prefix, rel, p))
                             } else {
@@ -2378,9 +2822,23 @@ fn extract_quoted_value_span(source: &str, entry_span: Span, expected: &str) -> 
 }
 
 /// Find the exact byte span of `#expected_anchor` (excluding `#`) inside a
-/// Markdown link span `[label](dest#expected_anchor)`.
+/// Markdown link `[label](dest#expected_anchor)` or WikiLink `[[dest#expected_anchor]]`
+/// / `[[dest#expected_anchor|label]]`.
 fn extract_link_anchor_span(source: &str, link_span: Span, expected_anchor: &str) -> Option<Span> {
     let slice = slice_span(source, link_span)?;
+    if let Some(inner) = slice.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+        let before_pipe = inner.split_once('|').map_or(inner, |(t, _)| t);
+        let hash_rel = before_pipe.find('#')?;
+        let after_hash = &before_pipe[hash_rel + 1..];
+        let lead_ws = after_hash.len() - after_hash.trim_start().len();
+        let trimmed = after_hash[lead_ws..].trim_end();
+        if trimmed == expected_anchor {
+            let start = link_span.start + (2 + hash_rel + 1 + lead_ws) as u32;
+            let end = start + expected_anchor.len() as u32;
+            return Some(Span::new(start, end));
+        }
+        return None;
+    }
     let open = slice.find("](")? + 2;
     let dest = &slice[open..];
     let hash_rel = dest.find('#')?;
@@ -2394,6 +2852,39 @@ fn extract_link_anchor_span(source: &str, link_span: Span, expected_anchor: &str
         }
     }
     None
+}
+
+/// Extract the exact byte span of the path target inside `[[path]]`,
+/// `[[path#anchor]]`, `[[path|label]]`, or `[[path#anchor|label]]`.
+fn extract_wikilink_path_span(source: &str, link_span: Span) -> Option<Span> {
+    let slice = slice_span(source, link_span)?;
+    let inner = slice.strip_prefix("[[")?.strip_suffix("]]")?;
+    let before_pipe = inner.split_once('|').map_or(inner, |(t, _)| t);
+    let before_hash = before_pipe.split_once('#').map_or(before_pipe, |(p, _)| p);
+    let lead_ws = before_hash.len() - before_hash.trim_start().len();
+    let trimmed = before_hash.trim();
+    let start = link_span.start + 2 + lead_ws as u32;
+    let end = start + trimmed.len() as u32;
+    Some(Span::new(start, end))
+}
+
+fn resolve_link_with_workspace(
+    from_path: &str,
+    link: &StaticLink,
+    ws_files: &[String],
+) -> Option<(String, Option<String>)> {
+    match link.kind {
+        LinkKind::Markdown => resolve_local_link_target(from_path, &link.target)?.ok(),
+        LinkKind::WikiLink => match resolve_wikilink_target(from_path, &link.target, ws_files) {
+            WikiLinkResolution::Resolved { target, anchor } => Some((target, anchor)),
+            _ => None,
+        },
+    }
+}
+
+fn is_manifest_filename(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name == "Notist.toml" || name == "Notist.lock"
 }
 
 /// Derive the conventional module alias for a `.not` file path:
@@ -2647,18 +3138,28 @@ fn memo_single_doc_analysis(
     let (present, _) = collect_not_closure(world, doc_path);
     let shared = memo_shared_ide_modules(world, Arc::from(present));
 
-    let analysis = shared.analyze_document(doc_path, &file.text, |target_rel, anchor| {
-        if world.file(target_rel).is_none() {
+    let analysis = shared.analyze_document_with_resolver(doc_path, &file.text, |raw_target, kind| {
+        let (target_rel, anchor) = match kind {
+            LinkKind::Markdown => resolve_local_link_target(doc_path, raw_target)?.ok()?,
+            LinkKind::WikiLink => {
+                let ws_files = world.all_workspace_files();
+                match resolve_wikilink_target(doc_path, raw_target, &ws_files) {
+                    WikiLinkResolution::Resolved { target, anchor } => (target, anchor),
+                    _ => return None,
+                }
+            }
+        };
+        if world.file(&target_rel).is_none() {
             return None;
         }
         let span = if let Some(anchor_name) = anchor {
-            memo_document_summary(world, target_rel)
-                .and_then(|s| s.anchors.get(anchor_name).copied())
+            memo_document_summary(world, &target_rel)
+                .and_then(|s| resolve_document_anchor(&s.anchors, &anchor_name).map(|(_, sp)| sp))
                 .unwrap_or(Span::new(0, 0))
         } else {
             Span::new(0, 0)
         };
-        Some((target_rel.to_owned(), span))
+        Some((target_rel, span))
     });
     Some(Arc::new(analysis))
 }
@@ -3485,6 +3986,69 @@ pub fn is_inside_path_literal(source: &str, offset: usize) -> bool {
     find_active_path_literal(&source[line_start..offset]).is_some()
 }
 
+/// Return `true` when UTF-8 byte `offset` in `source` lies inside a single-line
+/// `p"..."` path literal, Markdown link destination `](...)`, or WikiLink target `[[...]]`
+/// (before `|` / `]]`) so callers (e.g. `notist lsp`) know to supply workspace asset paths.
+pub fn is_inside_path_or_link_completion(source: &str, offset: usize, is_not: bool) -> bool {
+    let offset = offset.min(source.len());
+    let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let before = &source[line_start..offset];
+    if find_active_path_literal(before).is_some() {
+        return true;
+    }
+    if is_not {
+        return false;
+    }
+    if find_active_wikilink(before).is_some() {
+        return true;
+    }
+    if let Some(rel_open) = before.rfind("](") {
+        let dest_before = &before[rel_open + 2..];
+        if !dest_before.contains(')') && !dest_before.contains('\n') {
+            return true;
+        }
+    }
+    false
+}
+
+/// If the end of `line_before_cursor` is inside an unclosed `[[...` WikiLink
+/// target (not yet closed by `]]` and not past a `|` display-label separator),
+/// returns the byte offset (relative to `line_before_cursor`) right after `[[`.
+fn find_active_wikilink(line_before_cursor: &str) -> Option<usize> {
+    let open = line_before_cursor.rfind("[[")?;
+    let after_open = &line_before_cursor[open + 2..];
+    if after_open.contains("]]") || after_open.contains('|') {
+        return None;
+    }
+    Some(open + 2)
+}
+
+fn find_wikilink_path_end(after: &str, offset: usize) -> usize {
+    let next_open = after.find("[[");
+    let mut best: Option<usize> = None;
+    for delim in ["#", "|", "]]"] {
+        if let Some(pos) = after.find(delim)
+            && next_open.is_none_or(|o| pos < o)
+        {
+            best = Some(best.map_or(pos, |cur| cur.min(pos)));
+        }
+    }
+    best.map_or(offset, |rel| offset + rel)
+}
+
+fn find_wikilink_anchor_end(after: &str, offset: usize) -> usize {
+    let next_open = after.find("[[");
+    let mut best: Option<usize> = None;
+    for delim in ["|", "]]"] {
+        if let Some(pos) = after.find(delim)
+            && next_open.is_none_or(|o| pos < o)
+        {
+            best = Some(best.map_or(pos, |cur| cur.min(pos)));
+        }
+    }
+    best.map_or(offset, |rel| offset + rel)
+}
+
 /// If the end of `line_before_cursor` is inside an open `p"..."` path literal,
 /// returns the byte offset (relative to `line_before_cursor`) immediately after
 /// the opening `"` of that literal.
@@ -3875,5 +4439,225 @@ fn card() -> Block {
             }),
             "expected broken-path diagnostic for missing package file, got: {broken_diags:?}"
         );
+    }
+
+    #[test]
+    fn wikilink_nested_chinese_resolution_goto_def_backlinks_and_zero_warnings() {
+        let mut session = WorkspaceSession::new();
+        let draft_path = "scopes/学校/研究生毕设/history/2026-06 开题/Rua/毕设Draft.md";
+        let draft_src = "# 毕设开题\n\n## 三个关键问题\n\n正文内容。\n";
+        let index_src = "# 索引\n\n参考 [[毕设Draft#三个关键问题]] 以及 [[Rua/毕设Draft|开题草稿]] 和 [[毕设Draft]]。\n";
+        session.set_file(draft_path, draft_src);
+        session.set_file("notes/index.md", index_src);
+        session.set_file("assets/arch.png", "png");
+
+        // Zero broken-link warnings for valid nested Chinese WikiLinks!
+        let warnings = session.file_link_warnings("notes/index.md", |_| false);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        // Goto-definition on `[[毕设Draft#三个关键问题]]` jumps to exact heading span.
+        let wl_pos = index_src.find("[[毕设Draft#三个关键问题]]").unwrap() as u32 + 4;
+        let def = session
+            .file_goto_definition("notes/index.md", wl_pos)
+            .expect("goto wikilink heading");
+        assert_eq!(def.module, draft_path);
+        assert!(
+            draft_src[def.span.start as usize..].starts_with("## 三个关键问题"),
+            "unexpected target span: {:?}",
+            &draft_src[def.span.start as usize..]
+        );
+
+        // References (backlinks) on `## 三个关键问题` include the incoming WikiLink!
+        let heading_off = draft_src.find("## 三个关键问题").unwrap() as u32 + 4;
+        let heading_refs = session.file_references(draft_path, heading_off, false);
+        assert_eq!(heading_refs.len(), 1, "heading_refs: {heading_refs:?}");
+        assert_eq!(heading_refs[0].module, "notes/index.md");
+        assert_eq!(
+            &index_src[heading_refs[0].span.start as usize..heading_refs[0].span.end as usize],
+            "[[毕设Draft#三个关键问题]]"
+        );
+
+        // References on the document title heading `# 毕设开题` include whole-doc WikiLinks!
+        let title_refs = session.file_references(draft_path, 2, false);
+        assert_eq!(title_refs.len(), 2, "title_refs: {title_refs:?}");
+
+        // Non-document asset requires explicit extension (`[[arch.png]]` OK, bare `[[arch]]` broken).
+        session.set_file("notes/assets.md", "OK [[arch.png]], bad [[arch]].\n");
+        let asset_warns = session.file_link_warnings("notes/assets.md", |_| false);
+        assert_eq!(asset_warns.len(), 1, "asset_warns: {asset_warns:?}");
+        assert!(asset_warns[0].message.contains("broken wikilink `arch`"));
+    }
+
+    #[test]
+    fn wikilink_multi_folder_and_multi_frontend_ambiguity_diagnostics_and_quick_fixes() {
+        // 1. Multi-folder collision: `a/README.md` vs `b/README.md`
+        let mut session = WorkspaceSession::new();
+        session.set_file("a/README.md", "# A\n");
+        session.set_file("b/README.md", "# B\n");
+        let doc_src = "Ambiguous [[README#a|Read]] and ok [[a/README]].\n";
+        session.set_file("index.md", doc_src);
+
+        let warns = session.file_link_warnings("index.md", |_| false);
+        assert_eq!(warns.len(), 1, "warns: {warns:?}");
+        assert!(warns[0].message.contains("ambiguous wikilink `README#a`"));
+        assert!(warns[0].message.contains("a/README.md"));
+        assert!(warns[0].message.contains("b/README.md"));
+
+        let amb_start = doc_src.find("[[README#a|Read]]").unwrap() as u32;
+        let actions = session.file_code_actions("index.md", Span::new(amb_start, amb_start + 5));
+        let replacements: Vec<String> = actions
+            .iter()
+            .map(|a| {
+                let edit = &a.edits[0];
+                let mut patched = doc_src.to_owned();
+                patched.replace_range(
+                    edit.span.start as usize..edit.span.end as usize,
+                    &edit.new_text,
+                );
+                patched
+            })
+            .collect();
+        assert!(
+            replacements
+                .iter()
+                .any(|s| s.starts_with("Ambiguous [[a/README#a|Read]]")),
+            "expected `a/README` quick fix preserving #anchor and |label: {replacements:?}"
+        );
+        assert!(
+            replacements
+                .iter()
+                .any(|s| s.starts_with("Ambiguous [[b/README#a|Read]]")),
+            "expected `b/README` quick fix preserving #anchor and |label: {replacements:?}"
+        );
+
+        // 2. Multi-document-frontend extension collision (`&["md", "notmd"]`)
+        let mut multi = WorkspaceSession::new();
+        multi.set_file("foo.md", "# Foo MD\n");
+        multi.set_file("foo.notmd", "# Foo NotMD\n");
+        let multi_src = "Collision [[foo]] and relative [[./foo]] and explicit [[foo.md]] / [[foo.notmd]].\n";
+        multi.set_file("index.md", multi_src);
+
+        let exts = &["md", "notmd"];
+        let multi_warns = multi.file_link_warnings_with_extensions("index.md", exts, |_| false);
+        assert_eq!(multi_warns.len(), 2, "multi_warns: {multi_warns:?}");
+        assert!(
+            multi_warns
+                .iter()
+                .all(|w| w.message.contains("specify the file extension")),
+            "expected extension-required ambiguity diagnostic: {multi_warns:?}"
+        );
+
+        let foo_start = multi_src.find("[[foo]]").unwrap() as u32;
+        let foo_actions = multi.file_code_actions_with_extensions(
+            "index.md",
+            Span::new(foo_start, foo_start + 5),
+            exts,
+        );
+        let new_texts: Vec<&str> = foo_actions
+            .iter()
+            .map(|a| a.edits[0].new_text.as_str())
+            .collect();
+        assert!(new_texts.contains(&"foo.md"), "new_texts: {new_texts:?}");
+        assert!(new_texts.contains(&"foo.notmd"), "new_texts: {new_texts:?}");
+    }
+
+    #[test]
+    fn wikilink_and_markdown_link_completions_assets_exclusions_and_negative_guards() {
+        let mut session = WorkspaceSession::new();
+        let pkg_id = PackageId::path("/ext/dep");
+        let ext_mod_key = pkg_id.module_path("lib.not");
+        let mut pkg_ctx = PackageImportContext::default();
+        pkg_ctx.module_packages.insert(ext_mod_key.clone(), pkg_id);
+        session.set_package_context(pkg_ctx);
+        session.set_file(&ext_mod_key, "fn helper() -> Int { 1 }\n");
+
+        let draft_path = "scopes/学校/研究生毕设/history/2026-06 开题/Rua/毕设Draft.md";
+        session.set_file(draft_path, "# 毕设开题\n\n## 三个关键问题\n\n## System Overview\n");
+        session.set_file("a/README.md", "# A\n");
+        session.set_file("b/README.md", "# B\n");
+        let extra = vec!["assets/arch.png".to_owned(), "docs/slides.pdf".to_owned()];
+
+        // 1. Empty `[[` inside `[[]]` offers shortest unique forms and does NOT eat `]]`
+        let src_empty = "See [[]]\n";
+        session.set_file("notes/index.md", src_empty);
+        let off_empty = src_empty.find("[[]]").unwrap() as u32 + 2;
+        let items = session.file_completions_with_extra_paths("notes/index.md", off_empty, &extra);
+        let labels: Vec<&str> = items.iter().map(|c| c.label.as_str()).collect();
+        assert!(labels.contains(&"毕设Draft"), "labels: {labels:?}");
+        assert!(labels.contains(&"a/README"), "labels: {labels:?}");
+        assert!(labels.contains(&"b/README"), "labels: {labels:?}");
+        assert!(labels.contains(&"arch.png"), "labels: {labels:?}");
+        assert!(
+            !items
+                .iter()
+                .any(|c| c.detail.as_deref() == Some(ext_mod_key.as_str())),
+            "external package module must never leak into wikilink completions: {items:?}"
+        );
+        // Replace span must NOT eat the closing `]]`
+        for item in &items {
+            assert_eq!(item.replace_span, Span::new(off_empty, off_empty));
+        }
+
+        // 2. Chinese prefix `[[毕设` filters cleanly
+        let src_zh = "See [[毕设]]\n";
+        session.set_file("notes/index.md", src_zh);
+        let off_zh = src_zh.find("]]").unwrap() as u32;
+        let zh_items = session.file_completions_with_extra_paths("notes/index.md", off_zh, &extra);
+        assert_eq!(zh_items.len(), 1, "zh_items: {zh_items:?}");
+        assert_eq!(zh_items[0].label, "毕设Draft");
+        assert_eq!(zh_items[0].detail.as_deref(), Some(draft_path));
+        assert_eq!(
+            zh_items[0].replace_span,
+            Span::new(src_zh.find("毕设").unwrap() as u32, off_zh)
+        );
+
+        // 3. Anchor completion `[[毕设Draft#`
+        let src_anchor = "See [[毕设Draft#]]\n";
+        session.set_file("notes/index.md", src_anchor);
+        let off_anchor = src_anchor.find("]]").unwrap() as u32;
+        let anchor_items =
+            session.file_completions_with_extra_paths("notes/index.md", off_anchor, &extra);
+        let anchor_labels: Vec<&str> = anchor_items.iter().map(|c| c.label.as_str()).collect();
+        assert!(anchor_labels.contains(&"三个关键问题"), "anchors: {anchor_labels:?}");
+        assert!(anchor_labels.contains(&"system-overview"), "anchors: {anchor_labels:?}");
+        for item in &anchor_items {
+            assert_eq!(item.replace_span, Span::new(off_anchor, off_anchor));
+        }
+
+        // 4. Text after `|` in `[[毕设Draft|label` is display label -> no completion spam
+        let src_pipe = "See [[毕设Draft|展示]]\n";
+        session.set_file("notes/index.md", src_pipe);
+        let off_pipe = src_pipe.find("]]").unwrap() as u32;
+        assert!(
+            session
+                .file_completions_with_extra_paths("notes/index.md", off_pipe, &extra)
+                .is_empty()
+        );
+
+        // 5. Markdown `](...)` includes workspace assets (`extra_paths`) and excludes external package modules
+        let src_md = "![图]()\n";
+        session.set_file("notes/index.md", src_md);
+        let off_md = src_md.find(')').unwrap() as u32;
+        let md_items = session.file_completions_with_extra_paths("notes/index.md", off_md, &extra);
+        let md_labels: Vec<&str> = md_items.iter().map(|c| c.label.as_str()).collect();
+        assert!(md_labels.contains(&"../assets/arch.png"), "md_labels: {md_labels:?}");
+        assert!(md_labels.contains(&"../docs/slides.pdf"), "md_labels: {md_labels:?}");
+        assert!(
+            !md_items
+                .iter()
+                .any(|c| c.detail.as_deref() == Some(ext_mod_key.as_str())),
+            "external package module must never leak into ](...) completions: {md_items:?}"
+        );
+
+        // 6. Negative guards: plain `[` and plain `(` in Markdown prose return EMPTY completions!
+        for prose in ["Hello [link text", "Just [", "Normal prose (note", "Call foo("] {
+            session.set_file("notes/index.md", prose);
+            let off = prose.len() as u32;
+            let got = session.file_completions_with_extra_paths("notes/index.md", off, &extra);
+            assert!(
+                got.is_empty(),
+                "expected empty completions for Markdown prose `{prose}`, got: {got:?}"
+            );
+        }
     }
 }

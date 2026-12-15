@@ -418,6 +418,7 @@ pub enum InlineKind {
     Raw(Arc<str>),
     Math(Arc<str>),
     Link { target: Arc<str>, label: Inline },
+    WikiLink { target: Arc<str>, label: Inline },
     LinkPath { target: ResourcePath, label: Inline },
     Image { target: Arc<str>, alt: Arc<str> },
     ImagePath { target: ResourcePath, alt: Arc<str> },
@@ -505,7 +506,9 @@ impl Inline {
             | InlineKind::Emph(inner)
             | InlineKind::Strike(inner)
             | InlineKind::Underline(inner) => inner.push_plain_text(out),
-            InlineKind::Link { label, .. } | InlineKind::LinkPath { label, .. } => {
+            InlineKind::Link { label, .. }
+            | InlineKind::WikiLink { label, .. }
+            | InlineKind::LinkPath { label, .. } => {
                 label.push_plain_text(out)
             }
             InlineKind::Image { alt, .. } | InlineKind::ImagePath { alt, .. } => out.push_str(alt),
@@ -531,7 +534,7 @@ impl Inline {
             | InlineKind::Emph(inner)
             | InlineKind::Strike(inner)
             | InlineKind::Underline(inner) => inner.collect_links(out),
-            InlineKind::Link { target, label } => {
+            InlineKind::Link { target, label } | InlineKind::WikiLink { target, label } => {
                 out.push((Arc::clone(target), self.0.span));
                 label.collect_links(out);
             }
@@ -565,7 +568,9 @@ impl Inline {
             | InlineKind::Emph(inner)
             | InlineKind::Strike(inner)
             | InlineKind::Underline(inner) => inner.collect_images(out),
-            InlineKind::Link { label, .. } | InlineKind::LinkPath { label, .. } => {
+            InlineKind::Link { label, .. }
+            | InlineKind::WikiLink { label, .. }
+            | InlineKind::LinkPath { label, .. } => {
                 label.collect_images(out)
             }
             InlineKind::Image { target, alt } => {
@@ -600,7 +605,9 @@ impl Inline {
             | InlineKind::Emph(inner)
             | InlineKind::Strike(inner)
             | InlineKind::Underline(inner) => inner.collect_ids(out),
-            InlineKind::Link { label, .. } | InlineKind::LinkPath { label, .. } => {
+            InlineKind::Link { label, .. }
+            | InlineKind::WikiLink { label, .. }
+            | InlineKind::LinkPath { label, .. } => {
                 label.collect_ids(out)
             }
             InlineKind::Custom(custom) => {
@@ -697,6 +704,21 @@ impl Inline {
                 } else {
                     Inline::new(
                         InlineKind::Link {
+                            target: Arc::clone(target),
+                            label: rewritten,
+                        },
+                        self.0.attrs.clone(),
+                        self.0.span,
+                    )
+                }
+            }
+            InlineKind::WikiLink { target, label } => {
+                let rewritten = label.rewrite_bottom_up(f)?;
+                if rewritten.ptr_eq(label) {
+                    self.clone()
+                } else {
+                    Inline::new(
+                        InlineKind::WikiLink {
                             target: Arc::clone(target),
                             label: rewritten,
                         },
@@ -1667,6 +1689,7 @@ impl fmt::Display for Inline {
             InlineKind::Raw(s) => write!(f, "Raw({s:?})"),
             InlineKind::Math(s) => write!(f, "Math({s:?})"),
             InlineKind::Link { target, label } => write!(f, "Link({target:?}, {label})"),
+            InlineKind::WikiLink { target, label } => write!(f, "WikiLink({target:?}, {label})"),
             InlineKind::LinkPath { target, label } => write!(f, "LinkPath({target}, {label})"),
             InlineKind::Image { target, alt } => write!(f, "Image({target:?}, {alt:?})"),
             InlineKind::ImagePath { target, alt } => write!(f, "ImagePath({target}, {alt:?})"),

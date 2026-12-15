@@ -16,6 +16,7 @@ pub enum BuiltinFn {
     Raw,
     Math,
     Link,
+    WikiLink,
     LinkPath,
     Image,
     ImagePath,

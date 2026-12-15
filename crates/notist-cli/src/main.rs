@@ -835,6 +835,7 @@ fn check_project_group(
     }
 
     let mut ext_import_edges: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+    let mut discovered_ws_docs: Option<Vec<(String, PathBuf)>> = None;
     while let Some((cur, is_code_dep)) = queue.pop_front() {
         let Some(src) = loaded.get(&cur).cloned() else {
             continue;
@@ -873,7 +874,54 @@ fn check_project_group(
 
         if is_code_dep && !cur.extension().is_some_and(|e| e == "not") {
             let summary = notist::extract_document_summary(&hint, &parsed.program.root);
+            let cur_rel = if cur.starts_with(&vroot) {
+                notist::engine::to_virtual_path(&vroot, &cur)
+            } else {
+                hint.clone()
+            };
             for link in &summary.links {
+                if link.kind == notist::LinkKind::WikiLink {
+                    let ws_docs = discovered_ws_docs.get_or_insert_with(|| {
+                        notist::discover_workspace_sources(
+                            &vroot,
+                            &notist::DiscoverOptions::default(),
+                        )
+                        .into_iter()
+                        .filter_map(|p| {
+                            let canon = canonical_or_norm(&p);
+                            if !canon.starts_with(&vroot)
+                                || canon.extension().is_some_and(|e| e == "not")
+                            {
+                                return None;
+                            }
+                            let rel = notist::engine::to_virtual_path(&vroot, &canon);
+                            (!rel.is_empty()).then_some((rel, canon))
+                        })
+                        .collect()
+                    });
+                    let ws_rels: Vec<String> = ws_docs.iter().map(|(r, _)| r.clone()).collect();
+                    let matched_rels: Vec<String> = match notist::resolve_wikilink_target(
+                        &cur_rel,
+                        &link.target,
+                        &ws_rels,
+                    ) {
+                        notist::WikiLinkResolution::Resolved { target, .. } => vec![target],
+                        notist::WikiLinkResolution::Ambiguous { candidates, .. } => candidates,
+                        _ => Vec::new(),
+                    };
+                    for target_rel in matched_rels {
+                        if let Some((_, target_fs)) =
+                            ws_docs.iter().find(|(r, _)| r == &target_rel)
+                            && !dep_fs_map.contains_key(target_fs)
+                            && !loaded.contains_key(target_fs)
+                            && let Ok(target_src) = std::fs::read_to_string(target_fs)
+                        {
+                            loaded.insert(target_fs.clone(), Arc::from(target_src));
+                            queue.push_back((target_fs.clone(), false));
+                        }
+                    }
+                    continue;
+                }
                 let Some(rel_part) = local_relative_ref_path(&link.target) else {
                     continue;
                 };
@@ -1155,6 +1203,7 @@ fn collect_local_images_with_spans(
             | notist_core::InlineKind::Strike(inner)
             | notist_core::InlineKind::Underline(inner)
             | notist_core::InlineKind::Link { label: inner, .. }
+            | notist_core::InlineKind::WikiLink { label: inner, .. }
             | notist_core::InlineKind::LinkPath { label: inner, .. } => walk_inline(inner, out),
             notist_core::InlineKind::Custom(custom) => {
                 fn walk_cv(

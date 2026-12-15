@@ -257,6 +257,7 @@ struct DocumentIndex {
     targets: Vec<DocumentTarget>,
     sources: HashMap<PathBuf, usize>,
     outputs: HashMap<PathBuf, usize>,
+    logical: HashMap<String, usize>,
 }
 impl DocumentIndex {
     fn new<'a>(
@@ -277,6 +278,7 @@ impl DocumentIndex {
             .map(|(i, document)| (document.route.source.clone(), i))
             .collect();
         let mut outputs = HashMap::new();
+        let mut logical = HashMap::new();
         // Keep source-path precedence, including ambiguous aliases, exactly as
         // the former ordered sources.values().find lookup did.
         for &i in sources.values() {
@@ -285,12 +287,15 @@ impl DocumentIndex {
             if path.file_name().is_some_and(|name| name == "index.html") {
                 outputs.entry(path.parent().unwrap().into()).or_insert(i);
             }
+            let rel = targets[i].route.path.to_string_lossy().replace('\\', "/");
+            logical.entry(rel).or_insert(i);
         }
         Self {
             targets,
             // Ordering determines alias precedence above, not exact lookups.
             sources: sources.into_iter().collect(),
             outputs,
+            logical,
         }
     }
     fn find(&self, source: &Path, content: &Path) -> Option<&DocumentTarget> {
@@ -304,6 +309,22 @@ impl DocumentIndex {
             })
             .map(|i| &self.targets[i])
     }
+    fn find_logical(&self, rel: &str) -> Option<&DocumentTarget> {
+        self.logical.get(rel).copied().map(|i| &self.targets[i])
+    }
+    fn wikilink_workspace_files(&self, published_outputs: &BTreeSet<PathBuf>) -> Vec<String> {
+        let mut files: BTreeSet<String> = self.logical.keys().cloned().collect();
+        for out in published_outputs {
+            if self.outputs.contains_key(out) || out.starts_with("_notist") {
+                continue;
+            }
+            let rel = out.to_string_lossy().replace('\\', "/");
+            if !rel.is_empty() {
+                files.insert(rel);
+            }
+        }
+        files.into_iter().collect()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,11 +334,24 @@ fn resolve_link(
     node: &Reference,
     content: &Path,
     documents: &DocumentIndex,
+    wikilink_files: &[String],
     outputs: &BTreeSet<PathBuf>,
     mounts: &crate::mounts::Mounts,
     directory_urls: bool,
     warnings: &mut Vec<SourceDiagnostic>,
 ) -> Result<Option<String>, String> {
+    if node.is_wikilink {
+        return resolve_wikilink_ssg(
+            route,
+            target,
+            node,
+            documents,
+            wikilink_files,
+            outputs,
+            directory_urls,
+            warnings,
+        );
+    }
     if target.starts_with("//")
         || target
             .split(['/', '?', '#'])
@@ -427,6 +461,96 @@ fn resolve_link(
         url.push_str("./");
     }
     Ok(Some(url))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_wikilink_ssg(
+    route: &crate::Route,
+    target: &str,
+    node: &Reference,
+    documents: &DocumentIndex,
+    wikilink_files: &[String],
+    outputs: &BTreeSet<PathBuf>,
+    directory_urls: bool,
+    warnings: &mut Vec<SourceDiagnostic>,
+) -> Result<Option<String>, String> {
+    let from_rel = route.path.to_string_lossy().replace('\\', "/");
+    match notist_core::resolve_wikilink_target(&from_rel, target, wikilink_files) {
+        notist_core::WikiLinkResolution::Resolved {
+            target: resolved_rel,
+            anchor,
+        } => {
+            let (destination, resolved_anchor) = if let Some(dest) =
+                documents.find_logical(&resolved_rel)
+            {
+                let matched_anchor = anchor.as_deref().map(|a| {
+                    if dest.ids.contains(a) {
+                        a.to_owned()
+                    } else {
+                        let slug = notist_core::heading_slug(a);
+                        if dest.ids.contains(&slug) {
+                            slug
+                        } else {
+                            warnings.push(node.issue(format!(
+                                "missing anchor `{a}` in `{}`",
+                                dest.route.path.display()
+                            )));
+                            slug
+                        }
+                    }
+                });
+                (Cow::Borrowed(dest.route.output.as_path()), matched_anchor)
+            } else {
+                let rel_pb = PathBuf::from(&resolved_rel);
+                if outputs.contains(&rel_pb) {
+                    (Cow::Owned(rel_pb), anchor)
+                } else {
+                    warnings.push(node.issue(format!(
+                        "missing local reference `{target}` (not published)"
+                    )));
+                    return Ok(None);
+                }
+            };
+
+            let is_same_page = destination.as_ref() == route.output && resolved_anchor.is_some();
+            let mut url = if is_same_page {
+                String::new()
+            } else if directory_urls
+                && destination.file_name().is_some_and(|s| s == "index.html")
+            {
+                relative_url(&route.output, destination.parent().unwrap(), true)
+            } else {
+                relative_url(&route.output, &destination, false)
+            };
+            if let Some(a) = resolved_anchor {
+                url.push('#');
+                url.push_str(&fragment(&a));
+            }
+            if url.is_empty() {
+                url.push_str("./");
+            }
+            Ok(Some(url))
+        }
+        notist_core::WikiLinkResolution::Ambiguous {
+            candidates,
+            extension_collision,
+            ..
+        } => {
+            warnings.push(node.issue(notist_core::format_wikilink_ambiguity_message(
+                target,
+                &candidates,
+                extension_collision,
+            )));
+            Ok(None)
+        }
+        notist_core::WikiLinkResolution::NotFound { .. } => {
+            warnings.push(node.issue(format!(
+                "missing local reference `{target}` (not published)"
+            )));
+            Ok(None)
+        }
+        notist_core::WikiLinkResolution::Invalid(msg) => Err(msg),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1255,6 +1379,7 @@ pub(crate) fn build<R: Resources + Send>(
             }
 
             // Parallel link resolution and HTML splicing across all CPU cores.
+            let wikilink_files = by_source.wikilink_workspace_files(&outputs);
             let empty_wc: BTreeMap<(String, String), String> = BTreeMap::new();
             let render_chunk_size = documents.len().div_ceil(executor.jobs()).max(128);
             let render_chunks = executor.map_chunks(&documents, render_chunk_size, |start, chunk| {
@@ -1274,6 +1399,7 @@ pub(crate) fn build<R: Resources + Send>(
                             node,
                             &content,
                             &by_source,
+                            &wikilink_files,
                             &outputs,
                             &mounts,
                             config.directory_urls,

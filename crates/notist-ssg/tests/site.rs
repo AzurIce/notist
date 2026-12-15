@@ -590,3 +590,34 @@ fn default_theme_templates_can_be_overridden_or_used_as_disk_theme_fallback() {
     let custom = Builder::default().build(&mut input, &config).unwrap();
     assert_eq!(html(&custom, "index.html"), "Override: Home");
 }
+
+#[test]
+fn wikilinks_resolve_extensionless_shortest_unique_suffix_and_headings_in_ssg() {
+    let mut input = vault(&[
+        (
+            "content/notes/index.md",
+            "# Index\n\nSee [[毕设Draft#三个关键问题]] and [[Rua/毕设Draft|草稿]].\n",
+        ),
+        (
+            "content/scopes/学校/Rua/毕设Draft.md",
+            "# 毕设\n\n## 三个关键问题\n\n正文。\n",
+        ),
+    ]);
+    let site = Builder::default()
+        .build(&mut input, &SiteConfig::default())
+        .unwrap();
+    assert!(
+        site.warnings.is_empty(),
+        "expected zero warnings for valid wikilinks, got: {:?}",
+        site.warnings
+    );
+    let rendered = html(&site, "notes/index.html");
+    assert!(
+        rendered.contains("../scopes/") && rendered.contains("#%E4%B8%89%E4%B8%AA%E5%85%B3%E9%94%AE%E9%97%AE%E9%A2%98"),
+        "expected resolved routed href with encoded CJK heading anchor, got: {rendered}"
+    );
+    assert!(
+        !rendered.contains("href=\"毕设Draft"),
+        "raw wikilink target must not leak into href: {rendered}"
+    );
+}

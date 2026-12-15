@@ -16,11 +16,12 @@ pub fn is_default_ignored_name(name: &OsStr) -> bool {
     s.starts_with('.') || s == "Notist.toml" || s == "target" || s == "node_modules"
 }
 
-/// Returns `true` if `path` has a Notist source extension (`.not`, `.md`, `.markdown`).
+/// Returns `true` if `path` has a Notist source extension (`.not` or any
+/// registered document frontend extension such as `.md` / `.markdown`).
 pub fn is_workspace_source_path(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
-        .is_some_and(|ext| matches!(ext, "not" | "md" | "markdown"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("not") || notist_core::is_document_extension(ext))
 }
 
 /// Configuration for [`discover_sources_with_resources`] / [`discover_workspace_sources`].

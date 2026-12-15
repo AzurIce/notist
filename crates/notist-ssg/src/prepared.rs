@@ -19,6 +19,7 @@ use std::{
 pub(crate) struct Reference {
     pub target: String,
     pub is_image: bool,
+    pub is_wikilink: bool,
     pub origin: PathBuf,
     span: Span,
     source_text: Arc<str>,
@@ -456,6 +457,18 @@ fn collect_inline_references(
             out.push(Reference {
                 target: target.to_string(),
                 is_image: false,
+                is_wikilink: false,
+                origin: origin.clone(),
+                span: inline.node().span,
+                source_text: Arc::clone(source_text),
+            });
+            collect_inline_references(label, origin, source_text, out, path_refs, customs);
+        }
+        InlineKind::WikiLink { target, label } => {
+            out.push(Reference {
+                target: target.to_string(),
+                is_image: false,
+                is_wikilink: true,
                 origin: origin.clone(),
                 span: inline.node().span,
                 source_text: Arc::clone(source_text),
@@ -475,6 +488,7 @@ fn collect_inline_references(
             out.push(Reference {
                 target: target.to_string(),
                 is_image: true,
+                is_wikilink: false,
                 origin: origin.clone(),
                 span: inline.node().span,
                 source_text: Arc::clone(source_text),

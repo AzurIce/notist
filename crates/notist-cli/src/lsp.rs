@@ -4,12 +4,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use notist::{
-    Attrs, Block, BlockKind, CustomNode, CustomValue, Data, DiagnosticSeverity as CoreSeverity,
-    DiscoverOptions, EditorDocument, FileTree, Inline, InlineKind, LineIndex, MAX_READ_BYTES,
-    PackageId, ProjectContext, ProjectKey, PublishOwner, PublishPlan, ResourcePath,
-    ResourceRoot, RootedDir, Span, Utf16OffsetMap, Utf16Position, Utf16Range, WidgetSlotKind,
-    WidgetValue, WorkspaceSession, discover_workspace_sources, encode_url_path,
-    is_inside_path_literal, package_slug, percent_decode_path,
+    Attrs, Block, BlockKind, CustomNode, CustomValue, DOCUMENT_FRONTEND_EXTENSIONS, Data,
+    DiagnosticSeverity as CoreSeverity, DiscoverOptions, EditorDocument, FileTree, Inline,
+    InlineKind, LineIndex, LinkKind, MAX_READ_BYTES, PackageId, ProjectContext, ProjectKey,
+    PublishOwner, PublishPlan, ResourcePath, ResourceRoot, RootedDir, Span, Utf16OffsetMap,
+    Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue, WikiLinkResolution, WorkspaceSession,
+    discover_workspace_sources, encode_url_path, has_document_extension, heading_slug,
+    is_inside_path_or_link_completion, package_slug, percent_decode_path, relative_posix_path,
+    resolve_document_anchor, resolve_wikilink_target, split_wikilink_raw,
 };
 use notist::manifest::ManifestCache;
 use notist::packages::{ResolveMode, ResolvedPackageEnv, default_git_cache_root};
@@ -278,7 +280,24 @@ impl ProjectLspState {
             let mut candidates: Vec<String> = summary.imports.clone();
             if !cur.ends_with(".not") {
                 for link in &summary.links {
-                    if let Some(Ok((target_rel, _))) = resolve_local_link_target(&cur, &link.target)
+                    if link.kind == LinkKind::WikiLink {
+                        let (raw_path, _) = split_wikilink_raw(&link.target);
+                        if (raw_path.starts_with("./")
+                            || raw_path.starts_with("../")
+                            || raw_path.starts_with('/'))
+                            && let Some(Ok((target_rel, _))) =
+                                resolve_local_link_target(&cur, raw_path)
+                        {
+                            if is_source_path(&target_rel) {
+                                candidates.push(target_rel);
+                            } else if !has_document_extension(&target_rel) {
+                                for ext in DOCUMENT_FRONTEND_EXTENSIONS {
+                                    candidates.push(format!("{target_rel}.{ext}"));
+                                }
+                            }
+                        }
+                    } else if let Some(Ok((target_rel, _))) =
+                        resolve_local_link_target(&cur, &link.target)
                         && is_source_path(&target_rel)
                     {
                         candidates.push(target_rel);
@@ -709,8 +728,24 @@ impl ProjectLspState {
             .unwrap_or_else(|| Arc::new(LineIndex::new(&source)));
         let vroot = &self.vroot;
 
+        let extra_paths = if !rel.ends_with(".not")
+            && self
+                .session
+                .document_summary(rel)
+                .is_some_and(|summary| {
+                    summary.links.iter().any(|link| {
+                        link.kind == LinkKind::WikiLink
+                            && self.session.resolve_static_link_target(rel, link).is_none()
+                    })
+                })
+        {
+            collect_workspace_asset_paths(&self.vroot)
+        } else {
+            Vec::new()
+        };
+
         let mut out = Vec::new();
-        for diag in self.session.check_file(rel, |target_rel| {
+        for diag in self.session.check_file_with_extra_paths(rel, &extra_paths, |target_rel| {
             RootedDir::open(vroot).is_ok_and(|dir| {
                 dir.exists_regular_file(target_rel) || dir.exists_dir(target_rel)
             })
@@ -795,8 +830,8 @@ impl ProjectLspState {
             if let Some(summary) = self.session.document_summary(rel)
                 && summary.links.iter().any(|link| {
                     matches!(
-                        resolve_local_link_target(rel, &link.target),
-                        Some(Ok((t, _))) if t == target_rel
+                        self.session.resolve_static_link_target(rel, link),
+                        Some((t, _)) if t == target_rel
                     )
                 })
             {
@@ -1429,6 +1464,8 @@ impl LanguageServer for Backend {
                         ".".into(),
                         "/".into(),
                         "\"".into(),
+                        "(".into(),
+                        "[".into(),
                     ]),
                     ..Default::default()
                 }),
@@ -2002,7 +2039,7 @@ impl LanguageServer for Backend {
         let position = params.text_document_position;
         let uri = &position.text_document.uri;
         let path = uri.path();
-        if !path.ends_with(".not") && !path.ends_with(".md") && !path.ends_with(".markdown") {
+        if !path.ends_with(".not") && !has_document_extension(path) {
             return Ok(None);
         }
         let state = self.state.lock().await;
@@ -2025,7 +2062,9 @@ impl LanguageServer for Backend {
             .package_context()
             .package_source_location(&rel)
             .is_some();
-        let extra_paths = if !in_external_pkg && is_inside_path_literal(&source, offset as usize) {
+        let extra_paths = if !in_external_pkg
+            && is_inside_path_or_link_completion(&source, offset as usize, rel.ends_with(".not"))
+        {
             collect_workspace_asset_paths(&project.vroot)
         } else {
             Vec::new()
@@ -2390,7 +2429,7 @@ impl Backend {
         let open_docs = self.documents.lock().await.clone();
         let version = open_docs.get(&params.uri).map(|doc| doc.version);
 
-        let (project_key, rel, vroot, package_env, doc_widgets) = {
+        let (project_key, rel, vroot, package_env, workspace_files, doc_widgets) = {
             let mut state = self.state.lock().await;
             let (key, _) = state.ensure_project_for_uri(&params.uri, &open_docs);
             let Some(project) = state.projects.get_mut(&key) else {
@@ -2410,7 +2449,8 @@ impl Backend {
             );
             let vroot = project.vroot.clone();
             let package_env = project.package_env().cloned();
-            (key, rel, vroot, package_env, evaluated)
+            let workspace_files = project.session.workspace_files();
+            (key, rel, vroot, package_env, workspace_files, evaluated)
         };
 
         let mut custom_nodes: BTreeSet<(String, String)> = BTreeSet::new();
@@ -2449,6 +2489,8 @@ impl Backend {
 
         let mut hooks = LspRenderHooks {
             doc_path: rel,
+            workspace_files,
+            wikilink_hrefs: HashMap::new(),
             tags: planned.tags,
             verified_pkg_mounts: planned.verified_pkg_mounts,
             asset_base_url,
@@ -2696,15 +2738,50 @@ impl Backend {
         let mut package_assets: Vec<String> = planned.authorized_assets.keys().cloned().collect();
         package_assets.sort();
 
-        // Update this document's `PublishPlan`-authorized allowlist for `notist/readPackageAsset` (`L4`).
-        {
+        // Update this document's `PublishPlan`-authorized allowlist for `notist/readPackageAsset` (`L4`),
+        // and pre-resolve any WikiLinks appearing in `sectioned` using exact workspace & anchor metadata.
+        let mut wikilink_targets = Vec::new();
+        collect_block_wikilink_targets(&sectioned, &mut wikilink_targets);
+        let (workspace_files, wikilink_hrefs) = {
             let mut state = self.state.lock().await;
             if let Some(project) = state.projects.get_mut(&project_key) {
                 project
                     .doc_authorized_assets
                     .insert(params.uri.clone(), planned.authorized_assets);
+                let ws_files = project.session.workspace_files();
+                let mut resolved_map = HashMap::new();
+                for raw in wikilink_targets {
+                    if resolved_map.contains_key(&raw) {
+                        continue;
+                    }
+                    if let WikiLinkResolution::Resolved { target, anchor } =
+                        resolve_wikilink_target(&rel, &raw, &ws_files)
+                    {
+                        let mut href = if target == rel && anchor.is_some() {
+                            String::new()
+                        } else {
+                            relative_posix_path(&rel, &target)
+                        };
+                        if let Some(a) = anchor {
+                            let canonical = project
+                                .session
+                                .document_summary(&target)
+                                .and_then(|s| {
+                                    resolve_document_anchor(&s.anchors, &a)
+                                        .map(|(k, _)| k.to_owned())
+                                })
+                                .unwrap_or_else(|| heading_slug(&a));
+                            href.push('#');
+                            href.push_str(&canonical);
+                        }
+                        resolved_map.insert(raw, href);
+                    }
+                }
+                (ws_files, resolved_map)
+            } else {
+                (Vec::new(), HashMap::new())
             }
-        }
+        };
 
         let source_map = if params.source_map
             && let (Some(source), Some(line_index), Some(utf16_map)) =
@@ -2721,6 +2798,8 @@ impl Backend {
 
         let mut hooks = LspRenderHooks {
             doc_path: rel,
+            workspace_files,
+            wikilink_hrefs,
             tags: planned.tags,
             verified_pkg_mounts: planned.verified_pkg_mounts,
             asset_base_url,
@@ -3628,7 +3707,8 @@ fn collect_block_resource_paths(block: &Block, out: &mut Vec<ResourcePath>) {
             | InlineKind::Emph(inner)
             | InlineKind::Strike(inner)
             | InlineKind::Underline(inner)
-            | InlineKind::Link { label: inner, .. } => walk_inline(inner, out),
+            | InlineKind::Link { label: inner, .. }
+            | InlineKind::WikiLink { label: inner, .. } => walk_inline(inner, out),
             InlineKind::Custom(custom) => {
                 for (_, v) in custom.props.iter() {
                     walk_cv(v, out);
@@ -3658,6 +3738,88 @@ fn collect_block_resource_paths(block: &Block, out: &mut Vec<ResourcePath>) {
         BlockKind::Section { heading, body } => {
             collect_block_resource_paths(heading, out);
             collect_block_resource_paths(body, out);
+        }
+        BlockKind::Table { headers, rows, .. } => {
+            for cell in headers.iter() {
+                walk_inline(cell, out);
+            }
+            for row in rows.iter() {
+                for cell in row.iter() {
+                    walk_inline(cell, out);
+                }
+            }
+        }
+        BlockKind::Custom(custom) => {
+            for (_, v) in custom.props.iter() {
+                walk_cv(v, out);
+            }
+            if let Some(slot) = &custom.default_slot {
+                walk_cv(slot, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_block_wikilink_targets(block: &Block, out: &mut Vec<String>) {
+    fn walk_cv(v: &CustomValue, out: &mut Vec<String>) {
+        match v {
+            CustomValue::Inline(inl) => walk_inline(inl, out),
+            CustomValue::Block(blk) => collect_block_wikilink_targets(blk, out),
+            CustomValue::DataList(items) | CustomValue::ContentList(items) => {
+                for item in items.iter() {
+                    walk_cv(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_inline(inline: &Inline, out: &mut Vec<String>) {
+        match &inline.node().kind {
+            InlineKind::WikiLink { target, label } => {
+                out.push(target.to_string());
+                walk_inline(label, out);
+            }
+            InlineKind::Fragment(items) => {
+                for item in items.iter() {
+                    walk_inline(item, out);
+                }
+            }
+            InlineKind::Strong(inner)
+            | InlineKind::Emph(inner)
+            | InlineKind::Strike(inner)
+            | InlineKind::Underline(inner)
+            | InlineKind::Link { label: inner, .. }
+            | InlineKind::LinkPath { label: inner, .. } => walk_inline(inner, out),
+            InlineKind::Custom(custom) => {
+                for (_, v) in custom.props.iter() {
+                    walk_cv(v, out);
+                }
+                if let Some(slot) = &custom.default_slot {
+                    walk_cv(slot, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match &block.node().kind {
+        BlockKind::Fragment(items) | BlockKind::List { items, .. } => {
+            for item in items.iter() {
+                collect_block_wikilink_targets(item, out);
+            }
+        }
+        BlockKind::Paragraph(inl) | BlockKind::Heading { title: inl, .. } => {
+            walk_inline(inl, out);
+        }
+        BlockKind::Document(body)
+        | BlockKind::Callout { body, .. }
+        | BlockKind::Quote(body)
+        | BlockKind::Div(body)
+        | BlockKind::SectionBox(body) => collect_block_wikilink_targets(body, out),
+        BlockKind::Section { heading, body } => {
+            collect_block_wikilink_targets(heading, out);
+            collect_block_wikilink_targets(body, out);
         }
         BlockKind::Table { headers, rows, .. } => {
             for cell in headers.iter() {
@@ -3755,6 +3917,8 @@ impl LspSourceMap {
 
 struct LspRenderHooks {
     doc_path: String,
+    workspace_files: Vec<String>,
+    wikilink_hrefs: HashMap<String, String>,
     tags: BTreeMap<(String, String), String>,
     verified_pkg_mounts: BTreeMap<ResourcePath, String>,
     asset_base_url: Option<String>,
@@ -3834,6 +3998,34 @@ impl RenderHooks for LspRenderHooks {
         } else {
             render_inline_to(label, self, out);
         }
+    }
+
+    fn render_wikilink(&mut self, target: &str, label: &Inline, attrs: &Attrs, out: &mut String)
+    where
+        Self: Sized,
+    {
+        let resolved = self.wikilink_hrefs.get(target).cloned().or_else(|| {
+            match resolve_wikilink_target(&self.doc_path, target, &self.workspace_files) {
+                WikiLinkResolution::Resolved {
+                    target: resolved_rel,
+                    anchor,
+                } => {
+                    let mut href = if resolved_rel == self.doc_path && anchor.is_some() {
+                        String::new()
+                    } else {
+                        relative_posix_path(&self.doc_path, &resolved_rel)
+                    };
+                    if let Some(a) = anchor {
+                        href.push('#');
+                        href.push_str(&heading_slug(&a));
+                    }
+                    Some(href)
+                }
+                _ => None,
+            }
+        });
+        let effective = resolved.as_deref().unwrap_or(target);
+        self.render_link(effective, label, attrs, out);
     }
 
     fn render_link_path(

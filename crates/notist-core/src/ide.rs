@@ -7,7 +7,7 @@
 
 use crate::ast::{
     AttrExpr, BinaryOp, BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Function, Import, ImportKind,
-    InlinePiece, Method, Module, Span, StructDecl, StructKind, Type, UnaryOp, WhereExpr,
+    InlinePiece, LinkKind, Method, Module, Span, StructDecl, StructKind, Type, UnaryOp, WhereExpr,
     WhereExprKind,
 };
 use crate::builtin::{builtin_methods_for_type, notist_builtins};
@@ -28,10 +28,22 @@ use crate::package::PackageImportContext;
 use crate::parser::parse_file_with_frontends;
 use crate::path::ResourcePath;
 use crate::text::heading_slug;
+use crate::wikilink::{
+    DOCUMENT_FRONTEND_EXTENSIONS, WikiLinkResolution, format_wikilink_ambiguity_message,
+    has_document_extension_in, percent_decode_utf8, resolve_document_anchor,
+    resolve_wikilink_target, resolve_wikilink_target_with_extensions, split_wikilink_raw,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+pub use crate::ast::LinkKind as StaticLinkKind;
 pub use crate::module::DiagnosticPhase;
+pub use crate::wikilink::{
+    DOCUMENT_FRONTEND_EXTENSIONS as WIKILINK_DOCUMENT_EXTENSIONS,
+    is_document_extension, is_document_extension_in, matches_segment_suffix,
+    shortest_unique_wikilink, shortest_unique_wikilink_with_extensions, strip_document_extension,
+    strip_document_extension_with,
+};
 
 /// Alias for the unified core diagnostic (`ProjectDiagnostic`).
 pub type IdeDiagnostic = ProjectDiagnostic;
@@ -91,6 +103,7 @@ pub struct CompletionCandidate {
 pub struct StaticLink {
     pub target: String,
     pub span: Span,
+    pub kind: LinkKind,
 }
 
 /// A static `p"..."` path literal extracted from a `.md` document or `.not` module AST.
@@ -371,48 +384,254 @@ fn resolve_local_target_with_kind(
 }
 
 /// Validate all static links in `from_path` against known document anchors and
-/// workspace file existence, emitting warnings for broken links or missing anchors.
+/// workspace file existence, emitting warnings for broken links, ambiguous
+/// WikiLinks, or missing anchors.
 pub fn check_document_links<'a>(
     from_path: &str,
     links: &[StaticLink],
     doc_anchors: impl Fn(&str) -> Option<&'a BTreeMap<String, Span>>,
     file_exists: impl Fn(&str) -> bool,
 ) -> Vec<LinkWarning> {
+    check_document_links_with_extensions(
+        from_path,
+        links,
+        &[],
+        DOCUMENT_FRONTEND_EXTENSIONS,
+        doc_anchors,
+        file_exists,
+    )
+}
+
+/// Workspace-aware version of [`check_document_links`] using `workspace_files`
+/// for frontend-agnostic extensionless shortest-unique-suffix WikiLink resolution.
+pub fn check_document_links_with_workspace<'a>(
+    from_path: &str,
+    links: &[StaticLink],
+    workspace_files: &[String],
+    doc_anchors: impl Fn(&str) -> Option<&'a BTreeMap<String, Span>>,
+    file_exists: impl Fn(&str) -> bool,
+) -> Vec<LinkWarning> {
+    check_document_links_with_extensions(
+        from_path,
+        links,
+        workspace_files,
+        DOCUMENT_FRONTEND_EXTENSIONS,
+        doc_anchors,
+        file_exists,
+    )
+}
+
+/// Parameterized version of [`check_document_links_with_workspace`] accepting
+/// an explicit list of registered document frontend extensions.
+pub fn check_document_links_with_extensions<'a>(
+    from_path: &str,
+    links: &[StaticLink],
+    workspace_files: &[String],
+    doc_extensions: &[&str],
+    doc_anchors: impl Fn(&str) -> Option<&'a BTreeMap<String, Span>>,
+    file_exists: impl Fn(&str) -> bool,
+) -> Vec<LinkWarning> {
     let mut warnings = Vec::new();
     for link in links {
-        let Some(resolved) = resolve_local_target_with_kind(from_path, &link.target, "link") else {
-            continue;
-        };
-        let (target_rel, anchor) = match resolved {
-            Ok(pair) => pair,
-            Err(message) => {
-                warnings.push(LinkWarning {
-                    span: link.span,
-                    target: link.target.clone(),
-                    message,
-                });
-                continue;
+        match link.kind {
+            LinkKind::WikiLink => {
+                match resolve_wikilink_target_with_extensions(
+                    from_path,
+                    &link.target,
+                    workspace_files,
+                    doc_extensions,
+                ) {
+                    WikiLinkResolution::Resolved { target, anchor } => {
+                        if let Some(anchors) = doc_anchors(&target) {
+                            if let Some(anchor_name) = anchor
+                                && resolve_document_anchor(anchors, &anchor_name).is_none()
+                            {
+                                warnings.push(LinkWarning {
+                                    span: link.span,
+                                    target: link.target.clone(),
+                                    message: format!(
+                                        "missing anchor `{anchor_name}` in `{target}`"
+                                    ),
+                                });
+                            }
+                        } else if !file_exists(&target) {
+                            warnings.push(LinkWarning {
+                                span: link.span,
+                                target: link.target.clone(),
+                                message: format!(
+                                    "broken wikilink `{}`: `{target}` not found",
+                                    link.target
+                                ),
+                            });
+                        }
+                    }
+                    WikiLinkResolution::Ambiguous {
+                        candidates,
+                        extension_collision,
+                        ..
+                    } => {
+                        warnings.push(LinkWarning {
+                            span: link.span,
+                            target: link.target.clone(),
+                            message: format_wikilink_ambiguity_message(
+                                &link.target,
+                                &candidates,
+                                extension_collision,
+                            ),
+                        });
+                    }
+                    WikiLinkResolution::NotFound { anchor } => {
+                        match resolve_wikilink_with_exists_fallback(
+                            from_path,
+                            &link.target,
+                            doc_extensions,
+                            &file_exists,
+                        ) {
+                            WikiLinkExistsFallback::Resolved(target_rel) => {
+                                if let Some(anchors) = doc_anchors(&target_rel)
+                                    && let Some(anchor_name) = anchor
+                                    && resolve_document_anchor(anchors, &anchor_name).is_none()
+                                {
+                                    warnings.push(LinkWarning {
+                                        span: link.span,
+                                        target: link.target.clone(),
+                                        message: format!(
+                                            "missing anchor `{anchor_name}` in `{target_rel}`"
+                                        ),
+                                    });
+                                }
+                            }
+                            WikiLinkExistsFallback::Ambiguous(candidates) => {
+                                warnings.push(LinkWarning {
+                                    span: link.span,
+                                    target: link.target.clone(),
+                                    message: format_wikilink_ambiguity_message(
+                                        &link.target,
+                                        &candidates,
+                                        true,
+                                    ),
+                                });
+                            }
+                            WikiLinkExistsFallback::NotFound => {
+                                warnings.push(LinkWarning {
+                                    span: link.span,
+                                    target: link.target.clone(),
+                                    message: format!(
+                                        "broken wikilink `{}`: target not found",
+                                        link.target
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    WikiLinkResolution::Invalid(message) => {
+                        warnings.push(LinkWarning {
+                            span: link.span,
+                            target: link.target.clone(),
+                            message,
+                        });
+                    }
+                }
             }
-        };
-        if let Some(anchors) = doc_anchors(&target_rel) {
-            if let Some(anchor_name) = anchor
-                && !anchors.contains_key(&anchor_name)
-            {
-                warnings.push(LinkWarning {
-                    span: link.span,
-                    target: link.target.clone(),
-                    message: format!("missing anchor `{anchor_name}` in `{target_rel}`"),
-                });
+            LinkKind::Markdown => {
+                let Some(resolved) =
+                    resolve_local_target_with_kind(from_path, &link.target, "link")
+                else {
+                    continue;
+                };
+                let (target_rel, anchor) = match resolved {
+                    Ok(pair) => pair,
+                    Err(message) => {
+                        warnings.push(LinkWarning {
+                            span: link.span,
+                            target: link.target.clone(),
+                            message,
+                        });
+                        continue;
+                    }
+                };
+                if let Some(anchors) = doc_anchors(&target_rel) {
+                    if let Some(anchor_name) = anchor
+                        && resolve_document_anchor(anchors, &anchor_name).is_none()
+                    {
+                        warnings.push(LinkWarning {
+                            span: link.span,
+                            target: link.target.clone(),
+                            message: format!("missing anchor `{anchor_name}` in `{target_rel}`"),
+                        });
+                    }
+                } else if !file_exists(&target_rel) {
+                    warnings.push(LinkWarning {
+                        span: link.span,
+                        target: link.target.clone(),
+                        message: format!(
+                            "broken link `{}`: `{target_rel}` not found",
+                            link.target
+                        ),
+                    });
+                }
             }
-        } else if !file_exists(&target_rel) {
-            warnings.push(LinkWarning {
-                span: link.span,
-                target: link.target.clone(),
-                message: format!("broken link `{}`: `{target_rel}` not found", link.target),
-            });
         }
     }
     warnings
+}
+
+enum WikiLinkExistsFallback {
+    Resolved(String),
+    Ambiguous(Vec<String>),
+    NotFound,
+}
+
+fn resolve_wikilink_with_exists_fallback(
+    from_path: &str,
+    raw_target: &str,
+    doc_extensions: &[&str],
+    file_exists: &impl Fn(&str) -> bool,
+) -> WikiLinkExistsFallback {
+    let (raw_path, _) = split_wikilink_raw(raw_target);
+    if raw_path.is_empty() || raw_path.ends_with('/') {
+        return WikiLinkExistsFallback::NotFound;
+    }
+    let candidate_bases: Vec<String> = if let Some(stripped) = raw_path.strip_prefix('/') {
+        normalize_path(stripped).into_iter().collect()
+    } else if raw_path.starts_with("./") || raw_path.starts_with("../") {
+        resolve_import_path(from_path, raw_path).into_iter().collect()
+    } else {
+        let mut bases = Vec::new();
+        if let Ok(rel) = resolve_import_path(from_path, raw_path) {
+            bases.push(rel);
+        }
+        if let Some(root_rel) = normalize_path(raw_path)
+            && !bases.contains(&root_rel)
+        {
+            bases.push(root_rel);
+        }
+        bases
+    };
+
+    for base in &candidate_bases {
+        if file_exists(base) {
+            return WikiLinkExistsFallback::Resolved(base.clone());
+        }
+        if !has_document_extension_in(base, doc_extensions) {
+            let mut ext_matches = Vec::new();
+            for ext in doc_extensions {
+                let with_ext = format!("{base}.{ext}");
+                if file_exists(&with_ext) && !ext_matches.contains(&with_ext) {
+                    ext_matches.push(with_ext);
+                }
+            }
+            match ext_matches.len() {
+                0 => {}
+                1 => return WikiLinkExistsFallback::Resolved(ext_matches.remove(0)),
+                _ => {
+                    ext_matches.sort();
+                    return WikiLinkExistsFallback::Ambiguous(ext_matches);
+                }
+            }
+        }
+    }
+    WikiLinkExistsFallback::NotFound
 }
 
 /// Validate all static embedded images in `from_path` against workspace file
@@ -507,37 +726,6 @@ pub fn check_document_paths_with_context(
         }
     }
     issues
-}
-
-fn percent_decode_utf8(input: &str) -> Result<String, ()> {
-    if !input.contains('%') {
-        return Ok(input.to_owned());
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).map_err(|_| ())
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -781,22 +969,45 @@ impl WorkspaceAnalysis {
         }
 
         // Materialize per-module IDE indices directly from the checker's `SemanticSink`.
-        let resolve_link = |target_rel: &str, anchor: Option<&str>| -> Option<(String, Span)> {
-            if !module_indices.contains_key(target_rel) {
-                return None;
-            }
-            let span = anchor
-                .and_then(|a| doc_ids.get(target_rel).and_then(|ids| ids.get(a)).copied())
-                .unwrap_or(Span::new(0, 0));
-            Some((target_rel.to_owned(), span))
-        };
+        let ws_files: Vec<String> = module_paths
+            .iter()
+            .filter(|p| !import_context.is_external_or_builtin_module(p))
+            .cloned()
+            .collect();
+        let resolve_link =
+            |from_path: &str, raw_target: &str, kind: LinkKind| -> Option<(String, Span)> {
+                let (target_rel, anchor) = match kind {
+                    LinkKind::Markdown => resolve_local_link_target(from_path, raw_target)?.ok()?,
+                    LinkKind::WikiLink => {
+                        match resolve_wikilink_target(from_path, raw_target, &ws_files) {
+                            WikiLinkResolution::Resolved { target, anchor } => (target, anchor),
+                            _ => return None,
+                        }
+                    }
+                };
+                if !module_indices.contains_key(&target_rel) {
+                    return None;
+                }
+                let span = anchor
+                    .as_deref()
+                    .and_then(|a| {
+                        doc_ids
+                            .get(&target_rel)
+                            .and_then(|ids| resolve_document_anchor(ids, a).map(|(_, sp)| sp))
+                    })
+                    .unwrap_or(Span::new(0, 0));
+                Some((target_rel, span))
+            };
         let mut modules = Vec::with_capacity(count);
         for (idx, sink) in sinks.into_iter().enumerate() {
             let scope = scopes[idx].take().expect("scope present");
+            let cur_path = &module_paths[idx];
+            let resolve_for_module =
+                |raw_target: &str, kind: LinkKind| resolve_link(cur_path, raw_target, kind);
             modules.push(build_module_semantic_index(
-                &module_paths[idx],
+                cur_path,
                 sources[idx].clone(),
-                !module_paths[idx].ends_with(".not"),
+                !cur_path.ends_with(".not"),
                 module_refs[idx],
                 &resolved_imports[idx],
                 std::mem::take(&mut module_symbols[idx]),
@@ -807,7 +1018,7 @@ impl WorkspaceAnalysis {
                 None,
                 &struct_locations,
                 None,
-                &resolve_link,
+                &resolve_for_module,
             ));
         }
 
@@ -1109,7 +1320,7 @@ impl SharedIdeModules {
             extra_structs: None,
             import_context: Some(&import_context),
         };
-        let no_doc_link = |_: &str, _: Option<&str>| None;
+        let no_doc_link = |_: &str, _: LinkKind| None;
         let mut modules = Vec::with_capacity(count);
         for (idx, (sink, scope)) in analyzed
             .sinks
@@ -1269,6 +1480,22 @@ impl SharedIdeModules {
         resolve_link_target: impl Fn(&str, Option<&str>) -> Option<(String, Span)>,
     ) -> SingleDocAnalysis {
         let doc_path_norm = normalize_module_key(doc_path).unwrap_or_else(|| doc_path.to_owned());
+        self.analyze_document_with_resolver(&doc_path_norm, source, |raw_target, _kind| {
+            let (target_rel, anchor) = resolve_local_link_target(&doc_path_norm, raw_target)?.ok()?;
+            resolve_link_target(&target_rel, anchor.as_deref())
+        })
+    }
+
+    /// Analyze a single standalone document against this pre-analyzed shared
+    /// `.not` module set, delegating both Markdown links and `[[...]]` WikiLinks
+    /// to `resolve_link(raw_target, kind)`.
+    pub fn analyze_document_with_resolver(
+        &self,
+        doc_path: &str,
+        source: &str,
+        resolve_link: impl Fn(&str, LinkKind) -> Option<(String, Span)>,
+    ) -> SingleDocAnalysis {
+        let doc_path_norm = normalize_module_key(doc_path).unwrap_or_else(|| doc_path.to_owned());
         let parsed = parse_file_with_frontends(&doc_path_norm, source, &[]);
         let mut diagnostics: Vec<IdeDiagnostic> = parsed
             .diagnostics
@@ -1385,7 +1612,7 @@ impl SharedIdeModules {
             Some(&extra_decl_locations),
             &self.struct_locations,
             Some(&extra_struct_locations),
-            &resolve_link_target,
+            &resolve_link,
         );
 
         SingleDocAnalysis {
@@ -2477,7 +2704,7 @@ fn build_module_semantic_index(
     extra_decl_locations: Option<&[DeclLocation]>,
     struct_locations: &[Vec<DeclLocation>],
     extra_struct_locations: Option<&[DeclLocation]>,
-    resolve_doc_link: &dyn Fn(&str, Option<&str>) -> Option<(String, Span)>,
+    resolve_doc_link: &dyn Fn(&str, LinkKind) -> Option<(String, Span)>,
 ) -> ModuleIndex {
     let mut hovers = Vec::new();
     let mut definitions = Vec::new();
@@ -2766,8 +2993,8 @@ fn build_module_semantic_index(
         }
     }
 
-    for (span, target) in sink.doc_links {
-        push_doc_link(module_path, &target, span, resolve_doc_link, &mut definitions);
+    for (span, target, kind) in sink.doc_links {
+        push_doc_link(&target, kind, span, resolve_doc_link, &mut definitions);
     }
 
     for (span, resolved) in sink.path_literals {
@@ -3089,16 +3316,13 @@ fn push_binding_info(
 }
 
 fn push_doc_link(
-    module_path: &str,
     target: &str,
+    kind: LinkKind,
     span: Span,
-    resolve_doc_link: &dyn Fn(&str, Option<&str>) -> Option<(String, Span)>,
+    resolve_doc_link: &dyn Fn(&str, LinkKind) -> Option<(String, Span)>,
     definitions: &mut Vec<DefinitionLink>,
 ) {
-    let Some(Ok((target_rel, anchor))) = resolve_local_link_target(module_path, target) else {
-        return;
-    };
-    let Some((target_module, target_span)) = resolve_doc_link(&target_rel, anchor.as_deref()) else {
+    let Some((target_module, target_span)) = resolve_doc_link(target, kind) else {
         return;
     };
     definitions.push(DefinitionLink {
@@ -3503,11 +3727,13 @@ fn collect_inline_links(
             InlinePiece::Link {
                 target,
                 label,
+                kind,
                 span,
             } => {
                 links.push(StaticLink {
                     target: target.clone(),
                     span: *span,
+                    kind: *kind,
                 });
                 collect_inline_links(label, links, images);
             }
@@ -3515,6 +3741,7 @@ fn collect_inline_links(
                 images.push(StaticLink {
                     target: target.clone(),
                     span: *span,
+                    kind: LinkKind::Markdown,
                 });
             }
             InlinePiece::Strong(xs, _) | InlinePiece::Emph(xs, _) | InlinePiece::Strike(xs, _) => {

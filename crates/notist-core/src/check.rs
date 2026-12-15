@@ -2813,7 +2813,7 @@ pub(crate) struct SemanticSink {
     pub(crate) binding_refs: Vec<(Span, Binding)>,
     pub(crate) method_refs: Vec<(Span, DeclId)>,
     pub(crate) builtin_method_refs: Vec<(Span, Type, String, Vec<Type>, Type)>,
-    pub(crate) doc_links: Vec<(Span, String)>,
+    pub(crate) doc_links: Vec<(Span, String, crate::ast::LinkKind)>,
     pub(crate) path_literals: Vec<(Span, ResourcePath)>,
 }
 
@@ -6032,19 +6032,28 @@ impl<'a> Checker<'a> {
             InlinePiece::Link {
                 target,
                 label,
+                kind,
                 span,
             } => {
                 if let Some(sink) = self.sink.as_deref_mut() {
-                    sink.doc_links.push((*span, target.clone()));
+                    sink.doc_links.push((*span, target.clone(), *kind));
                 }
                 let checked_label = self.check_inline_pieces(label, *span)?;
-                Ok(Self::call_notist_slot(
-                    DeclId::NOTIST_LINK,
-                    vec![Type::String],
-                    vec![M::String(Arc::from(target.as_str()))],
-                    checked_label,
-                    *span,
-                ))
+                match kind {
+                    crate::ast::LinkKind::Markdown => Ok(Self::call_notist_slot(
+                        DeclId::NOTIST_LINK,
+                        vec![Type::String],
+                        vec![M::String(Arc::from(target.as_str()))],
+                        checked_label,
+                        *span,
+                    )),
+                    crate::ast::LinkKind::WikiLink => Ok(M::Call(
+                        Box::new(M::Builtin(BuiltinFn::WikiLink, *span)),
+                        vec![M::String(Arc::from(target.as_str())), checked_label],
+                        None,
+                        *span,
+                    )),
+                }
             }
             InlinePiece::Image { target, alt, span } => Ok(Self::call_notist(
                 DeclId::NOTIST_IMAGE,

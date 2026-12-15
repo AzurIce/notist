@@ -20,7 +20,7 @@ use rushdown::text::BasicReader;
 use rushdown::util::{resolve_entity_references, resolve_numeric_references};
 
 use crate::ast::{
-    AttrExpr, BlockPiece, Decl, Expr, ExprKind, InlinePiece, Program, Span, TableAlign,
+    AttrExpr, BlockPiece, Decl, Expr, ExprKind, InlinePiece, LinkKind, Program, Span, TableAlign,
 };
 use crate::attrs::{attach_block_attrs, attach_inline_attrs};
 use crate::editor::{EditorDocument, EditorFrontend};
@@ -42,7 +42,7 @@ pub struct MarkdownFrontend;
 
 impl DocumentFrontend for MarkdownFrontend {
     fn extensions(&self) -> &[&str] {
-        &["md", "markdown"]
+        crate::wikilink::DOCUMENT_FRONTEND_EXTENSIONS
     }
 
     fn parse_document(&self, source: &str) -> ParseResult {
@@ -757,6 +757,7 @@ impl<'a> Lowerer<'a> {
                         pieces.push(InlinePiece::Link {
                             target: wl.target.clone(),
                             label: vec![InlinePiece::Text(label_text, wl_span)],
+                            kind: LinkKind::WikiLink,
                             span: wl_span,
                         });
                     }
@@ -806,6 +807,7 @@ impl<'a> Lowerer<'a> {
                     pieces.push(InlinePiece::Link {
                         target,
                         label,
+                        kind: LinkKind::Markdown,
                         span,
                     });
                 }

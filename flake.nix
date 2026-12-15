@@ -45,6 +45,8 @@
             src = pkgs.lib.cleanSource ./.;
             filter = path: type:
               craneLib.filterCargoSources path type
+              || path == "${toString ./.}/crates/notist-core/builtins"
+              || pkgs.lib.hasPrefix "${toString ./.}/crates/notist-core/builtins/" path
               || path == "${toString ./.}/crates/notist-ssg/builtins"
               || pkgs.lib.hasPrefix "${toString ./.}/crates/notist-ssg/builtins/" path
               || pkgs.lib.hasPrefix "${toString ./.}/crates/notist-ssg/src/themes/" path

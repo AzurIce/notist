@@ -2605,6 +2605,59 @@ fn startup_work_done_progress_reports_multi_project_indexing_and_empty_workspace
 }
 
 #[test]
+fn notist_markdown_extensions_support_hover_and_indexed_wikilinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("lib.not"),
+        "fn badge() -> Inline { [Badge] }\nstruct Wide;",
+    )
+    .unwrap();
+    let uri = |name: &str| {
+        url::Url::from_file_path(root.join(name))
+            .unwrap()
+            .to_string()
+    };
+    let notes = [("first.nmd", "second.notmd"), ("second.notmd", "first.nmd")];
+    let source = |target: &str| {
+        let (stem, _) = target.rsplit_once('.').unwrap();
+        format!(
+            "#import \"./lib.not\": badge, Wide;\n\n#badge()\n\n@Wide\n## Intro\n\n[[{stem}#intro]]\n"
+        )
+    };
+    for (name, target) in notes {
+        std::fs::write(root.join(name), source(target)).unwrap();
+    }
+    let mut server =
+        Lsp::initialized_with_capabilities(root, json!({ "window": { "workDoneProgress": true } }));
+    server.until(|m| m["method"] == "$/progress" && m["params"]["value"]["kind"] == "end");
+    for (i, (name, target)) in notes.into_iter().enumerate() {
+        let id = 10 + 3 * i as u64;
+        let diagnostics = server.open(&uri(name), 1, &source(target));
+        assert_eq!(diagnostics["params"]["diagnostics"], json!([]), "{name}");
+        let at = |line, character| {
+            json!({
+                "textDocument": { "uri": uri(name) },
+                "position": { "line": line, "character": character }
+            })
+        };
+        let hover = server.request(id, "textDocument/hover", at(2, 3));
+        assert!(
+            hover["result"]["contents"]["value"]
+                .as_str()
+                .is_some_and(|s| s.contains("badge")),
+            "{name}: {hover}"
+        );
+        let attribute = server.request(id + 1, "textDocument/definition", at(4, 2));
+        assert_eq!(attribute["result"]["uri"], uri("lib.not"), "{attribute}");
+        assert_eq!(attribute["result"]["range"]["start"]["line"], 1);
+        let link = server.request(id + 2, "textDocument/definition", at(7, 3));
+        assert_eq!(link["result"]["uri"], uri(target), "{link}");
+        assert_eq!(link["result"]["range"]["start"]["line"], 5);
+    }
+}
+
+#[test]
 fn wikilink_resolution_disambiguation_quickfixes_preview_and_completions_in_lsp() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -16,10 +16,10 @@ pub fn is_default_ignored_name(name: &OsStr) -> bool {
     s.starts_with('.') || s == "Notist.toml" || s == "target" || s == "node_modules"
 }
 
-/// Returns `true` if `path` has a Notist source extension (`.not` or any
-/// registered document frontend extension such as `.md` / `.markdown`).
-pub fn is_workspace_source_path(path: &Path) -> bool {
-    path.extension()
+/// Recognize code modules and registered documents on disk and in the virtual workspace.
+pub fn is_workspace_source_path(path: impl AsRef<Path>) -> bool {
+    path.as_ref()
+        .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| ext.eq_ignore_ascii_case("not") || notist_core::is_document_extension(ext))
 }
@@ -43,7 +43,7 @@ impl Default for DiscoverOptions {
     }
 }
 
-/// Safely discover all `.not` / `.md` / `.markdown` files under `resources.root()`
+/// Safely discover all workspace sources under `resources.root()`
 /// without following symlinks or descending into ignored directories.
 pub fn discover_sources_with_resources<R: Resources>(
     resources: &R,
@@ -111,7 +111,10 @@ mod tests {
     fn discovery_skips_hidden_build_dirs_and_collects_sources() {
         let mut mem = MemoryResources::new("/vault");
         mem.insert("/vault/README.md", "# Hi");
+        mem.insert("/vault/notes/draft.nmd", "# Draft");
         mem.insert("/vault/notes/guide.md", "# Guide");
+        mem.insert("/vault/notes/memo.notmd", "# Memo");
+        mem.insert("/vault/notes/other.MARKDOWN", "# Other");
         mem.insert("/vault/modules/ui/lib.not", "fn a() -> Inline { text(\"x\") }");
         mem.insert("/vault/.git/config.md", "ignored");
         mem.insert("/vault/.celestite/state.md", "ignored");
@@ -127,7 +130,10 @@ mod tests {
             vec![
                 PathBuf::from("/vault/README.md"),
                 PathBuf::from("/vault/modules/ui/lib.not"),
+                PathBuf::from("/vault/notes/draft.nmd"),
                 PathBuf::from("/vault/notes/guide.md"),
+                PathBuf::from("/vault/notes/memo.notmd"),
+                PathBuf::from("/vault/notes/other.MARKDOWN"),
             ]
         );
     }

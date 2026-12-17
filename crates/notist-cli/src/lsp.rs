@@ -9,9 +9,9 @@ use notist::{
     InlineKind, LineIndex, LinkKind, MAX_READ_BYTES, PackageId, ProjectContext, ProjectKey,
     PublishOwner, PublishPlan, ResourcePath, ResourceRoot, RootedDir, Span, Utf16OffsetMap,
     Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue, WikiLinkResolution, WorkspaceSession,
-    discover_workspace_sources, encode_url_path, has_document_extension, heading_slug,
-    is_inside_path_or_link_completion, package_slug, percent_decode_path, relative_posix_path,
-    resolve_document_anchor, resolve_wikilink_target, split_wikilink_raw,
+    discover_workspace_sources, encode_url_path, heading_slug, is_document_extension,
+    is_inside_path_or_link_completion, is_workspace_source_path, package_slug, percent_decode_path,
+    relative_posix_path, resolve_document_anchor, resolve_wikilink_target, split_wikilink_raw,
 };
 use notist::manifest::ManifestCache;
 use notist::packages::{ResolveMode, ResolvedPackageEnv, default_git_cache_root};
@@ -260,7 +260,7 @@ impl ProjectLspState {
         false
     }
 
-    /// Ensure any missing `.not` imports or statically linked `.md` documents
+    /// Ensure any missing `.not` imports or statically linked documents
     /// reachable from `rel` are loaded from disk (Layer 1) without overwriting
     /// any active open overlays (Layer 2).
     fn load_reachable_disk_deps(
@@ -288,9 +288,9 @@ impl ProjectLspState {
                             && let Some(Ok((target_rel, _))) =
                                 resolve_local_link_target(&cur, raw_path)
                         {
-                            if is_source_path(&target_rel) {
+                            if is_workspace_source_path(&target_rel) {
                                 candidates.push(target_rel);
-                            } else if !has_document_extension(&target_rel) {
+                            } else {
                                 for ext in DOCUMENT_FRONTEND_EXTENSIONS {
                                     candidates.push(format!("{target_rel}.{ext}"));
                                 }
@@ -298,7 +298,7 @@ impl ProjectLspState {
                         }
                     } else if let Some(Ok((target_rel, _))) =
                         resolve_local_link_target(&cur, &link.target)
-                        && is_source_path(&target_rel)
+                        && is_workspace_source_path(&target_rel)
                     {
                         candidates.push(target_rel);
                     }
@@ -1229,14 +1229,6 @@ fn git_virtual_uri(pkg_slug: &str, commit: Option<&str>, rel_path: &str) -> Url 
     Url::parse(&raw).expect("valid notist-git virtual URI")
 }
 
-fn is_source_path(path: &str) -> bool {
-    path.ends_with(".not")
-        || path.ends_with(".md")
-        || path.ends_with(".markdown")
-        || path.ends_with(".nmd")
-        || path.ends_with(".notmd")
-}
-
 fn is_manifest_or_lock_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -2039,7 +2031,7 @@ impl LanguageServer for Backend {
         let position = params.text_document_position;
         let uri = &position.text_document.uri;
         let path = uri.path();
-        if !path.ends_with(".not") && !has_document_extension(path) {
+        if !is_workspace_source_path(path) {
             return Ok(None);
         }
         let state = self.state.lock().await;
@@ -4255,7 +4247,8 @@ fn mime_type_for_path(rel: &str) -> &'static str {
         Some("woff") => "font/woff",
         Some("ttf") => "font/ttf",
         Some("pdf") => "application/pdf",
-        Some("txt" | "md" | "not") => "text/plain; charset=utf-8",
+        Some("txt" | "not") => "text/plain; charset=utf-8",
+        Some(ext) if is_document_extension(ext) => "text/plain; charset=utf-8",
         Some("html" | "htm") => "text/html; charset=utf-8",
         _ => "application/octet-stream",
     }

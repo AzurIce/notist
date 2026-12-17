@@ -40,13 +40,11 @@ impl<R: Resources> Vault<R> {
         &self.resources
     }
 
-    /// Whether `path` has a supported document extension (`.md` or `.markdown`).
+    /// Whether the built-in document frontend supports `path`.
     pub fn supports(&self, path: &Path) -> bool {
         path.extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
-            })
+            .is_some_and(notist::is_document_extension)
     }
 
     /// Read a UTF-8 source document through the underlying resource backend.

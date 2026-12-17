@@ -422,7 +422,8 @@ fn resolve_link(
                 )));
                 if source
                     .extension()
-                    .is_some_and(|s| s == "md" || s == "markdown")
+                    .and_then(|s| s.to_str())
+                    .is_some_and(notist::is_document_extension)
                 {
                     Cow::Owned(
                         crate::Route::plan(content.join(&published), content, directory_urls)

@@ -36,7 +36,7 @@ use crate::parser::{ParseResult, parse_embedded_expr, parse_embedded_postfix};
 
 pub use crate::markdown::editor::parse_markdown_editor_decor;
 
-/// Built-in CommonMark + GFM + Notist-extension document frontend for `.md` / `.markdown` files.
+/// Built-in CommonMark + GFM + Notist frontend for `.md`, `.markdown`, `.nmd` and `.notmd`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MarkdownFrontend;
 

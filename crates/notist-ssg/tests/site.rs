@@ -372,6 +372,7 @@ fn sass_uses_the_supplied_resources_including_partials() {
 fn rejects_all_output_collisions_and_overlapping_sources() {
     for files in [
         vec![("content/a.markdown", "# A"), ("content/a.md", "# A")],
+        vec![("content/a.nmd", "# A"), ("content/a.notmd", "# A")],
         vec![("content/a.md", "# A"), ("static/a.html", "collision")],
         vec![
             ("content/a.md", "# A"),
@@ -407,11 +408,15 @@ fn rejects_all_output_collisions_and_overlapping_sources() {
 fn broken_links_warn_but_missing_embeds_and_invalid_templates_fail() {
     let site = Builder::default()
         .build(
-            &mut vault(&[("content/index.md", "# Home\n\n[Missing](missing.md)")]),
+            &mut vault(&[(
+                "content/index.md",
+                "# Home\n\n[Missing](missing.md) [Draft](draft.nmd)",
+            )]),
             &SiteConfig::default(),
         )
         .unwrap();
-    assert_eq!(site.warnings.len(), 1);
+    assert_eq!(site.warnings.len(), 2);
+    assert!(html(&site, "index.html").contains("href=\"draft.html\""));
     assert!(
         Builder::default()
             .build(
@@ -589,6 +594,29 @@ fn default_theme_templates_can_be_overridden_or_used_as_disk_theme_fallback() {
     };
     let custom = Builder::default().build(&mut input, &config).unwrap();
     assert_eq!(html(&custom, "index.html"), "Override: Home");
+}
+
+#[test]
+fn notist_markdown_extensions_publish_html_and_resolve_links() {
+    let mut input = vault(&[
+        (
+            "content/index.md",
+            "[One](one.nmd#first) and [[two#second]]",
+        ),
+        ("content/one.nmd", "# First"),
+        ("content/two.notmd", "# Second"),
+    ]);
+    let site = Builder::default()
+        .build(&mut input, &SiteConfig::default())
+        .unwrap();
+    assert!(site.warnings.is_empty(), "{:?}", site.warnings);
+    let index = html(&site, "index.html");
+    assert!(index.contains("href=\"one.html#first\""), "{index}");
+    assert!(index.contains("href=\"two.html#second\""), "{index}");
+    for source in ["one.nmd", "two.notmd"] {
+        assert!(site.files.contains_key(&Path::new(source).with_extension("html")));
+        assert!(!site.files.contains_key(Path::new(source)));
+    }
 }
 
 #[test]

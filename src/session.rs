@@ -162,7 +162,7 @@ impl WorkspaceWorld {
         let paths: Vec<String> = self
             .files
             .keys()
-            .filter(|p| is_source_path(p))
+            .filter(|p| crate::is_workspace_source_path(p))
             .cloned()
             .collect();
         Arc::from(paths)
@@ -188,14 +188,6 @@ impl WorkspaceWorld {
     fn package_context(&self) -> VersionedPackageContext {
         self.package_context.clone()
     }
-}
-
-fn is_source_path(path: &str) -> bool {
-    path.ends_with(".not")
-        || path.ends_with(".md")
-        || path.ends_with(".markdown")
-        || path.ends_with(".nmd")
-        || path.ends_with(".notmd")
 }
 
 fn parse_source_file(path: &str, source: &str) -> ParseResult {
@@ -602,7 +594,7 @@ impl WorkspaceSession {
         }
     }
 
-    /// Synchronize only source files (`.not` / `.md` / `.markdown`), preserving
+    /// Synchronize only source files (code modules and documents), preserving
     /// non-source data files (e.g. `.json` / `.txt` loaded for `DataHost`) and
     /// revision IDs for unchanged source files.
     pub fn sync_source_files<P, S>(&mut self, entries: impl IntoIterator<Item = (P, S)>)
@@ -620,7 +612,7 @@ impl WorkspaceSession {
             .world
             .files
             .keys()
-            .filter(|k| is_source_path(k) && !live.contains(*k))
+            .filter(|k| crate::is_workspace_source_path(k) && !live.contains(*k))
             .cloned()
             .collect();
         for path in stale {
@@ -640,12 +632,12 @@ impl WorkspaceSession {
         self.world.files.contains_key(&norm)
     }
 
-    /// Return all registered `.not` / `.md` / `.markdown` virtual paths in sorted order.
+    /// Return all registered workspace source paths in sorted order.
     pub fn source_paths(&self) -> Vec<String> {
         self.world
             .files
             .keys()
-            .filter(|p| is_source_path(p))
+            .filter(|p| crate::is_workspace_source_path(p))
             .cloned()
             .collect()
     }
@@ -719,7 +711,7 @@ impl WorkspaceSession {
 
     /// Per-file incremental static diagnostics (syntax + type) for `path`.
     ///
-    /// - For `.md` / `.markdown`: analyzes only `path` against its transitive
+    /// - For a document, analyzes only `path` against its transitive
     ///   `.not` closure via [`SharedIdeModules::analyze_document`], never
     ///   touching unrelated documents in the workspace.
     /// - For `.not`: analyzes only `path`'s transitive `.not` closure.
@@ -2188,7 +2180,7 @@ impl WorkspaceSession {
                             && !is_manifest_filename(p)
                     })
                     .filter_map(|full| {
-                        let is_doc = has_document_extension(full) || is_source_path(full);
+                        let is_doc = has_document_extension(full);
                         let shortest = shortest_unique_wikilink(full, &all_workspace_files);
                         let short_lower = shortest.to_lowercase();
                         let full_lower = full.to_lowercase();
@@ -2754,7 +2746,7 @@ impl WorkspaceSession {
         memo_workspace_analysis(tracked, Arc::from(closure))
     }
 
-    /// Analyze all `.not` / `.md` / `.markdown` files currently registered in
+    /// Analyze all workspace sources currently registered in
     /// the session as a single combined [`WorkspaceAnalysis`].
     pub fn analyze_all(&self) -> Arc<WorkspaceAnalysis> {
         let tracked = self.world.track();

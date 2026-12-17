@@ -15,7 +15,7 @@ use crate::text::heading_slug;
 /// `.pdf`, `.not`, etc.) always require their explicit extension. Adding a new
 /// document frontend extension here automatically enables extensionless
 /// WikiLink resolution, disambiguation, and completions everywhere.
-pub const DOCUMENT_FRONTEND_EXTENSIONS: &[&str] = &["md", "markdown"];
+pub const DOCUMENT_FRONTEND_EXTENSIONS: &[&str] = &["md", "markdown", "nmd", "notmd"];
 
 /// Return `true` if `ext` (without leading dot, case-insensitive) belongs to
 /// `doc_extensions`.
@@ -506,6 +506,38 @@ mod tests {
         );
         assert_eq!(shortest_unique_wikilink("a/README.md", &files), "a/README");
         assert_eq!(shortest_unique_wikilink("b/README.md", &files), "b/README");
+    }
+
+    #[test]
+    fn notist_markdown_extensions_roundtrip_and_disambiguate() {
+        let files = ws(&[
+            "index.md",
+            "a/note.nmd",
+            "b/guide.notmd",
+            "same.nmd",
+            "same.notmd",
+        ]);
+        for (name, path) in [("note", "a/note.nmd"), ("guide", "b/guide.notmd")] {
+            assert_eq!(shortest_unique_wikilink(path, &files), name);
+            assert_eq!(
+                resolve_wikilink_target("index.md", name, &files),
+                WikiLinkResolution::Resolved {
+                    target: path.into(),
+                    anchor: None
+                }
+            );
+        }
+        assert_eq!(
+            resolve_wikilink_target("index.md", "same", &files),
+            WikiLinkResolution::Ambiguous {
+                candidates: ws(&["same.nmd", "same.notmd"]),
+                anchor: None,
+                extension_collision: true,
+            }
+        );
+        for path in ["same.nmd", "same.notmd"] {
+            assert_eq!(shortest_unique_wikilink(path, &files), path);
+        }
     }
 
     #[test]

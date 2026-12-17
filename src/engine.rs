@@ -561,7 +561,7 @@ impl Engine {
         self.compile_sources(&[])
     }
 
-    /// Load an entry `.not`/`.md` file or directory from disk, seed any
+    /// Load a module, document or directory from disk, seed any
     /// configured [`ReplacementRule`] modules, transitively follow all
     /// `#import` / `import` edges, check the full graph, and apply replacements.
     #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
@@ -1644,10 +1644,7 @@ fn load_graph_from_path(
                 }
                 if p.is_dir() {
                     walk_dir(&p, out);
-                } else if p
-                    .extension()
-                    .is_some_and(|e| e == "not" || e == "md" || e == "markdown")
-                {
+                } else if crate::is_workspace_source_path(&p) {
                     out.push(p);
                 }
             }
@@ -2293,9 +2290,7 @@ fn collect_inline_link_paths(inline: &InlinePiece, out: &mut Vec<String>) {
         InlinePiece::Link { target, label, .. } => {
             if !target.starts_with("http://") && !target.starts_with("https://") {
                 let path_part = target.split_once('#').map_or(target.as_str(), |(p, _)| p);
-                if !path_part.is_empty()
-                    && (path_part.ends_with(".md") || path_part.ends_with(".markdown"))
-                {
+                if notist_core::has_document_extension(path_part) {
                     out.push(path_part.to_owned());
                 }
             }
@@ -2318,6 +2313,26 @@ mod tests {
     use super::*;
     use crate::MemoryResources;
     use notist_core::Inline;
+
+    #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+    #[test]
+    fn notist_markdown_extensions_work_in_directories_and_linked_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = "[One](./one.nmd#first) and [Two](two.notmd) and [asset](pic.png)";
+        std::fs::write(root.join("index.md"), source).unwrap();
+        std::fs::write(root.join("one.nmd"), "# First").unwrap();
+        std::fs::write(root.join("two.notmd"), "# Second").unwrap();
+        std::fs::write(root.join("pic.png"), b"image").unwrap();
+        let compiled = Engine::new().compile_file(root).unwrap();
+        for path in ["one.nmd", "two.notmd"] {
+            compiled.eval_doc(path).unwrap();
+        }
+        assert_eq!(
+            extract_file_refs("index.md", source, true),
+            BTreeSet::from(["one.nmd".into(), "two.notmd".into()])
+        );
+    }
 
     #[test]
     fn engine_supports_one_shot_eval_typed_calls_prepared_fn_and_limits() {

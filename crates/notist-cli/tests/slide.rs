@@ -267,3 +267,205 @@ A paragraph
             .contains("Scene.transition")
     );
 }
+
+fn http_get(addr: &str, path: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    let status = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    (status, body.to_owned())
+}
+
+#[test]
+fn dev_server_idle_cached_and_hot_updates_css_component_resource_and_errors() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let slides = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/slides")
+        .canonicalize()
+        .unwrap();
+
+    fs::create_dir_all(root.join("brand")).unwrap();
+    fs::create_dir_all(root.join("vendor/dist")).unwrap();
+    fs::write(
+        root.join("Notist.toml"),
+        format!(
+            "[package]\nname=\"devtest\"\n[dependencies]\nslides={{path={slides:?}}}\nbrand={{path=\"brand\"}}\nwidgets={{path=\"vendor\"}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("brand/Notist.toml"),
+        format!("[package]\nname=\"brand\"\n[dependencies]\nslides={{path={slides:?}}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("brand/lib.not"),
+        "import \"slides\": Theme;\nlet theme = Theme { css: read_text(p\"./brand.css\") };\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("brand/brand.css"),
+        ":scope { --paper: #ffffff; --accent: #096c67; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("vendor/Notist.toml"),
+        "[package]\nname=\"widgets\"\n[[component]]\nname=\"chip\"\npath=\"dist/chip.js\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("vendor/lib.not"), "fn chip() -> Block;\n").unwrap();
+    fs::write(
+        root.join("vendor/dist/chip.js"),
+        "import label from './label.js'; export default class extends HTMLElement { connectedCallback(){ this.textContent = label; } }\n",
+    )
+    .unwrap();
+    fs::write(root.join("vendor/dist/label.js"), "export default 'V1';\n").unwrap();
+    fs::write(root.join("note.txt"), "NoteV1").unwrap();
+    fs::write(root.join("talk.md"), "").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_notist"))
+        .current_dir(root)
+        .env_remove("NOTIST_IMPORT_MAP")
+        .args(["slide", "dev", "talk.md", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    struct KillGuard(std::process::Child);
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let _guard = KillGuard(child);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let url = first_line.trim();
+    assert!(url.starts_with("http://127.0.0.1:") && url.ends_with('/'), "{url}");
+    let addr = url
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/');
+
+    // Empty state + canonical empty revision across whitespace/comments.
+    let (status, html) = http_get(addr, "/");
+    assert_eq!(status, 200);
+    assert!(html.contains("开始写作"));
+    let (rev_status, empty_rev) = http_get(addr, "/revision");
+    assert_eq!(rev_status, 200);
+    fs::write(root.join("talk.md"), "<!-- comment only -->\n").unwrap();
+    let (rev_status2, empty_rev2) = http_get(addr, "/revision");
+    assert_eq!(rev_status2, 200);
+    assert_eq!(empty_rev, empty_rev2);
+
+    // Write full deck with theme CSS, component, and read_text resource.
+    let deck_src = r#"#import "slides": Presentation, Scene
+#import "brand" as brand
+#import "widgets" as w
+
+@!Presentation { theme: brand.theme }
+
+# Slide One
+
+#w.chip()
+
+#para(text(read_text(p"./note.txt")))
+"#;
+    fs::write(root.join("talk.md"), deck_src).unwrap();
+    let (status, deck_json) = http_get(addr, "/_notist/deck.json");
+    assert_eq!(status, 200);
+    let deck: serde_json::Value = serde_json::from_str(&deck_json).unwrap();
+    assert_eq!(deck["empty"], false);
+    assert!(deck["slides"][0]["contentHtml"].as_str().unwrap().contains("NoteV1"));
+    let initial_styles_hash = deck["stylesHash"].as_str().unwrap().to_owned();
+    let initial_mod_hash = deck["modules"][0]["hash"].as_str().unwrap().to_owned();
+
+    // Idle check: sleeping + repeated /revision calls MUST NOT trigger extra rebuilds.
+    let status_before: serde_json::Value =
+        serde_json::from_str(&http_get(addr, "/_notist/status.json").1).unwrap();
+    let builds_before = status_before["buildCount"].as_u64().unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    for _ in 0..3 {
+        assert_eq!(http_get(addr, "/revision").0, 200);
+    }
+    let status_after: serde_json::Value =
+        serde_json::from_str(&http_get(addr, "/_notist/status.json").1).unwrap();
+    assert_eq!(
+        status_after["buildCount"].as_u64().unwrap(),
+        builds_before,
+        "idle server and cached /revision calls must not rebuild"
+    );
+
+    // Theme CSS update tracked via ObservedFileTree.
+    fs::write(
+        root.join("brand/brand.css"),
+        ":scope { --paper: #fff9ed; --accent: #9b432b; }\n",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let updated_deck = loop {
+        let (_, body) = http_get(addr, "/_notist/deck.json");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if parsed["stylesHash"].as_str() != Some(initial_styles_hash.as_str()) {
+            break parsed;
+        }
+        assert!(Instant::now() < deadline, "CSS update did not propagate");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert!(updated_deck["styles"].as_str().unwrap().contains("#fff9ed"));
+
+    // Component JS edit invalidates component bundle hash.
+    fs::write(root.join("vendor/dist/label.js"), "export default 'V2';\n").unwrap();
+    let (_, body) = http_get(addr, "/_notist/deck.json");
+    let after_comp: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let next_mod_hash = after_comp["modules"][0]["hash"].as_str().unwrap().to_owned();
+    assert_ne!(next_mod_hash, initial_mod_hash);
+    let (js_status, js_body) = http_get(addr, &format!("/_notist/component/{next_mod_hash}.js"));
+    assert_eq!(js_status, 200);
+    assert!(js_body.contains("V2"));
+
+    // Resource file edit updates slide HTML.
+    fs::write(root.join("note.txt"), "NoteV2").unwrap();
+    let (_, body) = http_get(addr, "/_notist/deck.json");
+    let after_note: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(after_note["slides"][0]["contentHtml"].as_str().unwrap().contains("NoteV2"));
+
+    // Compile error returns 422 on / and /revision, and recovers cleanly when fixed.
+    fs::write(root.join("talk.md"), "#missing_symbol()\n").unwrap();
+    let (err_root_status, err_root_body) = http_get(addr, "/");
+    let (err_rev_status, err_rev_body) = http_get(addr, "/revision");
+    assert_eq!(err_root_status, 422);
+    assert_eq!(err_rev_status, 422);
+    assert!(err_root_body.contains("unknown name"));
+    assert!(err_rev_body.contains("unknown name"));
+
+    fs::write(root.join("talk.md"), deck_src).unwrap();
+    assert_eq!(http_get(addr, "/").0, 200);
+    assert_eq!(http_get(addr, "/revision").0, 200);
+}

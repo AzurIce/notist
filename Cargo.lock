@@ -1628,6 +1628,7 @@ dependencies = [
  "clap",
  "codespan-reporting",
  "indicatif",
+ "notify",
  "notist",
  "notist-core",
  "notist-html",

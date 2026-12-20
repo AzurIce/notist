@@ -1,28 +1,129 @@
 <header>
-  <b
-    ><svg
-      width="27"
-      height="27"
-      viewBox="0 0 28 28"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="3"
+  <div class="header-left">
+    <button
+      id="toggle-nav"
+      class="icon-btn"
+      type="button"
+      aria-label="切换页面导航"
+      aria-pressed="true"
+      title="切换侧边栏"
     >
-      <path d="M4 23V5l14 18V5M24 5v18" />
-    </svg>
-    Notist <span>Slides</span></b
-  >
-  <div class="controls">
-    <button id="prev" aria-label="上一页">‹</button>
-    <output></output>
-    <button id="next" aria-label="下一页">›</button>
-    <button id="play">
-      <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
-        <path d="M3 2L14 8 3 14Z" />
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2" y="2.5" width="12" height="11" rx="2" />
+        <path d="M5.75 2.5v11" />
       </svg>
-      放映
+    </button>
+    <span class="brand">
+      <svg
+        width="18"
+        height="18"
+        viewBox="0 0 28 28"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2.8"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M4 23V5l14 18V5M24 5v18" />
+      </svg>
+      <strong>Notist</strong>
+      <span>Slides</span>
+    </span>
+    <span class="header-sep" aria-hidden="true"></span>
+    <span id="deck-title" class="deck-title"></span>
+  </div>
+  <div class="header-right">
+    <button id="dev-status" class="dev-status" type="button" hidden>
+      <span class="dev-dot" aria-hidden="true"></span>
+      <span class="dev-label">实时</span>
+    </button>
+    <div class="controls" role="group" aria-label="翻页控制">
+      <button id="prev" class="icon-btn" type="button" aria-label="上一页" title="上一页 (←)">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 3.5L5.5 8 10 12.5" />
+        </svg>
+      </button>
+      <output aria-live="off">00 / 00</output>
+      <button id="next" class="icon-btn" type="button" aria-label="下一页" title="下一页 (→)">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 3.5L10.5 8 6 12.5" />
+        </svg>
+      </button>
+    </div>
+    <button
+      id="theme-toggle"
+      class="icon-btn"
+      type="button"
+      aria-label="切换浅色或深色界面"
+      title="切换界面明暗"
+    >
+      <svg class="icon-sun" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="8" cy="8" r="3" />
+        <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" />
+      </svg>
+      <svg class="icon-moon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7z" />
+      </svg>
+    </button>
+    <button id="play" type="button" title="开始放映 (F)">
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+        <path d="M4 2.5L13.5 8 4 13.5Z" />
+      </svg>
+      <span>放映</span>
     </button>
   </div>
 </header>
 <nav aria-label="页面缩略图"></nav>
-<aside>←　→　翻页　　 空格　下一页　　 Esc　退出放映</aside>
+<section id="empty-state" class="empty-state" aria-label="空白文稿" hidden>
+  <div class="empty-card">
+    <div class="empty-canvas" aria-hidden="true">
+      <span class="empty-rule"></span>
+      <span class="empty-line wide"></span>
+      <span class="empty-line"></span>
+    </div>
+    <h1>开始写作</h1>
+    <p>保存文稿后，预览会自动更新。用上下留空行的 <code>---</code> 开启新的一页。</p>
+  </div>
+</section>
+<aside aria-label="快捷键与页面信息">
+  <div class="hints">
+    <span class="hint"><kbd>←</kbd><kbd>→</kbd> 翻页</span>
+    <span class="hint"><kbd>Space</kbd> 下一页</span>
+    <span class="hint"><kbd>F</kbd> 放映</span>
+    <span class="hint"><kbd>Esc</kbd> 退出</span>
+  </div>
+  <span id="scene-meta" class="scene-meta">16:9</span>
+</aside>
+<div id="play-hud" class="play-hud" aria-hidden="true">
+  <button id="hud-prev" class="hud-btn" type="button" aria-label="上一页">
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M10 3.5L5.5 8 10 12.5" />
+    </svg>
+  </button>
+  <span id="hud-counter" class="hud-counter">01 / 01</span>
+  <button id="hud-next" class="hud-btn" type="button" aria-label="下一页">
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M6 3.5L10.5 8 6 12.5" />
+    </svg>
+  </button>
+  <span class="hud-sep" aria-hidden="true"></span>
+  <button id="hud-exit" class="hud-btn hud-exit" type="button" aria-label="退出放映" title="退出放映 (Esc)">
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+      <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" />
+    </svg>
+  </button>
+</div>
+<section id="dev-error" class="dev-error" role="alert" hidden>
+  <div class="dev-error-head">
+    <div class="dev-error-title">
+      <span class="dev-dot" aria-hidden="true"></span>
+      <strong>编译错误</strong>
+      <span class="dev-error-sub">已保留上次画面 · 保存修复后自动更新</span>
+    </div>
+    <div class="dev-error-actions">
+      <button id="dev-error-toggle" class="dev-error-btn" type="button">收起</button>
+    </div>
+  </div>
+  <pre id="dev-error-body" class="dev-error-body"></pre>
+</section>

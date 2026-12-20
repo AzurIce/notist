@@ -13,10 +13,13 @@ use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
+#[derive(Clone)]
 pub struct Component {
     pub tag: String,
     pub output: PathBuf,
@@ -25,44 +28,163 @@ pub struct Component {
     pub inputs: BTreeSet<PathBuf>,
 }
 
-pub fn build(
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    digest: Option<[u8; 32]>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                let len = meta.len();
+                let digest = (len <= 256 * 1024)
+                    .then(|| std::fs::read(path).ok().map(|b| Sha256::digest(&b).into()))
+                    .flatten();
+                Self {
+                    exists: true,
+                    len,
+                    modified: meta.modified().ok(),
+                    digest,
+                }
+            }
+            _ => Self {
+                exists: false,
+                len: 0,
+                modified: None,
+                digest: None,
+            },
+        }
+    }
+}
+
+struct CachedComponent {
+    entry: PathBuf,
+    tag: String,
+    import_map: Option<OsString>,
+    input_stamps: BTreeMap<PathBuf, FileStamp>,
+    component: Component,
+    code_hash: String,
+}
+
+/// Reusable dev-mode Rolldown bundler cache.
+/// Avoids recreating a Tokio runtime and re-bundling unchanged Web Components on every save.
+pub struct ComponentCache {
+    runtime: tokio::runtime::Runtime,
+    entries: BTreeMap<(String, String), CachedComponent>,
+}
+
+impl ComponentCache {
+    pub fn new() -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            runtime,
+            entries: BTreeMap::new(),
+        })
+    }
+
+    pub fn build_cached(
+        &mut self,
+        compiled: &notist::Compiled,
+        packages: Option<&notist::packages::ResolvedPackageEnv>,
+        module: &str,
+        name: &str,
+    ) -> Result<Option<(Component, String)>> {
+        let Some((root, entry, tag, output)) = resolve_target(compiled, packages, module, name)?
+        else {
+            return Ok(None);
+        };
+        let import_map = std::env::var_os("NOTIST_IMPORT_MAP");
+        let key = (module.to_owned(), name.to_owned());
+        if let Some(cached) = self.entries.get(&key)
+            && cached.entry == entry
+            && cached.tag == tag
+            && cached.import_map == import_map
+            && cached
+                .input_stamps
+                .iter()
+                .all(|(path, stamp)| FileStamp::of(path) == *stamp)
+        {
+            return Ok(Some((cached.component.clone(), cached.code_hash.clone())));
+        }
+        let component = build_with_runtime(&self.runtime, root, entry.clone(), tag.clone(), output, module, name)?;
+        let code_hash = format!("{:x}", Sha256::digest(component.code.as_bytes()));
+        let mut input_stamps = BTreeMap::new();
+        for path in &component.inputs {
+            input_stamps.insert(path.clone(), FileStamp::of(path));
+        }
+        input_stamps
+            .entry(entry.clone())
+            .or_insert_with(|| FileStamp::of(&entry));
+        self.entries.insert(
+            key,
+            CachedComponent {
+                entry,
+                tag,
+                import_map,
+                input_stamps,
+                component: component.clone(),
+                code_hash: code_hash.clone(),
+            },
+        );
+        Ok(Some((component, code_hash)))
+    }
+}
+
+fn resolve_target(
     compiled: &notist::Compiled,
     packages: Option<&notist::packages::ResolvedPackageEnv>,
     module: &str,
     name: &str,
-) -> Result<Option<Component>> {
-    let (root, entry, tag, output) =
-        if let Some((pkg, c)) = packages.and_then(|p| p.resolve_component(module, name)) {
-            let mut root = pkg.fs_root.clone().context("missing package root")?;
-            if let Some(dir) = &c.pkg_asset_dir {
-                ensure!(
-                    notist::RootedDir::open(&root)?.exists_dir(dir),
-                    "invalid component asset directory {dir}"
-                );
-                root.push(dir);
-            }
-            (
-                root,
-                c.fs_entry_path.clone().context("missing component entry")?,
-                c.tag.clone(),
-                PathBuf::from(&c.mount_entry_rel),
-            )
-        } else {
-            let root = compiled.vroot();
-            let rooted = notist::RootedDir::open(root)?;
-            let Some(rel) = notist_html::web_component_script_candidates(module, name)
-                .into_iter()
-                .find(|p| rooted.exists_regular_file(p))
-            else {
-                return Ok(None);
-            };
-            (
-                root.to_owned(),
-                root.join(&rel),
-                notist_html::web_component_tag(module, name),
-                Path::new("_notist/components").join(rel),
-            )
+) -> Result<Option<(PathBuf, PathBuf, String, PathBuf)>> {
+    if let Some((pkg, c)) = packages.and_then(|p| p.resolve_component(module, name)) {
+        let mut root = pkg.fs_root.clone().context("missing package root")?;
+        if let Some(dir) = &c.pkg_asset_dir {
+            ensure!(
+                notist::RootedDir::open(&root)?.exists_dir(dir),
+                "invalid component asset directory {dir}"
+            );
+            root.push(dir);
+        }
+        Ok(Some((
+            root,
+            c.fs_entry_path.clone().context("missing component entry")?,
+            c.tag.clone(),
+            PathBuf::from(&c.mount_entry_rel),
+        )))
+    } else {
+        let root = compiled.vroot();
+        let rooted = notist::RootedDir::open(root)?;
+        let Some(rel) = notist_html::web_component_script_candidates(module, name)
+            .into_iter()
+            .find(|p| rooted.exists_regular_file(p))
+        else {
+            return Ok(None);
         };
+        Ok(Some((
+            root.to_owned(),
+            root.join(&rel),
+            notist_html::web_component_tag(module, name),
+            Path::new("_notist/components").join(rel),
+        )))
+    }
+}
+
+fn build_with_runtime(
+    runtime: &tokio::runtime::Runtime,
+    root: PathBuf,
+    entry: PathBuf,
+    tag: String,
+    output: PathBuf,
+    module: &str,
+    name: &str,
+) -> Result<Component> {
     let mut imports = BTreeMap::new();
     let mut roots = vec![root.canonicalize()?];
     let mut inputs = BTreeSet::new();
@@ -81,20 +203,34 @@ pub fn build(
         imports,
         inputs: Mutex::new(inputs),
     });
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let code = bundle(&runtime, files.clone(), &entry, &mut Vec::new())
+    let code = bundle(runtime, files.clone(), &entry, &mut Vec::new())
         .with_context(|| format!("component {module}::{name} ({})", entry.display()))?;
     let inputs = files.inputs.lock().unwrap().clone();
-    Ok(Some(Component {
+    Ok(Component {
         tag,
         output,
         entry,
         code,
         inputs,
-    }))
+    })
+}
+
+pub fn build(
+    compiled: &notist::Compiled,
+    packages: Option<&notist::packages::ResolvedPackageEnv>,
+    module: &str,
+    name: &str,
+) -> Result<Option<Component>> {
+    let Some((root, entry, tag, output)) = resolve_target(compiled, packages, module, name)? else {
+        return Ok(None);
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    Ok(Some(build_with_runtime(
+        &runtime, root, entry, tag, output, module, name,
+    )?))
 }
 
 #[derive(Debug)]

@@ -207,6 +207,7 @@ pub enum CustomValue {
 解析与求值默认产出扁平的 `Heading` + 兄弟块序列，这样用户函数可以自由拼接和变换块。需要按标题层次构建文档大纲或输出 `<section>` 时，显式调用 `block.sectionize()`：
 
 - **保留 `Document` 边界**：若输入为 `BlockKind::Document(body)`，对其内部 `body` 递归执行 `sectionize()` 后仍返回 `Block::document(sectioned, self.attrs, self.span)`（即使文档 `attrs` 为空）。
+- **保留分组**：`Block::ungrouped_children()` 仅对无注解的 Fragment 返回子块。带注解的 Fragment 即使独占整篇正文也保留边界，内层标题不会吞并相邻列。
 - **按层级嵌套折叠**：遇到 `Heading(level)` 时，若栈顶已有**同级或更高级**（`top.level >= level`）的 `Section`，先闭合出栈，再将当前标题入栈；仅更低级（数字更大）的标题嵌套成为子节，直至遇到下一个同级或更高级标题。
 - **精细化属性提升（`split_section_anchor`）**：仅将标题匿名 `Data::Dict` 中的 **`id`** 键提升到外层 `Section` 的 `attrs` 上；标题上其余匿名属性（如 `class`、`data-*`）以及全部类型化 `Data::Struct` 注解（如 `@Wide`、`@Agent { ... }`）**均保留在 `Heading` 节点本身**。
 - **容器递归**：递归处理 `Document`、`Div`、`SectionBox` 内部，保持 `CustomNode` 与其他块边界清晰。

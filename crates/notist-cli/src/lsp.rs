@@ -25,7 +25,7 @@ use notist_core::ide::{
 use notist_html::{
     DefaultRenderHooks, RenderHooks, collect_custom_nodes, collect_document_headings,
     escape_attribute, escape_text, is_safe_url, render_block_to, render_inline_to,
-    web_component_script_candidates, web_component_tag, write_common_attrs,
+    web_component_script_candidates, web_component_tag,
 };
 use serde::{Deserialize, Serialize};
 use tower_lsp::jsonrpc::{Error as RpcError, Result};
@@ -2638,6 +2638,11 @@ impl Backend {
         }
 
         let mut hooks = LspRenderHooks {
+            annotations: notist_html::Annotations::layout(
+                package_env
+                    .as_deref()
+                    .and_then(|e| e.dependency_entry("layout")),
+            ),
             doc_path: rel,
             workspace_files,
             wikilink_hrefs: HashMap::new(),
@@ -2949,6 +2954,11 @@ impl Backend {
         };
 
         let mut hooks = LspRenderHooks {
+            annotations: notist_html::Annotations::layout(
+                package_env
+                    .as_deref()
+                    .and_then(|e| e.dependency_entry("layout")),
+            ),
             doc_path: rel,
             workspace_files,
             wikilink_hrefs,
@@ -4598,6 +4608,7 @@ impl LspSourceMap {
 }
 
 struct LspRenderHooks {
+    annotations: notist_html::Annotations,
     doc_path: String,
     workspace_files: Vec<String>,
     wikilink_hrefs: HashMap<String, String>,
@@ -4611,6 +4622,9 @@ struct LspRenderHooks {
 }
 
 impl RenderHooks for LspRenderHooks {
+    fn annotations(&self) -> Option<&notist_html::Annotations> {
+        Some(&self.annotations)
+    }
     fn next_heading_id(&mut self) -> Option<&str> {
         let id = self.heading_ids.get(self.heading_cursor).map(String::as_str);
         self.heading_cursor += 1;
@@ -4663,17 +4677,24 @@ impl RenderHooks for LspRenderHooks {
         }
     }
 
-    fn render_link(&mut self, target: &str, label: &Inline, attrs: &Attrs, out: &mut String)
-    where
+    fn render_link(
+        &mut self,
+        target: &str,
+        label: &Inline,
+        attrs: &notist_html::HtmlAttrBuilder,
+        out: &mut String,
+    ) where
         Self: Sized,
     {
         if is_safe_url(target) {
             let _ = write!(
                 out,
-                "<a class=\"notist-link\" href=\"{0}\" data-notist-href=\"{0}\"",
+                "<a href=\"{0}\" data-notist-href=\"{0}\"",
                 escape_attribute(target)
             );
-            write_common_attrs(attrs, false, out);
+            let mut attrs = attrs.clone();
+            attrs.push_class("notist-link");
+            attrs.write_to(out);
             out.push('>');
             render_inline_to(label, self, out);
             out.push_str("</a>");
@@ -4682,8 +4703,13 @@ impl RenderHooks for LspRenderHooks {
         }
     }
 
-    fn render_wikilink(&mut self, target: &str, label: &Inline, attrs: &Attrs, out: &mut String)
-    where
+    fn render_wikilink(
+        &mut self,
+        target: &str,
+        label: &Inline,
+        attrs: &notist_html::HtmlAttrBuilder,
+        out: &mut String,
+    ) where
         Self: Sized,
     {
         let resolved = self.wikilink_hrefs.get(target).cloned().or_else(|| {
@@ -4714,7 +4740,7 @@ impl RenderHooks for LspRenderHooks {
         &mut self,
         target: &ResourcePath,
         label: &Inline,
-        attrs: &Attrs,
+        attrs: &notist_html::HtmlAttrBuilder,
         out: &mut String,
     ) where
         Self: Sized,
@@ -4725,10 +4751,12 @@ impl RenderHooks for LspRenderHooks {
         {
             let _ = write!(
                 out,
-                "<a class=\"notist-link\" href=\"{0}\" data-notist-href=\"{0}\"",
+                "<a href=\"{0}\" data-notist-href=\"{0}\"",
                 escape_attribute(&url)
             );
-            write_common_attrs(attrs, false, out);
+            let mut attrs = attrs.clone();
+            attrs.push_class("notist-link");
+            attrs.write_to(out);
             out.push('>');
             render_inline_to(label, self, out);
             out.push_str("</a>");
@@ -4737,7 +4765,13 @@ impl RenderHooks for LspRenderHooks {
         }
     }
 
-    fn render_image(&mut self, target: &str, alt: &str, attrs: &Attrs, out: &mut String) {
+    fn render_image(
+        &mut self,
+        target: &str,
+        alt: &str,
+        attrs: &notist_html::HtmlAttrBuilder,
+        out: &mut String,
+    ) {
         if !is_safe_url(target) {
             return;
         }
@@ -4761,15 +4795,27 @@ impl RenderHooks for LspRenderHooks {
             let _ = write!(out, " data-notist-asset=\"{}\"", escape_attribute(rel));
         }
         out.push_str(" loading=\"lazy\" decoding=\"async\"");
-        write_common_attrs(attrs, false, out);
+        attrs.write_to(out);
         out.push('>');
     }
 
-    fn render_math(&mut self, expr: &str, is_block: bool, attrs: &Attrs, out: &mut String) {
+    fn render_math(
+        &mut self,
+        expr: &str,
+        is_block: bool,
+        attrs: &notist_html::HtmlAttrBuilder,
+        out: &mut String,
+    ) {
         self.render_math_inner(expr, is_block, attrs, Span::DUMMY, out);
     }
 
-    fn render_block_math(&mut self, expr: &str, attrs: &Attrs, span: Span, out: &mut String) {
+    fn render_block_math(
+        &mut self,
+        expr: &str,
+        attrs: &notist_html::HtmlAttrBuilder,
+        span: Span,
+        out: &mut String,
+    ) {
         self.render_math_inner(expr, true, attrs, span, out);
     }
 }
@@ -4779,19 +4825,18 @@ impl LspRenderHooks {
         &mut self,
         expr: &str,
         is_block: bool,
-        attrs: &Attrs,
+        attrs: &notist_html::HtmlAttrBuilder,
         span: Span,
         out: &mut String,
     ) {
         match self.math_mode {
             MathRenderMode::Raw => {
                 let tag = if is_block { "div" } else { "span" };
-                let _ = write!(
-                    out,
-                    "<{tag} class=\"notist-math\" data-math-block=\"{}\"",
-                    if is_block { "true" } else { "false" }
-                );
-                write_common_attrs(attrs, false, out);
+                let _ = write!(out, "<{tag}");
+                let mut attrs = attrs.clone();
+                attrs.push_class("notist-math");
+                attrs.data("math-block", if is_block { "true" } else { "false" });
+                attrs.write_to(out);
                 if is_block {
                     self.write_block_span_attrs(span, out);
                 }
@@ -4801,8 +4846,10 @@ impl LspRenderHooks {
             }
             MathRenderMode::Html => {
                 if is_block && self.source_map.is_some() && !span.is_empty() {
-                    out.push_str("<div class=\"notist-math\"");
-                    write_common_attrs(attrs, false, out);
+                    out.push_str("<div");
+                    let mut attrs = attrs.clone();
+                    attrs.push_class("notist-math");
+                    attrs.write_to(out);
                     self.write_block_span_attrs(span, out);
                     out.push('>');
                     out.push_str(&escape_text(expr));

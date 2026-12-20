@@ -1,5 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use notist::{BlockKind, ResourcePath, ResourceRoot, resources::RootedDir};
+use notist::{ResourcePath, ResourceRoot, resources::RootedDir};
 use notist_html::{self as html, RenderHooks};
 use std::{
     collections::BTreeMap,
@@ -23,6 +23,7 @@ pub fn compile(entry: String) -> Value {
 }
 
 struct Renderer {
+    annotations: notist_html::Annotations,
     root: RootedDir,
     doc_dir: PathBuf,
     tags: BTreeMap<(String, String), String>,
@@ -59,6 +60,9 @@ impl Renderer {
     }
 }
 impl RenderHooks for Renderer {
+    fn annotations(&self) -> Option<&notist_html::Annotations> {
+        Some(&self.annotations)
+    }
     fn web_component_tag(&self, c: &notist::CustomNode) -> Option<&str> {
         self.tags
             .get(&(c.module.to_string(), c.name.to_string()))
@@ -70,14 +74,20 @@ impl RenderHooks for Renderer {
     fn is_safe_resolved_url(&self, url: &str) -> bool {
         self.paths.values().any(|v| v == url)
     }
-    fn render_image(&mut self, target: &str, alt: &str, attrs: &notist::Attrs, out: &mut String) {
+    fn render_image(
+        &mut self,
+        target: &str,
+        alt: &str,
+        attrs: &notist_html::HtmlAttrBuilder,
+        out: &mut String,
+    ) {
         match self.image(target) {
             Ok(src) => {
                 out.push_str(&format!(
                     "<img src=\"{src}\" alt=\"{}\"",
                     html::escape_attribute(alt)
                 ));
-                html::write_common_attrs(attrs, false, out);
+                attrs.write_to(out);
                 out.push('>');
             }
             Err(e) => self.error = Some(format!("{target}: {e}")),
@@ -129,6 +139,9 @@ fn build(entry: &Path) -> Result<Value> {
         env.bind_vroot(compiled.vroot());
     }
     let mut renderer = Renderer {
+        annotations: notist_html::Annotations::layout(
+            packages.as_ref().and_then(|e| e.dependency_entry("layout")),
+        ),
         root: RootedDir::open(compiled.vroot())?,
         doc_dir: entry
             .parent()
@@ -187,10 +200,9 @@ fn build(entry: &Path) -> Result<Value> {
         .and_then(|p| compiled.file(p))
         .ok_or("missing entry")?;
     let body = doc.doc_body();
-    let items = match &body.node().kind {
-        BlockKind::Fragment(items) => items.as_ref(),
-        _ => std::slice::from_ref(body),
-    };
+    let items = body
+        .ungrouped_children()
+        .unwrap_or(std::slice::from_ref(body));
     let mut rendered = Vec::with_capacity(items.len());
     for item in items {
         let mut html = String::new();
@@ -209,7 +221,7 @@ fn build(entry: &Path) -> Result<Value> {
         "ok": true, "diagnostics": [],
         "root": compiled.vroot(), "entry": compiled.entry(),
         "ir": notist::query::serialize_block(&doc, &source.source),
-        "rendered": rendered,
+        "rendered": rendered, "split": body.ungrouped_children().is_some(),
         "components": components, "resources": resources
     }))
 }

@@ -2,12 +2,6 @@ const $ = (selector) => document.querySelector(selector);
 const pages = [...document.querySelectorAll("main > article")];
 const nav = $("nav");
 const number = (n) => String(n).padStart(2, "0");
-// Only passive layout components may be instantiated in inert thumbnails.
-// ES modules are cached by URL, including the later registration imports.
-const containers = new Set();
-for (const { tag, module } of modules) {
-  if ((await import(module)).default.notistLayout === true) containers.add(tag);
-}
 const thumbnails = pages.map((page, i) => {
   const heading = page.querySelector("h1,h2,h3,h4,h5,h6");
   const label =
@@ -28,7 +22,6 @@ const thumbnails = pages.map((page, i) => {
   preview
     .querySelectorAll("[notist-content],iframe,video,audio")
     .forEach((host) => {
-      if (containers.has(host.localName)) return;
       const box = document.createElement("div");
       box.className = "placeholder";
       box.textContent = host.localName
@@ -110,7 +103,6 @@ function interactive(event) {
     .some(
       (el) =>
         el instanceof Element &&
-        !containers.has(el.localName) &&
         el.matches(
           "[notist-content],a,button,input,textarea,select,summary,video,audio,[contenteditable]",
         ),

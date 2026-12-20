@@ -54,17 +54,27 @@ const { execFileSync } = require("node:child_process");
       true,
     );
     if (process.argv.includes("--layouts")) {
-      const checkColumns = async (root) => {
-        const grid = root.locator('[notist-widths="1fr 2fr"]');
+      const checkWidths = async (root) => {
+        const grid = root.locator(".notist-columns").first();
         const [left, right] = await grid.evaluate((el) =>
           Array.from(el.children, (item) => item.offsetWidth),
         );
-        assert.ok(Math.abs(2 * left - right) <= 2);
+        assert.ok(left > 0 && Math.abs(2 * left - right) <= 2);
+        assert.ok(
+          await grid.evaluate((el) => {
+            const style = getComputedStyle(el);
+            return parseFloat(style.gap) === 2 * parseFloat(style.fontSize);
+          }),
+        );
+        return grid;
+      };
+      const checkColumns = async (root) => {
+        const grid = await checkWidths(root);
         assert.equal(await grid.locator("strong").innerText(), "输入");
         await grid.locator("button").last().click();
         assert.match(await grid.locator("pre").textContent(), /Block · Custom/);
         assert.equal(
-          await root.locator("[notist-widths] [notist-widths]").count(),
+          await root.locator(".notist-columns .notist-columns").count(),
           1,
         );
       };
@@ -91,7 +101,8 @@ const { execFileSync } = require("node:child_process");
         ],
       );
       assert.equal(await page.locator("nav [notist-source]").count(), 0);
-      assert.equal(await page.locator("nav [notist-widths]").count(), 4);
+      assert.equal(await page.locator("nav .notist-columns").count(), 4);
+      await checkWidths(page.locator("nav"));
       const pages = page.locator("main article");
       assert.match(
         await pages
@@ -107,6 +118,24 @@ const { execFileSync } = require("node:child_process");
         "24px",
       );
       await checkColumns(page.locator("main"));
+      await page.screenshot({ path: "columns-slide.png" });
+      await page.locator("nav button").nth(4).click();
+      const widths = await pages
+        .nth(4)
+        .locator(".notist-columns")
+        .evaluateAll((grids) =>
+          grids.map((grid) =>
+            Array.from(grid.children, (el) => el.offsetWidth),
+          ),
+        );
+      assert.equal(widths.length, 3);
+      for (const [a, b] of widths.slice(0, 2))
+        assert.ok(a > 0 && Math.abs(a - b) <= 1);
+      assert.ok(
+        widths[2][1] > 0 && Math.abs(widths[2][0] - 2 * widths[2][1]) <= 2,
+      );
+      await page.screenshot({ path: "columns-nested.png" });
+      await page.locator("nav button").nth(1).click();
       assert.equal(await page.locator("output").innerText(), "02 / 07");
       await page.locator("nav button").nth(5).click();
       assert.ok(
@@ -119,6 +148,8 @@ const { execFileSync } = require("node:child_process");
               el.clientHeight === el.closest("article").clientHeight,
           ),
       );
+      await page.emulateMedia({ media: "print" });
+      await checkWidths(page.locator("main"));
       const pdf = await page.pdf({
         preferCSSPageSize: true,
         printBackground: true,

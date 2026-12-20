@@ -3365,3 +3365,36 @@ fn did_change_watched_files_sync_barrier_eliminates_stale_eval_and_render_race()
         "expected no assetHash after delete: {fresh_after_del}"
     );
 }
+
+#[test]
+fn annotations_reach_widget_and_document_previews() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let layout = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/layout")
+        .canonicalize()
+        .unwrap();
+    std::fs::write(
+        root.join("Notist.toml"),
+        format!("[package]\nname='demo'\n[dependencies]\ngrid={{path={layout:?}}}"),
+    )
+    .unwrap();
+    let uri = url::Url::from_file_path(root.join("preview.md"))
+        .unwrap()
+        .to_string();
+    let mut server = Lsp::initialized(root);
+    server.open(
+        &uri,
+        1,
+        "#import \"grid\" as g\n\n@g.Center\n@g.Columns {}\n#[\n    A\n\n    B\n]\n",
+    );
+    for (id, method) in [(2, "notist/evalWidgets"), (3, "notist/renderDocument")] {
+        let response = server.request(id, method, json!({"uri":uri}));
+        let value = response["result"].to_string();
+        assert!(
+            value.contains("notist-center notist-columns")
+                && value.contains("minmax(0,1fr) minmax(0,1fr)"),
+            "{method}: {response}"
+        );
+    }
+}

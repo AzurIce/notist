@@ -1165,6 +1165,24 @@ pub struct ResolvedPackageEnv {
 }
 
 impl ResolvedPackageEnv {
+    /// Unique direct dependency by declared package name, independent of import aliases.
+    /// Ambiguous package identities require explicit host selection.
+    pub fn dependency_entry(&self, name: &str) -> Option<String> {
+        let mut entries = self
+            .import_context
+            .package_deps
+            .get(&self.root_pkg_id)?
+            .values()
+            .filter(|(id, _)| {
+                self.package_components
+                    .get(id)
+                    .is_some_and(|pkg| pkg.pkg_name == name)
+            })
+            .map(|(id, entry)| id.module_path(entry));
+        let first = entries.next()?;
+        entries.all(|entry| entry == first).then_some(first)
+    }
+
     /// Ensure `import_context.module_packages` knows the virtual module key of the
     /// root package's entry file relative to `vroot` (e.g. when `vroot` is the
     /// workspace root above the package directory).

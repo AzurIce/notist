@@ -954,8 +954,9 @@ impl CheckedProject {
             WidgetSlotKind::NotistBlockExpr | WidgetSlotKind::MathBlock | WidgetSlotKind::Table
         );
 
-        let expr = match kind {
-            WidgetSlotKind::NotistBlockExpr | WidgetSlotKind::NotistInlineExpr => {
+        let attributed = snippet.trim_start().starts_with('@');
+        let expr = match (kind, attributed) {
+            (WidgetSlotKind::NotistInlineExpr, _) | (WidgetSlotKind::NotistBlockExpr, false) => {
                 let trimmed = snippet.trim();
                 let body = trimmed.strip_prefix('#').unwrap_or(trimmed);
                 let mut diags = Vec::new();
@@ -985,7 +986,8 @@ impl CheckedProject {
                     }])
                 })?
             }
-            WidgetSlotKind::MathBlock | WidgetSlotKind::Table => {
+            (WidgetSlotKind::NotistBlockExpr, true)
+            | (WidgetSlotKind::MathBlock | WidgetSlotKind::Table, _) => {
                 let parsed = parse_markdown_document(snippet);
                 if !parsed.diagnostics.is_empty() {
                     return Err(DocumentError::Diagnostics(
@@ -1009,7 +1011,7 @@ impl CheckedProject {
                     }])
                 })?
             }
-            WidgetSlotKind::MathInline | WidgetSlotKind::Image => {
+            (WidgetSlotKind::MathInline | WidgetSlotKind::Image, _) => {
                 const PREFIX: &str = "x ";
                 const SUFFIX: &str = " x";
                 let wrapped = format!("{PREFIX}{snippet}{SUFFIX}");

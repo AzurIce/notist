@@ -82,6 +82,7 @@ fn preview_response(file: &Path, config: Option<&Path>, path: &str) -> (u16, &'s
 }
 
 struct Renderer<'a> {
+    annotations: notist_html::Annotations,
     packages: Option<&'a notist::packages::ResolvedPackageEnv>,
     root: RootedDir,
     doc_dir: PathBuf,
@@ -160,6 +161,9 @@ impl Renderer<'_> {
     }
 }
 impl RenderHooks for Renderer<'_> {
+    fn annotations(&self) -> Option<&notist_html::Annotations> {
+        Some(&self.annotations)
+    }
     fn web_component_tag(&self, c: &notist::CustomNode) -> Option<&str> {
         self.tags
             .get(&(c.module.to_string(), c.name.to_string()))
@@ -171,14 +175,20 @@ impl RenderHooks for Renderer<'_> {
     fn is_safe_resolved_url(&self, url: &str) -> bool {
         self.paths.values().any(|v| v == url)
     }
-    fn render_image(&mut self, target: &str, alt: &str, attrs: &notist::Attrs, out: &mut String) {
+    fn render_image(
+        &mut self,
+        target: &str,
+        alt: &str,
+        attrs: &notist_html::HtmlAttrBuilder,
+        out: &mut String,
+    ) {
         match self.image(target) {
             Ok(src) => {
                 out.push_str(&format!(
                     "<img src=\"{src}\" alt=\"{}\"",
                     html::escape_attribute(alt)
                 ));
-                html::write_common_attrs(attrs, false, out);
+                attrs.write_to(out);
                 out.push('>');
             }
             Err(e) => self.error = Some(format!("{target}: {e}")),
@@ -186,10 +196,17 @@ impl RenderHooks for Renderer<'_> {
     }
 }
 
-fn annotation<'a>(attrs: &'a notist_core::Attrs, name: &str) -> Option<&'a Data> {
-    attrs.items().iter().rev().find(|item| {
-        matches!(item, Data::Struct(id, _) if id.canonical().rsplit("::").next() == Some(name))
-    })
+fn annotation<'a>(
+    attrs: &'a notist_core::Attrs,
+    module: Option<&str>,
+    name: &str,
+) -> Option<&'a Data> {
+    let expected = notist_core::TypeId::new(module?, name);
+    attrs
+        .items()
+        .iter()
+        .rev()
+        .find(|item| matches!(item, Data::Struct(id, _) if id == &expected))
 }
 
 fn field<'a>(value: Option<&'a Data>, name: &str) -> Option<&'a Data> {
@@ -249,6 +266,9 @@ fn render(entry: &Path, config: Option<&Path>, preview: bool) -> Result<String> 
         env.bind_vroot(compiled.vroot());
     }
     let mut renderer = Renderer {
+        annotations: notist_html::Annotations::layout(
+            packages.as_ref().and_then(|e| e.dependency_entry("layout")),
+        ),
         packages: packages.as_ref(),
         root: RootedDir::open(compiled.vroot())?,
         doc_dir: entry
@@ -271,7 +291,12 @@ fn render(entry: &Path, config: Option<&Path>, preview: bool) -> Result<String> 
         let url = renderer.resource(&p)?;
         renderer.paths.insert(p, url);
     }
-    let presentation = doc.doc_attrs().and_then(|a| annotation(a, "Presentation"));
+    let slides = packages
+        .as_ref()
+        .and_then(|env| env.dependency_entry("slides"));
+    let presentation = doc
+        .doc_attrs()
+        .and_then(|a| annotation(a, slides.as_deref(), "Presentation"));
     let mut styles = renderer.stylesheet(
         field(presentation, "theme"),
         "theme",
@@ -281,14 +306,13 @@ fn render(entry: &Path, config: Option<&Path>, preview: bool) -> Result<String> 
     let default_layout = field(presentation, "layout");
 
     let body = doc.doc_body();
-    let items = match &body.node().kind {
-        BlockKind::Fragment(items) => items.as_ref(),
-        _ => std::slice::from_ref(body),
-    };
+    let items = body
+        .ungrouped_children()
+        .unwrap_or(std::slice::from_ref(body));
     let mut articles = String::new();
     for page in items.split(|item| matches!(item.node().kind, BlockKind::Divider)) {
         let Some(first) = page.first() else { continue };
-        let scene = annotation(&first.node().attrs, "Scene");
+        let scene = annotation(&first.node().attrs, slides.as_deref(), "Scene");
         let effect = string(scene, "transition").unwrap_or("cut");
         ensure!(
             matches!(effect, "cut" | "fade"),

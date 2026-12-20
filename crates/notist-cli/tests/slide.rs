@@ -48,7 +48,7 @@ fn paging_transitions_empty_and_invalid_input() {
         "#import \"./scene.not\": Scene\n\n@Scene { transition: \"oops\" }\n## Hello",
     )
     .unwrap();
-    assert!(String::from_utf8_lossy(&build().stderr).contains("Scene.transition"));
+    success(build()); // An unrelated Scene is transparent.
     for arg in ["-1", "65536", "1.5", "invalid"] {
         assert!(
             !run(root, &["slide", "dev", "talk.md", arg])
@@ -203,7 +203,7 @@ fn package_styles_and_nested_columns_use_real_content() {
 [package]
 name = "example"
 [dependencies]
-layout = {{ path = {:?} }}
+grid = {{ path = {:?} }}
 slides = {{ path = {:?} }}
 "#,
             packages.join("layout"),
@@ -214,7 +214,7 @@ slides = {{ path = {:?} }}
     fs::write(
         root.join("talk.md"),
         r#"#import "slides": Presentation, Scene, Cover, Default, Theme
-#import "layout": Columns
+#import "grid" as layout
 
 @!Presentation { theme: Theme { css: ":scope { --accent: gold; }" }, layout: Cover }
 
@@ -224,15 +224,18 @@ A paragraph
 ---
 
 @Scene { layout: Default }
-#Columns(([
+@layout.Columns { widths: "2fr 1fr" }
+#[
+    @layout.Column { width: "99fr" }
     **Strong**
-], [
-    #Columns(([
+
+    @layout.Columns {}
+    #[
         First
-    ], [
+
         Second
-    ]))
-]), "2fr 1fr")
+    ]
+]
 "#,
     )
     .unwrap();
@@ -249,8 +252,18 @@ A paragraph
     assert!(deck.contains("data-layout=\"1\""));
     assert!(page.contains("<hr"));
     for output in [deck, page] {
-        assert_eq!(output.matches("slot=\"items\"").count(), 4);
+        assert_eq!(output.matches("notist-columns").count(), 2);
         assert!(output.contains("<strong>Strong</strong>"));
-        assert!(output.contains("notist-widths=\"2fr 1fr\""));
+        assert!(output.contains("minmax(0,2fr) minmax(0,1fr)"));
+        assert!(!output.contains("99fr"));
     }
+    fs::write(
+        root.join("talk.md"),
+        "#import \"slides\" as s\n\n@s.Scene { transition: \"oops\" }\n## Hello",
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&run(root, &["slide", "build", "talk.md", "bad.html"]).stderr)
+            .contains("Scene.transition")
+    );
 }

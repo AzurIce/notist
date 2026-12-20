@@ -2417,7 +2417,7 @@ impl WorkspaceSession {
         {
             let start = (byte_slot.span.start as usize).min(source.len());
             let end = (byte_slot.span.end as usize).min(source.len()).max(start);
-            let snippet = &source[start..end];
+            let snippet = decor.widget_snippet(&source, start, end, byte_slot.kind);
 
             let outcome = memo_eval_single_widget(
                 tracked,
@@ -2501,7 +2501,7 @@ impl WorkspaceSession {
         {
             let start = (byte_slot.span.start as usize).min(source.len());
             let end = (byte_slot.span.end as usize).min(source.len()).max(start);
-            let snippet = &source[start..end];
+            let snippet = decor.widget_snippet(&source, start, end, byte_slot.kind);
 
             let host = OnDemandDataHost::new(&self.world, &pkg_ctx, loader);
             let value = shared
@@ -3001,6 +3001,36 @@ struct CachedEditorDecor {
     byte_doc: Arc<EditorDocument<Span>>,
     utf16_doc: Arc<EditorDocument<Utf16Range>>,
     utf16_map: Arc<Utf16OffsetMap>,
+}
+
+impl CachedEditorDecor {
+    // Evaluate attached annotations with the expression, while leaving the editor's
+    // replacement range and the separate annotation decorations intact.
+    fn widget_snippet<'a>(
+        &self,
+        source: &'a str,
+        mut start: usize,
+        end: usize,
+        kind: WidgetSlotKind,
+    ) -> &'a str {
+        if kind == WidgetSlotKind::NotistBlockExpr {
+            let decors = &self.byte_doc.decors;
+            let prior = decors.partition_point(|d| (d.span.start as usize) < start);
+            for d in decors[..prior].iter().rev() {
+                if !matches!(
+                    d.kind,
+                    notist_core::EditorDecorKind::NotistAttr { is_doc: false }
+                ) || !source
+                    .get(d.span.end as usize..start)
+                    .is_some_and(|s| s.trim().is_empty())
+                {
+                    break;
+                }
+                start = d.span.start as usize;
+            }
+        }
+        &source[start..end]
+    }
 }
 
 #[memoize]

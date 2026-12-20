@@ -63,22 +63,30 @@ layout = { path = "packages/layout" }
 
 ## 通用分栏
 
-只依赖 `layout` 就能在普通 HTML 和放映里使用分栏。每个换行的方括号块是一个原生 `Block`，可以包含列表、图片、交互组件或另一组分栏。
+在普通 HTML、SSG 和放映中都可以单独使用 `layout`。在注解的下一行写已有的块表达式 `#[ ... ]`。每个顶层块占一列。下面的段落和列表通过 `Column` 合并到第一列，引用单独占第二列。
 
 ```md
-#import "layout": Columns
+#import "layout" as layout
 
-#Columns(([
-    **结论**
+@layout.Columns { widths: "1fr 2fr", gap: "2em" }
+#[
+    @layout.Column {}
+    #[
+        **结论**
 
-    - 一
-    - 二
-], [
+        - 一
+        - 二
+    ]
+
     > 证据
-]), "2fr 1fr", "24px")
+]
 ```
 
-`Columns(items: List<Block>, widths: String = "", gap: String = "1em")` 将内容传入名为 `items` 的插槽。默认等宽，后两个参数分别对应 CSS Grid 的 `grid-template-columns` 和 `gap`。可传入更多块，也可在同一页重复使用。纯布局组件可声明 `static notistLayout = true` 允许缩略图实例化，内层交互组件仍只在正文挂载一次。
+- `@layout.Columns {}` 默认等宽，间隔 `1em`。可嵌套，单块也可作为一列。连续注解按附着顺序处理，同节点重复设置分栏时最后一次决定宽度和间距。
+- `widths` 按空白分隔，全部有效且数量等于列数时优先。否则整组忽略，逐列读取最后一个 `@layout.Column { width: "2fr" }`，无效或省略时为 `1fr`。可叠加 `@layout.Center` 让文字居中。完整示例见 `examples/slide/layouts.md`。
+- 尺寸接受非负十进制数加 `px`、`em`、`rem`、`%`、`vw`、`vh`、`ch`，零可省略单位。列宽还接受 `fr`。无效间距回退到 `1em`。分数列使用 `minmax(0, …fr)`，避免长内容撑开列。固定宽度或百分比与间距之和可能超出容器。
+- 分栏输出原生 HTML 和内联 Grid 样式。缩略图保留布局，用占位符替代交互组件。打印沿用相同列宽规则。
+- 宿主从直接依赖中按包声明名 `layout` 和 `slides` 分别定位唯一入口，支持依赖别名和导入别名。存在多个不同的同名入口时不自动选择。只有放映解释 `Presentation` 和 `Scene`。主题和页面布局的 CSS 是受信任的作者代码，分栏尺寸的限制不适用于它们。
 
 ## 自定义主题与布局
 

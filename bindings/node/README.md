@@ -22,6 +22,6 @@ if (result.ok) {
 } else console.error(result.diagnostics);
 ```
 
-同步调用从入口发现项目，使用离线包解析和原生求值。不会下载依赖或更新 Notist.lock。成功时 root 是本地根目录，entry 是虚拟路径，ir 使用与 CLI JSON 相同的求值后文档结构，blocks 按正文顶层顺序关联 IR 和 HTML。components 提供组件模块、名称、标签和本机实现路径。resources 列出类型化资源和 data URL，普通 Markdown 图片相对入口直接内嵌。componentProtocol 是供浏览器使用的组件协议源码，调用方负责打包和注册模块。
+同步调用从入口发现项目，使用离线包解析和原生求值。不会下载依赖或更新 Notist.lock。成功时 root 是本地根目录，entry 是虚拟路径，ir 使用与 CLI JSON 相同的求值后文档结构，blocks 按正文顶层顺序关联 IR 和 HTML。带注解的分组保留为一个块，包含 layout 依赖时应用分栏样式。components 提供组件模块、名称、标签和本机实现路径。resources 列出类型化资源和 data URL，普通 Markdown 图片相对入口直接内嵌。componentProtocol 是供浏览器使用的组件协议源码，调用方负责打包和注册模块。
 
 失败时检查 diagnostics。语法和类型错误带模块和字节范围，求值错误为 eval，项目、IO、替换与渲染错误为 host。详见 index.d.ts。

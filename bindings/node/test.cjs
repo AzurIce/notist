@@ -15,6 +15,14 @@ try {
   assert.equal(doc.blocks[0].ir.heading_level, 2);
   assert.match(doc.blocks[0].html, /<h2/);
   assert.match(componentProtocol, /registerComponents/);
+  writeFileSync(entry, '@{ class: "group" }\n#[\n    A\n\n    B\n]');
+  const grouped = compile(entry);
+  assert.equal(grouped.blocks.length, 1);
+  assert.equal(grouped.blocks[0].ir.ctor, "fragment");
+  assert.match(
+    grouped.blocks[0].html,
+    /<div class="group"><p>A<\/p><p>B<\/p><\/div>/,
+  );
   writeFileSync(entry, "#does_not_exist()");
   const error = compile(entry);
   assert.equal(error.ok, false);

@@ -1,6 +1,6 @@
 #import "slides": Presentation, Scene
 #import "slides" as layouts
-#import "layout": Columns
+#import "layout" as layout
 #import "ink" as ink
 #import "./slides.not": pipeline
 
@@ -16,14 +16,18 @@
 @Scene { name: "并列" }
 ## 内容组合
 
-#Columns(([
-    **输入** 与列表
+@layout.Columns { widths: "1fr 2fr", gap: "2em" }
+#[
+    @layout.Column {}
+    #[
+        **输入** 与列表
 
-    - Markdown
-    - Notist
-], [
+        - Markdown
+        - Notist
+    ]
+
     #pipeline(read_text(p"./example.md"))
-]), "1fr 2fr", "2em")
+]
 
 ---
 
@@ -40,23 +44,28 @@
 @Scene { layout: layouts.Blank }
 ## 同页多栏
 
-#Columns(([
+@layout.Columns {}
+#[
     **左**
-], [
-    #Columns(([
+
+    @layout.Columns {}
+    #[
         中
-    ], [
+
         右
-    ]))
-]))
+    ]
+]
 
 ## 另一组
 
-#Columns(([
+@layout.Center
+@layout.Columns {}
+#[
+    @layout.Column { width: "2fr" }
     *第一栏*
-], [
+
     第二栏
-]), "2fr 1fr")
+]
 
 ---
 

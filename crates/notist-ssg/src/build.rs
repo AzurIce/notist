@@ -977,6 +977,13 @@ pub(crate) fn build<R: Resources + Send>(
                     effective_pkg_env.as_ref(),
                 )
             };
+            #[cfg(not(target_arch = "wasm32"))]
+            let layout = effective_pkg_env
+                .as_ref()
+                .and_then(|env| env.dependency_entry("layout"));
+            #[cfg(target_arch = "wasm32")]
+            let layout = None;
+            let annotations = notist_html::Annotations::layout(layout);
             let eval_chunk_size = checked_pages.len().div_ceil(executor.jobs()).max(64);
             let eval_chunks = executor.map_chunks(
                 &checked_pages,
@@ -1021,6 +1028,7 @@ pub(crate) fn build<R: Resources + Send>(
                             Arc::clone(&page.source),
                             block,
                             &config.title,
+                            &annotations,
                         )?;
                         chunk_docs.push(prepared);
                     }
@@ -1446,7 +1454,7 @@ pub(crate) fn build<R: Resources + Send>(
                         }
                     }
                     let page_wcs = page_web_component_maps.get(&doc_idx).unwrap_or(&empty_wc);
-                    let html = document.render_html(&resolved, &resolved_paths, page_wcs);
+                    let html = document.render_html(&annotations, &resolved, &resolved_paths, page_wcs);
                     let mut page = document.page.clone();
                     page.html = html;
                     chunk_pages.push(page);

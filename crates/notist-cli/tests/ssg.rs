@@ -488,3 +488,45 @@ fn site_preview_uses_local_urls_watches_templates_and_retains_failed_build() {
     let _ = child.wait();
     result.unwrap();
 }
+
+#[test]
+fn layout_applies_to_prerendered_and_deferred_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let layout = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/layout")
+        .canonicalize()
+        .unwrap();
+    write(
+        root,
+        "Notist.toml",
+        &format!(
+            "[package]\nname='test'\n[dependencies]\ngrid={{path={layout:?}}}\n[site]\noutput='public'"
+        ),
+    );
+    write(root, "content/widget.not", "fn card() -> Block;");
+    let grid = "@g.Columns {}\n#[\n    # First\n\n    Second\n]";
+    write(
+        root,
+        "content/index.md",
+        &format!("#import \"grid\" as g\n\n{grid}"),
+    );
+    write(
+        root,
+        "content/other.md",
+        &format!("#import \"grid\" as g\n#import \"./widget.not\": card\n\n{grid}\n\n#card()"),
+    );
+    let result = command(root).args(["--offline", "build"]).output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for path in ["public/index.html", "public/other.html"] {
+        let html = std::fs::read_to_string(root.join(path)).unwrap();
+        assert!(
+            html.contains("grid-template-columns:minmax(0,1fr) minmax(0,1fr)"),
+            "{html}"
+        );
+    }
+}

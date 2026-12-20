@@ -95,6 +95,7 @@ impl PreparedPage {
         source_text: Arc<str>,
         block: Block,
         site_title: &str,
+        annotations: &notist_html::Annotations,
     ) -> Result<Self, Error> {
         let document = Document::from_block(route, block, site_title)?;
         let mut references = Vec::new();
@@ -112,6 +113,7 @@ impl PreparedPage {
             let mut buffer = String::new();
             let mut slots = Vec::with_capacity(references.len() * 2);
             let mut ctx = RenderCtx {
+                annotations,
                 heading_ids: &document.heading_ids,
                 heading_cursor: 0,
                 ref_cursor: 0,
@@ -142,6 +144,7 @@ impl PreparedPage {
 
     pub fn render_html(
         &self,
+        annotations: &notist_html::Annotations,
         resolved_urls: &[Option<String>],
         resolved_paths: &BTreeMap<ResourcePath, String>,
         web_components: &BTreeMap<(String, String), String>,
@@ -210,6 +213,7 @@ impl PreparedPage {
             HtmlPlan::Deferred(root) => {
                 let mut html = String::new();
                 let mut ctx = RenderCtx {
+                    annotations,
                     heading_ids: &self.heading_ids,
                     heading_cursor: 0,
                     ref_cursor: 0,
@@ -238,6 +242,7 @@ enum RenderTarget<'a> {
 }
 
 struct RenderCtx<'a> {
+    annotations: &'a notist_html::Annotations,
     heading_ids: &'a [String],
     heading_cursor: usize,
     ref_cursor: usize,
@@ -245,6 +250,9 @@ struct RenderCtx<'a> {
 }
 
 impl notist_html::RenderHooks for RenderCtx<'_> {
+    fn annotations(&self) -> Option<&notist_html::Annotations> {
+        Some(self.annotations)
+    }
     fn next_heading_id(&mut self) -> Option<&str> {
         let id = self.heading_ids.get(self.heading_cursor).map(String::as_str);
         self.heading_cursor += 1;
@@ -271,7 +279,7 @@ impl notist_html::RenderHooks for RenderCtx<'_> {
         &mut self,
         target: &str,
         label: &Inline,
-        attrs: &notist_core::Attrs,
+        attrs: &notist_html::HtmlAttrBuilder,
         out: &mut String,
     ) {
         let idx = self.ref_cursor;
@@ -284,7 +292,7 @@ impl notist_html::RenderHooks for RenderCtx<'_> {
                     .unwrap_or(target);
                 if notist_html::is_safe_url(url) {
                     let _ = write!(out, "<a href=\"{}\"", notist_html::escape_attribute(url));
-                    notist_html::write_common_attrs(attrs, false, out);
+                    attrs.write_to(out);
                     out.push('>');
                     notist_html::render_inline_to(label, self, out);
                     out.push_str("</a>");
@@ -294,7 +302,7 @@ impl notist_html::RenderHooks for RenderCtx<'_> {
             }
             RenderTarget::Plan { slots } => {
                 let mut attrs_buf = String::new();
-                notist_html::write_common_attrs(attrs, false, &mut attrs_buf);
+                attrs.write_to(&mut attrs_buf);
                 slots.push(HtmlSlot {
                     offset: out.len() as u32,
                     ref_idx: idx as u32,
@@ -321,7 +329,7 @@ impl notist_html::RenderHooks for RenderCtx<'_> {
         &mut self,
         target: &str,
         alt: &str,
-        attrs: &notist_core::Attrs,
+        attrs: &notist_html::HtmlAttrBuilder,
         out: &mut String,
     ) {
         let idx = self.ref_cursor;
@@ -339,13 +347,13 @@ impl notist_html::RenderHooks for RenderCtx<'_> {
                         notist_html::escape_attribute(url),
                         notist_html::escape_attribute(alt)
                     );
-                    notist_html::write_common_attrs(attrs, false, out);
+                    attrs.write_to(out);
                     out.push('>');
                 }
             }
             RenderTarget::Plan { slots } => {
                 let mut attrs_buf = String::new();
-                notist_html::write_common_attrs(attrs, false, &mut attrs_buf);
+                attrs.write_to(&mut attrs_buf);
                 slots.push(HtmlSlot {
                     offset: out.len() as u32,
                     ref_idx: idx as u32,

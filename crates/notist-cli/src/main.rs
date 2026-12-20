@@ -1377,6 +1377,7 @@ struct HtmlOutputManifest {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct HtmlCliHooks<'a> {
+    annotations: notist_html::Annotations,
     headings: Vec<String>,
     heading_cursor: usize,
     web_components: &'a std::collections::BTreeMap<(String, String), String>,
@@ -1385,6 +1386,9 @@ struct HtmlCliHooks<'a> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl notist_html::RenderHooks for HtmlCliHooks<'_> {
+    fn annotations(&self) -> Option<&notist_html::Annotations> {
+        Some(&self.annotations)
+    }
     fn next_heading_id(&mut self) -> Option<&str> {
         let id = self.headings.get(self.heading_cursor).map(String::as_str);
         self.heading_cursor += 1;
@@ -1791,6 +1795,12 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline:
         .map(|h| h.id)
         .collect();
     let mut hooks = HtmlCliHooks {
+        annotations: notist_html::Annotations::layout(
+            loaded_cfg
+                .packages
+                .as_ref()
+                .and_then(|e| e.dependency_entry("layout")),
+        ),
         headings,
         heading_cursor: 0,
         web_components: &web_components,

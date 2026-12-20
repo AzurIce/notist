@@ -6,15 +6,20 @@ use std::{
 };
 
 use notist_core::{
-    Attrs, Block, BlockKind, CustomNode, CustomValue, Data, Inline, InlineKind, ResourcePath, Span,
+    Block, BlockKind, CustomNode, CustomValue, Data, Inline, InlineKind, ResourcePath, Span,
     StructFields, TableAlign, heading_slug,
 };
 
-use crate::{code_language, escape_attribute, escape_text, is_safe_url};
+use crate::{Annotations, RenderNode, code_language, escape_attribute, escape_text, is_safe_url};
 
 /// Customization hooks for host-specific HTML rendering (SSG routing, deferred link slots,
 /// Web Component tag resolution, editor math/asset handling, etc.).
 pub trait RenderHooks {
+    /// Optional nominal handlers applied before tag selection and host overrides.
+    fn annotations(&self) -> Option<&Annotations> {
+        None
+    }
+
     /// Return the next heading/section `id` attribute (consumed in pre-order for `Section`
     /// and standalone `Heading` nodes). Defaults to `None`.
     fn next_heading_id(&mut self) -> Option<&str> {
@@ -44,13 +49,18 @@ pub trait RenderHooks {
     }
 
     /// Render a `Link` inline node with a `String` target. Implementations may call [`render_inline_to`] to render `label`.
-    fn render_link(&mut self, target: &str, label: &Inline, attrs: &Attrs, out: &mut String)
-    where
+    fn render_link(
+        &mut self,
+        target: &str,
+        label: &Inline,
+        attrs: &HtmlAttrBuilder,
+        out: &mut String,
+    ) where
         Self: Sized,
     {
         if is_safe_url(target) {
             let _ = write!(out, "<a href=\"{}\"", escape_attribute(target));
-            write_common_attrs(attrs, false, out);
+            attrs.write_to(out);
             out.push('>');
             render_inline_to(label, self, out);
             out.push_str("</a>");
@@ -62,8 +72,13 @@ pub trait RenderHooks {
     /// Render a `WikiLink` inline node (`[[target]]` / `[[target|label]]`).
     /// Defaults to delegating to [`Self::render_link`]; workspace-aware renderers
     /// (LSP preview, SSG) override this to resolve extensionless shortest-unique-suffix targets.
-    fn render_wikilink(&mut self, target: &str, label: &Inline, attrs: &Attrs, out: &mut String)
-    where
+    fn render_wikilink(
+        &mut self,
+        target: &str,
+        label: &Inline,
+        attrs: &HtmlAttrBuilder,
+        out: &mut String,
+    ) where
         Self: Sized,
     {
         self.render_link(target, label, attrs, out);
@@ -76,14 +91,14 @@ pub trait RenderHooks {
         &mut self,
         target: &ResourcePath,
         label: &Inline,
-        attrs: &Attrs,
+        attrs: &HtmlAttrBuilder,
         out: &mut String,
     ) where
         Self: Sized,
     {
         if let Some(url) = resolve_safe_path(target, self) {
             let _ = write!(out, "<a href=\"{}\"", escape_attribute(&url));
-            write_common_attrs(attrs, false, out);
+            attrs.write_to(out);
             out.push('>');
             render_inline_to(label, self, out);
             out.push_str("</a>");
@@ -93,7 +108,7 @@ pub trait RenderHooks {
     }
 
     /// Render an `Image` inline node with a `String` target.
-    fn render_image(&mut self, target: &str, alt: &str, attrs: &Attrs, out: &mut String) {
+    fn render_image(&mut self, target: &str, alt: &str, attrs: &HtmlAttrBuilder, out: &mut String) {
         if is_safe_url(target) {
             let _ = write!(
                 out,
@@ -101,7 +116,7 @@ pub trait RenderHooks {
                 escape_attribute(target),
                 escape_attribute(alt)
             );
-            write_common_attrs(attrs, false, out);
+            attrs.write_to(out);
             out.push('>');
         }
     }
@@ -109,8 +124,13 @@ pub trait RenderHooks {
     /// Render an `ImagePath` inline node whose target is a typed [`ResourcePath`].
     /// Resolves `target` through [`Self::resolve_path`] + [`Self::is_safe_resolved_url`],
     /// never leaking raw internal paths when unmapped.
-    fn render_image_path(&mut self, target: &ResourcePath, alt: &str, attrs: &Attrs, out: &mut String)
-    where
+    fn render_image_path(
+        &mut self,
+        target: &ResourcePath,
+        alt: &str,
+        attrs: &HtmlAttrBuilder,
+        out: &mut String,
+    ) where
         Self: Sized,
     {
         if let Some(url) = resolve_safe_path(target, self) {
@@ -120,18 +140,24 @@ pub trait RenderHooks {
                 escape_attribute(&url),
                 escape_attribute(alt)
             );
-            write_common_attrs(attrs, false, out);
+            attrs.write_to(out);
             out.push('>');
         }
     }
 
     /// Render a `BlockKind::Math` or `InlineKind::Math` node.
-    fn render_math(&mut self, expr: &str, is_block: bool, attrs: &Attrs, out: &mut String) {
+    fn render_math(
+        &mut self,
+        expr: &str,
+        is_block: bool,
+        attrs: &HtmlAttrBuilder,
+        out: &mut String,
+    ) {
         let tag = if is_block { "div" } else { "span" };
         let _ = write!(out, "<{tag}");
         let mut builder = HtmlAttrBuilder::new();
         builder.push_class("notist-math");
-        builder.apply_common_attrs(attrs, false);
+        builder.merge(attrs);
         builder.write_to(out);
         out.push('>');
         out.push_str(&escape_text(expr));
@@ -140,7 +166,13 @@ pub trait RenderHooks {
 
     /// Render a `BlockKind::Math` node with its source [`Span`].
     /// Defaults to forwarding to [`Self::render_math`].
-    fn render_block_math(&mut self, expr: &str, attrs: &Attrs, span: Span, out: &mut String) {
+    fn render_block_math(
+        &mut self,
+        expr: &str,
+        attrs: &HtmlAttrBuilder,
+        span: Span,
+        out: &mut String,
+    ) {
         let _ = span;
         self.render_math(expr, true, attrs, out);
     }
@@ -869,7 +901,7 @@ pub fn is_allowed_html_attr_name(name: &str) -> bool {
         rest
     } else if let Some(rest) = name.strip_prefix("data-") {
         if rest.eq_ignore_ascii_case("notist")
-            || (rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("notist-"))
+            || (rest.len() >= 7 && rest.as_bytes()[..7].eq_ignore_ascii_case(b"notist-"))
         {
             return false;
         }
@@ -886,8 +918,10 @@ pub fn is_allowed_html_attr_name(name: &str) -> bool {
 /// Unified HTML opening-tag attribute builder that validates attribute names,
 /// merges multiple `class` values into a single `class="..."` attribute, and
 /// deduplicates attribute names case-insensitively.
-#[derive(Debug, Default)]
-struct HtmlAttrBuilder {
+#[derive(Debug, Default, Clone)]
+pub struct HtmlAttrBuilder {
+    pub(crate) style: BTreeMap<String, String>,
+    pub(crate) grid: bool,
     id: Option<String>,
     classes: Vec<String>,
     extra: Vec<(String, Option<String>)>,
@@ -902,7 +936,7 @@ impl HtmlAttrBuilder {
         self.id = Some(id);
     }
 
-    fn push_class(&mut self, class: &str) {
+    pub fn push_class(&mut self, class: &str) {
         let trimmed = class.trim();
         if !trimmed.is_empty() {
             self.classes.push(trimmed.to_owned());
@@ -931,10 +965,50 @@ impl HtmlAttrBuilder {
         }
     }
 
-    fn apply_common_attrs(&mut self, attrs: &Attrs, skip_id: bool) {
-        if !skip_id
-            && let Some(Data::String(id)) = attrs.get("id")
+    /// Add an escaped data-* attribute, rejecting invalid and host-reserved suffixes.
+    pub fn data(&mut self, suffix: &str, value: &str) -> bool {
+        let name = format!("data-{suffix}");
+        if !is_allowed_html_attr_name(&name) {
+            return false;
+        }
+        self.set_attr(&name, Some(value.to_owned()));
+        true
+    }
+
+    /// Supply a suffix without the leading -- and a single CSS dimension.
+    pub fn css_var(&mut self, suffix: &str, value: &str) -> bool {
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !crate::annotations::dimension(value, true)
         {
+            return false;
+        }
+        self.style.insert(format!("--{suffix}"), value.to_owned());
+        true
+    }
+
+    fn project(node: RenderNode<'_>, hooks: &impl RenderHooks) -> Self {
+        let attrs = match node {
+            RenderNode::Block(b) => &b.node().attrs,
+            RenderNode::Inline(i) => &i.node().attrs,
+        };
+        let mut builder = Self::new();
+        if attrs.is_empty() {
+            return builder;
+        }
+        // Code fences and dividers do not contribute anonymous DOM anchors.
+        if !matches!(node, RenderNode::Block(b) if matches!(b.node().kind, BlockKind::CodeBlock{..} | BlockKind::Divider))
+        {
+            builder.apply_dict(attrs);
+        }
+        builder.apply_annotations(node, attrs, hooks);
+        builder
+    }
+
+    fn apply_dict(&mut self, attrs: &notist_core::Attrs) {
+        if let Some(Data::String(id)) = attrs.get("id") {
             self.set_id(id.to_string());
         }
         if let Some(Data::String(class)) = attrs.get("class") {
@@ -950,8 +1024,52 @@ impl HtmlAttrBuilder {
         }
     }
 
-    fn write_to(&self, out: &mut String) {
-        if let Some(id) = &self.id {
+    fn apply_annotations(
+        &mut self,
+        node: RenderNode<'_>,
+        attrs: &notist_core::Attrs,
+        hooks: &impl RenderHooks,
+    ) {
+        if let Some(registry) = hooks.annotations() {
+            for value in attrs.items() {
+                registry.apply(node, value, self);
+            }
+        }
+    }
+
+    fn merge(&mut self, attrs: &Self) {
+        self.id.clone_from(&attrs.id);
+        self.classes.extend_from_slice(&attrs.classes);
+        self.style.extend(attrs.style.clone());
+        for (key, value) in &attrs.extra {
+            self.set_attr(key, value.clone());
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.id.is_none()
+            && self.classes.is_empty()
+            && self.extra.is_empty()
+            && self.style.is_empty()
+    }
+
+    /// Append the merged attributes, including leading spaces, inside an opening tag.
+    pub fn write_to(&self, out: &mut String) {
+        self.write(out, false)
+    }
+
+    fn write(&self, out: &mut String, skip_id: bool) {
+        if !self.style.is_empty() {
+            out.push_str(" style=\"");
+            for (index, (k, v)) in self.style.iter().enumerate() {
+                if index > 0 {
+                    out.push(';');
+                }
+                let _ = write!(out, "{k}:{}", escape_attribute(v));
+            }
+            out.push('"');
+        }
+        if !skip_id && let Some(id) = &self.id {
             let _ = write!(out, " id=\"{}\"", escape_attribute(id));
         }
         if !self.classes.is_empty() {
@@ -971,43 +1089,56 @@ impl HtmlAttrBuilder {
     }
 }
 
-/// Returns true if `attrs` contains any valid HTML-renderable wrapper attribute
-/// (`id`, `class`, or validated `aria-*`/`data-*`) in anonymous `Data::Dict`
-/// annotations. Typed `Data::Struct` annotations are never auto-projected.
-pub fn has_html_wrapper_attrs(attrs: &Attrs) -> bool {
-    attrs
-        .dict_entries()
-        .iter()
-        .any(|(k, v)| matches!(v, Data::String(_)) && is_allowed_html_attr_name(k))
-}
-
-/// Append validated common HTML attributes (`id`, `class`, `aria-*`, `data-*`)
-/// from anonymous dict annotations in `attrs` into `out`.
-pub fn write_common_attrs(attrs: &Attrs, skip_id: bool, out: &mut String) {
-    let mut builder = HtmlAttrBuilder::new();
-    builder.apply_common_attrs(attrs, skip_id);
-    builder.write_to(out);
-}
-
 /// Render a [`Block`] into `out` using custom [`RenderHooks`].
 pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut String) {
+    // Page metadata belongs to the host, never to an HTML wrapper.
+    if let BlockKind::Document(body) = &block.node().kind {
+        return render_block_to(body, hooks, out);
+    }
+    let attrs = HtmlAttrBuilder::project(RenderNode::Block(block), hooks);
+    if attrs.grid {
+        // IR normalization can collapse a one-item fragment to any block.
+        // Render that block once, without re-dispatching the same annotations.
+        out.push_str("<div");
+        attrs.write_to(out);
+        out.push('>');
+        const CELL: &str = "<div style=\"min-width:0;overflow-wrap:anywhere\">";
+        if let BlockKind::Fragment(children) = &block.node().kind {
+            for child in children.iter() {
+                out.push_str(CELL);
+                render_block_to(child, hooks, out);
+                out.push_str("</div>");
+            }
+        } else {
+            out.push_str(CELL);
+            render_block_element(block, &HtmlAttrBuilder::default(), hooks, out);
+            out.push_str("</div>");
+        }
+        out.push_str("</div>");
+    } else {
+        render_block_element(block, &attrs, hooks, out);
+    }
+}
+
+fn render_block_element(
+    block: &Block,
+    attrs: &HtmlAttrBuilder,
+    hooks: &mut impl RenderHooks,
+    out: &mut String,
+) {
     let node = block.node();
     match &node.kind {
-        BlockKind::Document(body) => {
-            // Document-level attributes are page metadata, never HTML wrapper attributes.
-            render_block_to(body, hooks, out);
-        }
+        BlockKind::Document(_) => unreachable!(),
         BlockKind::Fragment(children) => {
-            let has_wrapper_attr = has_html_wrapper_attrs(&node.attrs);
-            if has_wrapper_attr {
+            if !attrs.is_empty() {
                 out.push_str("<div");
-                write_common_attrs(&node.attrs, false, out);
+                attrs.write_to(out);
                 out.push('>');
             }
             for child in children.iter() {
                 render_block_to(child, hooks, out);
             }
-            if has_wrapper_attr {
+            if !attrs.is_empty() {
                 out.push_str("</div>");
             }
         }
@@ -1024,12 +1155,12 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
             if !id.is_empty() {
                 let _ = write!(out, " id=\"{}\"", escape_attribute(&id));
             }
-            write_common_attrs(&node.attrs, true, out);
+            attrs.write(out, true);
             hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             if let BlockKind::Heading { level, title } = &heading.node().kind {
                 let _ = write!(out, "<h{level}");
-                write_common_attrs(&heading.node().attrs, true, out);
+                HtmlAttrBuilder::project(RenderNode::Block(heading), hooks).write(out, true);
                 hooks.write_block_span_attrs(heading.node().span, out);
                 out.push('>');
                 render_inline_to(title, hooks, out);
@@ -1046,7 +1177,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
             if !id.is_empty() {
                 let _ = write!(out, " id=\"{}\"", escape_attribute(&id));
             }
-            write_common_attrs(&node.attrs, !id.is_empty(), out);
+            attrs.write(out, !id.is_empty());
             hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             render_inline_to(title, hooks, out);
@@ -1054,7 +1185,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         }
         BlockKind::Paragraph(inline) => {
             out.push_str("<p");
-            write_common_attrs(&node.attrs, false, out);
+            attrs.write_to(out);
             hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             render_inline_to(inline, hooks, out);
@@ -1070,11 +1201,20 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
             if *ordered && *start != 1 {
                 let _ = write!(out, " start=\"{start}\"");
             }
-            write_common_attrs(&node.attrs, false, out);
+            attrs.write_to(out);
             hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             for item in items.iter() {
                 out.push_str("<li");
+                if matches!(item.node().kind, BlockKind::Paragraph(_)) {
+                    let mut item_attrs = HtmlAttrBuilder::new();
+                    item_attrs.apply_annotations(
+                        RenderNode::Block(item),
+                        &item.node().attrs,
+                        hooks,
+                    );
+                    item_attrs.write_to(out);
+                }
                 hooks.write_block_span_attrs(item.node().span, out);
                 out.push('>');
                 if let BlockKind::Paragraph(inline) = &item.node().kind {
@@ -1088,7 +1228,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         }
         BlockKind::Quote(body) => {
             out.push_str("<blockquote");
-            write_common_attrs(&node.attrs, false, out);
+            attrs.write_to(out);
             hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             render_block_to(body, hooks, out);
@@ -1096,7 +1236,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         }
         BlockKind::Div(body) => {
             out.push_str("<div");
-            write_common_attrs(&node.attrs, false, out);
+            attrs.write_to(out);
             hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             render_block_to(body, hooks, out);
@@ -1104,7 +1244,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         }
         BlockKind::SectionBox(body) => {
             out.push_str("<section");
-            write_common_attrs(&node.attrs, false, out);
+            attrs.write_to(out);
             hooks.write_block_span_attrs(node.span, out);
             out.push('>');
             render_block_to(body, hooks, out);
@@ -1112,6 +1252,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         }
         BlockKind::Divider => {
             out.push_str("<hr");
+            attrs.write_to(out);
             hooks.write_block_span_attrs(node.span, out);
             out.push('>');
         }
@@ -1121,7 +1262,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
             rows,
         } => {
             out.push_str("<table");
-            write_common_attrs(&node.attrs, false, out);
+            attrs.write_to(out);
             hooks.write_block_span_attrs(node.span, out);
             out.push_str("><thead><tr>");
             for (idx, cell) in headers.iter().enumerate() {
@@ -1140,16 +1281,16 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
             out.push_str("</tbody></table>");
         }
         BlockKind::Math(expr) => {
-            hooks.render_block_math(expr, &node.attrs, node.span, out);
+            hooks.render_block_math(expr, attrs, node.span, out);
         }
         BlockKind::Custom(custom) => {
-            render_custom_node(custom, true, &node.attrs, node.span, hooks, out);
+            render_custom_node(custom, true, attrs, node.span, hooks, out);
         }
         BlockKind::Callout { kind, body } => {
             out.push_str("<aside");
             let mut builder = HtmlAttrBuilder::new();
             builder.push_class(&format!("callout callout-{kind}"));
-            builder.apply_common_attrs(&node.attrs, false);
+            builder.merge(attrs);
             builder.write_to(out);
             hooks.write_block_span_attrs(node.span, out);
             out.push('>');
@@ -1159,6 +1300,7 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
         BlockKind::CodeBlock { lang, text } => {
             let language = code_language(lang);
             out.push_str("<pre");
+            attrs.write_to(out);
             hooks.write_block_span_attrs(node.span, out);
             out.push_str("><code");
             if let Some(l) = language {
@@ -1177,13 +1319,14 @@ pub fn render_block_to<H: RenderHooks>(block: &Block, hooks: &mut H, out: &mut S
 
 /// Render an [`Inline`] into `out` using custom [`RenderHooks`].
 pub fn render_inline_to<H: RenderHooks>(inline: &Inline, hooks: &mut H, out: &mut String) {
+    let attrs = HtmlAttrBuilder::project(RenderNode::Inline(inline), hooks);
     let node = inline.node();
     match &node.kind {
         InlineKind::Fragment(children) => {
-            let has_wrapper_attr = has_html_wrapper_attrs(&node.attrs);
+            let has_wrapper_attr = !attrs.is_empty();
             if has_wrapper_attr {
                 out.push_str("<span");
-                write_common_attrs(&node.attrs, false, out);
+                attrs.write_to(out);
                 out.push('>');
             }
             for child in children.iter() {
@@ -1194,10 +1337,10 @@ pub fn render_inline_to<H: RenderHooks>(inline: &Inline, hooks: &mut H, out: &mu
             }
         }
         InlineKind::Text(text) => {
-            let has_wrapper_attr = has_html_wrapper_attrs(&node.attrs);
+            let has_wrapper_attr = !attrs.is_empty();
             if has_wrapper_attr {
                 out.push_str("<span");
-                write_common_attrs(&node.attrs, false, out);
+                attrs.write_to(out);
                 out.push('>');
             }
             out.push_str(&escape_text(text));
@@ -1207,59 +1350,59 @@ pub fn render_inline_to<H: RenderHooks>(inline: &Inline, hooks: &mut H, out: &mu
         }
         InlineKind::Strong(inner) => {
             out.push_str("<strong");
-            write_common_attrs(&node.attrs, false, out);
+            attrs.write_to(out);
             out.push('>');
             render_inline_to(inner, hooks, out);
             out.push_str("</strong>");
         }
         InlineKind::Emph(inner) => {
             out.push_str("<em");
-            write_common_attrs(&node.attrs, false, out);
+            attrs.write_to(out);
             out.push('>');
             render_inline_to(inner, hooks, out);
             out.push_str("</em>");
         }
         InlineKind::Strike(inner) => {
             out.push_str("<del");
-            write_common_attrs(&node.attrs, false, out);
+            attrs.write_to(out);
             out.push('>');
             render_inline_to(inner, hooks, out);
             out.push_str("</del>");
         }
         InlineKind::Underline(inner) => {
             out.push_str("<u");
-            write_common_attrs(&node.attrs, false, out);
+            attrs.write_to(out);
             out.push('>');
             render_inline_to(inner, hooks, out);
             out.push_str("</u>");
         }
         InlineKind::Raw(code) => {
             out.push_str("<code");
-            write_common_attrs(&node.attrs, false, out);
+            attrs.write_to(out);
             out.push('>');
             out.push_str(&escape_text(code));
             out.push_str("</code>");
         }
         InlineKind::Math(expr) => {
-            hooks.render_math(expr, false, &node.attrs, out);
+            hooks.render_math(expr, false, &attrs, out);
         }
         InlineKind::Link { target, label } => {
-            hooks.render_link(target, label, &node.attrs, out);
+            hooks.render_link(target, label, &attrs, out);
         }
         InlineKind::WikiLink { target, label } => {
-            hooks.render_wikilink(target, label, &node.attrs, out);
+            hooks.render_wikilink(target, label, &attrs, out);
         }
         InlineKind::LinkPath { target, label } => {
-            hooks.render_link_path(target, label, &node.attrs, out);
+            hooks.render_link_path(target, label, &attrs, out);
         }
         InlineKind::Image { target, alt } => {
-            hooks.render_image(target, alt, &node.attrs, out);
+            hooks.render_image(target, alt, &attrs, out);
         }
         InlineKind::ImagePath { target, alt } => {
-            hooks.render_image_path(target, alt, &node.attrs, out);
+            hooks.render_image_path(target, alt, &attrs, out);
         }
         InlineKind::Custom(custom) => {
-            render_custom_node(custom, false, &node.attrs, node.span, hooks, out);
+            render_custom_node(custom, false, &attrs, node.span, hooks, out);
         }
     }
 }
@@ -1273,17 +1416,22 @@ fn render_table_cell<H: RenderHooks>(
 ) {
     let node = cell.node();
     let _ = write!(out, "<{tag}");
-    match align {
-        TableAlign::None => {}
-        TableAlign::Left => out.push_str(" style=\"text-align:left\""),
-        TableAlign::Center => out.push_str(" style=\"text-align:center\""),
-        TableAlign::Right => out.push_str(" style=\"text-align:right\""),
+    let lift_attrs = matches!(node.kind, InlineKind::Text(_) | InlineKind::Fragment(_));
+    let mut attrs = if lift_attrs {
+        HtmlAttrBuilder::project(RenderNode::Inline(cell), hooks)
+    } else {
+        HtmlAttrBuilder::new()
+    };
+    let alignment = match align {
+        TableAlign::None => None,
+        TableAlign::Left => Some("left"),
+        TableAlign::Center => Some("center"),
+        TableAlign::Right => Some("right"),
+    };
+    if let Some(value) = alignment {
+        attrs.style.insert("text-align".into(), value.into());
     }
-    let lift_attrs = matches!(node.kind, InlineKind::Text(_) | InlineKind::Fragment(_))
-        && has_html_wrapper_attrs(&node.attrs);
-    if lift_attrs {
-        write_common_attrs(&node.attrs, false, out);
-    }
+    attrs.write_to(out);
     out.push('>');
     if lift_attrs {
         match &node.kind {
@@ -1584,7 +1732,7 @@ fn render_custom_slots<H: RenderHooks>(custom: &CustomNode, hooks: &mut H, out: 
 fn render_custom_node<H: RenderHooks>(
     custom: &CustomNode,
     is_block: bool,
-    attrs: &Attrs,
+    attrs: &HtmlAttrBuilder,
     span: Span,
     hooks: &mut H,
     out: &mut String,
@@ -1596,7 +1744,7 @@ fn render_custom_node<H: RenderHooks>(
         let mut builder = HtmlAttrBuilder::new();
         builder.set_attr("notist-content", Some(content_mode.to_owned()));
         apply_custom_prop_attrs(custom, hooks, &mut builder);
-        builder.apply_common_attrs(attrs, false);
+        builder.merge(attrs);
         builder.write_to(out);
         if is_block {
             hooks.write_block_span_attrs(span, out);
@@ -1614,7 +1762,7 @@ fn render_custom_node<H: RenderHooks>(
             Some(format!("{}::{}", custom.module, custom.name)),
         );
         apply_custom_prop_attrs(custom, hooks, &mut builder);
-        builder.apply_common_attrs(attrs, false);
+        builder.merge(attrs);
         builder.write_to(out);
         if is_block {
             hooks.write_block_span_attrs(span, out);

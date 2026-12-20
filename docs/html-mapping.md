@@ -31,6 +31,7 @@ flowchart LR
 
 | 钩子方法 | 默认行为 | 典型宿主用途 |
 | :--- | :--- | :--- |
+| `annotations()` | 返回 `None` | 注册名义类型处理器，见下节 |
 | `next_heading_id()` | 返回 `None` | 按前序喂入去重后的标题/章节 `id` |
 | `web_component_tag(custom)` | 返回 `None`（走语义回退标签） | 映射 `(module, name)` 到自定义元素标签名（外部包带 8 位确定性短哈希，如 `notist-pele-7f717205-diagram`）；无 JS 入口的组件返回 `None`，确保 `html`、SSG 与 LSP 预览走完全一致的语义回退 |
 | `resolve_path(path)` | 返回 `None`（不泄露内部逻辑路径） | 将 `ResourcePath`（`Workspace` 与 `Package`）解析为宿主公开 URL 并与实际交付闭环绑定：SSG 对 Workspace 路径按 `directory_urls` 解析 `.md` 路由或 `content/` 及已配置 `mounts` 下的静态资源相对 URL（拒绝私有文件）；对 Package 路径，SSG、`notist html` 与 LSP 共享 `PublishPlan` 校验资源存在并映射至 `_notist/pkgs/<pkg-slug>/<rel>`（SSG/`html` 负责物化复制，LSP 通过受限请求 `notist/readPackageAsset` 按该白名单读取真实字节） |
@@ -48,9 +49,49 @@ flowchart LR
 
 ## 2. 选择性 HTML 属性投影与安全规则
 
+### 注册类型化注解
+
+宿主把注册表借给 `RenderHooks::annotations`。下面的处理器只识别模块 `meta.not` 中的 `struct Mark(String);`。包模块使用解析器返回的完整入口键。初始化为 `Annotations::layout(entry)` 可以同时启用[通用布局](slides.md)。
+
+```rust
+use notist_core::{Data, StructFields, TypeId};
+use notist_html::{Annotations, RenderHooks, RenderNode};
+
+struct Host(Annotations);
+impl RenderHooks for Host {
+    fn annotations(&self) -> Option<&Annotations> { Some(&self.0) }
+}
+
+fn host() -> Host {
+    let mut handlers = Annotations::default();
+    let mark = TypeId::new("meta.not", "Mark");
+    handlers.register(mark.clone(), |node, _, attrs| {
+        attrs.push_class(match node {
+            RenderNode::Block(_) => "marked-block",
+            RenderNode::Inline(_) => "marked-inline",
+        });
+    });
+    handlers.register(mark, |_, data, attrs| {
+        if let Data::Struct(_, StructFields::Tuple(args)) = data
+            && let Some(Data::String(label)) = args.first()
+        {
+            attrs.data("label", label);
+            attrs.css_var("indent", "1em");
+        }
+    });
+    Host(handlers)
+}
+```
+
+先合并匿名属性，再按注解附着顺序逐个调用匹配的处理器。同一类型按注册顺序组合，重复注解重复调用。类名追加，`data` 后缀不区分大小写，CSS 变量名区分大小写，后两者同名时后写覆盖。两个方法都接收不含前缀的后缀，拒绝非法名称，失败时返回 `false` 并保留原值。CSS 变量仅接受单个分栏尺寸。处理器没有原始 HTML 或 CSS 写入接口。
+
+未注册类型透明。Fragment 处理完属性后再决定包装。覆盖链接、图片或数学渲染的宿主接收已投影的 `&HtmlAttrBuilder`，在起始标签中调用一次 `attrs.write_to(out)`。需要额外类名时可先克隆再调用 `push_class`。运行 `cargo test -p notist-html --test annotations` 验证组合、组件、同名冲突和安全边界。
+
+### 匿名属性
+
 `Attrs(Arc<[Data]>)` 严格区分**业务/语义注解**与 **DOM 属性**，`notist-html` 采用显式白名单做选择性投影，绝不把所有注解裸露到 HTML 上：
 
-- **`write_common_attrs` / `HtmlAttrBuilder` 显式白名单与严格属性名校验**：仅检查**匿名 `Data::Dict` 条目**中值为 `Data::String` 且键名属于以下三类且通过严格 HTML 属性名校验的键：
+- **`HtmlAttrBuilder` 显式白名单与严格属性名校验**：仅检查**匿名 `Data::Dict` 条目**中值为 `Data::String` 且键名属于以下三类且通过严格 HTML 属性名校验的键：
   - `id`（若外层 `Section` / `Heading` 已经输出 `id`，则通过 `skip_id = true` 跳过防重复）
   - `class`（与节点固有类名如 `notist-math`、`notist-component notist-{name}`、`callout` 统一通过 `HtmlAttrBuilder` 合并为单个 `class="..."` 属性，避免输出重复 `class`）
   - `aria-*` 与 `data-*`（严格校验前缀之后的剩余字符仅包含合法 ASCII 字母、数字、`-`、`_`，拒绝空白、引号、`>`、`/`、`=` 或空后缀；同时禁止用户匿名属性覆写宿主保留前缀 `data-notist-*` 与 `notist-content`）
@@ -68,13 +109,13 @@ flowchart LR
 | `BlockKind` | HTML 输出 | 细节说明 |
 | :--- | :--- | :--- |
 | `Document(body)` | 直接渲染 `body` | 文档根边界；文档级 `@!` 注解是页面元数据，不输出任何 HTML 包装元素或属性 |
-| `Fragment(children)` | 直接拼接子节点；若挂有可渲染包装属性（匿名 `id`/`class`/`aria-*`/`data-*`），则外包 `<div ...>...</div>` | 无可渲染包装属性时零额外 DOM 包装 |
+| `Fragment(children)` | 直接拼接子节点；若挂有可渲染包装属性（匿名白名单或处理器生成），则外包 `<div ...>...</div>` | 无可渲染包装属性时零额外 DOM 包装 |
 | `Section { heading, body }` | `<section id="..." ...><h{level} ...>...</h{level}>...body...</section>` | `sectionize()` 仅将匿名 `id` 提升至 `<section>`；标题上的 `class`/`data-*` 等非 `id` 匿名属性保留在内层 `<h{level}>` 上，且不重复输出 `id` |
 | `Heading { level, title }` | `<h{level} id="..." ...>...title...</h{level}>` | 未经 `sectionize()` 的独立标题直接挂 `id` 及其他白名单属性 |
 | `Paragraph(inline)` | `<p ...>...inline...</p>` | 透传白名单通用属性 |
 | `List { ordered, start, items }` | `<ul ...>` 或 `<ol start="..." ...>` + `<li>...</li>` | 仅当 `ordered && start != 1` 时输出 `start`；若列表项是单个 `Paragraph`，直接将行内内容展开进 `<li>`（紧凑列表，不渲染外层 `<p>` 及其 `id` 属性），否则递归渲染块 |
 | `Quote(body)` | `<blockquote ...>...body...</blockquote>` | 透传白名单通用属性 |
-| `Divider` | `<hr>` | 不输出通用 `id`/`class` 属性；仅可附加 `write_block_span_attrs` |
+| `Divider` | `<hr>` | 跳过匿名属性，保留注册处理器输出及源码位置 |
 | `Table { headers, alignments, rows }` | `<table ...><thead><tr><th>...</th></tr></thead><tbody><tr><td>...</td></tr></tbody></table>` | `Left`/`Center`/`Right` 输出 `style="text-align:..."`；若单元格本身是带白名单包装属性的 `Text`/`Fragment`，自动把属性**提升**到 `<th>`/`<td>` 上，避免多包一层 `<span>` |
 | `Callout { kind, body }` | `<aside class="callout callout-{kind}" id="...">...body...</aside>` | 通过 `HtmlAttrBuilder` 合并 `class` 与白名单属性 |
 | `CodeBlock { lang, text }` | `<pre><code class="language-{lang}">...</code></pre>` | 不输出通用 `id` 属性；从 `lang`（如 `rust,no_run`）提取首个语言 token；命中高亮则直接输出高亮 HTML，否则转义纯文本 |

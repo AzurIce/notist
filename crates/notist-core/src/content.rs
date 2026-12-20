@@ -867,14 +867,21 @@ impl Block {
         Self::new(BlockKind::Fragment(Arc::from([])), Attrs::empty(), span)
     }
 
+    /// Children safe to splice into a surrounding sequence. Annotated fragments
+    /// retain their group boundary even as the only child of a document.
+    pub fn ungrouped_children(&self) -> Option<&[Block]> {
+        match &self.0.kind {
+            BlockKind::Fragment(items) if self.0.attrs.is_empty() => Some(items),
+            _ => None,
+        }
+    }
+
     /// Construct a canonical block fragment: unannotated child fragments
     /// flatten automatically, and an unannotated single-item fragment unwraps.
     pub fn fragment(items: Vec<Block>, attrs: Attrs, span: Span) -> Self {
         let mut flat = Vec::with_capacity(items.len());
         for item in items {
-            if item.0.attrs.is_empty()
-                && let BlockKind::Fragment(children) = &item.0.kind
-            {
+            if let Some(children) = item.ungrouped_children() {
                 flat.extend(children.iter().cloned());
                 continue;
             }
@@ -1185,10 +1192,9 @@ impl Block {
             return Block::document(sectioned, self.0.attrs.clone(), self.0.span);
         }
 
-        let items: Vec<Block> = match &self.0.kind {
-            BlockKind::Fragment(children) => children.iter().cloned().collect(),
-            _ => vec![self.clone()],
-        };
+        let items = self
+            .ungrouped_children()
+            .unwrap_or(std::slice::from_ref(self));
 
         struct OpenSection {
             level: u8,
@@ -1224,7 +1230,7 @@ impl Block {
             }
         };
 
-        for item in items {
+        for item in items.iter().cloned() {
             let item = match &item.0.kind {
                 BlockKind::Div(body) => {
                     let s = body.sectionize();
@@ -1263,11 +1269,7 @@ impl Block {
             close_top(&mut stack, &mut root);
         }
 
-        let outer_attrs = match &self.0.kind {
-            BlockKind::Fragment(_) => self.0.attrs.clone(),
-            _ => Attrs::empty(),
-        };
-        Block::fragment(root, outer_attrs, self.0.span)
+        Block::fragment(root, Attrs::empty(), self.0.span)
     }
 
     pub fn rewrite_inlines<E>(

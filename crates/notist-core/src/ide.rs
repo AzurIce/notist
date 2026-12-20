@@ -50,6 +50,7 @@ pub type IdeDiagnostic = ProjectDiagnostic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
+    Constant,
     Function,
     Method,
     Struct,
@@ -221,6 +222,17 @@ pub fn extract_document_summary_with_context(
                 if let Ok(target) = import_context.resolve_import(norm_path, &import.path) {
                     imports.push(target);
                 }
+            }
+            Decl::Constant(c) => {
+                collect_expr_paths(&c.value, &mut paths);
+                outline.push(DocumentSymbol {
+                    name: c.name.clone(),
+                    detail: c.ty.as_ref().map(format_type),
+                    kind: SymbolKind::Constant,
+                    span: c.span,
+                    selection_span: c.name_span,
+                    children: vec![],
+                });
             }
             Decl::Function(func) => {
                 for param in &func.parameters {
@@ -877,7 +889,7 @@ impl WorkspaceAnalysis {
             let path = &module_paths[idx];
             let is_doc = !path.ends_with(".not");
 
-            let (locs, slocs) = extract_decl_locations(path, module);
+            let (locs, slocs) = extract_decl_locations(path, module, &signatures[idx]);
             let summary = extract_document_summary_with_context(path, module, import_context);
             if is_doc {
                 doc_ids.insert(path.clone(), summary.anchors);
@@ -1303,7 +1315,7 @@ impl SharedIdeModules {
         for (idx, &module) in analyzed.kept_modules.iter().enumerate() {
             let path = &analyzed.module_paths[idx];
             module_indices.insert(path.clone(), idx);
-            let (locs, slocs) = extract_decl_locations(path, module);
+            let (locs, slocs) = extract_decl_locations(path, module, &analyzed.signatures[idx]);
             decl_locations.push(locs);
             struct_locations.push(slocs);
             module_symbols.push(
@@ -1509,8 +1521,6 @@ impl SharedIdeModules {
         let doc_module = &parsed.program.root;
         let summary =
             extract_document_summary_with_context(&doc_path_norm, doc_module, &self.import_context);
-        let (extra_decl_locations, extra_struct_locations) =
-            extract_decl_locations(&doc_path_norm, doc_module);
 
         let doc_id = ModuleId(self.module_paths.len());
         let bound = bind_standalone_document(
@@ -1536,13 +1546,11 @@ impl SharedIdeModules {
             extra_structs: Some(&bound.interface.structs),
             import_context: Some(&self.import_context),
         };
-        let (doc_decls, doc_structs, body_diags, sink) = check_module_bodies_with_sink(
-            &doc_path_norm,
-            source,
-            doc_module,
-            &bound.scope,
-            &view,
-        );
+        crate::check::infer_constants(&doc_path_norm, doc_module, &bound.scope, &view);
+        let (extra_decl_locations, extra_struct_locations) =
+            extract_decl_locations(&doc_path_norm, doc_module, &bound.interface.signatures);
+        let (doc_decls, doc_structs, body_diags, sink) =
+            check_module_bodies_with_sink(&doc_path_norm, source, doc_module, &bound.scope, &view);
         let body_clean = body_diags.is_empty();
         for diag in body_diags {
             diagnostics.push(ProjectDiagnostic {
@@ -2056,7 +2064,7 @@ fn resolve_callee_display_signature(
         Some(&Binding::Struct(id)) => {
             return Some((lookup.struct_display_signature_for(id).to_owned(), false));
         }
-        Some(Binding::Namespace(_)) => return None,
+        Some(Binding::Constant(_) | Binding::Namespace(_)) => return None,
         None => match notist_builtins().exports.get(name) {
             Some(&Binding::Function(id)) => {
                 return Some((lookup.display_signature_for(id).to_owned(), false));
@@ -2225,6 +2233,10 @@ fn compute_completions(
                     continue;
                 }
                 let (kind, detail) = match binding {
+                    Binding::Constant(id) => (
+                        CompletionKind::Variable,
+                        Some(lookup.display_signature_for(*id).to_owned()),
+                    ),
                     Binding::Function(decl_id) => {
                         if ctx.after_at {
                             continue;
@@ -2372,6 +2384,10 @@ fn compute_completions(
                 continue;
             }
             let (kind, detail) = match binding {
+                Binding::Constant(id) => (
+                    CompletionKind::Variable,
+                    Some(lookup.display_signature_for(*id).to_owned()),
+                ),
                 Binding::Struct(struct_id) => (
                     CompletionKind::Type,
                     Some(lookup.struct_display_signature_for(*struct_id).to_owned()),
@@ -2420,6 +2436,10 @@ fn compute_completions(
             continue;
         }
         let (kind, detail) = match binding {
+            Binding::Constant(id) => (
+                CompletionKind::Variable,
+                Some(lookup.display_signature_for(*id).to_owned()),
+            ),
             Binding::Function(decl_id) => (
                 CompletionKind::Function,
                 Some(lookup.display_signature_for(*decl_id).to_owned()),
@@ -2506,12 +2526,29 @@ fn compute_completions(
     items
 }
 
-fn extract_decl_locations(path: &str, module: &Module) -> (Vec<DeclLocation>, Vec<DeclLocation>) {
+fn extract_decl_locations(
+    path: &str,
+    module: &Module,
+    signatures: &[FunctionSig],
+) -> (Vec<DeclLocation>, Vec<DeclLocation>) {
     let mut locs = Vec::new();
     let mut struct_locs = Vec::new();
     for decl in &module.declarations {
         match decl {
             Decl::Import(_) => {}
+            Decl::Constant(c) => {
+                let ty = signatures[locs.len()]
+                    .constant
+                    .as_ref()
+                    .and_then(|info| info.get())
+                    .map(|info| format_type(&info.ty))
+                    .unwrap_or_else(|| "_".into());
+                locs.push(DeclLocation {
+                    module: path.to_owned(),
+                    name_span: c.name_span,
+                    signature: format!("let {}: {ty}", c.name),
+                });
+            }
             Decl::Function(func) => {
                 locs.push(DeclLocation {
                     module: path.to_owned(),
@@ -2571,6 +2608,9 @@ fn completion_context(source: &str, offset: usize, is_document: bool) -> Option<
     let partial = source[ident_start..offset].to_owned();
     let replace_span = Span::new(ident_start as u32, ident_end as u32);
 
+    // An annotation argument can be a bare constant or a namespace member.
+    let in_annotation = is_document && inside_annotation(&source[..ident_start]);
+
     // Check for preceding `.` (method or namespace member access).
     let mut before_ident = ident_start;
     while before_ident > 0 && matches!(bytes[before_ident - 1], b' ' | b'\t') {
@@ -2586,7 +2626,7 @@ fn completion_context(source: &str, offset: usize, is_document: bool) -> Option<
         let receiver = source[recv_start..recv_end].to_owned();
         let after_hash = preceded_by_hash(bytes, recv_start);
         let after_at = preceded_by_at(bytes, recv_start);
-        if is_document && !after_hash && !after_at {
+        if is_document && !after_hash && !after_at && !in_annotation {
             return None;
         }
         return Some(CompletionCtx {
@@ -2601,7 +2641,7 @@ fn completion_context(source: &str, offset: usize, is_document: bool) -> Option<
 
     let after_hash = ident_start > 0 && bytes[ident_start - 1] == b'#';
     let after_at = preceded_by_at(bytes, ident_start);
-    if is_document && !after_hash && !after_at {
+    if is_document && !after_hash && !after_at && !in_annotation {
         // In `.not` documents, only trigger code completion after `#`, `@`/`@!`, or inside `#(...)`.
         if !inside_hash_parens(&source[..offset]) {
             return None;
@@ -2666,6 +2706,31 @@ fn preceded_by_at(bytes: &[u8], pos: usize) -> bool {
     } else {
         false
     }
+}
+
+fn inside_annotation(prefix: &str) -> bool {
+    let line = prefix
+        .rsplit_once('\n')
+        .map_or(prefix, |(_, line)| line)
+        .trim_start();
+    if !line.starts_with('@') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut bytes = line.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            b'{' | b'(' if !quoted => depth += 1,
+            b'}' | b')' if !quoted => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth > 0 && !quoted
 }
 
 fn inside_hash_parens(prefix: &str) -> bool {
@@ -2806,6 +2871,22 @@ fn build_module_semantic_index(
     for decl in &module.declarations {
         match decl {
             Decl::Import(_) => {}
+            Decl::Constant(c) => {
+                if let Some(&Binding::Constant(id)) = scope.bindings.get(&c.name) {
+                    let loc = lookup_decl_location(id, decl_locations, extra_decl_locations);
+                    decl_name_spans.push(c.name_span);
+                    hovers.push(HoverInfo {
+                        span: c.name_span,
+                        contents: format!("```not\n{}\n```", loc.signature),
+                    });
+                    push_binding_semantic_token(
+                        c.name_span,
+                        Binding::Constant(id),
+                        SEMANTIC_MOD_DECLARATION,
+                        &mut semantic_tokens,
+                    );
+                }
+            }
             Decl::Function(func) => {
                 for tp in &func.type_params {
                     type_param_names.insert(tp.name.as_str());
@@ -3188,6 +3269,11 @@ fn push_binding_semantic_token(
         return;
     }
     match binding {
+        Binding::Constant(_) => out.push(SemanticToken {
+            span,
+            kind: SemanticTokenKind::Variable,
+            modifiers: extra_modifiers,
+        }),
         Binding::Function(decl_id) => {
             let mut modifiers = extra_modifiers;
             if decl_id.module == ModuleId::NOTIST {
@@ -3261,7 +3347,7 @@ fn push_binding_info(
     definitions: &mut Vec<DefinitionLink>,
 ) {
     match binding {
-        Binding::Function(decl_id) => {
+        Binding::Constant(decl_id) | Binding::Function(decl_id) => {
             if decl_id.module == ModuleId::NOTIST {
                 let sig = &notist_builtins().display_signatures[decl_id.index];
                 hovers.push(HoverInfo {

@@ -539,6 +539,21 @@ fn compute() -> String { "dynamic" }
 fn make_tag() -> Tag { Tag("dyn") }
 "#;
 
+    let presets = r#"
+struct Presets { title: String = "Default" }
+struct Tag(String);
+fn computed() -> Presets { Presets {} }
+"#;
+    let projection = r#"
+#import "./helpers.not": Tag, Presets, computed
+
+@Tag(Presets {}.title)
+Paragraph.
+"#;
+    check_project(&[("helpers.not", presets), ("ok.md", projection)]).unwrap();
+    let call = projection.replace("Presets {}", "computed()");
+    check_project(&[("helpers.not", presets), ("bad.md", &call)]).unwrap_err();
+
     // 1. Non-declarative function call inside `.md` annotation must fail
     let bad_call = r#"
 #import "./helpers.not": Tag, compute

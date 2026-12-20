@@ -7,7 +7,7 @@ use crate::content::{Attrs, Block, BlockKind, CustomNode, CustomValue, Inline, I
 use crate::data::{Data, DataHost, NoDataHost, StructFields, StructValue, TypeId};
 use crate::package::{PackageId, PackageImportContext};
 use crate::path::{ResourcePath, ResourceRoot};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -360,6 +360,7 @@ pub enum ExecutionError {
         expected: String,
         actual: String,
     },
+    ConstantCycle(String),
     CallDepthExceeded,
     StepLimitExceeded,
     IntegerOverflow,
@@ -403,6 +404,7 @@ impl fmt::Display for ExecutionError {
                 f,
                 "return type mismatch: expected `{expected}`, found `{actual}`"
             ),
+            Self::ConstantCycle(name) => write!(f, "cyclic constant dependency involving `{name}`"),
             Self::CallDepthExceeded => f.write_str("maximum call depth exceeded"),
             Self::StepLimitExceeded => f.write_str("maximum evaluation step limit exceeded"),
             Self::IntegerOverflow => f.write_str("integer arithmetic overflow"),
@@ -475,6 +477,7 @@ struct EvalCtx<'a> {
     host: &'a dyn DataHost,
     package_context: Option<&'a PackageImportContext>,
     limits: EvalLimits,
+    constants: RefCell<HashMap<usize, Option<Value>>>,
     steps: Cell<usize>,
 }
 
@@ -531,6 +534,7 @@ pub(crate) fn eval_expr_with_shared_limits(
         host,
         package_context,
         limits,
+        constants: Default::default(),
         steps: Cell::new(0),
     };
     evaluate(&ctx, body, &mut Vec::new(), 0, 1, Span::DUMMY)
@@ -654,6 +658,7 @@ impl CheckedProgram {
             host,
             package_context: self.package_context.as_deref(),
             limits,
+            constants: Default::default(),
             steps: Cell::new(0),
         };
         call_value(
@@ -1562,6 +1567,25 @@ fn call_value(
     match callee {
         Value::Function(FunctionValue(id)) => {
             let function = ctx.function(id);
+            if let Some(name) = &function.constant {
+                // A pending entry detects recursion through functions and struct defaults.
+                if let Some(value) = ctx.constants.borrow().get(&id.0) {
+                    return value
+                        .clone()
+                        .ok_or_else(|| ExecutionError::ConstantCycle(name.clone()));
+                }
+                ctx.constants.borrow_mut().insert(id.0, None);
+                let value = evaluate(
+                    ctx,
+                    &function.body,
+                    stack,
+                    stack.len(),
+                    depth + 1,
+                    call_span,
+                )?;
+                ctx.constants.borrow_mut().insert(id.0, Some(value.clone()));
+                return Ok(value);
+            }
             let frame = stack.len();
             let reg_len = function.params.len();
             if slot_value.is_none()

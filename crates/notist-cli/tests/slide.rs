@@ -29,7 +29,7 @@ fn paging_transitions_empty_and_invalid_input() {
     let build = || run(root, &["slide", "build", "talk.md", "deck.html"]);
     fs::write(
         &entry,
-        "# Intro\n\n## A\n\n### Detail\n\n> ## Quoted\n\n## B",
+        "# Intro\n\n---\n\n## A\n\n### Detail\n\n> ## Quoted\n\n## B\n\n> ---\n\nSetext\n---\n\n```\n---\n```\n\n---\n\nNo heading",
     )
     .unwrap();
     success(build());
@@ -138,4 +138,119 @@ fn same_offline_module_in_both_outputs() {
     success(run(root, &html));
     assert!(!root.join("out/_notist/page.js").exists());
     assert!(!root.join("out/_notist/components/chart.js").exists());
+}
+
+#[test]
+fn independent_theme_constants_are_lazy_and_track_css() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let slides = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/slides")
+        .canonicalize()
+        .unwrap();
+    let pkg = root.join("ink");
+    fs::create_dir(&pkg).unwrap();
+    fs::write(root.join("Notist.toml"),format!("[package]\nname=\"deck\"\n[dependencies]\nslides={{path={slides:?}}}\nink={{path=\"ink\"}}")).unwrap();
+    fs::write(
+        pkg.join("Notist.toml"),
+        format!("[package]\nname=\"ink\"\n[dependencies]\nslides={{path={slides:?}}}"),
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("lib.not"),
+        r#"import "slides": Theme;
+let theme = Theme { css: read_text(p"./ink.css") };
+let unused = Theme { css: read_text(p"./missing.css") };
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("talk.md"),
+        r#"#import "ink" as ink
+#import "slides" as layouts
+#import "slides": Presentation, Scene
+
+@!Presentation { theme: ink.theme }
+@Scene { layout: layouts.Cover }
+# Hello
+"#,
+    )
+    .unwrap();
+    for color in ["gold", "blue"] {
+        let css = format!(":scope {{ --revision: {color}; }}");
+        fs::write(pkg.join("ink.css"), &css).unwrap();
+        success(run(root, &["slide", "build", "talk.md", "deck.html"]));
+        assert!(
+            fs::read_to_string(root.join("deck.html"))
+                .unwrap()
+                .contains(&css)
+        );
+    }
+}
+
+#[test]
+fn package_styles_and_nested_columns_use_real_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let packages = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages")
+        .canonicalize()
+        .unwrap();
+    fs::write(
+        root.join("Notist.toml"),
+        format!(
+            r#"
+[package]
+name = "example"
+[dependencies]
+layout = {{ path = {:?} }}
+slides = {{ path = {:?} }}
+"#,
+            packages.join("layout"),
+            packages.join("slides")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("talk.md"),
+        r#"#import "slides": Presentation, Scene, Cover, Default, Theme
+#import "layout": Columns
+
+@!Presentation { theme: Theme { css: ":scope { --accent: gold; }" }, layout: Cover }
+
+@Scene { name: "A & B" }
+A paragraph
+
+---
+
+@Scene { layout: Default }
+#Columns(([
+    **Strong**
+], [
+    #Columns(([
+        First
+    ], [
+        Second
+    ]))
+]), "2fr 1fr")
+"#,
+    )
+    .unwrap();
+    success(run(root, &["slide", "build", "talk.md", "deck.html"]));
+    success(run(
+        root,
+        &["--offline", "html", "talk.md", "--out-dir", "page"],
+    ));
+    let deck = fs::read_to_string(root.join("deck.html")).unwrap();
+    let page = fs::read_to_string(root.join("page/index.html")).unwrap();
+    assert!(deck.contains("--accent: gold"));
+    assert!(deck.contains("--layout-0: url('data:image/svg+xml;base64,"));
+    assert!(deck.contains("data-name=\"A &amp; B\""));
+    assert!(deck.contains("data-layout=\"1\""));
+    assert!(page.contains("<hr"));
+    for output in [deck, page] {
+        assert_eq!(output.matches("slot=\"items\"").count(), 4);
+        assert!(output.contains("<strong>Strong</strong>"));
+        assert!(output.contains("notist-widths=\"2fr 1fr\""));
+    }
 }

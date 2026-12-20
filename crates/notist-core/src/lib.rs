@@ -25,9 +25,9 @@ pub mod text;
 pub mod wikilink;
 
 pub use ast::{
-    AttrExpr, BinaryOp, BlockPiece, DOC_ENTRY, Decl, Expr, ExprKind, Function, Import, ImportKind,
-    ImportMember, InlinePiece, LinkKind, Method, Module, NamedField, Param, Program, Span,
-    StructDecl, StructKind, StructLiteralField, TableAlign, TupleField, Type, TypeMatchArm,
+    AttrExpr, BinaryOp, BlockPiece, Constant, DOC_ENTRY, Decl, Expr, ExprKind, Function, Import,
+    ImportKind, ImportMember, InlinePiece, LinkKind, Method, Module, NamedField, Param, Program,
+    Span, StructDecl, StructKind, StructLiteralField, TableAlign, TupleField, Type, TypeMatchArm,
     TypeParam, TypePattern, UnaryOp, WhereExpr, WhereExprKind,
 };
 pub use builtin::BuiltinFn;

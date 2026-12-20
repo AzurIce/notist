@@ -57,10 +57,20 @@ pub struct Module {
 
 #[derive(Debug)]
 pub enum Decl {
+    Constant(Constant),
     Import(Import),
     Struct(StructDecl),
     Function(Function),
     Method(Method),
+}
+
+#[derive(Debug)]
+pub struct Constant {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: Option<Type>,
+    pub value: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug)]

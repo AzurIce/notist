@@ -2,7 +2,7 @@
 
 # `.not` 语言语法与类型系统
 
-`.not` 是 Notist 的模块语言：静态类型、面向表达式、纯函数构造内容树。`.not` 文件是**纯声明模块**——只包含导入、POD `struct` 声明、函数声明和类型方法声明，不包含顶层可执行语句。
+`.not` 是 Notist 的模块语言：静态类型、面向表达式、纯函数构造内容树。`.not` 文件是**纯声明模块**——只包含导入、模块级常量、POD `struct` 声明、函数声明和类型方法声明，不包含顶层可执行语句。
 
 ---
 
@@ -282,7 +282,7 @@ Notist 使用统一的 `@`（元素级）和 `@!`（文档级）语法为 `Block
 - **多注解叠加与重复保留**：同一节点可连续挂载多个 `@` / `@!` 注解（支持换行多行书写，也支持同一行连续书写如 `@A@B`）；**允许同一结构体类型重复挂载**（如连续两个 `@Tag(...)`），求值后按挂载顺序完整保留在 `Attrs` 列表中。块级节点前连续书写 `@A@B #para[Hello]` 时，扫描器会完整消耗整组块级注解前缀并挂载到目标块节点上。
 - **文档级 `@!` 隔离与诊断**：文档顶层的 `@!` 注解挂载在不可解包的 `BlockKind::Document` 根节点上，与正文首个块上的 `@` 注解严格隔离（即使整篇文档只有一个段落）。明确的 `@!` 注解起始若出现未闭合定界符（如 `@!{ title: "oops"`）或同行尾随正文（如 `@!{ title: "oops" } # Title`），会产生带源码定位的解析诊断，不再静默降级为普通正文。
 - **`.md` 声明式约束 vs `.not` 表达式模式**：
-  - 在 `.md` 文档中，注解书写表面保持纯声明式：外层仅支持五种构造形态（Unit / Tuple / Named `struct`、`Data { ... }` 与 `{ ... }` 语法糖），字段值只允许字面量（含 `p"..."` 路径字面量，如 `@!{ cover: p"./banner.png" }`）、列表与纯 POD `struct` / `Data` 构造器，**禁止**直接调用任意计算函数或书写控制流（如 `@make_tag()`、`@{ ok: if true { 1 } else { 2 } }` 会静态报错）；若省略的字段在 `struct` 声明中带有 `read_text`/`read_json` 默认值，该默认值仍作为受依赖跟踪的确定性编译期输入求值；
+  - 在 `.md` 文档中，注解书写表面保持纯声明式：外层仅支持五种构造形态（Unit / Tuple / Named `struct`、`Data { ... }` 与 `{ ... }` 语法糖），字段值只允许字面量（含 `p"..."` 路径字面量，如 `@!{ cover: p"./banner.png" }`）、列表、纯 POD `struct` / `Data` 构造器及其字段读取、类型匹配的声明式常量（如 `layouts.Cover`），**禁止**直接调用任意计算函数或书写控制流（如 `@make_tag()`、`@{ ok: if true { 1 } else { 2 } }` 会静态报错）；若省略的字段在 `struct` 声明中带有 `read_text`/`read_json` 默认值，该默认值仍作为受依赖跟踪的确定性编译期输入求值；
   - 在 `.not` 的内容字面量 `[...]` 内，外层同样识别字典语法糖或标识符路径（配合相邻 `(...)` / `{...}`），其字段表达式允许任意求值结果为 `Data` 或 POD `struct` 的合法 `.not` 表达式。
 - **Unicode 词法边界与散文转义**：
   - 块级与行内注解共用按 Unicode 字符判定的词边界：邮箱（`foo@bar.com`）、常规 `@mention`（`contact @Alice`、`contact @Bob (lead)`）以及紧接非 ASCII 字符（含中文，如 `中文@Bob(lead)`）的正文均不会误判为行内注解；
@@ -322,12 +322,25 @@ fn inspect(b: Block) -> Bool {
 
 ## 7. 模块导入
 
-`.not` 模块顶层只允许导入、结构体声明、函数声明与类型方法声明。导入目标支持**相对路径**、**裸包名**、**包内子模块路径**与**可注入内置包路径**，每种目标均支持四种导入形态：
+模块级 `let` 声明不可变常量，与函数、结构体一样自动导出。可以省略类型，也可以标注类型来检查初始化式或确定空列表的元素类型。
+
+```not
+let Cover = Layout { css: read_text(p"./cover.css") };
+let Empty: List<String> = ();
+struct Layout { css: String }
+```
+
+同一模块内允许向前引用，顶层绑定不能重名，函数参数和局部变量可以遮蔽常量。循环依赖会报错。常量在首次使用时求值，同一次执行中经别名或命名空间引用也只计算一次。相对路径以定义模块为准，下一次执行会重新读取资源。
+
+Markdown 可用 `#import "slides": Scene, Cover` 后写 `@Scene { layout: Cover }`。注解中的常量可以由字面量、列表、POD 构造和字段读取组成，也能在初始化式中使用内置 `read_text` 和 `read_json`。通过常量间接调用自定义函数或在注解里直接调用资源函数均会报错。
+
+`.not` 模块顶层只允许导入、模块级常量、结构体声明、函数声明与类型方法声明。导入目标支持**相对路径**、**裸包名**、**包内子模块路径**与**可注入内置包路径**，每种目标均支持四种导入形态：
 
 #grammar.diagram(r#"""
 syntax Module -> Decl*;
 
-syntax Decl -> ImportDecl | StructDecl | MethodDecl | FunctionDecl;
+syntax Decl -> ImportDecl | ConstantDecl | StructDecl | MethodDecl | FunctionDecl;
+syntax ConstantDecl -> `let` IDENT (`:` Type)? `=` Expr `;`;
 
 syntax ImportDecl ->
   `import` STRING
@@ -341,7 +354,7 @@ syntax ImportMember -> IDENT (`as` IDENT)?;
 // 1. 相对导入（以 `./` 或 `../` 开头，相对于当前文件目录解析）
 import "./ui.not";                              // 默认命名空间，别名取文件名 `ui`
 import "./ui.not" as components;                // 显式命名空间别名
-import "./meta.not": Agent, Wide, Tag as Label; // 按名导入结构体或函数（可选别名）
+import "./meta.not": Agent, Wide, Tag as Label; // 按名导入结构体、常量或函数（可选别名）
 import "./ui.not": *;                           // 通配符导入该模块全部函数、结构体与类型方法
 
 // 2. 包导入（不以 `./` 或 `../` 开头，按当前项目 `Notist.toml` 的 `[dependencies]` 解析）

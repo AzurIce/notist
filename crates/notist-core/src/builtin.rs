@@ -609,6 +609,7 @@ fn build_notist_builtins() -> NotistBuiltins {
         let required = spec.params.len();
         let default_slot_required = spec.default_slot.is_some();
         decls.push(CheckedDecl {
+            constant: false,
             name: spec.name.to_owned(),
             type_params: spec.type_params.clone(),
             params: spec.params.clone(),
@@ -621,6 +622,7 @@ fn build_notist_builtins() -> NotistBuiltins {
             body: spec.body,
         });
         signatures.push(FunctionSig {
+            constant: None,
             name: spec.name.to_owned(),
             type_params: spec.type_params,
             type_param_defaults: spec.type_param_defaults,

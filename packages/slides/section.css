@@ -1,0 +1,20 @@
+:scope {
+  background: var(--accent);
+  color: var(--paper, white);
+}
+.content {
+  display: grid;
+  align-content: safe center;
+}
+h2 {
+  font-size: 64px;
+}
+h2:before {
+  background: currentColor;
+}
+strong,
+a,
+li::marker,
+footer {
+  color: inherit;
+}

@@ -233,6 +233,45 @@ fn read_message(reader: &mut impl BufRead) -> Option<Value> {
 }
 
 #[test]
+fn constants_in_markdown_annotations() {
+    let temp = tempfile::tempdir().unwrap();
+    let module = temp.path().join("lib.not");
+    std::fs::write(
+        &module,
+        "struct Scene { name: String }\nlet Cover = \"intro\";",
+    )
+    .unwrap();
+    let uri = url::Url::from_file_path(temp.path().join("doc.md"))
+        .unwrap()
+        .to_string();
+    let mut server = Lsp::initialized(temp.path());
+    server.open(
+        &uri,
+        1,
+        r#"#import "./lib.not" as slides
+@slides.Scene { name: slides.Cover }
+# Heading"#,
+    );
+    let pos = json!({"textDocument":{"uri":uri},"position":{"line":1,"character":31}});
+    let items = server.request(2, "textDocument/completion", pos.clone());
+    assert!(
+        items["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["label"] == "Cover" && item["detail"] == "let Cover: String")
+    );
+    let hover = server.request(3, "textDocument/hover", pos.clone());
+    assert!(hover["result"].to_string().contains("let Cover: String"));
+    let def = server.request(4, "textDocument/definition", pos);
+    assert_eq!(
+        def["result"]["uri"],
+        url::Url::from_file_path(module).unwrap().as_str()
+    );
+    assert_eq!(def["result"]["range"]["start"]["line"], 1);
+}
+
+#[test]
 fn completions_follow_imports_unsaved_overlays_and_utf16_edits() {
     let temp = tempfile::tempdir().unwrap();
     let module = temp.path().join("lib.not");

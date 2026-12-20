@@ -60,6 +60,7 @@ impl CheckedProgram {
 
 #[derive(Debug)]
 pub(crate) struct CheckedFunction {
+    pub(crate) constant: Option<String>,
     /// Concrete regular parameter types after specialization (excluding default slot).
     pub(crate) params: Vec<Type>,
     /// Concrete default content slot type after specialization, if declared.
@@ -266,6 +267,7 @@ pub(crate) enum StructSigKind {
 
 #[derive(Debug)]
 pub(crate) struct CheckedDecl {
+    pub(crate) constant: bool,
     pub(crate) name: String,
     pub(crate) type_params: Vec<String>,
     pub(crate) params: Vec<Type>,
@@ -280,13 +282,22 @@ pub(crate) struct CheckedDecl {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Binding {
+    Constant(DeclId),
     Function(DeclId),
     Struct(StructId),
     Namespace(ModuleId),
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ConstantInfo {
+    pub(crate) ty: Type,
+    declarative: bool,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct FunctionSig {
+    // Constants share the specialization table with functions, but have value semantics.
+    pub(crate) constant: Option<std::sync::OnceLock<ConstantInfo>>,
     pub(crate) name: String,
     pub(crate) type_params: Vec<String>,
     pub(crate) type_param_defaults: Vec<Option<Type>>,
@@ -417,6 +428,7 @@ pub struct Diagnostic {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeError {
+    ConstantCycle(String),
     DuplicateFunction,
     DuplicateStruct,
     DuplicateMethod,
@@ -562,6 +574,7 @@ pub fn check(program: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
         import_context: None,
     };
 
+    infer_constants("<root>", &program.root, &scope, &view);
     let (checked_decls, checked_structs, body_diags) =
         check_module_bodies("<root>", &program.root, &scope, &view);
     diagnostics.extend(body_diags);
@@ -1071,8 +1084,10 @@ impl<'a> LowerCtx<'a> {
                 {
                     return Err((Span::DUMMY, TypeError::InvalidDefaultSlot(slot_ty.clone())));
                 }
-                let returns = substitute_type(&decl.returns, &decl.type_params, &instance.type_args);
+                let returns =
+                    substitute_type(&decl.returns, &decl.type_params, &instance.type_args);
                 Ok(CheckedFunction {
+                    constant: decl.constant.then(|| decl.name.clone()),
                     params,
                     default_slot,
                     returns,
@@ -1825,7 +1840,7 @@ pub(crate) fn is_pod_type(ty: &Type) -> bool {
     }
 }
 
-/// Pass 1a: collect local struct/function binding names and struct `TypeId`s
+/// Pass 1a: collect local declaration names and struct `TypeId`s
 /// for a single module without resolving imported types yet.
 pub(crate) fn collect_local_decls(
     module_id: ModuleId,
@@ -1846,6 +1861,28 @@ pub(crate) fn collect_local_decls(
                         declaration: format!("import \"{}\"", import.path),
                         span: import.path_span,
                         error: TypeError::MissingModule(import.path.clone()),
+                    });
+                }
+            }
+            Decl::Constant(c) => {
+                let id = DeclId {
+                    module: module_id,
+                    index: fn_index,
+                };
+                fn_index += 1;
+                if is_reserved_type_name(&c.name)
+                    || bindings
+                        .insert(c.name.clone(), Binding::Constant(id))
+                        .is_some()
+                {
+                    diagnostics.push(Diagnostic {
+                        declaration: c.name.clone(),
+                        span: c.name_span,
+                        error: if is_reserved_type_name(&c.name) {
+                            TypeError::ReservedTypeName(c.name.clone())
+                        } else {
+                            TypeError::DuplicateBinding(c.name.clone())
+                        },
                     });
                 }
             }
@@ -2236,6 +2273,18 @@ pub(crate) fn resolve_module_interface(
 
     for decl in &module.declarations {
         match decl {
+            Decl::Constant(c) => signatures.push(FunctionSig {
+                constant: Some(Default::default()),
+                name: c.name.clone(),
+                type_params: vec![],
+                type_param_defaults: vec![],
+                parameters: vec![],
+                required: 0,
+                default_slot: None,
+                default_slot_required: false,
+                returns: Type::Unit,
+                where_clause: None,
+            }),
             Decl::Import(_) => {}
             Decl::Struct(s) => {
                 let type_id = TypeId::new(module_path, s.name.as_str());
@@ -2487,6 +2536,7 @@ pub(crate) fn resolve_module_interface(
                 };
 
                 signatures.push(FunctionSig {
+                    constant: None,
                     name: function.name.clone(),
                     type_params,
                     type_param_defaults,
@@ -2595,6 +2645,7 @@ pub(crate) fn resolve_module_interface(
                 full_params.push(resolved_receiver);
                 full_params.extend(resolved_params);
                 signatures.push(FunctionSig {
+                    constant: None,
                     name: decl_name,
                     type_params: Vec::new(),
                     type_param_defaults: Vec::new(),
@@ -2904,6 +2955,64 @@ pub(crate) fn check_module_bodies_with_sink(
     (checked, structs, diagnostics, sink)
 }
 
+/// Resolve forward references without recursively entering other initializers.
+/// Unresolved references after the fixed point are diagnosed during body checking.
+pub(crate) fn infer_constants(
+    module_path: &str,
+    module: &Module,
+    scope: &ModuleScope,
+    view: &InterfaceView<'_>,
+) {
+    let mut pending: Vec<_> = module
+        .declarations
+        .iter()
+        .filter_map(|decl| {
+            let Decl::Constant(c) = decl else { return None };
+            let Binding::Constant(id) = scope.bindings.get(&c.name)? else {
+                return None;
+            };
+            Some((c, view.signature(*id).constant.as_ref()?))
+        })
+        .collect();
+    loop {
+        let before = pending.len();
+        pending.retain(|(c, info)| {
+            let mut checker = Checker {
+                module_path,
+                source: None,
+                scope,
+                view,
+                type_params: &[],
+                type_subst: HashMap::new(),
+                locals: HashMap::new(),
+                depth: 0,
+                sink: None,
+            };
+            match checker.constant_initializer(c) {
+                Ok((_, ty)) => {
+                    let safe = checker.check_declarative_calls(&c.value, true).is_ok();
+                    let _ = info.set(ConstantInfo {
+                        ty,
+                        declarative: safe,
+                    });
+                    false
+                }
+                Err((_, TypeError::ConstantCycle(_))) => true,
+                Err(_) => {
+                    let _ = info.set(ConstantInfo {
+                        ty: Type::Unit,
+                        declarative: false,
+                    });
+                    false
+                }
+            }
+        });
+        if pending.is_empty() || pending.len() == before {
+            break;
+        }
+    }
+}
+
 fn check_module_bodies_inner(
     module_path: &str,
     source: Option<&str>,
@@ -2919,6 +3028,39 @@ fn check_module_bodies_inner(
     for decl in &module.declarations {
         match decl {
             Decl::Import(_) => continue,
+            Decl::Constant(c) => {
+                let mut checker = Checker {
+                    module_path,
+                    source,
+                    scope,
+                    view,
+                    type_params: &[],
+                    type_subst: HashMap::new(),
+                    locals: HashMap::new(),
+                    depth: 0,
+                    sink: sink.as_deref_mut(),
+                };
+                match checker.constant_initializer(c) {
+                    Ok((body, returns)) => checked.push(CheckedDecl {
+                        constant: true,
+                        name: c.name.clone(),
+                        type_params: vec![],
+                        params: vec![],
+                        default_slot: None,
+                        returns,
+                        where_clause: None,
+                        required: 0,
+                        defaults: vec![],
+                        default_slot_default: None,
+                        body,
+                    }),
+                    Err((span, error)) => diagnostics.push(Diagnostic {
+                        declaration: c.name.clone(),
+                        span,
+                        error,
+                    }),
+                }
+            }
             Decl::Struct(struct_decl) => {
                 let mut checker = Checker {
                     module_path,
@@ -3026,6 +3168,7 @@ pub fn format_type(ty: &Type) -> String {
 
 pub fn format_type_error(error: &TypeError) -> String {
     match error {
+        TypeError::ConstantCycle(name) => format!("cyclic constant dependency involving `{name}`"),
         TypeError::DuplicateFunction => "duplicate function declaration".into(),
         TypeError::DuplicateStruct => "duplicate struct declaration".into(),
         TypeError::DuplicateMethod => "duplicate method declaration for receiver type".into(),
@@ -3078,7 +3221,7 @@ pub fn format_type_error(error: &TypeError) -> String {
             format_type(ty)
         ),
         TypeError::NonDeclarativeAnnotation => {
-            "only literals and pure POD struct/Data constructors are allowed in Markdown annotations".into()
+            "only literals, declarative constants and pure POD struct/Data constructors are allowed in Markdown annotations".into()
         }
         TypeError::UnknownType(name) => format!("unknown type `{name}`"),
         TypeError::UnknownTypeParam(name) => format!("unknown type parameter `{name}`"),
@@ -3620,6 +3763,7 @@ impl<'a> Checker<'a> {
             return Err(err);
         }
         Ok(CheckedDecl {
+            constant: false,
             name: function.name.clone(),
             type_params: self.type_params.to_vec(),
             params: resolved_param_tys,
@@ -3765,6 +3909,7 @@ impl<'a> Checker<'a> {
         full_params.push(receiver_ty);
         full_params.extend(resolved_param_tys);
         Ok(CheckedDecl {
+            constant: false,
             name: method_declaration_name(method),
             type_params: Vec::new(),
             params: full_params,
@@ -3789,7 +3934,9 @@ impl<'a> Checker<'a> {
                 }
                 match self.scope.bindings.get(name) {
                     Some(Binding::Namespace(module_id)) => Ok(Some(*module_id)),
-                    Some(Binding::Function(_) | Binding::Struct(_)) => Ok(None),
+                    Some(Binding::Constant(_) | Binding::Function(_) | Binding::Struct(_)) => {
+                        Ok(None)
+                    }
                     None if name == "notist" => Ok(Some(ModuleId::NOTIST)),
                     None => Ok(None),
                 }
@@ -3800,7 +3947,9 @@ impl<'a> Checker<'a> {
                 };
                 match self.view.module_exports(module_id).get(member) {
                     Some(Binding::Namespace(next)) => Ok(Some(*next)),
-                    Some(Binding::Function(_) | Binding::Struct(_)) => Ok(None),
+                    Some(Binding::Constant(_) | Binding::Function(_) | Binding::Struct(_)) => {
+                        Ok(None)
+                    }
                     None => Err((
                         expr.span,
                         TypeError::UnknownExport {
@@ -3850,7 +3999,7 @@ impl<'a> Checker<'a> {
                 }
                 match self.scope.bindings.get(name) {
                     Some(Binding::Function(id)) => Ok(Some(*id)),
-                    Some(Binding::Struct(_)) => Ok(None),
+                    Some(Binding::Struct(_) | Binding::Constant(_)) => Ok(None),
                     Some(Binding::Namespace(_)) => {
                         Err((expr.span, TypeError::NamespaceAsValue(name.clone())))
                     }
@@ -3869,7 +4018,7 @@ impl<'a> Checker<'a> {
                 };
                 match self.view.module_exports(module_id).get(member) {
                     Some(Binding::Function(id)) => Ok(Some(*id)),
-                    Some(Binding::Struct(_)) => Ok(None),
+                    Some(Binding::Struct(_) | Binding::Constant(_)) => Ok(None),
                     Some(Binding::Namespace(_)) => {
                         Err((expr.span, TypeError::NamespaceAsValue(member.clone())))
                     }
@@ -4604,45 +4753,126 @@ impl<'a> Checker<'a> {
         ))
     }
 
-    fn check_declarative_calls(&self, expr: &Expr) -> Result<(), (Span, TypeError)> {
+    fn constant_initializer(
+        &mut self,
+        c: &'a crate::ast::Constant,
+    ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
+        if let Some(ty) = &c.ty {
+            let ty = self
+                .resolve_surface_ty(ty)
+                .map_err(|name| (c.name_span, TypeError::UnknownType(name)))?;
+            Ok((self.expect_expr(&c.value, &ty)?, ty))
+        } else {
+            self.expression(&c.value, None)
+        }
+    }
+
+    fn constant_value(
+        &self,
+        id: DeclId,
+        span: Span,
+    ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
+        let sig = self.view.signature(id);
+        let Some(info) = sig.constant.as_ref().and_then(|info| info.get()) else {
+            return Err((span, TypeError::ConstantCycle(sig.name.clone())));
+        };
+        let thunk = ModuleExpr::Function(
+            InstanceKey {
+                decl: id,
+                type_args: vec![],
+            },
+            span,
+        );
+        Ok((
+            ModuleExpr::Call(Box::new(thunk), vec![], None, span),
+            info.ty.clone(),
+        ))
+    }
+
+    fn check_declarative_binding(
+        &self,
+        binding: Option<&Binding>,
+        span: Span,
+    ) -> Result<(), (Span, TypeError)> {
+        if let Some(Binding::Constant(id)) = binding
+            && !self
+                .view
+                .signature(*id)
+                .constant
+                .as_ref()
+                .and_then(|info| info.get())
+                .is_some_and(|info| info.declarative)
+        {
+            return Err((span, TypeError::NonDeclarativeAnnotation));
+        }
+        // The normal expression checker diagnoses missing names and non-POD values.
+        Ok(())
+    }
+
+    fn check_declarative_calls(&self, expr: &Expr, preset: bool) -> Result<(), (Span, TypeError)> {
+        let resource = |id: DeclId| {
+            preset && matches!(id, DeclId::NOTIST_READ_TEXT | DeclId::NOTIST_READ_JSON)
+        };
         match &expr.kind {
+            ExprKind::Name(name) => {
+                self.check_declarative_binding(self.scope.bindings.get(name), expr.span)
+            }
+            ExprKind::Member(base, member) => {
+                if let Some(id) = self.resolve_namespace(base)? {
+                    self.check_declarative_binding(
+                        self.view.module_exports(id).get(member),
+                        expr.span,
+                    )
+                } else {
+                    self.check_declarative_calls(base, preset)
+                }
+            }
             ExprKind::Call(callee, args, None) => {
-                if self.resolve_struct_target(callee)?.is_none() {
+                if self.resolve_struct_target(callee)?.is_none()
+                    && !self.resolve_function_target(callee)?.is_some_and(resource)
+                {
                     return Err((expr.span, TypeError::NonDeclarativeAnnotation));
                 }
                 for arg in args {
-                    self.check_declarative_calls(arg)?;
+                    self.check_declarative_calls(arg, preset)?;
                 }
                 Ok(())
             }
             ExprKind::MethodCall(receiver, method_name, args, None) => {
-                if let Some(module_id) = self.resolve_namespace(receiver)?
-                    && matches!(
-                        self.view.module_exports(module_id).get(method_name),
-                        Some(Binding::Struct(_))
-                    )
-                {
-                    for arg in args {
-                        self.check_declarative_calls(arg)?;
-                    }
-                    Ok(())
-                } else {
-                    Err((expr.span, TypeError::NonDeclarativeAnnotation))
+                let binding = self
+                    .resolve_namespace(receiver)?
+                    .and_then(|id| self.view.module_exports(id).get(method_name));
+                match binding {
+                    Some(Binding::Struct(_)) => {}
+                    Some(Binding::Function(id)) if resource(*id) => {}
+                    _ => return Err((expr.span, TypeError::NonDeclarativeAnnotation)),
                 }
+                for arg in args {
+                    self.check_declarative_calls(arg, preset)?;
+                }
+                Ok(())
             }
             ExprKind::StructLiteral { fields, .. } => {
                 for field in fields {
-                    self.check_declarative_calls(&field.value)?;
+                    self.check_declarative_calls(&field.value, preset)?;
                 }
                 Ok(())
             }
             ExprKind::ListLiteral(items) => {
                 for item in items {
-                    self.check_declarative_calls(item)?;
+                    self.check_declarative_calls(item, preset)?;
                 }
                 Ok(())
             }
-            _ => Ok(()),
+            ExprKind::Bool(_)
+            | ExprKind::Unit
+            | ExprKind::EmptyParen
+            | ExprKind::Path(_)
+            | ExprKind::String(_)
+            | ExprKind::Float(_)
+            | ExprKind::Int(_) => Ok(()),
+            ExprKind::Unary(UnaryOp::Neg, operand) => self.check_declarative_calls(operand, preset),
+            _ => Err((expr.span, TypeError::NonDeclarativeAnnotation)),
         }
     }
 
@@ -4654,7 +4884,7 @@ impl<'a> Checker<'a> {
         let mut first_err: Option<(Span, TypeError)> = None;
         for attr in attrs {
             if attr.declarative
-                && let Err(err) = self.check_declarative_calls(&attr.expr)
+                && let Err(err) = self.check_declarative_calls(&attr.expr, false)
             {
                 if !self.is_recording() {
                     return Err(err);
@@ -5080,6 +5310,7 @@ impl<'a> Checker<'a> {
                         sink.binding_refs.push((expr.span, binding));
                     }
                     match binding {
+                        Binding::Constant(id) => self.constant_value(id, expr.span)?,
                         Binding::Function(id) => {
                             let sig = self.view.signature(id);
                             if !sig.type_params.is_empty() {
@@ -5470,6 +5701,12 @@ impl<'a> Checker<'a> {
             self.record_namespace_chain(base);
             let member_span = self.member_span(base.span.end, member, span);
             match self.view.module_exports(module_id).get(member).copied() {
+                Some(binding @ Binding::Constant(id)) => {
+                    if let Some(sink) = self.sink.as_deref_mut() {
+                        sink.binding_refs.push((member_span, binding));
+                    }
+                    self.constant_value(id, span)
+                }
                 Some(binding @ Binding::Function(id)) => {
                     if let Some(sink) = self.sink.as_deref_mut() {
                         sink.binding_refs.push((member_span, binding));
@@ -5688,45 +5925,57 @@ impl<'a> Checker<'a> {
                             return Err(err);
                         }
                     };
-                    let Type::Function(parameters, returns) = ty else {
-                        self.visit_args_for_sink(arguments);
-                        return Err((callee.span, TypeError::NotCallable(ty)));
-                    };
-                    if parameters.len() != arguments.len() {
-                        self.visit_args_for_sink(arguments);
-                        return Err((
-                            span,
-                            TypeError::Arity {
-                                expected: parameters.len(),
-                                actual: arguments.len(),
-                            },
-                        ));
-                    }
-                    let mut checked_args = Vec::with_capacity(arguments.len());
-                    let mut first_err: Option<(Span, TypeError)> = None;
-                    for (arg, ty) in arguments.iter().zip(&parameters) {
-                        match self.expect_expr(arg, ty) {
-                            Ok(c) => checked_args.push(c),
-                            Err(err) => {
-                                if !self.is_recording() {
-                                    return Err(err);
-                                }
-                                if first_err.is_none() {
-                                    first_err = Some(err);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(err) = first_err {
-                        return Err(err);
-                    }
-                    Ok((
-                        M::Call(Box::new(checked_callee), checked_args, None, span),
-                        *returns,
-                    ))
+                    self.call_value(checked_callee, ty, callee.span, arguments, span)
                 }
             }
         }
+    }
+
+    fn call_value(
+        &mut self,
+        checked_callee: ModuleExpr,
+        ty: Type,
+        callee_span: Span,
+        arguments: &'a [Expr],
+        span: Span,
+    ) -> Result<(ModuleExpr, Type), (Span, TypeError)> {
+        use ModuleExpr as M;
+        let Type::Function(parameters, returns) = ty else {
+            self.visit_args_for_sink(arguments);
+            return Err((callee_span, TypeError::NotCallable(ty)));
+        };
+        if parameters.len() != arguments.len() {
+            self.visit_args_for_sink(arguments);
+            return Err((
+                span,
+                TypeError::Arity {
+                    expected: parameters.len(),
+                    actual: arguments.len(),
+                },
+            ));
+        }
+        let mut checked_args = Vec::with_capacity(arguments.len());
+        let mut first_err: Option<(Span, TypeError)> = None;
+        for (arg, ty) in arguments.iter().zip(&parameters) {
+            match self.expect_expr(arg, ty) {
+                Ok(c) => checked_args.push(c),
+                Err(err) => {
+                    if !self.is_recording() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok((
+            M::Call(Box::new(checked_callee), checked_args, None, span),
+            *returns,
+        ))
     }
 
     #[inline(never)]
@@ -5745,6 +5994,16 @@ impl<'a> Checker<'a> {
             Ok(Some(module_id)) => {
                 self.record_namespace_chain(receiver);
                 match self.view.module_exports(module_id).get(method_name).copied() {
+                    Some(binding @ Binding::Constant(id)) => {
+                        if let Some(sink) = self.sink.as_deref_mut() {
+                            sink.binding_refs.push((method_span, binding));
+                        }
+                        let (callee, ty) = self.constant_value(id, span)?;
+                        if let Some(slot) = slot_ref {
+                            return Err((slot.span, TypeError::FunctionValueDefaultSlot));
+                        }
+                        self.call_value(callee, ty, method_span, arguments, span)
+                    }
                     Some(binding @ Binding::Function(id)) => {
                         if let Some(sink) = self.sink.as_deref_mut() {
                             sink.binding_refs.push((method_span, binding));

@@ -1,0 +1,37 @@
+:scope {
+  background-image: var(--layout-0);
+  background-size: 370px auto;
+  background-repeat: no-repeat;
+  background-position: right 72px top 140px;
+}
+h1:before {
+  display: block;
+  content: "";
+  width: 54px;
+  height: 6px;
+  background: var(--accent);
+  margin-bottom: 20px;
+}
+.content {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  width: 710px;
+}
+h1 {
+  font-size: 58px;
+  text-wrap: balance;
+}
+p {
+  color: #526b78;
+  margin: 0;
+}
+h1 strong {
+  display: block;
+  font-size: 0.76em;
+  font-weight: 560;
+  margin-bottom: 12px;
+}
+h1 {
+  max-width: 670px;
+}

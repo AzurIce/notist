@@ -1,0 +1,3 @@
+import "slides": Theme, Layout;
+let theme: Theme = Theme { css: read_text(p"./ink.css") };
+let stripe: Layout = Layout { css: ":scope { border-left: 24px solid var(--accent); }" };

@@ -1,8 +1,14 @@
-#import "./slides.not": Scene, syntax_compare, pipeline
+#import "slides": Scene, Presentation, Cover
+#import "./slides.not": syntax_compare, pipeline
 
+@!Presentation {}
+
+@Scene { layout: Cover }
 # **Notist** 交互文档演示
 
 用同一份文稿生成网页和幻灯片
+
+---
 
 @Scene { transition: "fade" }
 ## 文档语法不同，内容结构相通
@@ -10,6 +16,8 @@
 #syntax_compare(read_text(p"./example.md"), read_text(p"./example.org"), read_text(p"./example.typ"))
 
 三种写法都能表达**标题、引用与列表**。我们能否复用同一套内容模型？
+
+---
 
 @Scene { transition: "cut" }
 ## 扩展语法的代价
@@ -22,6 +30,8 @@
 
 > 研究问题：如何让作者定义新元素，同时保持语法规则稳定？
 
+---
+
 @Scene { transition: "fade" }
 ## 用类型约束文档扩展
 
@@ -29,18 +39,24 @@
 
 #pipeline(read_text(p"./example.md"))
 
+---
+
 @Scene { transition: "fade" }
 ## 同一份内容如何用于放映？
 
-二级标题在文稿里划分章节，在放映时标记每一页的起点。
+顶层分隔线开启新页，标题仍然表示文稿结构。
 
 ```md
+---
+
 @Scene { transition: "fade" }
 ## 用类型约束文档扩展
 ```
 
 - **求值**　标题携带结构化注解，正文保留组件与参数。
-- **放映**　按标题分组，读取转场，交给浏览器排版。
+- **放映**　按分隔线分页，读取转场，交给浏览器排版。
+
+---
 
 @Scene { transition: "cut" }
 ## 下一步如何验证可扩展性？

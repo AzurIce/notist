@@ -348,7 +348,7 @@ fn resolve_replacement_endpoint<'a>(
                 &builtins.signatures[id.index],
                 format!("notist.{name}"),
             )),
-            Some(Binding::Namespace(_) | Binding::Struct(_)) => {
+            Some(Binding::Constant(_) | Binding::Namespace(_) | Binding::Struct(_)) => {
                 Err(ReplacementErrorKind::NotFunction {
                     module: "notist".into(),
                     name: name.to_owned(),
@@ -374,7 +374,7 @@ fn resolve_replacement_endpoint<'a>(
             };
             Ok((id, sig, format!("{mod_path}::{name}")))
         }
-        Some(Binding::Namespace(_) | Binding::Struct(_)) => {
+        Some(Binding::Constant(_) | Binding::Namespace(_) | Binding::Struct(_)) => {
             Err(ReplacementErrorKind::NotFunction {
                 module: mod_path,
                 name: name.to_owned(),
@@ -690,6 +690,7 @@ impl CheckedProject {
             extra_structs: Some(&interface.structs),
             import_context: Some(&inner.import_context),
         };
+        crate::check::infer_constants(&doc_path_norm, doc_module, &scope, &view);
         let (doc_decls, doc_structs, body_diags) =
             check_module_bodies(&doc_path_norm, doc_module, &scope, &view);
         if !body_diags.is_empty() {
@@ -854,6 +855,7 @@ impl CheckedProject {
             })?;
 
         let synth_decl = CheckedDecl {
+            constant: false,
             name: "<expr>".into(),
             type_params: Vec::new(),
             params: Vec::new(),
@@ -1092,6 +1094,7 @@ impl CheckedProject {
                 })?;
 
         let synth_decl = CheckedDecl {
+            constant: false,
             name: "<widget>".into(),
             type_params: Vec::new(),
             params: Vec::new(),
@@ -1399,7 +1402,22 @@ pub(crate) fn resolve_module_graph<'a>(
         signatures[idx] = interface.signatures;
         structs[idx] = interface.structs;
         local_methods[idx] = interface.methods;
-        scopes[idx] = Some(ModuleScope { bindings, methods });
+        let scope = ModuleScope { bindings, methods };
+        crate::check::infer_constants(
+            &module_paths[idx],
+            modules[idx],
+            &scope,
+            &InterfaceView {
+                module_paths: &module_paths,
+                exports: &exports,
+                signatures: &signatures,
+                extra_signatures: None,
+                structs: &structs,
+                extra_structs: None,
+                import_context: Some(import_context),
+            },
+        );
+        scopes[idx] = Some(scope);
     }
 
     let scopes = scopes

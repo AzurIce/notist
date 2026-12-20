@@ -14,18 +14,97 @@ notist --offline html examples/slide/talk.md --out-dir dist/page
 
 预览读取已保存的文件，每约 1.2 秒请求 `/revision`，重新编译文稿并打包组件。内容变化时重新加载，URL 的页码片段会保留。空稿显示写作提示。编译失败时预览保留上次成功的页面，刷新页面或访问 `/revision` 可查看 HTTP 422 诊断。
 
-第一页从第一个顶层块开始，后续顶层二级标题开启新页。引用里的标题和三级标题留在当前页。可在 `slides.not` 定义 `struct Scene { transition: String }`，然后在文稿中使用以下写法。
+## 分页和旧稿迁移
 
-```md
-#import "./slides.not": Scene
+放映只在顶层 Markdown 分隔线（IR 的 `Divider`）处换页。推荐写上下各留一个空行的 `---`。其他能生成同一节点的写法（如 `***`）也会分页。Setext 标题下划线、代码、引用、列表或分栏内部的分隔线不会拆页。开头、结尾或连续分隔线产生的空段会跳过。普通 HTML 仍保留分隔线。
 
-# 开场
+旧稿在每个需要换页的位置插入分隔线，放在该页的注解之前。删除本地 `struct Scene`，从 `slides` 包导入。标题级别不影响分页，一页可以有多个标题或没有标题。原先靠单个一级标题推断的封面请显式指定 `Cover`。
 
-@Scene { transition: "fade" }
-## 下一页
+仓库根目录已经声明下面两个依赖。在独立项目中可以复制 `packages/slides` 和 `packages/layout` 两个目录，保留目录结构，在项目的 `Notist.toml` 中加入需要的依赖。
+
+```toml
+[dependencies]
+slides = { path = "packages/slides" }
+layout = { path = "packages/layout" }
 ```
 
-支持 `cut`（默认）和 `fade`。使用缩略图、方向键或空格换页，按 Esc 退出放映。浏览器打印时每页幻灯片对应一张纸。
+```md
+#import "slides": Presentation, Scene, Cover
+#import "slides" as layouts
+
+@!Presentation { layout: layouts.Center }
+
+@Scene { layout: Cover }
+# 开场
+
+---
+
+@Scene { name: "问题", transition: "fade" }
+我们要解决什么？
+
+---
+
+@Scene { layout: layouts.Default }
+## 方法
+
+## 结果
+```
+
+`@!Presentation` 配置文稿的 `theme` 与默认 `layout`。`@Scene` 紧贴页首块，未指定布局时沿用文稿设置。导航按钮的提示和无障碍名称依次取 `name`、首个标题、页码。转场支持 `cut`（默认）和 `fade`。使用缩略图、方向键或空格换页，按 Esc 退出放映。打印时每页对应一张纸，内容过长请手动拆页。
+
+| slides 导出的布局常量 | 用途 |
+|---|---|
+| Default | 常规正文，显式覆盖文稿的默认布局 |
+| Cover | 左侧标题和副标题，右侧包内插图 |
+| Center | 水平与垂直居中 |
+| Section | 强调色章节页 |
+| Blank | 保留正文边距，移除页脚 |
+| Full | 移除边距与页脚，单张图片裁切铺满 |
+
+## 通用分栏
+
+只依赖 `layout` 就能在普通 HTML 和放映里使用分栏。每个换行的方括号块是一个原生 `Block`，可以包含列表、图片、交互组件或另一组分栏。
+
+```md
+#import "layout": Columns
+
+#Columns(([
+    **结论**
+
+    - 一
+    - 二
+], [
+    > 证据
+]), "2fr 1fr", "24px")
+```
+
+`Columns(items: List<Block>, widths: String = "", gap: String = "1em")` 将内容传入名为 `items` 的插槽。默认等宽，后两个参数分别对应 CSS Grid 的 `grid-template-columns` 和 `gap`。可传入更多块，也可在同一页重复使用。纯布局组件可声明 `static notistLayout = true` 允许缩略图实例化，内层交互组件仍只在正文挂载一次。
+
+## 自定义主题与布局
+
+见仓库的 `examples/slide/ink` 独立包。它与文稿依赖同一份 `slides` 包。以下内容可作为第三方包的 `lib.not`，把图片放在该文件旁边。
+
+```not
+import "slides": Theme, Layout;
+let theme: Theme = Theme { css: ":scope { --paper: #fff9ed; --accent: #9b432b; --ink: #382f29; }" };
+let logo: Layout = Layout {
+    css: ":scope { background-image: var(--layout-0); background-repeat: no-repeat; background-position: right top; }",
+    assets: (p"./logo.svg",),
+};
+```
+
+项目以 `brand` 为依赖名时，在文稿中这样引用。
+
+```md
+#import "slides": Presentation
+#import "brand" as brand
+
+@!Presentation { theme: brand.theme, layout: brand.logo }
+
+# 发布会
+```
+
+注解可以读取 POD 构造值的字段。需要独立样式文件时，在包的常量初始化式中使用 `css: read_text(p"./brand.css")`。未使用的布局不会读取其样式文件。两种描述都接受 `css: String` 和 `assets: List<Path>`。播放器通过 CSS `@scope` 将样式限定到页面和缩略图，先应用主题，再应用布局。`:scope` 指页面，`.content` 指正文，`footer` 指页脚。资源相对声明所在模块解析并内联为 `--theme-0`、`--layout-0` 等从零编号的 CSS 变量，值已包含 `url(...)`。CSS 中直接写的 URL 不会自动打包。请使用支持 `@scope` 的现代浏览器。普通 HTML 忽略放映样式。
 
 ## 导出和组件
 
@@ -42,5 +121,8 @@ notist --offline html examples/slide/talk.md --out-dir dist/page
 ```sh
 node crates/notist-cli/tests/browser/browser.cjs
 node crates/notist-cli/tests/browser/html.cjs dist/page
-node crates/notist-cli/tests/browser/preview.cjs examples/slide/talk.md
+notist slide build examples/slide/layouts.md dist/layouts.html
+notist --offline html examples/slide/layouts.md --out-dir dist/layouts
+node crates/notist-cli/tests/browser/html.cjs dist/layouts --layouts dist/layouts.html
+node crates/notist-cli/tests/browser/preview.cjs examples/slide/talk.md examples/slide/layouts.md
 ```

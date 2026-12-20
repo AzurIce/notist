@@ -90,6 +90,14 @@ fn plain_and_unknown_languages_fall_back_to_none() {
 }
 
 #[test]
+fn native_let_declarations_highlight_the_binding() {
+    let source = "let Cover: Layout = Layout {};";
+    let html = highlight::highlight_str("not", source).unwrap();
+    assert_eq!(text(&html), source);
+    assert!(html.contains(r#"class="z-constant">Cover</span>"#));
+}
+
+#[test]
 fn native_snippets_preserve_exact_bytes_and_highlight_scopes() {
     for (language, source, scopes) in [
         (

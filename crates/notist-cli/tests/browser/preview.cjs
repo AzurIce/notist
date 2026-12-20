@@ -40,7 +40,7 @@ const assert = require("node:assert/strict");
     const entry = "notes/talk/Project 概览.md";
     write(
       entry,
-      '#import "widgets" as w\n\n# Intro\n\n![demo](./image.png)\n\n## Two\n\n#w.show()\n\n#para(text(read_text(p"./data.txt")))',
+      '#import "widgets" as w\n\n# Intro\n\n![demo](./image.png)\n\n---\n\n## Two\n\n#w.show()\n\n#para(text(read_text(p"./data.txt")))',
     );
     execFileSync(cli, [main, "build", entry, "one.html"], { cwd: dir });
     execFileSync(cli, [
@@ -89,7 +89,7 @@ const assert = require("node:assert/strict");
     assert.equal(response.status(), 200);
     assert.match(response.headers()["content-type"], /^text\/html/);
     await empty.waitFor();
-    await page.getByText("## 标题", { exact: true }).waitFor();
+    await page.getByText("---", { exact: true }).waitFor();
     const revision = await fetch(origin + "/revision");
     assert.equal(revision.status, 200);
     const initial = await revision.text();

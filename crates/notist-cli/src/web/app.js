@@ -2,9 +2,18 @@ const $ = (selector) => document.querySelector(selector);
 const pages = [...document.querySelectorAll("main > article")];
 const nav = $("nav");
 const number = (n) => String(n).padStart(2, "0");
+// Only passive layout components may be instantiated in inert thumbnails.
+// ES modules are cached by URL, including the later registration imports.
+const containers = new Set();
+for (const { tag, module } of modules) {
+  if ((await import(module)).default.notistLayout === true) containers.add(tag);
+}
 const thumbnails = pages.map((page, i) => {
-  const heading = page.querySelector("h1,h2");
-  const label = heading?.textContent || "第 " + (i + 1) + " 页";
+  const heading = page.querySelector("h1,h2,h3,h4,h5,h6");
+  const label =
+    page.dataset.name.trim() ||
+    heading?.textContent.trim() ||
+    "第 " + (i + 1) + " 页";
   const footer = document.createElement("footer");
   footer.innerHTML =
     "<span>NOTIST　 /　 SLIDES</span><span>" +
@@ -13,20 +22,13 @@ const thumbnails = pages.map((page, i) => {
     number(pages.length) +
     "</span>";
   page.append(footer);
-  if (
-    page.querySelector(".content > h1:only-of-type") &&
-    page.querySelector(".content").childElementCount <= 2
-  ) {
-    page.classList.add("cover");
-    page.append($("#cover").content.cloneNode(true));
-  }
-
   // No component has been registered yet. Strip hosts before attaching previews.
   const preview = page.cloneNode(true);
   preview.inert = true;
   preview
     .querySelectorAll("[notist-content],iframe,video,audio")
     .forEach((host) => {
+      if (containers.has(host.localName)) return;
       const box = document.createElement("div");
       box.className = "placeholder";
       box.textContent = host.localName
@@ -39,6 +41,7 @@ const thumbnails = pages.map((page, i) => {
   preview.querySelectorAll("[id]").forEach((el) => el.removeAttribute("id"));
   const button = document.createElement("button");
   button.setAttribute("aria-label", label);
+  button.title = label;
   button.dataset.index = number(i + 1);
   button.append(preview);
   button.onclick = () => show(i);
@@ -107,6 +110,7 @@ function interactive(event) {
     .some(
       (el) =>
         el instanceof Element &&
+        !containers.has(el.localName) &&
         el.matches(
           "[notist-content],a,button,input,textarea,select,summary,video,audio,[contenteditable]",
         ),

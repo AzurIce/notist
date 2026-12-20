@@ -81,7 +81,8 @@ fn preview_response(file: &Path, config: Option<&Path>, path: &str) -> (u16, &'s
     (200, "text/html", html)
 }
 
-struct Renderer {
+struct Renderer<'a> {
+    packages: Option<&'a notist::packages::ResolvedPackageEnv>,
     root: RootedDir,
     doc_dir: PathBuf,
     tags: BTreeMap<(String, String), String>,
@@ -93,7 +94,7 @@ fn data_url(mime: &str, bytes: Vec<u8>) -> String {
     format!("data:{mime};base64,{}", STANDARD.encode(bytes))
 }
 
-impl Renderer {
+impl Renderer<'_> {
     fn asset(rel: &str, bytes: Vec<u8>) -> String {
         let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
         let mime = match ext.as_str() {
@@ -109,6 +110,45 @@ impl Renderer {
         };
         data_url(mime, bytes)
     }
+    fn resource(&self, p: &ResourcePath) -> Result<String> {
+        let bytes = match p.root() {
+            ResourceRoot::Workspace => self.root.read_bounded(p.rel(), notist::MAX_READ_BYTES)?,
+            ResourceRoot::Package(id) => self
+                .packages
+                .and_then(|env| env.read_package_resource(id, p.rel()))
+                .ok_or_else(|| anyhow!("missing package resource {p}"))?
+                .to_vec(),
+        };
+        Ok(Renderer::asset(p.rel(), bytes))
+    }
+
+    fn stylesheet(
+        &self,
+        descriptor: Option<&Data>,
+        prefix: &str,
+        selector: &str,
+    ) -> Result<String> {
+        let Some(style) = descriptor else {
+            return Ok(String::new());
+        };
+        let css = string(Some(style), "css").ok_or_else(|| anyhow!("expected {prefix}.css"))?;
+        let mut rules = String::new();
+        if let Some(Data::List(assets)) = field(Some(style), "assets") {
+            for (index, asset) in assets.iter().enumerate() {
+                let Data::Path(path) = asset else {
+                    bail!("expected Path in {prefix}.assets")
+                };
+                rules.push_str(&format!(
+                    "--{prefix}-{index}: url('{}');",
+                    self.resource(path)?
+                ));
+            }
+        }
+        Ok(format!(
+            "@scope ({selector}) {{ :scope {{ {rules} }} {css} }}"
+        ))
+    }
+
     fn image(&self, target: &str) -> Result<String> {
         let path = self.doc_dir.join(target);
         let rel = notist::resources::normalize(&path);
@@ -119,7 +159,7 @@ impl Renderer {
         ))
     }
 }
-impl RenderHooks for Renderer {
+impl RenderHooks for Renderer<'_> {
     fn web_component_tag(&self, c: &notist::CustomNode) -> Option<&str> {
         self.tags
             .get(&(c.module.to_string(), c.name.to_string()))
@@ -146,28 +186,27 @@ impl RenderHooks for Renderer {
     }
 }
 
-fn transition(attrs: &notist_core::Attrs) -> Result<&'static str> {
-    for item in attrs.items().iter().rev() {
-        if let Data::Struct(id, fields) = item
-            && id.canonical().rsplit("::").next() == Some("Scene")
-        {
-            if let StructFields::Named(fields) = fields {
-                for (key, value) in fields.iter() {
-                    if key.as_ref() == "transition"
-                        && let Data::String(value) = value
-                    {
-                        match value.as_ref() {
-                            "fade" => return Ok("fade"),
-                            "cut" => return Ok("cut"),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            bail!("Scene.transition must be cut or fade");
-        }
+fn annotation<'a>(attrs: &'a notist_core::Attrs, name: &str) -> Option<&'a Data> {
+    attrs.items().iter().rev().find(|item| {
+        matches!(item, Data::Struct(id, _) if id.canonical().rsplit("::").next() == Some(name))
+    })
+}
+
+fn field<'a>(value: Option<&'a Data>, name: &str) -> Option<&'a Data> {
+    let Data::Struct(_, StructFields::Named(fields)) = value? else {
+        return None;
+    };
+    fields
+        .iter()
+        .find(|(key, _)| key.as_ref() == name)
+        .map(|(_, v)| v)
+}
+
+fn string<'a>(value: Option<&'a Data>, key: &str) -> Option<&'a str> {
+    match field(value, key)? {
+        Data::String(s) => Some(s),
+        _ => None,
     }
-    Ok("cut")
 }
 
 fn render(entry: &Path, config: Option<&Path>, preview: bool) -> Result<String> {
@@ -210,6 +249,7 @@ fn render(entry: &Path, config: Option<&Path>, preview: bool) -> Result<String> 
         env.bind_vroot(compiled.vroot());
     }
     let mut renderer = Renderer {
+        packages: packages.as_ref(),
         root: RootedDir::open(compiled.vroot())?,
         doc_dir: entry
             .parent()
@@ -228,50 +268,68 @@ fn render(entry: &Path, config: Option<&Path>, preview: bool) -> Result<String> 
         renderer.tags.insert((module, name), component.tag);
     }
     for p in html::collect_resource_paths(&doc) {
-        let bytes = match p.root() {
-            ResourceRoot::Workspace => renderer
-                .root
-                .read_bounded(p.rel(), notist::MAX_READ_BYTES)?,
-            ResourceRoot::Package(id) => packages
-                .as_ref()
-                .and_then(|env| env.read_package_resource(id, p.rel()))
-                .ok_or_else(|| anyhow!("missing package resource {p}"))?
-                .to_vec(),
-        };
-        renderer
-            .paths
-            .insert(p.clone(), Renderer::asset(p.rel(), bytes));
+        let url = renderer.resource(&p)?;
+        renderer.paths.insert(p, url);
     }
+    let presentation = doc.doc_attrs().and_then(|a| annotation(a, "Presentation"));
+    let mut styles = renderer.stylesheet(
+        field(presentation, "theme"),
+        "theme",
+        "article[data-layout]",
+    )?;
+    let mut layouts = Vec::new();
+    let default_layout = field(presentation, "layout");
 
     let body = doc.doc_body();
     let items = match &body.node().kind {
         BlockKind::Fragment(items) => items.as_ref(),
         _ => std::slice::from_ref(body),
     };
-    if items.is_empty() {
+    let mut articles = String::new();
+    for page in items.split(|item| matches!(item.node().kind, BlockKind::Divider)) {
+        let Some(first) = page.first() else { continue };
+        let scene = annotation(&first.node().attrs, "Scene");
+        let effect = string(scene, "transition").unwrap_or("cut");
+        ensure!(
+            matches!(effect, "cut" | "fade"),
+            "Scene.transition must be cut or fade"
+        );
+        let name = html::escape_attribute(string(scene, "name").unwrap_or(""));
+        let layout = field(scene, "layout")
+            .filter(|l| !matches!(field(Some(l), "inherit"), Some(Data::Bool(true))))
+            .or(default_layout);
+        // Share rules and embedded assets between pages and their thumbnails.
+        let index = if let Some(index) = layouts.iter().position(|other| *other == layout) {
+            index
+        } else {
+            let index = layouts.len();
+            layouts.push(layout);
+            styles.push_str(&renderer.stylesheet(
+                layout,
+                "layout",
+                &format!("article[data-layout='{index}']"),
+            )?);
+            index
+        };
+        articles.push_str(&format!(
+            r#"<article data-effect="{effect}" data-name="{name}" data-layout="{index}"><div class="content">"#
+        ));
+        for item in page {
+            html::render_block_to(item, &mut renderer, &mut articles);
+            if let Some(err) = renderer.error {
+                bail!(err)
+            }
+        }
+        articles.push_str("</div></article>");
+    }
+    let styles = styles.replace('<', r"\3c ");
+    if articles.is_empty() {
         ensure!(preview, "empty document");
         return Ok(include_str!("web/empty.html").trim().to_string());
     }
-    let mut articles = String::new();
-    for (i, item) in items.iter().enumerate() {
-        if i == 0 || matches!(item.node().kind, BlockKind::Heading { level: 2, .. }) {
-            if i != 0 {
-                articles.push_str("</div></article>")
-            }
-            let effect = transition(&item.node().attrs)?;
-            articles.push_str(&format!(
-                r#"<article data-effect="{effect}"><div class="content">"#
-            ));
-        }
-        html::render_block_to(item, &mut renderer, &mut articles);
-        if let Some(err) = renderer.error {
-            bail!(err)
-        }
-    }
-    articles.push_str("</div></article>");
     let modules = serde_json::to_string(&modules)?.replace('<', "\\u003c");
     Ok(format!(
-        r#"<!doctype html><html lang=zh-CN data-theme=light><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><link rel=icon href='data:,'><title>Notist Slides</title><style>{}</style><body>{}<main>{articles}</main><script type=module>{}
+        r#"<!doctype html><html lang=zh-CN data-theme=light><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><link rel=icon href='data:,'><title>Notist Slides</title><style>{}{styles}</style><body>{}<main>{articles}</main><script type=module>{}
  const modules={modules};
  {}</script></body></html>"#,
         include_str!("web/style.css"),

@@ -1,0 +1,8 @@
+.content {
+  display: grid;
+  align-content: safe center;
+  text-align: center;
+}
+h2:before {
+  margin-inline: auto;
+}

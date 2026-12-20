@@ -1,0 +1,20 @@
+struct Theme { css: String, assets: List<Path> = () }
+struct Layout { css: String = "", inherit: Bool = false, assets: List<Path> = () }
+
+let Default: Layout = Layout {};
+let Cover: Layout = Layout { css: read_text(p"./cover.css"), assets: (p"./cover.svg",) };
+let Center: Layout = Layout { css: read_text(p"./center.css") };
+let Section: Layout = Layout { css: read_text(p"./section.css") };
+let Blank: Layout = Layout { css: read_text(p"./blank.css") };
+let Full: Layout = Layout { css: read_text(p"./full.css") };
+
+struct Presentation {
+    theme: Theme = Theme { css: read_text(p"./paper.css") },
+    layout: Layout = Layout {},
+}
+
+struct Scene {
+    name: String = "",
+    transition: String = "cut",
+    layout: Layout = Layout { inherit: true },
+}

@@ -53,6 +53,81 @@ const { execFileSync } = require("node:child_process");
       ),
       true,
     );
+    if (process.argv.includes("--layouts")) {
+      const checkColumns = async (root) => {
+        const grid = root.locator('[notist-widths="1fr 2fr"]');
+        const [left, right] = await grid.evaluate((el) =>
+          Array.from(el.children, (item) => item.offsetWidth),
+        );
+        assert.ok(Math.abs(2 * left - right) <= 2);
+        assert.equal(await grid.locator("strong").innerText(), "输入");
+        await grid.locator("button").last().click();
+        assert.match(await grid.locator("pre").textContent(), /Block · Custom/);
+        assert.equal(
+          await root.locator("[notist-widths] [notist-widths]").count(),
+          1,
+        );
+      };
+      await checkColumns(page);
+      await page.screenshot({ path: "columns.png", fullPage: true });
+      const { pathToFileURL } = require("node:url");
+      await page.unroute("**/*");
+      await page.goto(
+        pathToFileURL(process.argv[process.argv.indexOf("--layouts") + 1]).href,
+      );
+      await page.waitForSelector("body[data-ready]");
+      assert.deepEqual(
+        await page
+          .locator("nav button")
+          .evaluateAll((items) => items.map((el) => el.title)),
+        [
+          "Notist",
+          "并列",
+          "自由组合",
+          "第 4 页",
+          "同页多栏",
+          "第 6 页",
+          "回到默认布局",
+        ],
+      );
+      assert.equal(await page.locator("nav [notist-source]").count(), 0);
+      assert.equal(await page.locator("nav [notist-widths]").count(), 4);
+      const pages = page.locator("main article");
+      assert.match(
+        await pages
+          .first()
+          .evaluate((el) => getComputedStyle(el).backgroundImage),
+        /data:image\/svg/,
+      );
+      await page.locator("nav button").nth(1).click();
+      assert.equal(
+        await pages
+          .nth(1)
+          .evaluate((el) => getComputedStyle(el).borderLeftWidth),
+        "24px",
+      );
+      await checkColumns(page.locator("main"));
+      assert.equal(await page.locator("output").innerText(), "02 / 07");
+      await page.locator("nav button").nth(5).click();
+      assert.ok(
+        await pages
+          .nth(5)
+          .locator("img")
+          .evaluate(
+            (el) =>
+              el.naturalWidth &&
+              el.clientHeight === el.closest("article").clientHeight,
+          ),
+      );
+      const pdf = await page.pdf({
+        preferCSSPageSize: true,
+        printBackground: true,
+      });
+      assert.equal(
+        (pdf.toString("latin1").match(/\/Type \/Page\b/g) || []).length,
+        7,
+      );
+    }
     if (process.argv.includes("--vault")) {
       await page.locator("svg.pele").first().waitFor();
       assert.equal(await page.locator("[notist-markdown] tbody tr").count(), 5);

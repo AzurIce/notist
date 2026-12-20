@@ -1738,16 +1738,16 @@ impl WorkspaceSession {
                 }
             }
 
-            // 2. Direct exported function matches (`#import "./lib.not": fn_name`)
+            // 2. Direct exported value matches (`#import "./lib.not": fn_name`)
             for cand in &not_files {
                 let Some(summary) = memo_document_summary(tracked, cand) else {
                     continue;
                 };
-                let exports_fn = summary
-                    .outline
-                    .iter()
-                    .any(|sym| sym.kind == SymbolKind::Function && sym.name == *missing);
-                if exports_fn {
+                let exports_value = summary.outline.iter().any(|sym| {
+                    matches!(sym.kind, SymbolKind::Function | SymbolKind::Constant)
+                        && sym.name == *missing
+                });
+                if exports_value {
                     let rel = relative_posix_path(&norm, cand);
                     let mut line = if is_not {
                         format!("import \"{rel}\": {missing};\n")

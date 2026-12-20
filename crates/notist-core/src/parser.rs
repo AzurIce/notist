@@ -280,7 +280,7 @@ fn validate_declarative_attr_expr(expr: &Expr, diagnostics: &mut Vec<ParseDiagno
         _ => {
             diagnostics.push(ParseDiagnostic {
                 span: expr.span,
-                message: "only literals and pure POD struct/Data constructors are allowed in Markdown annotations".into(),
+                message: "only literals, declarative constants and pure POD struct/Data constructors are allowed in Markdown annotations".into(),
             });
         }
     }
@@ -303,7 +303,7 @@ fn validate_declarative_value_expr(expr: &Expr, diagnostics: &mut Vec<ParseDiagn
             }
         }
         ExprKind::Name(_) => {}
-        ExprKind::Member(base, _) if is_path_expr(base) => {}
+        ExprKind::Member(base, _) => validate_declarative_value_expr(base, diagnostics),
         ExprKind::Call(callee, args, None) if is_path_expr(callee) => {
             for arg in args {
                 validate_declarative_value_expr(arg, diagnostics);
@@ -322,7 +322,7 @@ fn validate_declarative_value_expr(expr: &Expr, diagnostics: &mut Vec<ParseDiagn
         _ => {
             diagnostics.push(ParseDiagnostic {
                 span: expr.span,
-                message: "only literals and pure POD struct/Data constructors are allowed in Markdown annotations".into(),
+                message: "only literals, declarative constants and pure POD struct/Data constructors are allowed in Markdown annotations".into(),
             });
         }
     }
@@ -527,6 +527,7 @@ impl<'a> Parser<'a> {
             let start_pos = self.pos;
             if self.at(TokenKind::Import)
                 || self.at(TokenKind::Struct)
+                || self.at(TokenKind::Let)
                 || self.at(TokenKind::Fn)
             {
                 match self.declaration() {
@@ -538,7 +539,7 @@ impl<'a> Parser<'a> {
                 self.error(
                     token.span,
                     format!(
-                        "expected top-level `import`, `struct`, or `fn` declaration, found {}",
+                        "expected top-level `import`, `let`, `struct`, or `fn` declaration, found {}",
                         token.kind.describe()
                     ),
                 );
@@ -562,7 +563,7 @@ impl<'a> Parser<'a> {
     }
 
     fn at_decl_start(&self) -> bool {
-        if self.at(TokenKind::Import) || self.at(TokenKind::Struct) {
+        if self.at(TokenKind::Let) || self.at(TokenKind::Import) || self.at(TokenKind::Struct) {
             return true;
         }
         if !self.at(TokenKind::Fn) {
@@ -602,6 +603,27 @@ impl<'a> Parser<'a> {
         }
         if self.at(TokenKind::Struct) {
             return self.struct_decl().map(Decl::Struct);
+        }
+        if self.at(TokenKind::Let) {
+            let start = self.advance().span;
+            let name_span = self.expect(TokenKind::Ident)?.span;
+            let name = self.text(name_span).to_owned();
+            let ty = if self.at(TokenKind::Colon) {
+                self.advance();
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            self.expect(TokenKind::Eq)?;
+            let value = self.expression()?;
+            let span = start.merge(self.expect(TokenKind::Semi)?.span);
+            return Ok(Decl::Constant(crate::ast::Constant {
+                name,
+                name_span,
+                ty,
+                value,
+                span,
+            }));
         }
         let fn_tok = self.expect(TokenKind::Fn)?;
         let is_method = match self.kind() {

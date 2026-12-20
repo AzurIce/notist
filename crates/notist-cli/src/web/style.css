@@ -114,6 +114,7 @@ nav button:hover {
   outline-offset: 2px;
 }
 nav article {
+  text-align: start;
   pointer-events: none;
   border-radius: 34px;
 }
@@ -134,7 +135,8 @@ main {
 article {
   width: 1280px;
   height: 720px;
-  background: white;
+  background: var(--paper, white);
+  color: var(--ink);
   position: absolute;
   top: 50%;
   left: 50%;
@@ -165,35 +167,13 @@ h2 {
 h2 {
   font-size: 44px;
 }
-h2:before,
-.cover h1:before {
+h2:before {
   display: block;
   content: "";
   width: 54px;
   height: 6px;
   background: var(--accent);
   margin-bottom: 20px;
-}
-.cover .content {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  width: 710px;
-}
-.cover h1 {
-  font-size: 58px;
-  text-wrap: balance;
-}
-.cover p {
-  color: #526b78;
-  margin: 0;
-}
-.art {
-  position: absolute;
-  width: 370px;
-  right: 72px;
-  top: 140px;
-  color: var(--accent);
 }
 footer {
   position: absolute;
@@ -299,13 +279,4 @@ body.playing {
   main article:last-child {
     break-after: auto;
   }
-}
-.cover h1 strong {
-  display: block;
-  font-size: 0.76em;
-  font-weight: 560;
-  margin-bottom: 12px;
-}
-.cover h1 {
-  max-width: 670px;
 }

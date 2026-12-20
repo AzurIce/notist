@@ -2309,6 +2309,7 @@ impl LanguageServer for Backend {
                 out.push(SymbolInformation {
                     name: item.name,
                     kind: match item.kind {
+                        NotcSymbolKind::Constant => SymbolKind::CONSTANT,
                         NotcSymbolKind::Function => SymbolKind::FUNCTION,
                         NotcSymbolKind::Method => SymbolKind::METHOD,
                         NotcSymbolKind::Struct => SymbolKind::STRUCT,
@@ -5154,6 +5155,7 @@ fn to_lsp_symbol(sym: &NotcSymbol, source: &str, lines: &LineIndex) -> DocumentS
         name: sym.name.clone(),
         detail: sym.detail.clone(),
         kind: match sym.kind {
+            NotcSymbolKind::Constant => SymbolKind::CONSTANT,
             NotcSymbolKind::Function => SymbolKind::FUNCTION,
             NotcSymbolKind::Method => SymbolKind::METHOD,
             NotcSymbolKind::Struct => SymbolKind::STRUCT,

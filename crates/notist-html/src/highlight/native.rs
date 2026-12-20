@@ -257,6 +257,10 @@ fn highlight_code(source: &str, html: &mut String) {
                 prev_kw = None;
                 expect_type = false;
                 Some("z-constant z-language")
+            } else if prev_kw == Some("let") {
+                prev_kw = None;
+                expect_type = false;
+                Some("z-constant")
             } else if prev_kw == Some("fn") {
                 prev_kw = None;
                 expect_type = false;

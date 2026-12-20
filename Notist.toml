@@ -5,6 +5,9 @@ members = ["examples/site", "examples/ssg-extensions"]
 name = "notist-docs"
 
 [dependencies]
+slides = { path = "packages/slides" }
+layout = { path = "packages/layout" }
+ink = { path = "examples/slide/ink" }
 grammar = { git = "https://github.com/AzurIce/notist-components" }
 pele = { git = "https://github.com/AzurIce/notist-components" }
 

@@ -14,7 +14,10 @@ use notist::{
     relative_posix_path, resolve_document_anchor, resolve_wikilink_target, split_wikilink_raw,
 };
 use notist::manifest::ManifestCache;
-use notist::packages::{ResolveMode, ResolvedPackageEnv, default_git_cache_root};
+use notist::packages::{
+    DiskFileTree, PackageComponents, ResolveMode, ResolvedPackageComponent, ResolvedPackageEnv,
+    default_git_cache_root,
+};
 use notist_core::ide::{
     CompletionKind, DocumentSymbol as NotcSymbol, SymbolKind as NotcSymbolKind,
     resolve_local_link_target,
@@ -33,7 +36,8 @@ use tower_lsp::lsp_types::{
     DiagnosticRelatedInformation, DiagnosticSeverity, DidChangeTextDocumentParams,
     DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
-    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
+    FileChangeType, FileEvent, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents,
+    HoverParams,
     HoverProviderCapability, InitializeParams, InitializeResult, InitializedParams, Location,
     MarkupContent, MarkupKind, NumberOrString, OneOf, ParameterInformation, ParameterLabel,
     Position, PrepareRenameResponse, ProgressParams, ProgressParamsValue, Range, ReferenceParams,
@@ -77,6 +81,9 @@ struct Backend {
     /// Lane 1 & Lane 2: per-project isolated sessions, disk snapshots (Layer 1),
     /// tracked data files, authorized preview asset allowlists, and diffed diagnostics.
     state: Arc<tokio::sync::Mutex<LspState>>,
+    /// Synchronization barrier ensuring watched-file disk updates commit into
+    /// `state` before subsequent `evalWidgets` / `renderDocument` requests run.
+    watched_sync: Arc<WatchedSyncBarrier>,
 }
 
 impl Backend {
@@ -88,6 +95,103 @@ impl Backend {
             supports_progress: tokio::sync::Mutex::new(false),
             documents: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             state: Arc::new(tokio::sync::Mutex::new(LspState::new(config_path))),
+            watched_sync: WatchedSyncBarrier::new(),
+        }
+    }
+}
+
+struct WatchedSyncState {
+    next_ticket: u64,
+    pending: BTreeSet<u64>,
+    completed_watermark: u64,
+}
+
+struct WatchedSyncBarrier {
+    /// Serializes watched-file disk syncs so overlapping notifications never
+    /// race or overwrite newer disk snapshots with older ones.
+    sync_lock: tokio::sync::Mutex<()>,
+    inner: std::sync::Mutex<WatchedSyncState>,
+    completed_tx: tokio::sync::watch::Sender<u64>,
+    completed_rx: tokio::sync::watch::Receiver<u64>,
+}
+
+struct WatchedSyncGuard {
+    barrier: Arc<WatchedSyncBarrier>,
+    ticket: u64,
+}
+
+impl WatchedSyncBarrier {
+    fn new() -> Arc<Self> {
+        let (completed_tx, completed_rx) = tokio::sync::watch::channel(0);
+        Arc::new(Self {
+            sync_lock: tokio::sync::Mutex::new(()),
+            inner: std::sync::Mutex::new(WatchedSyncState {
+                next_ticket: 0,
+                pending: BTreeSet::new(),
+                completed_watermark: 0,
+            }),
+            completed_tx,
+            completed_rx,
+        })
+    }
+
+    fn current_ticket(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_ticket
+    }
+
+    /// Synchronously register a pending disk sync BEFORE any `.await`.
+    fn begin(self: &Arc<Self>) -> WatchedSyncGuard {
+        let ticket = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.next_ticket += 1;
+            let ticket = inner.next_ticket;
+            inner.pending.insert(ticket);
+            ticket
+        };
+        WatchedSyncGuard {
+            barrier: Arc::clone(self),
+            ticket,
+        }
+    }
+
+    async fn lock_sync(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.sync_lock.lock().await
+    }
+
+    /// Wait until all disk syncs registered before this call have committed
+    /// their updates into `LspState`.
+    async fn wait_for_pending(&self) {
+        let target = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.pending.is_empty() {
+                return;
+            }
+            inner.next_ticket
+        };
+        let mut rx = self.completed_rx.clone();
+        let _ = rx.wait_for(|&done| done >= target).await;
+    }
+}
+
+impl Drop for WatchedSyncGuard {
+    fn drop(&mut self) {
+        let mut inner = self
+            .barrier
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        inner.pending.remove(&self.ticket);
+        let watermark = inner
+            .pending
+            .first()
+            .map(|&min_pending| min_pending - 1)
+            .unwrap_or(inner.next_ticket);
+        if watermark > inner.completed_watermark {
+            inner.completed_watermark = watermark;
+            let _ = self.barrier.completed_tx.send(watermark);
         }
     }
 }
@@ -1096,6 +1200,10 @@ struct LspState {
     projects: BTreeMap<ProjectKey, ProjectLspState>,
     uri_primary_project: HashMap<Url, ProjectKey>,
     published: HashMap<Url, Vec<Diagnostic>>,
+    /// Highest watched-file sync ticket that updated a given canonical disk path.
+    watched_file_gen: HashMap<PathBuf, u64>,
+    /// Highest watched-file sync ticket that completed a full vault sync.
+    full_sync_gen: u64,
 }
 
 impl LspState {
@@ -1106,6 +1214,8 @@ impl LspState {
             projects: BTreeMap::new(),
             uri_primary_project: HashMap::new(),
             published: HashMap::new(),
+            watched_file_gen: HashMap::new(),
+            full_sync_gen: 0,
         }
     }
 
@@ -1296,6 +1406,8 @@ struct RequiredComponent {
     name: String,
     entry_path: Option<String>,
     script_candidates: Vec<String>,
+    #[serde(rename = "assetHash", skip_serializing_if = "Option::is_none")]
+    asset_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1485,6 +1597,7 @@ impl LanguageServer for Backend {
         let client = self.client.clone();
         let state = Arc::clone(&self.state);
         let documents = Arc::clone(&self.documents);
+        let watched_sync = Arc::clone(&self.watched_sync);
         let config_path = self.config_path.clone();
 
         tokio::spawn(async move {
@@ -1492,9 +1605,11 @@ impl LanguageServer for Backend {
                 &client,
                 &state,
                 &documents,
+                &watched_sync,
                 &root,
                 config_path.as_deref(),
                 supports_progress,
+                None,
             )
             .await;
         });
@@ -1756,6 +1871,8 @@ impl LanguageServer for Backend {
         if !is_manifest_or_lock_path(&fs_path) {
             return;
         }
+        let sync_guard = self.watched_sync.begin();
+        let _serial = self.watched_sync.lock_sync().await;
         let open_docs = self.documents.lock().await.clone();
         let open_versions: HashMap<Url, i32> = open_docs
             .iter()
@@ -1793,6 +1910,8 @@ impl LanguageServer for Backend {
             }
             all_updates
         };
+        drop(sync_guard);
+        drop(_serial);
         self.publish_updates(updates).await;
     }
 
@@ -1926,19 +2045,55 @@ impl LanguageServer for Backend {
         self.publish_updates(updates).await;
     }
 
-    async fn did_change_watched_files(&self, _: DidChangeWatchedFilesParams) {
+    async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        // Register synchronously BEFORE any `.await` so subsequent `evalWidgets` /
+        // `renderDocument` requests wait for this sync to commit into `LspState`.
+        let sync_guard = self.watched_sync.begin();
+        let _serial = self.watched_sync.lock_sync().await;
+
         let Some(root) = self.workspace_root.lock().await.clone() else {
             return;
         };
-        sync_vault_from_disk(
-            &self.client,
-            &self.state,
-            &self.documents,
-            &root,
-            self.config_path.as_deref(),
-            false,
-        )
-        .await;
+
+        if params.changes.is_empty() || changes_require_full_vault_sync(&params.changes) {
+            sync_vault_from_disk(
+                &self.client,
+                &self.state,
+                &self.documents,
+                &self.watched_sync,
+                &root,
+                self.config_path.as_deref(),
+                false,
+                Some(sync_guard),
+            )
+            .await;
+            return;
+        }
+
+        let ticket = sync_guard.ticket;
+        match self
+            .apply_watched_file_changes(&root, params.changes, ticket)
+            .await
+        {
+            Some(updates) => {
+                drop(sync_guard);
+                drop(_serial);
+                self.publish_updates(updates).await;
+            }
+            None => {
+                sync_vault_from_disk(
+                    &self.client,
+                    &self.state,
+                    &self.documents,
+                    &self.watched_sync,
+                    &root,
+                    self.config_path.as_deref(),
+                    false,
+                    Some(sync_guard),
+                )
+                .await;
+            }
+        }
     }
 
     async fn document_symbol(
@@ -2418,6 +2573,8 @@ impl Backend {
         let asset_base_url = validate_asset_base_url_opt(params.render.asset_base_url)
             .map_err(RpcError::invalid_params)?;
 
+        self.watched_sync.wait_for_pending().await;
+
         let open_docs = self.documents.lock().await.clone();
         let version = open_docs.get(&params.uri).map(|doc| doc.version);
 
@@ -2550,6 +2707,8 @@ impl Backend {
         // Validate `assetBaseUrl` once at request entry (`D4.5`).
         let asset_base_url = validate_asset_base_url_opt(params.render.asset_base_url)
             .map_err(RpcError::invalid_params)?;
+
+        self.watched_sync.wait_for_pending().await;
 
         let open_docs = self.documents.lock().await.clone();
         let open_doc = open_docs.get(&params.uri).cloned();
@@ -2979,6 +3138,352 @@ impl Backend {
     }
 }
 
+struct WatchedFileSnapshot {
+    canon_fs: PathBuf,
+    uri: Url,
+    typ: FileChangeType,
+    is_dir: bool,
+    exists: bool,
+    is_source: bool,
+    text: Option<Arc<str>>,
+}
+
+fn changes_require_full_vault_sync(changes: &[FileEvent]) -> bool {
+    changes.iter().any(|ev| {
+        ev.uri
+            .to_file_path()
+            .ok()
+            .is_some_and(|p| is_manifest_or_lock_path(&p) || p.is_dir())
+    })
+}
+
+fn is_component_entry_candidate(pkg_root: &Path, fs_path: &Path) -> bool {
+    let Ok(rel) = fs_path.strip_prefix(pkg_root) else {
+        return false;
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let Some(after) = rel_str.strip_prefix("components/") else {
+        return false;
+    };
+    if let Some(stem) = after.strip_suffix(".js") {
+        !stem.is_empty() && !stem.contains('/')
+    } else if let Some(dir_name) = after.strip_suffix("/index.js") {
+        !dir_name.is_empty() && !dir_name.contains('/')
+    } else {
+        false
+    }
+}
+
+impl Backend {
+    /// Incrementally apply specific watched-file events into `LspState`.
+    /// Returns `None` if a directory change requires falling back to a full vault sync.
+    async fn apply_watched_file_changes(
+        &self,
+        root: &Path,
+        changes: Vec<FileEvent>,
+        ticket: u64,
+    ) -> Option<Vec<(Url, Vec<Diagnostic>, Option<i32>)>> {
+        let mut deduped: Vec<(PathBuf, Url, FileChangeType)> = Vec::new();
+        let mut by_path: HashMap<PathBuf, usize> = HashMap::new();
+        for ev in changes {
+            let Ok(fs_path) = ev.uri.to_file_path() else {
+                continue;
+            };
+            let canon = canonical_or_norm(&fs_path);
+            if let Some(&idx) = by_path.get(&canon) {
+                if ev.typ != FileChangeType::CHANGED {
+                    deduped[idx].2 = ev.typ;
+                }
+            } else {
+                let idx = deduped.len();
+                by_path.insert(canon.clone(), idx);
+                deduped.push((canon, ev.uri, ev.typ));
+            }
+        }
+        if deduped.is_empty() {
+            return Some(Vec::new());
+        }
+
+        let snapshots: Vec<WatchedFileSnapshot> = tokio::task::spawn_blocking(move || {
+            deduped
+                .into_iter()
+                .map(|(canon_fs, uri, typ)| {
+                    let is_dir = canon_fs.is_dir();
+                    let exists = canon_fs.is_file();
+                    let is_source = is_workspace_source_path(&canon_fs);
+                    let text = if exists && is_source {
+                        std::fs::read_to_string(&canon_fs).ok().map(Arc::<str>::from)
+                    } else {
+                        None
+                    };
+                    WatchedFileSnapshot {
+                        canon_fs,
+                        uri,
+                        typ,
+                        is_dir,
+                        exists,
+                        is_source,
+                        text,
+                    }
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+
+        if snapshots.iter().any(|s| s.is_dir) {
+            return None;
+        }
+
+        let open_docs = self.documents.lock().await.clone();
+        let open_versions: HashMap<Url, i32> = open_docs
+            .iter()
+            .map(|(u, d)| (u.clone(), d.version))
+            .collect();
+        let canon_root = canonical_or_norm(root);
+
+        let mut state = self.state.lock().await;
+
+        // If a deleted path was a directory containing tracked files or packages,
+        // fall back to a full vault sync so every child entry is cleaned up.
+        for snap in &snapshots {
+            if !snap.exists {
+                let is_tracked_dir = state.projects.values().any(|proj| {
+                    proj.fs_to_rels
+                        .keys()
+                        .any(|p| p != &snap.canon_fs && p.starts_with(&snap.canon_fs))
+                        || proj.package_env().is_some_and(|env| {
+                            env.package_components.values().any(|comps| {
+                                comps.fs_root.as_deref().is_some_and(|r| {
+                                    let cr = canonical_or_norm(r);
+                                    cr == snap.canon_fs || cr.starts_with(&snap.canon_fs)
+                                })
+                            })
+                        })
+                });
+                if is_tracked_dir {
+                    return None;
+                }
+            }
+        }
+
+        let mut projects_needing_context_sync: BTreeSet<ProjectKey> = BTreeSet::new();
+        let mut projects_needing_data_refresh: BTreeSet<ProjectKey> = BTreeSet::new();
+        let mut project_diag_targets: BTreeMap<ProjectKey, Vec<String>> = BTreeMap::new();
+        let mut all_updates: Vec<(Url, Vec<Diagnostic>, Option<i32>)> = Vec::new();
+
+        for snap in snapshots {
+            state
+                .watched_file_gen
+                .insert(snap.canon_fs.clone(), ticket);
+
+            // 1. Check whether this change affects any loaded project's disk-backed
+            //    packages (e.g. new/removed `.not` modules or component entries).
+            for (proj_key, project) in &state.projects {
+                let Some(pkg_env) = project.package_env() else {
+                    continue;
+                };
+                for (pkg_id, comps) in &pkg_env.package_components {
+                    if pkg_id.as_str().starts_with("git+") {
+                        continue;
+                    }
+                    let Some(pkg_root) = comps.fs_root.as_deref() else {
+                        continue;
+                    };
+                    let canon_pkg_root = canonical_or_norm(pkg_root);
+                    if !snap.canon_fs.starts_with(&canon_pkg_root) {
+                        continue;
+                    }
+                    let is_not = snap.canon_fs.extension().is_some_and(|e| e == "not");
+                    let is_js_like = snap
+                        .canon_fs
+                        .extension()
+                        .is_some_and(|e| e == "js" || e == "mjs");
+                    let matches_existing_entry = comps.by_name.values().any(|c| {
+                        c.fs_entry_path
+                            .as_deref()
+                            .is_some_and(|p| canonical_or_norm(p) == snap.canon_fs)
+                    });
+                    let needs_ctx = (is_not
+                        && (!snap.exists || !project.fs_to_rels.contains_key(&snap.canon_fs)))
+                        || (!snap.exists && matches_existing_entry)
+                        || (snap.exists
+                            && is_component_entry_candidate(&canon_pkg_root, &snap.canon_fs)
+                            && !matches_existing_entry)
+                        || (snap.typ != FileChangeType::CHANGED && is_js_like);
+                    if needs_ctx {
+                        projects_needing_context_sync.insert(proj_key.clone());
+                    } else if !snap.is_source {
+                        projects_needing_data_refresh.insert(proj_key.clone());
+                    }
+                }
+            }
+
+            // 2. Apply workspace / `path+` dependency source file changes.
+            if snap.is_source {
+                let mut affected_keys: BTreeSet<ProjectKey> = state
+                    .projects
+                    .iter()
+                    .filter(|(_, p)| {
+                        p.fs_to_rels.contains_key(&snap.canon_fs)
+                            || p.uri_to_rel.contains_key(&snap.uri)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+
+                let mut primary_key: Option<ProjectKey> = None;
+                if snap.exists && snap.canon_fs.starts_with(&canon_root) {
+                    let (pk, stale) = state.ensure_project_for_uri(&snap.uri, &open_docs);
+                    all_updates.extend(state.clear_stale_diagnostics(stale));
+                    affected_keys.insert(pk.clone());
+                    primary_key = Some(pk);
+                }
+
+                for proj_key in affected_keys {
+                    let LspState {
+                        projects,
+                        published,
+                        ..
+                    } = &mut *state;
+                    let Some(project) = projects.get_mut(&proj_key) else {
+                        continue;
+                    };
+
+                    if snap.exists
+                        && let Some(ref text) = snap.text
+                    {
+                        if primary_key.as_ref() == Some(&proj_key)
+                            && !project.fs_to_rels.contains_key(&snap.canon_fs)
+                        {
+                            project.register_uri(&snap.uri, Some(&snap.canon_fs));
+                        }
+                        let mut rels: BTreeSet<String> = project
+                            .fs_to_rels
+                            .get(&snap.canon_fs)
+                            .cloned()
+                            .unwrap_or_default();
+                        if rels.is_empty()
+                            && let Some(rel) = project.uri_to_rel.get(&snap.uri)
+                        {
+                            rels.insert(rel.clone());
+                        }
+                        let targets = project_diag_targets.entry(proj_key).or_default();
+                        for rel in rels {
+                            let old_anchors = if !rel.ends_with(".not") {
+                                project
+                                    .session
+                                    .document_summary(&rel)
+                                    .map(|s| s.anchors.clone())
+                            } else {
+                                None
+                            };
+                            let was_present = project.session.has_file(&rel);
+                            project.disk_sources.insert(rel.clone(), Arc::clone(text));
+                            project.apply_effective_source(&rel, &open_docs);
+                            project.load_reachable_disk_deps(&rel, &open_docs);
+
+                            targets.push(rel.clone());
+                            if rel.ends_with(".not") {
+                                targets.extend(project.dependents_of_not(&rel));
+                            } else {
+                                let new_anchors = project
+                                    .session
+                                    .document_summary(&rel)
+                                    .map(|s| s.anchors.clone());
+                                if !was_present || old_anchors != new_anchors {
+                                    targets.extend(project.linkers_to_file(&rel));
+                                }
+                            }
+                        }
+                    } else if !open_docs.contains_key(&snap.uri) {
+                        let mut rels: BTreeSet<String> = project
+                            .fs_to_rels
+                            .get(&snap.canon_fs)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(rel) = project.uri_to_rel.get(&snap.uri) {
+                            rels.insert(rel.clone());
+                        }
+                        let targets = project_diag_targets.entry(proj_key).or_default();
+                        for rel in &rels {
+                            if rel.ends_with(".not") {
+                                targets.extend(project.dependents_of_not(rel));
+                            } else {
+                                targets.extend(project.linkers_to_file(rel));
+                            }
+                        }
+                        for rel in rels {
+                            project.remove_module_entry(&rel, &snap.uri);
+                        }
+                        if published.remove(&snap.uri).is_some() {
+                            all_updates.push((snap.uri.clone(), Vec::new(), None));
+                        }
+                    }
+                }
+
+                if !snap.exists && !open_docs.contains_key(&snap.uri) {
+                    state.uri_primary_project.remove(&snap.uri);
+                }
+            } else {
+                for (proj_key, project) in &state.projects {
+                    if snap.canon_fs.starts_with(canonical_or_norm(&project.vroot)) {
+                        projects_needing_data_refresh.insert(proj_key.clone());
+                    }
+                }
+            }
+        }
+
+        // 3. Re-sync `ProjectContext` only for projects whose package graph or
+        //    component entries changed.
+        if !projects_needing_context_sync.is_empty() {
+            let mut cache = ManifestCache::new();
+            for proj_key in projects_needing_context_sync {
+                let (changed, stale_uris) = {
+                    let Some(project) = state.projects.get_mut(&proj_key) else {
+                        continue;
+                    };
+                    project.sync_context(&open_docs, &mut cache)
+                };
+                all_updates.extend(state.clear_stale_diagnostics(stale_uris));
+                if changed
+                    && let Some(project) = state.projects.get(&proj_key)
+                {
+                    project_diag_targets
+                        .entry(proj_key)
+                        .or_default()
+                        .extend(project.files.keys().cloned());
+                }
+            }
+        }
+
+        // 4. Refresh tracked data files for projects touched by non-source changes.
+        for proj_key in projects_needing_data_refresh {
+            if let Some(project) = state.projects.get_mut(&proj_key) {
+                project.refresh_tracked_data();
+            }
+        }
+
+        // 5. Collect diffed diagnostic updates for affected files.
+        for (proj_key, targets) in project_diag_targets {
+            let LspState {
+                projects,
+                published,
+                ..
+            } = &mut *state;
+            if let Some(project) = projects.get(&proj_key) {
+                all_updates.extend(project.collect_diagnostic_updates(
+                    published,
+                    targets,
+                    None,
+                    &open_versions,
+                ));
+            }
+        }
+
+        Some(all_updates)
+    }
+}
+
 /// Load any missing on-disk `.not` files imported by a transient `renderDocument`
 /// payload into Layer 1 without mutating the target document itself (`L3`).
 fn load_transient_disk_not_deps(
@@ -3087,16 +3592,22 @@ fn progress_pct_for_work(done: usize, total: usize) -> u32 {
 
 /// Lane 2: background / watched-file multi-project workspace synchronization
 /// & incremental diagnostic diff publication (`L1`, `L2`).
+#[allow(clippy::too_many_arguments)]
 async fn sync_vault_from_disk(
     client: &Client,
     state_lock: &Arc<tokio::sync::Mutex<LspState>>,
     documents_lock: &Arc<tokio::sync::Mutex<HashMap<Url, OpenDocument>>>,
+    watched_sync: &Arc<WatchedSyncBarrier>,
     root: &Path,
     config_path: Option<&Path>,
     report_progress: bool,
+    sync_guard: Option<WatchedSyncGuard>,
 ) {
     const MAX_UNTHROTTLED_PROJECT_REPORTS: usize = 50;
     const FILE_PROGRESS_MIN_CHUNK: usize = 16;
+
+    let sync_ticket = sync_guard.as_ref().map(|g| g.ticket);
+    let scan_gen = sync_ticket.unwrap_or_else(|| watched_sync.current_ticket());
 
     let token = NumberOrString::String("notist/vault-index".into());
     if report_progress {
@@ -3247,106 +3758,140 @@ async fn sync_vault_from_disk(
 
         let deferred_rels_for_chunks: Option<Vec<String>> = {
             let mut state = state_lock.lock().await;
+            let superseded_by_full_sync =
+                sync_ticket.is_none() && state.full_sync_gen > scan_gen;
             let (stale_from_ctx, all_rels_for_proj) = {
                 let LspState {
                     projects,
                     uri_primary_project,
+                    watched_file_gen,
                     ..
                 } = &mut *state;
                 let project = projects
                     .entry(key.clone())
                     .or_insert_with(|| ProjectLspState::new(key.clone()));
 
-                // 1. Sync `ProjectContext` FIRST (loads `dep_modules` under canonical
-                //    package keys while preserving active Layer 2 open overlays!).
-                let (_, stale_ctx_uris) = project.sync_context(&open_docs, &mut manifest_cache);
+                if superseded_by_full_sync {
+                    (Vec::new(), project.files.keys().cloned().collect())
+                } else {
+                    // 1. Sync `ProjectContext` FIRST (loads `dep_modules` under canonical
+                    //    package keys while preserving active Layer 2 open overlays!).
+                    let (_, stale_ctx_uris) = project.sync_context(&open_docs, &mut manifest_cache);
 
-                let dep_fs_set: BTreeSet<PathBuf> = project
-                    .context
-                    .as_ref()
-                    .map(|c| c.dep_fs_to_module_key().into_keys().collect())
-                    .unwrap_or_default();
+                    let dep_fs_set: BTreeSet<PathBuf> = project
+                        .context
+                        .as_ref()
+                        .map(|c| c.dep_fs_to_module_key().into_keys().collect())
+                        .unwrap_or_default();
 
-                let mut live_rels: BTreeSet<String> = BTreeSet::new();
-                let mut entries: Vec<(String, Arc<str>)> = Vec::new();
+                    let mut live_rels: BTreeSet<String> = BTreeSet::new();
+                    let mut entries: Vec<(String, Arc<str>)> = Vec::new();
 
-                // Preserve canonical dependency module keys (always Layer 2 > Layer 1).
-                if let Some(env) = project.package_env().cloned() {
-                    for dep_mod in &env.dep_modules {
-                        live_rels.insert(dep_mod.module_key.clone());
-                        let effective = project
-                            .files
-                            .get(&dep_mod.module_key)
-                            .and_then(|u| open_docs.get(u))
-                            .map(|d| Arc::clone(&d.source))
-                            .unwrap_or_else(|| Arc::clone(&dep_mod.source));
-                        entries.push((dep_mod.module_key.clone(), effective));
+                    // Preserve canonical dependency module keys (always Layer 2 > Layer 1).
+                    if let Some(env) = project.package_env().cloned() {
+                        for dep_mod in &env.dep_modules {
+                            live_rels.insert(dep_mod.module_key.clone());
+                            let effective = project
+                                .files
+                                .get(&dep_mod.module_key)
+                                .and_then(|u| open_docs.get(u))
+                                .map(|d| Arc::clone(&d.source))
+                                .unwrap_or_else(|| Arc::clone(&dep_mod.source));
+                            entries.push((dep_mod.module_key.clone(), effective));
+                        }
                     }
+
+                    // 2. Apply open editor overlays belonging to this project (Layer 2).
+                    for (uri, doc) in &open_docs {
+                        if uri_primary_project.get(uri) != Some(&key) {
+                            continue;
+                        }
+                        let fs_path = uri.to_file_path().ok();
+                        if let Some(rel) = project.register_uri(uri, fs_path.as_deref())
+                            && live_rels.insert(rel.clone())
+                        {
+                            entries.push((rel, Arc::clone(&doc.source)));
+                        }
+                    }
+
+                    // 3. Apply discovered disk files owned by this project (Layer 1, skipping
+                    //    open overlays, embedded dependency modules, and any file already
+                    //    updated by a newer watched-file sync!).
+                    for (fs_path, uri, text) in disk_list {
+                        if dep_fs_set.contains(&fs_path) {
+                            continue;
+                        }
+                        let rel = path_to_rel_under_vroot(&project.vroot, &fs_path);
+                        if rel.is_empty() {
+                            continue;
+                        }
+                        if watched_file_gen.get(&fs_path).copied().unwrap_or(0) > scan_gen {
+                            if let Some(existing) = project.disk_sources.get(&rel)
+                                && !open_docs.contains_key(&uri)
+                                && live_rels.insert(rel.clone())
+                            {
+                                entries.push((rel, Arc::clone(existing)));
+                            }
+                            continue;
+                        }
+                        project.disk_sources.insert(rel.clone(), Arc::clone(&text));
+                        project.uri_to_rel.insert(uri.clone(), rel.clone());
+                        project.files.insert(rel.clone(), uri.clone());
+                        project
+                            .fs_to_rels
+                            .entry(fs_path)
+                            .or_default()
+                            .insert(rel.clone());
+                        if open_docs.contains_key(&uri) {
+                            continue;
+                        }
+                        if live_rels.insert(rel.clone()) {
+                            entries.push((rel, text));
+                        }
+                    }
+
+                    // 4. Remove stale files deleted from disk and collect URIs to clear diagnostics,
+                    //    preserving files created by a newer watched-file sync.
+                    let mut stale_uris = stale_ctx_uris;
+                    let mut stale_rels: Vec<(String, Url)> = Vec::new();
+                    for (rel, uri) in &project.files {
+                        if live_rels.contains(rel) {
+                            continue;
+                        }
+                        let newer_watched = uri
+                            .to_file_path()
+                            .ok()
+                            .map(|p| canonical_or_norm(&p))
+                            .is_some_and(|canon| {
+                                watched_file_gen.get(&canon).copied().unwrap_or(0) > scan_gen
+                            });
+                        if newer_watched {
+                            if let Some(existing) = project.disk_sources.get(rel)
+                                && live_rels.insert(rel.clone())
+                            {
+                                entries.push((rel.clone(), Arc::clone(existing)));
+                            }
+                            continue;
+                        }
+                        stale_rels.push((rel.clone(), uri.clone()));
+                    }
+                    for (rel, uri) in stale_rels {
+                        project.remove_module_entry(&rel, &uri);
+                        stale_uris.push(uri);
+                    }
+
+                    project.session.sync_source_files(
+                        entries.iter().map(|(p, s)| (p.as_str(), Arc::clone(s))),
+                    );
+                    // Re-assert Layer 2 overlays across all mapped files in this project.
+                    let mapped_rels: Vec<String> = project.files.keys().cloned().collect();
+                    for rel in mapped_rels {
+                        project.apply_effective_source(&rel, &open_docs);
+                    }
+                    project.refresh_tracked_data();
+                    project.session.evict(64);
+                    (stale_uris, live_rels.into_iter().collect::<Vec<_>>())
                 }
-
-                // 2. Apply open editor overlays belonging to this project (Layer 2).
-                for (uri, doc) in &open_docs {
-                    if uri_primary_project.get(uri) != Some(&key) {
-                        continue;
-                    }
-                    let fs_path = uri.to_file_path().ok();
-                    if let Some(rel) = project.register_uri(uri, fs_path.as_deref())
-                        && live_rels.insert(rel.clone())
-                    {
-                        entries.push((rel, Arc::clone(&doc.source)));
-                    }
-                }
-
-                // 3. Apply discovered disk files owned by this project (Layer 1, skipping open overlays
-                //    and never duplicating embedded dependency package files as plain workspace keys!).
-                for (fs_path, uri, text) in disk_list {
-                    if dep_fs_set.contains(&fs_path) {
-                        continue;
-                    }
-                    let rel = path_to_rel_under_vroot(&project.vroot, &fs_path);
-                    if rel.is_empty() {
-                        continue;
-                    }
-                    project.disk_sources.insert(rel.clone(), Arc::clone(&text));
-                    project.uri_to_rel.insert(uri.clone(), rel.clone());
-                    project.files.insert(rel.clone(), uri.clone());
-                    project
-                        .fs_to_rels
-                        .entry(fs_path)
-                        .or_default()
-                        .insert(rel.clone());
-                    if open_docs.contains_key(&uri) {
-                        continue;
-                    }
-                    if live_rels.insert(rel.clone()) {
-                        entries.push((rel, text));
-                    }
-                }
-
-                // 4. Remove stale files deleted from disk and collect URIs to clear diagnostics.
-                let mut stale_uris = stale_ctx_uris;
-                let stale_rels: Vec<(String, Url)> = project
-                    .files
-                    .iter()
-                    .filter(|(rel, _)| !live_rels.contains(*rel))
-                    .map(|(rel, uri)| (rel.clone(), uri.clone()))
-                    .collect();
-                for (rel, uri) in stale_rels {
-                    project.remove_module_entry(&rel, &uri);
-                    stale_uris.push(uri);
-                }
-
-                project
-                    .session
-                    .sync_source_files(entries.iter().map(|(p, s)| (p.as_str(), Arc::clone(s))));
-                // Re-assert Layer 2 overlays across all mapped files in this project.
-                let mapped_rels: Vec<String> = project.files.keys().cloned().collect();
-                for rel in mapped_rels {
-                    project.apply_effective_source(&rel, &open_docs);
-                }
-                project.refresh_tracked_data();
-                project.session.evict(64);
-                (stale_uris, live_rels.into_iter().collect::<Vec<_>>())
             };
 
             updates.extend(state.clear_stale_diagnostics(stale_from_ctx));
@@ -3441,6 +3986,14 @@ async fn sync_vault_from_disk(
         completed_weight += weight;
     }
 
+    if let Some(ticket) = sync_ticket {
+        let mut state = state_lock.lock().await;
+        state.full_sync_gen = state.full_sync_gen.max(ticket);
+    }
+    // All project state updates are committed; unblock waiting preview requests
+    // before flushing diagnostic notifications.
+    drop(sync_guard);
+
     if report_progress && total > 0 {
         send_progress_report(client, &token, "Publishing diagnostics…".into(), 95).await;
     }
@@ -3461,6 +4014,130 @@ async fn sync_vault_from_disk(
             })
             .await;
     }
+}
+
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn update_file(&mut self, rel_path: &str, bytes: &[u8]) {
+        self.update(&(rel_path.len() as u64).to_le_bytes());
+        self.update(rel_path.as_bytes());
+        self.update(&[0xff]);
+        self.update(&(bytes.len() as u64).to_le_bytes());
+        self.update(bytes);
+        self.update(&[0x00]);
+    }
+
+    fn finish_hex(self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+fn is_rel_under_dir(rel: &str, dir: &str) -> bool {
+    rel == dir
+        || rel
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn component_owns_asset_for_hash(
+    comps: &PackageComponents,
+    comp: &ResolvedPackageComponent,
+    pkg_rel: &str,
+) -> bool {
+    if pkg_rel == comp.pkg_entry_rel {
+        return true;
+    }
+    for other in comps.by_name.values() {
+        if other.name == comp.name {
+            continue;
+        }
+        if pkg_rel == other.pkg_entry_rel {
+            return false;
+        }
+        if let Some(other_dir) = other.pkg_entry_rel.strip_suffix("/index.js")
+            && !is_rel_under_dir(&comp.pkg_entry_rel, other_dir)
+            && is_rel_under_dir(pkg_rel, other_dir)
+        {
+            return false;
+        }
+        if let Some(other_dir) = other.pkg_asset_dir.as_deref()
+            && other_dir != "components"
+            && comp.pkg_asset_dir.as_deref() != Some(other_dir)
+            && !is_rel_under_dir(&comp.pkg_entry_rel, other_dir)
+            && is_rel_under_dir(pkg_rel, other_dir)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn compute_package_component_asset_hash(
+    comps: &PackageComponents,
+    comp: &ResolvedPackageComponent,
+    files: &dyn FileTree,
+    asset_pairs: &[(String, String)],
+) -> Option<String> {
+    let mut rels: Vec<&str> = asset_pairs
+        .iter()
+        .map(|(pkg_rel, _)| pkg_rel.as_str())
+        .filter(|pkg_rel| component_owns_asset_for_hash(comps, comp, pkg_rel))
+        .collect();
+    rels.sort_unstable();
+    rels.dedup();
+    if rels.is_empty() {
+        return None;
+    }
+    let mut hasher = Fnv1a64::new();
+    let mut hashed_any = false;
+    for pkg_rel in rels {
+        if let Ok(bytes) = files.read(pkg_rel) {
+            hasher.update_file(pkg_rel, &bytes);
+            hashed_any = true;
+        }
+    }
+    hashed_any.then(|| hasher.finish_hex())
+}
+
+fn compute_local_component_asset_hash(
+    vroot: &Path,
+    rooted_vroot: Option<&RootedDir>,
+    entry_path: &str,
+) -> Option<String> {
+    let rooted = rooted_vroot?;
+    let mut hasher = Fnv1a64::new();
+    let mut hashed_any = false;
+    if let Some(comp_dir) = entry_path.strip_suffix("/index.js") {
+        let tree = DiskFileTree::new(vroot.to_path_buf());
+        let mut rels = tree.list_files_under_explicit_dir(comp_dir).ok()?;
+        rels.sort();
+        rels.dedup();
+        for rel in rels {
+            if let Ok(bytes) = rooted.read_bounded(&rel, MAX_READ_BYTES) {
+                hasher.update_file(&rel, &bytes);
+                hashed_any = true;
+            }
+        }
+    } else if let Ok(bytes) = rooted.read_bounded(entry_path, MAX_READ_BYTES) {
+        hasher.update_file(entry_path, &bytes);
+        hashed_any = true;
+    }
+    hashed_any.then(|| hasher.finish_hex())
 }
 
 struct PlannedPreviewAssets {
@@ -3492,13 +4169,14 @@ fn plan_preview_assets(
             package_env.and_then(|env| env.resolve_component(&module_path, &name))
         {
             let mut component_ready = false;
+            let mut asset_hash = None;
             match comps.collect_assets_for(&[comp.name.as_str()]) {
                 Ok(asset_pairs) => {
                     if let Some(files) = &comps.files {
                         let mut claim_ok = true;
-                        for (pkg_rel, mount_rel) in asset_pairs {
+                        for (pkg_rel, mount_rel) in &asset_pairs {
                             if let Err(err) = publish_plan.claim(
-                                &mount_rel,
+                                mount_rel,
                                 PublishOwner::ComponentAsset {
                                     component: comp.name.clone(),
                                     source: pkg_rel.clone(),
@@ -3510,9 +4188,9 @@ fn plan_preview_assets(
                                 break;
                             }
                             authorized_assets.insert(
-                                mount_rel,
+                                mount_rel.clone(),
                                 AuthorizedPackageAsset {
-                                    rel: pkg_rel,
+                                    rel: pkg_rel.clone(),
                                     files: Arc::clone(files),
                                 },
                             );
@@ -3528,6 +4206,12 @@ fn plan_preview_assets(
                                 .is_ok()
                         {
                             component_ready = true;
+                            asset_hash = compute_package_component_asset_hash(
+                                comps,
+                                comp,
+                                files.as_ref(),
+                                &asset_pairs,
+                            );
                         }
                     }
                 }
@@ -3544,6 +4228,7 @@ fn plan_preview_assets(
                 name,
                 entry_path: component_ready.then(|| comp.mount_entry_rel.clone()),
                 script_candidates: vec![comp.mount_entry_rel.clone()],
+                asset_hash,
             });
         } else {
             let tag = web_component_tag(&module_path, &name);
@@ -3557,6 +4242,9 @@ fn plan_preview_assets(
                             .is_some_and(|dir| dir.exists_regular_file(cand))
                 })
                 .cloned();
+            let asset_hash = entry_path.as_deref().and_then(|entry| {
+                compute_local_component_asset_hash(vroot, rooted_vroot.as_ref(), entry)
+            });
             // Align fallback with HTML/SSG (`L4`): ONLY register a custom element tag
             // when a real JS module entry exists! Otherwise `notist-html` emits the
             // unified semantic fallback (`<div class="notist-component-fallback">`).
@@ -3569,6 +4257,7 @@ fn plan_preview_assets(
                 name,
                 entry_path,
                 script_candidates,
+                asset_hash,
             });
         }
     }

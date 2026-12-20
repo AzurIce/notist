@@ -186,10 +186,14 @@ impl Lsp {
     }
 
     fn watched_files_changed(&mut self) {
+        self.watched_files_changed_events(json!([]));
+    }
+
+    fn watched_files_changed_events(&mut self, changes: Value) {
         self.send(json!({
             "jsonrpc": "2.0",
             "method": "workspace/didChangeWatchedFiles",
-            "params": { "changes": [] }
+            "params": { "changes": changes }
         }));
     }
 
@@ -2946,5 +2950,379 @@ fn wikilink_resolution_disambiguation_quickfixes_preview_and_completions_in_lsp(
         String::from_utf8_lossy(&out.stderr).trim().is_empty(),
         "expected zero warnings from notist check on valid wikilink, got: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn component_asset_hash_tracks_entry_and_sibling_assets_with_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let comp_pkg = root.join("__Notist/components");
+    let pele_pkg = root.join("__Notist/pele");
+    std::fs::create_dir_all(comp_pkg.join("components/alpha")).unwrap();
+    std::fs::create_dir_all(comp_pkg.join("components/beta")).unwrap();
+    std::fs::create_dir_all(pele_pkg.join("components/diagram")).unwrap();
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+
+    std::fs::write(
+        root.join("Notist.toml"),
+        r#"[package]
+name = "vault"
+
+[dependencies]
+components = { path = "./__Notist/components" }
+pele = { path = "./__Notist/pele" }
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        comp_pkg.join("Notist.toml"),
+        "[package]\nname = \"components\"\nentry = \"lib.not\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        comp_pkg.join("lib.not"),
+        "fn alpha() -> Block;\nfn beta() -> Block;\nfn ghost() -> Block;\n",
+    )
+    .unwrap();
+    let alpha_entry = comp_pkg.join("components/alpha/index.js");
+    let alpha_helper = comp_pkg.join("components/alpha/helper.js");
+    let alpha_css = comp_pkg.join("components/alpha/style.css");
+    std::fs::write(
+        &alpha_entry,
+        "import { label } from './helper.js';\nexport default class Alpha extends HTMLElement { connectedCallback() { this.textContent = label; } }\n",
+    )
+    .unwrap();
+    std::fs::write(&alpha_helper, "export const label = 'alpha-v1';\n").unwrap();
+    std::fs::write(
+        comp_pkg.join("components/beta/index.js"),
+        "export default class Beta extends HTMLElement {}\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        pele_pkg.join("Notist.toml"),
+        "[package]\nname = \"pele\"\nentry = \"lib.not\"\n",
+    )
+    .unwrap();
+    std::fs::write(pele_pkg.join("lib.not"), "fn diagram() -> Block;\n").unwrap();
+    std::fs::write(
+        pele_pkg.join("components/diagram/index.js"),
+        "export default class Diagram extends HTMLElement {}\n",
+    )
+    .unwrap();
+
+    let doc_path = root.join("notes/doc.md");
+    let doc_src = concat!(
+        "#import \"components\": alpha, beta, ghost\n",
+        "#import \"pele\": diagram\n\n",
+        "#alpha()\n\n",
+        "#beta()\n\n",
+        "#diagram()\n\n",
+        "#ghost()\n",
+    );
+    std::fs::write(&doc_path, doc_src).unwrap();
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized(root);
+    let open_diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(open_diags["params"]["diagnostics"], json!([]));
+
+    let fetch_hashes = |server: &mut Lsp, base_id: u64| -> (Value, Value) {
+        let eval = server.request(base_id, "notist/evalWidgets", json!({ "uri": doc_uri }));
+        let render = server.request(
+            base_id + 1,
+            "notist/renderDocument",
+            json!({ "uri": doc_uri }),
+        );
+        (eval["result"]["components"].clone(), render["result"]["components"].clone())
+    };
+    let hash_of = |comps: &Value, name: &str| -> Option<String> {
+        comps
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+            .get("assetHash")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    };
+
+    // 1. Initial `evalWidgets` and `renderDocument` return identical 16-char hex hashes,
+    //    and omit `assetHash` for components without a JS entry.
+    let (eval0, render0) = fetch_hashes(&mut server, 10);
+    let alpha0 = hash_of(&eval0, "alpha").expect("alpha assetHash");
+    let beta0 = hash_of(&eval0, "beta").expect("beta assetHash");
+    let diagram0 = hash_of(&eval0, "diagram").expect("diagram assetHash");
+    assert_eq!(alpha0.len(), 16);
+    assert!(alpha0.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(Some(alpha0.clone()), hash_of(&render0, "alpha"));
+    assert_eq!(Some(beta0.clone()), hash_of(&render0, "beta"));
+    assert_eq!(Some(diagram0.clone()), hash_of(&render0, "diagram"));
+    assert!(hash_of(&eval0, "ghost").is_none());
+    assert!(hash_of(&render0, "ghost").is_none());
+
+    // 2. Editing `alpha/index.js` changes ONLY `alpha`'s `assetHash`;
+    //    same-package `beta` and cross-package `diagram` stay identical.
+    std::fs::write(
+        &alpha_entry,
+        "import { label } from './helper.js';\nexport default class Alpha extends HTMLElement { connectedCallback() { this.textContent = label + '!'; } }\n",
+    )
+    .unwrap();
+    let (eval1, render1) = fetch_hashes(&mut server, 20);
+    let alpha1 = hash_of(&eval1, "alpha").expect("alpha assetHash after entry edit");
+    assert_ne!(alpha1, alpha0);
+    assert_eq!(Some(alpha1.clone()), hash_of(&render1, "alpha"));
+    assert_eq!(hash_of(&eval1, "beta"), Some(beta0.clone()));
+    assert_eq!(hash_of(&render1, "beta"), Some(beta0.clone()));
+    assert_eq!(hash_of(&eval1, "diagram"), Some(diagram0.clone()));
+    assert_eq!(hash_of(&render1, "diagram"), Some(diagram0.clone()));
+
+    // 3. Editing sibling `alpha/helper.js` changes ONLY `alpha`'s `assetHash`.
+    std::fs::write(&alpha_helper, "export const label = 'alpha-v2';\n").unwrap();
+    let (eval2, render2) = fetch_hashes(&mut server, 30);
+    let alpha2 = hash_of(&eval2, "alpha").expect("alpha assetHash after helper edit");
+    assert_ne!(alpha2, alpha1);
+    assert_eq!(Some(alpha2.clone()), hash_of(&render2, "alpha"));
+    assert_eq!(hash_of(&eval2, "beta"), Some(beta0.clone()));
+    assert_eq!(hash_of(&eval2, "diagram"), Some(diagram0.clone()));
+
+    // 4. Adding a new sibling asset (`alpha/style.css`) changes ONLY `alpha`'s `assetHash`,
+    //    and removing it restores the previous hash deterministically.
+    std::fs::write(&alpha_css, ":host { display: block; }\n").unwrap();
+    let (eval3, render3) = fetch_hashes(&mut server, 40);
+    let alpha3 = hash_of(&eval3, "alpha").expect("alpha assetHash after adding css");
+    assert_ne!(alpha3, alpha2);
+    assert_eq!(Some(alpha3.clone()), hash_of(&render3, "alpha"));
+    assert_eq!(hash_of(&eval3, "beta"), Some(beta0.clone()));
+    assert_eq!(hash_of(&eval3, "diagram"), Some(diagram0.clone()));
+
+    std::fs::remove_file(&alpha_css).unwrap();
+    let (eval4, render4) = fetch_hashes(&mut server, 50);
+    assert_eq!(hash_of(&eval4, "alpha"), Some(alpha2.clone()));
+    assert_eq!(hash_of(&render4, "alpha"), Some(alpha2));
+    assert_eq!(hash_of(&eval4, "beta"), Some(beta0));
+    assert_eq!(hash_of(&eval4, "diagram"), Some(diagram0));
+}
+
+#[test]
+fn did_change_watched_files_sync_barrier_eliminates_stale_eval_and_render_race() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let pkg_dir = root.join("pkg");
+    std::fs::create_dir_all(pkg_dir.join("components")).unwrap();
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+
+    std::fs::write(
+        root.join("Notist.toml"),
+        "[package]\nname = \"vault\"\n\n[dependencies]\npkg = { path = \"./pkg\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("Notist.toml"),
+        "[package]\nname = \"pkg\"\nentry = \"lib.not\"\n",
+    )
+    .unwrap();
+    let pkg_lib_path = pkg_dir.join("lib.not");
+    std::fs::write(
+        &pkg_lib_path,
+        "fn badge() -> Inline { strong(text(\"pkg-init\")) }\nfn fresh() -> Block;\n",
+    )
+    .unwrap();
+
+    let local_lib_path = root.join("local.not");
+    std::fs::write(
+        &local_lib_path,
+        "fn tag_line() -> Inline { text(\"local-init\") }\n",
+    )
+    .unwrap();
+
+    // Populate many vault files so a full vault scan takes non-trivial time,
+    // exercising the synchronization barrier under real `spawn_blocking` latency.
+    for i in 0..80 {
+        std::fs::write(
+            root.join(format!("notes/filler_{i:03}.md")),
+            format!("# Filler {i}\n\nParagraph content for note {i}.\n"),
+        )
+        .unwrap();
+    }
+
+    let doc_path = root.join("notes/main.md");
+    let doc_src = concat!(
+        "#import \"pkg\": badge, fresh\n",
+        "#import \"../local.not\": tag_line\n\n",
+        "Pkg: #badge()\n\n",
+        "Local: #tag_line()\n\n",
+        "#fresh()\n",
+    );
+    std::fs::write(&doc_path, doc_src).unwrap();
+
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let pkg_lib_uri = url::Url::from_file_path(&pkg_lib_path).unwrap().to_string();
+    let local_lib_uri = url::Url::from_file_path(&local_lib_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized_with_capabilities(
+        root,
+        json!({ "window": { "workDoneProgress": true } }),
+    );
+    server.until(|m| m["method"] == "$/progress" && m["params"]["value"]["kind"] == "end");
+    let open_diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(open_diags["params"]["diagnostics"], json!([]));
+
+    // 1. Targeted `didChangeWatchedFiles` on `pkg/lib.not` and `local.not` followed
+    //    immediately (0ms) by `evalWidgets` and `renderDocument` must consistently see
+    //    the latest content.
+    let mut next_id = 100u64;
+    for i in 1..=8 {
+        let pkg_marker = format!("pkg-rev-{i}");
+        let local_marker = format!("local-rev-{i}");
+        std::fs::write(
+            &pkg_lib_path,
+            format!("fn badge() -> Inline {{ strong(text(\"{pkg_marker}\")) }}\nfn fresh() -> Block;\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &local_lib_path,
+            format!("fn tag_line() -> Inline {{ text(\"{local_marker}\") }}\n"),
+        )
+        .unwrap();
+        server.watched_files_changed_events(json!([
+            { "uri": pkg_lib_uri, "type": 2 },
+            { "uri": local_lib_uri, "type": 2 }
+        ]));
+        let eval = server.request(next_id, "notist/evalWidgets", json!({ "uri": doc_uri }));
+        let render = server.request(next_id + 1, "notist/renderDocument", json!({ "uri": doc_uri }));
+        next_id += 2;
+
+        let eval_pkg_html = eval["result"]["widgets"][0]["html"].as_str().unwrap();
+        let eval_local_html = eval["result"]["widgets"][1]["html"].as_str().unwrap();
+        let render_html = render["result"]["html"].as_str().unwrap();
+        assert!(
+            eval_pkg_html.contains(&pkg_marker),
+            "iteration {i}: evalWidgets read stale pkg/lib.not: {eval_pkg_html}"
+        );
+        assert!(
+            eval_local_html.contains(&local_marker),
+            "iteration {i}: evalWidgets read stale local.not: {eval_local_html}"
+        );
+        assert!(
+            render_html.contains(&pkg_marker) && render_html.contains(&local_marker),
+            "iteration {i}: renderDocument read stale module: {render_html}"
+        );
+    }
+
+    // 2. Broad `didChangeWatchedFiles` (`changes: []`, triggering full `sync_vault_from_disk`)
+    //    followed immediately (0ms) by `evalWidgets` and `renderDocument` must still wait
+    //    for disk sync completion rather than returning stale snapshots.
+    for i in 1..=5 {
+        let local_marker = format!("local-full-{i}");
+        let pkg_marker = format!("pkg-full-{i}");
+        std::fs::write(
+            &local_lib_path,
+            format!("fn tag_line() -> Inline {{ text(\"{local_marker}\") }}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &pkg_lib_path,
+            format!("fn badge() -> Inline {{ strong(text(\"{pkg_marker}\")) }}\nfn fresh() -> Block;\n"),
+        )
+        .unwrap();
+        server.watched_files_changed();
+        let eval = server.request(next_id, "notist/evalWidgets", json!({ "uri": doc_uri }));
+        let render = server.request(next_id + 1, "notist/renderDocument", json!({ "uri": doc_uri }));
+        next_id += 2;
+
+        let badge_html = eval["result"]["widgets"][0]["html"].as_str().unwrap();
+        let local_html = eval["result"]["widgets"][1]["html"].as_str().unwrap();
+        let render_html = render["result"]["html"].as_str().unwrap();
+        assert!(
+            badge_html.contains(&pkg_marker),
+            "full sync iter {i}: evalWidgets stale pkg/lib.not: {badge_html}"
+        );
+        assert!(
+            local_html.contains(&local_marker),
+            "full sync iter {i}: evalWidgets stale local.not: {local_html}"
+        );
+        assert!(
+            render_html.contains(&pkg_marker) && render_html.contains(&local_marker),
+            "full sync iter {i}: renderDocument stale output: {render_html}"
+        );
+    }
+
+    // 3. Creating and then deleting a new component entry `pkg/components/fresh/index.js`
+    //    with targeted `didChangeWatchedFiles` immediately updates `package_components`,
+    //    custom element tag rendering, and `assetHash` without race.
+    let fresh_dir = pkg_dir.join("components/fresh");
+    let fresh_entry = fresh_dir.join("index.js");
+    std::fs::create_dir_all(&fresh_dir).unwrap();
+    std::fs::write(
+        &fresh_entry,
+        "export default class Fresh extends HTMLElement {}\n",
+    )
+    .unwrap();
+    let fresh_uri = url::Url::from_file_path(&fresh_entry).unwrap().to_string();
+
+    server.watched_files_changed_events(json!([
+        { "uri": fresh_uri, "type": 1 }
+    ]));
+    let eval_created = server.request(next_id, "notist/evalWidgets", json!({ "uri": doc_uri }));
+    let render_created = server.request(next_id + 1, "notist/renderDocument", json!({ "uri": doc_uri }));
+    next_id += 2;
+
+    let fresh_comp = eval_created["result"]["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "fresh")
+        .expect("fresh component");
+    assert!(
+        fresh_comp["entryPath"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("/components/fresh/index.js")),
+        "expected discovered fresh component entryPath: {fresh_comp}"
+    );
+    assert!(
+        fresh_comp["assetHash"].as_str().is_some_and(|h| h.len() == 16),
+        "expected fresh assetHash: {fresh_comp}"
+    );
+    let fresh_tag = fresh_comp["tag"].as_str().unwrap();
+    assert!(
+        eval_created["result"]["widgets"][2]["html"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("<{fresh_tag}")),
+        "expected custom element tag after creation: {eval_created}"
+    );
+    assert!(
+        render_created["result"]["html"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("<{fresh_tag}")),
+        "expected custom element tag in renderDocument after creation: {render_created}"
+    );
+
+    // Deleting the component entry immediately falls back to semantic component HTML and omits `assetHash`.
+    std::fs::remove_file(&fresh_entry).unwrap();
+    server.watched_files_changed_events(json!([
+        { "uri": fresh_uri, "type": 3 }
+    ]));
+    let eval_deleted = server.request(next_id, "notist/evalWidgets", json!({ "uri": doc_uri }));
+    let fresh_after_del = eval_deleted["result"]["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "fresh")
+        .expect("fresh component after delete");
+    assert!(
+        fresh_after_del["entryPath"].is_null(),
+        "expected null entryPath after delete: {fresh_after_del}"
+    );
+    assert!(
+        fresh_after_del.get("assetHash").is_none(),
+        "expected no assetHash after delete: {fresh_after_del}"
     );
 }

@@ -35,6 +35,7 @@ fn paging_transitions_empty_and_invalid_input() {
     success(build());
     let html = fs::read_to_string(root.join("deck.html")).unwrap();
     assert_eq!(html.matches("<article data-effect").count(), 3);
+    assert!(html.contains(notist_html::highlight::CSS));
     fs::write(&entry, "").unwrap();
     assert!(!build().status.success());
     assert_eq!(fs::read_to_string(root.join("deck.html")).unwrap(), html);
@@ -276,7 +277,8 @@ fn http_get(addr: &str, path: &str) -> (u16, String) {
         .unwrap();
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        // Avoid chunk framing splitting UTF-8 characters in this raw text reader.
+        "GET {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     let mut raw = String::new();
@@ -377,6 +379,7 @@ fn dev_server_idle_cached_and_hot_updates_css_component_resource_and_errors() {
     let (status, html) = http_get(addr, "/");
     assert_eq!(status, 200);
     assert!(html.contains("开始写作"));
+    assert!(html.contains(notist_html::highlight::CSS));
     let (rev_status, empty_rev) = http_get(addr, "/revision");
     assert_eq!(rev_status, 200);
     fs::write(root.join("talk.md"), "<!-- comment only -->\n").unwrap();

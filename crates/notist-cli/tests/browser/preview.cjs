@@ -72,13 +72,12 @@ const assert = require("node:assert/strict");
         execFileSync("which", ["chromium"], { encoding: "utf8" }).trim(),
     });
     const page = await browser.newPage({
-      offline: true,
       serviceWorkers: "block",
     });
     const origin = new URL(url.toString().trim()).origin;
     await page.route("**/*", async (route) =>
       new URL(route.request().url()).origin === origin
-        ? route.fulfill({ response: await route.fetch({ maxRedirects: 0 }) })
+        ? route.continue()
         : route.abort(),
     );
     page.setDefaultTimeout(10000);
@@ -115,7 +114,7 @@ const assert = require("node:assert/strict");
       assert.match(await failure.text(), /unknown name/);
     }
     write(entry, talk);
-    await page.waitForSelector("body[data-ready]");
+    await page.locator("main").getByText("Intro", { exact: true }).waitFor();
     await page.keyboard.press("ArrowRight");
     await page.getByText("Initial", { exact: true }).waitFor();
     write("vendor/dist/label.js", 'export default "Updated"');
@@ -139,12 +138,11 @@ const assert = require("node:assert/strict");
       const [address] = await once(server.stdout, "data");
       const base = address.toString().trim();
       const live = await browser.newPage({
-        offline: true,
         serviceWorkers: "block",
       });
       await live.route("**/*", async (route) =>
         route.request().url().startsWith(base)
-          ? route.fulfill({ response: await route.fetch({ maxRedirects: 0 }) })
+          ? route.continue()
           : route.abort(),
       );
       await live.goto(base + "#2");

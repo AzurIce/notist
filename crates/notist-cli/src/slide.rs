@@ -893,7 +893,7 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
         "title": deck.title,
         "revision": deck.revision,
         "stylesHash": deck.styles_hash,
-        "buildMs": deck.build_ms,
+        "buildMs": if dev { deck.build_ms } else { 0 },
     }))?
     .replace('<', "\\u003c");
 

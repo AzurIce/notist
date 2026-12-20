@@ -20,6 +20,7 @@ pub mod packages;
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub mod project;
 pub mod publish;
+pub mod query;
 pub mod resources;
 pub mod session;
 

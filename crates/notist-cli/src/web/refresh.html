@@ -1,0 +1,7 @@
+<script>
+ async function refresh(){
+ try{const r=await fetch("/revision");if(r.ok && await r.text()!=="REVISION")location.reload()}
+ catch{}finally{setTimeout(refresh,1200)}
+ }
+ setTimeout(refresh,1200)
+ </script>

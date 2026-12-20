@@ -312,7 +312,7 @@ my-pkg/
 - **单文件形态**：`components/<name>.js`；
 - **目录形态**：`components/<name>/index.js`；
 - **歧义硬错误**：若 `components/<name>.js` 与 `components/<name>/index.js` 同时存在，立即报错，禁止静默择一；
-- **目录级公开资产边界**：整个 `components/` 目录树会作为该包的组件公开资产根（一旦该包有组件被使用，其组件资产闭包按包相对布局发布，使 `import { render } from "../shared.js"` 或 `./worker.js` 等原生 ESM 相对导入保持有效）；包根下的 `tests/`、`README.md`、`src/` 等目录**不会**因组件自动发现而进入产物（仅当页面显式通过 `Path` 引用某个文件或通过 `[[component]]` 显式指向该目录时才会纳入 `PublishPlan`）。
+- **SSG 与 LSP 的目录级公开资产边界**：整个 `components/` 目录树会作为该包的组件公开资产根（一旦该包有组件被使用，其组件资产闭包按包相对布局发布，使 `import { render } from "../shared.js"` 或 `./worker.js` 等原生 ESM 相对导入保持有效）；包根下的 `tests/`、`README.md`、`src/` 等目录**不会**因组件自动发现而进入产物（仅当页面显式通过 `Path` 引用某个文件或通过 `[[component]]` 显式指向该目录时才会纳入 `PublishPlan`）。
 
 ### 5.2 极简显式覆写：`[[component]]`
 
@@ -329,7 +329,7 @@ V1 刻意将 `[[component]]` 限制为**仅 `name` 与 `path` 两个字段**（�
 - **`name` 为包级函数名匹配**：匹配该包（含 `lib.not` 与包内子模块）中对应名称的外部原子组件调用（清单校验阶段不解析 JS 导出或比对 `.not` 签名）；
 - **同名覆写**：若 `components/` 下同时存在自动发现的同名 `bar`，以 `[[component]]` 中的显式条目为准；
 - **缺失及不可枚举目录硬校验**：`path` 指向的文件必须实际存在于 `FileTree` 中，且其所在受限资产根必须可被完整枚举并确认入口文件落入最终发布清单（即便是点开头目录如 `.dist/chart.js`，也会通过显式资产根枚举或拒绝不可发布路径，绝不会出现“注册脚本 import 了该入口但产物里缺失该文件”的情况）；
-- **父目录随行挂载**：若 `path` 位于子目录（例如 `dist/bar.js`），其父目录 `dist/` 作为该组件的受限资产根一并发布（确保同目录 chunk、`.wasm`、`.css` 有效）；若 `path` 直接位于包根（如 `bar.js`），仅发布该单个入口文件，不暴露整个包根目录。
+- **SSG 与 LSP 的父目录随行挂载**：若 `path` 位于子目录（例如 `dist/bar.js`），其父目录 `dist/` 作为该组件的受限资产根一并发布（确保同目录 chunk、`.wasm`、`.css` 有效）；若 `path` 直接位于包根（如 `bar.js`），仅发布该单个入口文件，不暴露整个包根目录。
 
 ### 5.3 统一资产挂载前缀、共享 `PublishPlan` 与确定性标签名
 
@@ -339,9 +339,9 @@ V1 刻意将 `[[component]]` 限制为**仅 `name` 与 `path` 两个字段**（�
    ```text
    /_notist/pkgs/<pkg-slug>/<asset-rel-path>
    ```
-   - 例如 `pele` 包的 `components/diagram/index.js` 挂载在 `/_notist/pkgs/<pele-slug>/components/diagram/index.js`，同目录共享模块挂载在 `/_notist/pkgs/<pele-slug>/components/shared.js`。
+   - 例如 `pele` 包的 `components/diagram/index.js` 挂载在 `/_notist/pkgs/<pele-slug>/components/diagram/index.js`，SSG 和 LSP 的同目录共享模块挂载在 `/_notist/pkgs/<pele-slug>/components/shared.js`。
    - `<pkg-slug>` 由规范 `PackageId` 确定性派生（可读包名 + 8 位短哈希后缀，如 `pele-7f717205`）；`PublishPlan` 在落盘前统一校验自定义元素标签冲突与不同所有者写入同一输出路径的冲突，拒绝静默覆盖。
-   - 在 `notist-ssg` 与 `notist html` 中，`PublishPlan` 通过 `RootedDir` 将计划内资产复制到输出目录；在 `notist lsp` 中，`PublishPlan` 产出同一份授权白名单，编辑器预览端通过 **`notist/readPackageAsset`** 读取真实字节（含相对 ESM 导入、WASM 与图片），未引用文件与越界路径一律拒绝。
+   - `notist html` 在上述 JS 入口路径输出包含实际依赖的 Rolldown 模块，`notist slide` 将相同模块内联到单文件，详见[离线组件打包](slides.md)。SSG 发布计划内的文件。在 `notist lsp` 中，`PublishPlan` 产出授权白名单，编辑器预览端通过 **`notist/readPackageAsset`** 读取真实字节（含相对 ESM 导入、WASM 与图片），未引用文件与越界路径一律拒绝。
 2. **确定性 Custom Element 标签名与统一回退**：
    - 标签名由 **`PackageId + name`** 确定性派生（格式形如 `notist-<pkg-slug>-<kebab-name>`，满足 HTML Custom Elements 必须包含连字符且仅含小写 ASCII / 数字 / `-` 的规范）；
    - 当某组件未提供 JS 入口（`entry_path == None`）时，三端均不注册自定义元素标签，统一回退为 `<div|span class="notist-component notist-{name}" data-component="{module}::{name}">`。

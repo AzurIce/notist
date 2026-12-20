@@ -1,10 +1,13 @@
 #[cfg(not(target_arch = "wasm32"))]
+mod components;
+#[cfg(not(target_arch = "wasm32"))]
 mod config;
 #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
 mod lsp;
 #[cfg(not(target_arch = "wasm32"))]
 mod progress;
-mod query;
+#[cfg(not(target_arch = "wasm32"))]
+mod slide;
 mod timings;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -116,6 +119,10 @@ enum Command {
     Json { file: PathBuf },
     /// Select elements by id, tag, ctor, function or level, JSON out
     Query { file: PathBuf, selector: String },
+    /// Present a document or export a standalone slide deck
+    #[cfg(not(target_arch = "wasm32"))]
+    #[command(subcommand)]
+    Slide(slide::Command),
     /// Build HTML and the used component resources
     Html {
         file: PathBuf,
@@ -314,6 +321,13 @@ fn run(cli: Cli) -> ExitCode {
         Command::Core { file } => cmd_core(&file, config, evaluate, cli.offline),
         Command::Json { file } => cmd_json(&file, config, evaluate, cli.offline),
         Command::Query { file, selector } => cmd_query(&file, config, &selector, cli.offline),
+        Command::Slide(command) => match slide::run(command, config) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err:#}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Html { file, out_dir } => render_html_notc(&file, config, &out_dir, cli.offline),
         Command::Fetch => cmd_fetch(config, cli.offline),
         Command::Update { packages } => cmd_update(config, &packages, cli.offline),
@@ -579,7 +593,7 @@ fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool, offline: bool) -
         match engine.compile_file(file) {
             Ok(compiled) => match compiled.eval_entry_doc() {
                 Ok(block) => {
-                    data["core"] = query::serialize_block(&block, entry_src);
+                    data["core"] = notist::query::serialize_block(&block, entry_src);
                 }
                 Err(err) => {
                     data["evaluation_error"] = serde_json::json!(format!("{err:?}"));
@@ -638,7 +652,7 @@ fn cmd_query(file: &Path, config: Option<&Path>, selector: &str, offline: bool) 
         .first()
         .map(|f| f.source.as_ref())
         .unwrap_or("");
-    match query::select_json(&block, selector, entry_src) {
+    match notist::query::select_json(&block, selector, entry_src) {
         Ok(output) => {
             println!("{output}");
             ExitCode::SUCCESS
@@ -1306,66 +1320,6 @@ fn emit_html_source_error(path: &Path, source: &str, span: notist_core::Span, me
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn collect_rooted_dir_files(
-    rooted: &notist::RootedDir,
-    rel_dir: &Path,
-    out_prefix: &Path,
-    component_name: &str,
-    src_root: &Path,
-    publish_plan: &mut notist::PublishPlan,
-    planned_bytes: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
-    input_paths: &mut std::collections::BTreeSet<PathBuf>,
-) -> Result<(), String> {
-    let dir_abs = src_root.join(rel_dir);
-    let entries = std::fs::read_dir(&dir_abs)
-        .map_err(|e| format!("{}: {e}", dir_abs.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("{}: {e}", dir_abs.display()))?;
-        let name = entry.file_name();
-        let child_rel = rel_dir.join(&name);
-        let child_abs = src_root.join(&child_rel);
-        let meta = std::fs::symlink_metadata(&child_abs)
-            .map_err(|e| format!("{}: {e}", child_abs.display()))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "component `{component_name}` asset `{}` must not be a symlink",
-                child_abs.display()
-            ));
-        }
-        let child_out = out_prefix.join(&name);
-        if meta.is_dir() {
-            collect_rooted_dir_files(
-                rooted,
-                &child_rel,
-                &child_out,
-                component_name,
-                src_root,
-                publish_plan,
-                planned_bytes,
-                input_paths,
-            )?;
-        } else if meta.is_file() {
-            let child_rel_str = child_rel.to_string_lossy().replace('\\', "/");
-            let bytes = rooted
-                .read_bounded(&child_rel_str, notist::MAX_READ_BYTES)
-                .map_err(|e| format!("{}: {e}", child_abs.display()))?;
-            if publish_plan.claim(
-                &child_out,
-                notist::PublishOwner::ComponentAsset {
-                    component: component_name.to_owned(),
-                    source: child_abs.display().to_string(),
-                },
-                format!("local-comp:{}", canonical_or_norm(&child_abs).display()),
-            )? {
-                planned_bytes.insert(child_out, bytes);
-            }
-            input_paths.insert(canonical_or_norm(&child_abs));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn ensure_no_symlink_in_path(root: &Path, rel: &Path) -> Result<(), String> {
     let mut cur = root.to_path_buf();
     for comp in rel.components() {
@@ -1650,121 +1604,46 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline:
     }
     let mut web_components = std::collections::BTreeMap::new();
     for (module_rel, name) in &custom_nodes {
-        let (tag, entry_out) = if let Some((comps, comp)) = loaded_cfg
-            .packages
-            .as_ref()
-            .and_then(|env| env.resolve_component(module_rel, name))
-        {
-            match comps.collect_assets_for(&[comp.name.as_str()]) {
-                Ok(pkg_assets) => {
-                    if let Some(files) = &comps.files {
-                        for (pkg_rel, mount_rel) in pkg_assets {
-                            let out_path = PathBuf::from(&mount_rel);
-                            match publish_plan.claim(
-                                &out_path,
-                                notist::PublishOwner::ComponentAsset {
-                                    component: comp.name.clone(),
-                                    source: pkg_rel.clone(),
-                                },
-                                format!("pkg:{}/{}", comps.pkg_id.as_str(), pkg_rel),
-                            ) {
-                                Ok(true) => match files.read(&pkg_rel) {
-                                    Ok(bytes) => {
-                                        planned_bytes.insert(out_path, bytes.to_vec());
-                                    }
-                                    Err(err) => {
-                                        eprintln!("{err}");
-                                        return ExitCode::FAILURE;
-                                    }
-                                },
-                                Ok(false) => {}
-                                Err(err) => {
-                                    eprintln!("{err}");
-                                    return ExitCode::FAILURE;
-                                }
-                            }
-                        }
-                    }
-                }
+        let component =
+            match components::build(&compiled, loaded_cfg.packages.as_ref(), module_rel, name) {
+                Ok(Some(component)) => component,
+                Ok(None) => continue,
                 Err(err) => {
-                    eprintln!("{err}");
+                    eprintln!("{err:#}");
                     return ExitCode::FAILURE;
                 }
+            };
+        let components::Component {
+            tag,
+            entry,
+            output: entry_out,
+            inputs,
+            code,
+        } = component;
+        input_paths.extend(inputs);
+        match publish_plan.claim(
+            &entry_out,
+            notist::PublishOwner::ComponentAsset {
+                component: name.clone(),
+                source: entry.display().to_string(),
+            },
+            format!("component:{}", entry.display()),
+        ) {
+            Ok(true) => {
+                planned_bytes.insert(entry_out.clone(), code.into_bytes());
             }
-            (comp.tag.clone(), PathBuf::from(&comp.mount_entry_rel))
-        } else {
-            let module_fs = compiled
-                .files()
-                .iter()
-                .find(|f| f.virtual_path == *module_rel)
-                .map(|f| f.path.clone())
-                .unwrap_or_else(|| vroot.join(module_rel));
-            let Some(module_dir) = module_fs.parent() else {
-                continue;
-            };
-            let Ok(mod_rooted) = notist::RootedDir::open(module_dir) else {
-                continue;
-            };
-            let single_rel_str = format!("{name}.js");
-            let dir_entry_rel_str = format!("{name}/index.js");
-            let mod_rel_dir = Path::new(module_rel).parent().unwrap_or(Path::new(""));
-            let entry_out = if mod_rooted.exists_regular_file(&single_rel_str) {
-                let out_rel = PathBuf::from("_notist/components")
-                    .join(mod_rel_dir)
-                    .join(format!("{name}.js"));
-                let bytes = match mod_rooted.read_bounded(&single_rel_str, notist::MAX_READ_BYTES) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        eprintln!("{}: {err}", module_dir.join(&single_rel_str).display());
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let src_abs = module_dir.join(&single_rel_str);
-                match publish_plan.claim(
-                    &out_rel,
-                    notist::PublishOwner::ComponentAsset {
-                        component: name.clone(),
-                        source: src_abs.display().to_string(),
-                    },
-                    format!("local-comp:{}", canonical_or_norm(&src_abs).display()),
-                ) {
-                    Ok(true) => {
-                        planned_bytes.insert(out_rel.clone(), bytes);
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        eprintln!("{err}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-                input_paths.insert(canonical_or_norm(&src_abs));
-                out_rel
-            } else if mod_rooted.exists_regular_file(&dir_entry_rel_str) {
-                let dir_out = PathBuf::from("_notist/components")
-                    .join(mod_rel_dir)
-                    .join(name);
-                if let Err(err) = collect_rooted_dir_files(
-                    &mod_rooted,
-                    Path::new(name),
-                    &dir_out,
-                    name,
-                    module_dir,
-                    &mut publish_plan,
-                    &mut planned_bytes,
-                    &mut input_paths,
-                ) {
-                    eprintln!("{err}");
-                    return ExitCode::FAILURE;
-                }
-                dir_out.join("index.js")
-            } else {
-                continue;
-            };
-            (notist_html::web_component_tag(module_rel, name), entry_out)
-        };
-        if let Err(err) =
-            publish_plan.register_component(module_rel.clone(), name.clone(), tag.clone(), entry_out)
-        {
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        if let Err(err) = publish_plan.register_component(
+            module_rel.clone(),
+            name.clone(),
+            tag.clone(),
+            entry_out,
+        ) {
             eprintln!("{err}");
             return ExitCode::FAILURE;
         }

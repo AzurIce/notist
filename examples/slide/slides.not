@@ -1,0 +1,3 @@
+struct Scene { transition: String }
+fn syntax_compare(markdown: String, org: String, typst: String) -> Block;
+fn pipeline(source: String) -> Block;

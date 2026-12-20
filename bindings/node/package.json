@@ -1,0 +1,11 @@
+{
+  "name": "@notist/node",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "scripts": {
+    "build": "node build.cjs",
+    "test": "node test.cjs && bun test.cjs"
+  }
+}

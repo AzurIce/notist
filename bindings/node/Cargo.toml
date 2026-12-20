@@ -1,0 +1,19 @@
+[package]
+name = "notist-node"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+notist = { path = "../.." }
+notist-html = { path = "../../crates/notist-html" }
+base64 = "0.22"
+napi = { version = "3", features = ["serde-json"] }
+napi-derive = "3"
+serde_json = "1"
+
+[build-dependencies]
+napi-build = "2"

@@ -6,7 +6,7 @@ use notist_core::{
 };
 use serde_json::{Map, Value, json};
 
-fn resource_path_json(p: &ResourcePath) -> Value {
+pub fn resource_path_json(p: &ResourcePath) -> Value {
     match p.root() {
         ResourceRoot::Workspace => Value::String(p.rel().to_owned()),
         ResourceRoot::Package(pkg) => {

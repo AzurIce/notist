@@ -1,15 +1,27 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use notist::{BlockKind, ResourcePath, ResourceRoot, RootedDir};
-use notist_core::{Data, StructFields};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notist::{
+    BlockKind, FsResources, InputError, InputRead, ResourcePath, ResourceRoot, Resources,
+    RootedDir,
+    resources::{ResolvedPath, ResourceEntry, ResourceError, ResourceKind, ResourceReader},
+};
+use notist_core::{Data, FileTree, ResolveError, StructFields};
 use notist_html::{self as html, RenderHooks};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
     io::Write,
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 use tiny_http::{Header, Response, Server};
+
+use super::components::ComponentCache;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -36,61 +48,297 @@ pub fn run(command: Command, config: Option<&Path>) -> Result<()> {
                     && file.canonicalize()?.extension().is_none_or(|e| e != "html"),
                 "expected separate .html output"
             );
-            let html = render(&file, config, false)?;
+            let (result, _) = build_deck(&file, config, None, None);
+            let deck = result?;
+            ensure!(!deck.empty, "empty document");
+            let html = render_html(&deck, false)?;
             super::write_file_atomic(&output, html.as_bytes()).map_err(anyhow::Error::msg)?;
             println!("{}", output.display());
         }
         Command::Dev { file, port } => {
-            let server = Server::http(("127.0.0.1", port)).map_err(anyhow::Error::msg)?;
-            println!("http://{}/", server.server_addr());
-            std::io::stdout().flush()?;
-            for request in server.incoming_requests() {
-                let path = request.url().split('?').next().unwrap_or_default();
-                let (status, mime, body) = preview_response(&file, config, path);
-                let response = Response::from_string(body)
-                    .with_status_code(status)
-                    .with_header(
-                        Header::from_bytes("Content-Type", format!("{mime}; charset=utf-8"))
-                            .unwrap(),
-                    )
-                    .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
-                let _ = request.respond(response);
-            }
+            run_dev(file, config.map(Path::to_path_buf), port)?;
         }
     }
     Ok(())
 }
 
-fn preview_response(file: &Path, config: Option<&Path>, path: &str) -> (u16, &'static str, String) {
-    if !matches!(path, "/" | "/revision") {
-        return (404, "text/plain", String::new());
-    }
-    let mut html = match render(file, config, true) {
-        Ok(html) => html,
-        Err(error) => return (422, "text/plain", format!("{error:#}")),
-    };
-    let revision = format!("{:x}", Sha256::digest(html.as_bytes()));
-    if path == "/revision" {
-        return (200, "text/plain", revision);
-    }
-    html.insert_str(
-        html.rfind("</body>")
-            .expect("slide template must close body"),
-        &include_str!("web/refresh.html").replace("REVISION", &revision),
-    );
-    (200, "text/html", html)
+// ============================================================================
+// Structured Deck & Caching
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    digest: Option<[u8; 32]>,
 }
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                let len = meta.len();
+                let digest = (len <= 256 * 1024)
+                    .then(|| std::fs::read(path).ok().map(|b| Sha256::digest(&b).into()))
+                    .flatten();
+                Self {
+                    exists: true,
+                    len,
+                    modified: meta.modified().ok(),
+                    digest,
+                }
+            }
+            _ => Self {
+                exists: false,
+                len: 0,
+                modified: None,
+                digest: None,
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct ResourceCache {
+    entries: BTreeMap<PathBuf, (FileStamp, String)>,
+}
+
+impl ResourceCache {
+    fn get_or_encode(
+        &mut self,
+        fs_path: Option<&Path>,
+        rel: &str,
+        read: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<String> {
+        if let Some(path) = fs_path {
+            let stamp = FileStamp::of(path);
+            if stamp.exists
+                && let Some((cached_stamp, url)) = self.entries.get(path)
+                && *cached_stamp == stamp
+            {
+                return Ok(url.clone());
+            }
+            let url = Renderer::asset(rel, read()?);
+            if stamp.exists {
+                self.entries.insert(path.to_path_buf(), (stamp, url.clone()));
+            }
+            return Ok(url);
+        }
+        Ok(Renderer::asset(rel, read()?))
+    }
+}
+
+#[derive(Clone)]
+struct DeckModule {
+    tag: String,
+    hash: String,
+    code: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SlideData {
+    index: usize,
+    hash: String,
+    effect: String,
+    name: String,
+    layout: usize,
+    content_html: String,
+}
+
+#[derive(Clone)]
+struct Deck {
+    revision: String,
+    empty: bool,
+    title: String,
+    styles_hash: String,
+    styles: String,
+    modules: Vec<DeckModule>,
+    slides: Vec<SlideData>,
+    build_ms: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModulePayload {
+    tag: String,
+    hash: String,
+    module: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeckPayload {
+    revision: String,
+    empty: bool,
+    title: String,
+    styles_hash: String,
+    styles: String,
+    modules: Vec<ModulePayload>,
+    slides: Vec<SlideData>,
+    build_ms: u64,
+}
+
+impl Deck {
+    fn payload(&self, dev: bool) -> DeckPayload {
+        let modules = self
+            .modules
+            .iter()
+            .map(|m| ModulePayload {
+                tag: m.tag.clone(),
+                hash: m.hash.clone(),
+                module: if dev {
+                    format!("/_notist/component/{}.js", m.hash)
+                } else {
+                    data_url("text/javascript", m.code.as_bytes())
+                },
+            })
+            .collect();
+        DeckPayload {
+            revision: self.revision.clone(),
+            empty: self.empty,
+            title: self.title.clone(),
+            styles_hash: self.styles_hash.clone(),
+            styles: self.styles.clone(),
+            modules,
+            slides: self.slides.clone(),
+            build_ms: self.build_ms,
+        }
+    }
+}
+
+// ============================================================================
+// Observed File Tracking (Workspace + Packages)
+// ============================================================================
+
+type ObservedSet = Arc<Mutex<BTreeSet<PathBuf>>>;
+
+fn record_path(observed: &ObservedSet, path: &Path) {
+    observed
+        .lock()
+        .unwrap()
+        .insert(notist::resources::normalize(path));
+}
+
+struct ObservedResources {
+    base: FsResources,
+    observed: ObservedSet,
+}
+
+impl ObservedResources {
+    fn new(root: &Path, observed: ObservedSet) -> Self {
+        Self {
+            base: FsResources::new(root),
+            observed,
+        }
+    }
+
+    fn inspect(&self, path: &Path) -> ResolvedPath {
+        let resolved = self.base.resolve_path(path);
+        record_path(&self.observed, resolved.as_path());
+        resolved
+    }
+}
+
+impl Resources for ObservedResources {
+    fn root(&self) -> &Path {
+        self.base.root()
+    }
+    fn read(&self, path: &Path) -> Result<Vec<u8>, ResourceError> {
+        self.base.read_resolved(&self.inspect(path))
+    }
+    fn kind(&self, path: &Path) -> Result<Option<ResourceKind>, ResourceError> {
+        self.base.kind_resolved(&self.inspect(path))
+    }
+    fn entries(&self, path: &Path) -> Result<Vec<PathBuf>, ResourceError> {
+        self.base.entries_resolved(&self.inspect(path))
+    }
+    fn entries_with_kind(&self, path: &Path) -> Result<Vec<ResourceEntry>, ResourceError> {
+        self.base.entries_with_kind_resolved(&self.inspect(path))
+    }
+    fn capture_file(&self, path: &Path) -> Result<Vec<u8>, ResourceError> {
+        self.base.capture_file_resolved(&self.inspect(path))
+    }
+    fn read_root(&self, root: &Path) -> Result<Arc<dyn ResourceReader>, InputError> {
+        let resolved = self.base.resolve_path(root);
+        Ok(Arc::new(ObservedReader {
+            root: resolved.as_path().to_path_buf(),
+            base: self.base.read_root_resolved(&resolved)?,
+            observed: self.observed.clone(),
+        }))
+    }
+    fn observe_external(&self, path: &Path) {
+        record_path(&self.observed, path);
+    }
+}
+
+struct ObservedReader {
+    root: PathBuf,
+    base: Arc<dyn ResourceReader>,
+    observed: ObservedSet,
+}
+
+impl ResourceReader for ObservedReader {
+    fn read_bounded(&self, path: &Path, limit: usize) -> InputRead {
+        record_path(&self.observed, &self.root.join(path));
+        self.base.read_bounded(path, limit)
+    }
+}
+
+struct ObservedFileTree {
+    inner: Arc<dyn FileTree>,
+    fs_root: PathBuf,
+    observed: ObservedSet,
+}
+
+impl fmt::Debug for ObservedFileTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl FileTree for ObservedFileTree {
+    fn read(&self, rel_path: &str) -> Result<Arc<[u8]>, ResolveError> {
+        if !rel_path.is_empty() {
+            record_path(&self.observed, &self.fs_root.join(rel_path));
+        }
+        self.inner.read(rel_path)
+    }
+    fn exists(&self, rel_path: &str) -> bool {
+        if !rel_path.is_empty() {
+            record_path(&self.observed, &self.fs_root.join(rel_path));
+        }
+        self.inner.exists(rel_path)
+    }
+    fn dir_exists(&self, rel_dir: &str) -> bool {
+        self.inner.dir_exists(rel_dir)
+    }
+    fn tree_identity(&self) -> Option<String> {
+        self.inner.tree_identity()
+    }
+    fn list_files(&self) -> Vec<String> {
+        self.inner.list_files()
+    }
+}
+
+// ============================================================================
+// Renderer & Deck Construction
+// ============================================================================
 
 struct Renderer<'a> {
     packages: Option<&'a notist::packages::ResolvedPackageEnv>,
+    vroot: PathBuf,
     root: RootedDir,
     doc_dir: PathBuf,
     tags: BTreeMap<(String, String), String>,
     paths: BTreeMap<ResourcePath, String>,
+    observed: ObservedSet,
+    resources: Option<&'a mut ResourceCache>,
     error: Option<String>,
 }
 
-fn data_url(mime: &str, bytes: Vec<u8>) -> String {
+fn data_url(mime: &str, bytes: &[u8]) -> String {
     format!("data:{mime};base64,{}", STANDARD.encode(bytes))
 }
 
@@ -108,22 +356,54 @@ impl Renderer<'_> {
             "json" => "application/json",
             _ => "application/octet-stream",
         };
-        data_url(mime, bytes)
+        data_url(mime, &bytes)
     }
-    fn resource(&self, p: &ResourcePath) -> Result<String> {
-        let bytes = match p.root() {
-            ResourceRoot::Workspace => self.root.read_bounded(p.rel(), notist::MAX_READ_BYTES)?,
-            ResourceRoot::Package(id) => self
-                .packages
-                .and_then(|env| env.read_package_resource(id, p.rel()))
-                .ok_or_else(|| anyhow!("missing package resource {p}"))?
-                .to_vec(),
-        };
-        Ok(Renderer::asset(p.rel(), bytes))
+
+    fn resource(&mut self, p: &ResourcePath) -> Result<String> {
+        match p.root() {
+            ResourceRoot::Workspace => {
+                let fs_path = notist::resources::normalize(&self.vroot.join(p.rel()));
+                record_path(&self.observed, &fs_path);
+                let root = &self.root;
+                let rel = p.rel();
+                if let Some(cache) = self.resources.as_deref_mut() {
+                    cache.get_or_encode(Some(&fs_path), rel, || {
+                        Ok(root.read_bounded(rel, notist::MAX_READ_BYTES)?)
+                    })
+                } else {
+                    Ok(Self::asset(
+                        rel,
+                        root.read_bounded(rel, notist::MAX_READ_BYTES)?,
+                    ))
+                }
+            }
+            ResourceRoot::Package(id) => {
+                let fs_path = self
+                    .packages
+                    .and_then(|env| env.package_fs_path(id, p.rel()))
+                    .map(|path| notist::resources::normalize(&path));
+                if let Some(path) = &fs_path {
+                    record_path(&self.observed, path);
+                }
+                let packages = self.packages;
+                let rel = p.rel();
+                let read = || {
+                    packages
+                        .and_then(|env| env.read_package_resource(id, rel))
+                        .ok_or_else(|| anyhow!("missing package resource {p}"))
+                        .map(|bytes| bytes.to_vec())
+                };
+                if let Some(cache) = self.resources.as_deref_mut() {
+                    cache.get_or_encode(fs_path.as_deref(), rel, read)
+                } else {
+                    Ok(Self::asset(rel, read()?))
+                }
+            }
+        }
     }
 
     fn stylesheet(
-        &self,
+        &mut self,
         descriptor: Option<&Data>,
         prefix: &str,
         selector: &str,
@@ -149,16 +429,26 @@ impl Renderer<'_> {
         ))
     }
 
-    fn image(&self, target: &str) -> Result<String> {
+    fn image(&mut self, target: &str) -> Result<String> {
         let path = self.doc_dir.join(target);
         let rel = notist::resources::normalize(&path);
-        let rel = rel.to_str().ok_or_else(|| anyhow!("invalid image path"))?;
-        Ok(Self::asset(
-            rel,
-            self.root.read_bounded(rel, notist::MAX_READ_BYTES)?,
-        ))
+        let rel_str = rel.to_str().ok_or_else(|| anyhow!("invalid image path"))?;
+        let fs_path = notist::resources::normalize(&self.vroot.join(rel_str));
+        record_path(&self.observed, &fs_path);
+        let root = &self.root;
+        if let Some(cache) = self.resources.as_deref_mut() {
+            cache.get_or_encode(Some(&fs_path), rel_str, || {
+                Ok(root.read_bounded(rel_str, notist::MAX_READ_BYTES)?)
+            })
+        } else {
+            Ok(Self::asset(
+                rel_str,
+                root.read_bounded(rel_str, notist::MAX_READ_BYTES)?,
+            ))
+        }
     }
 }
+
 impl RenderHooks for Renderer<'_> {
     fn web_component_tag(&self, c: &notist::CustomNode) -> Option<&str> {
         self.tags
@@ -209,47 +499,185 @@ fn string<'a>(value: Option<&'a Data>, key: &str) -> Option<&'a str> {
     }
 }
 
-fn render(entry: &Path, config: Option<&Path>, preview: bool) -> Result<String> {
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn extract_deck_title(entry: &Path, slides: &[SlideData]) -> String {
+    if let Some(first) = slides.first()
+        && !first.name.trim().is_empty()
+    {
+        return first.name.trim().to_owned();
+    }
+    entry
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Notist Slides")
+        .to_owned()
+}
+
+fn build_deck(
+    entry: &Path,
+    config: Option<&Path>,
+    component_cache: Option<&mut ComponentCache>,
+    resource_cache: Option<&mut ResourceCache>,
+) -> (Result<Deck>, BTreeSet<PathBuf>) {
+    let started = Instant::now();
+    let observed: ObservedSet = Arc::default();
+    if let Ok(abs) = entry.canonicalize() {
+        record_path(&observed, &abs);
+    } else if entry.is_absolute() {
+        record_path(&observed, entry);
+    } else if let Ok(cwd) = std::env::current_dir() {
+        record_path(&observed, &cwd.join(entry));
+    }
+    if let Some(cfg) = config {
+        if let Ok(abs) = cfg.canonicalize() {
+            record_path(&observed, &abs);
+        } else {
+            record_path(&observed, cfg);
+        }
+    }
+    if let Some(map) = std::env::var_os("NOTIST_IMPORT_MAP") {
+        let path = PathBuf::from(map);
+        record_path(&observed, &path.canonicalize().unwrap_or(path));
+    }
+
+    let result = build_deck_inner(
+        entry,
+        config,
+        observed.clone(),
+        component_cache,
+        resource_cache,
+        started,
+    );
+    let paths = observed.lock().unwrap().clone();
+    (result, paths)
+}
+
+fn build_deck_inner(
+    entry: &Path,
+    config: Option<&Path>,
+    observed: ObservedSet,
+    mut component_cache: Option<&mut ComponentCache>,
+    resource_cache: Option<&mut ResourceCache>,
+    started: Instant,
+) -> Result<Deck> {
     let entry = entry
         .canonicalize()
         .map_err(|e| anyhow!("{}: {e}", entry.display()))?;
+    record_path(&observed, &entry);
+
     let project = notist::ProjectContext::resolve_for_path(
         &entry,
         config,
         notist::packages::ResolveMode::Offline,
     )
     .map_err(anyhow::Error::msg)?;
-    let compiled = project
-        .configure_engine(notist::Engine::fs())
-        .compile_file(&entry)
-        .map_err(|err| {
-            if err.diagnostics().is_empty() {
-                return anyhow!("{err}");
+
+    if let Some(manifest) = &project.manifest_path {
+        record_path(&observed, manifest);
+    }
+    for path in project.local_replacement_seeds() {
+        record_path(&observed, &path);
+    }
+
+    let mut packages = project.packages.as_deref().cloned();
+    if let Some(env) = &mut packages {
+        record_path(&observed, &env.root_manifest);
+        record_path(&observed, &env.lock_path);
+        if let Some(entry_fs) = &env.root_entry_fs {
+            record_path(&observed, entry_fs);
+        }
+        for manifest in env.package_manifests.values() {
+            record_path(&observed, manifest);
+        }
+        for dep in &env.dep_modules {
+            record_path(&observed, &dep.fs_path);
+        }
+        // Wrap disk-backed package file trees so lazy `read_text(p"./ink.css")`
+        // and package asset reads are automatically tracked as watch dependencies.
+        let pkg_roots: BTreeMap<_, PathBuf> = env
+            .package_manifests
+            .iter()
+            .filter_map(|(id, manifest)| {
+                manifest
+                    .parent()
+                    .map(|dir| (id.clone(), dir.to_path_buf()))
+            })
+            .chain(env.package_components.iter().filter_map(|(id, comps)| {
+                comps
+                    .fs_root
+                    .as_ref()
+                    .map(|root| (id.clone(), root.clone()))
+            }))
+            .collect();
+        for (pkg_id, tree) in env.import_context.package_trees.iter_mut() {
+            if let Some(fs_root) = pkg_roots.get(pkg_id) {
+                let wrapped: Arc<dyn FileTree> = Arc::new(ObservedFileTree {
+                    inner: tree.clone(),
+                    fs_root: fs_root.clone(),
+                    observed: observed.clone(),
+                });
+                *tree = wrapped;
             }
-            anyhow!(
-                "{}",
-                err.diagnostics()
-                    .iter()
-                    .map(|d| format!(
-                        "{}@{} [{:?}] {}",
-                        d.module(),
-                        d.span().start,
-                        d.phase(),
-                        d.message()
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
-        })?;
+        }
+    }
+
+    let obs_resources: Arc<dyn Resources + Send + Sync> =
+        Arc::new(ObservedResources::new(&project.logical_root, observed.clone()));
+    let mut engine = notist::Engine::with_resources(obs_resources.clone())
+        .with_logical_root(&project.logical_root)
+        .with_data_host(Arc::new(notist::ResourcesDataHost::new(obs_resources)));
+    if let Some(pkg_env) = &packages {
+        engine = engine.with_resolved_packages(pkg_env);
+    }
+    if !project.replacements.is_empty() {
+        engine = engine.with_resolved_replacements(project.replacements.clone());
+    }
+
+    let compiled = engine.compile_file(&entry).map_err(|err| {
+        for d in err.diagnostics() {
+            let candidate = project.logical_root.join(d.module());
+            if candidate.exists() {
+                record_path(&observed, &candidate);
+            }
+        }
+        if err.diagnostics().is_empty() {
+            return anyhow!("{err}");
+        }
+        anyhow!(
+            "{}",
+            err.diagnostics()
+                .iter()
+                .map(|d| format!(
+                    "{}@{} [{:?}] {}",
+                    d.module(),
+                    d.span().start,
+                    d.phase(),
+                    d.message()
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    })?;
+
+    for loaded in compiled.files() {
+        record_path(&observed, &loaded.path);
+    }
+
     let doc = compiled
         .eval_entry_doc()
         .map_err(|err| anyhow!("{err:?}"))?;
-    let mut packages = project.packages.as_deref().cloned();
+
     if let Some(env) = &mut packages {
         env.bind_vroot(compiled.vroot());
     }
+
     let mut renderer = Renderer {
         packages: packages.as_ref(),
+        vroot: compiled.vroot().to_owned(),
         root: RootedDir::open(compiled.vroot())?,
         doc_dir: entry
             .parent()
@@ -258,19 +686,55 @@ fn render(entry: &Path, config: Option<&Path>, preview: bool) -> Result<String> 
             .to_owned(),
         tags: BTreeMap::new(),
         paths: BTreeMap::new(),
+        observed: observed.clone(),
+        resources: resource_cache,
         error: None,
     };
-    let mut modules = vec![];
+
+    let mut modules = Vec::new();
     for (module, name) in html::collect_custom_nodes(&doc) {
-        let component = super::components::build(&compiled, packages.as_ref(), &module, &name)?
-            .ok_or_else(|| anyhow!("missing component {module}::{name}"))?;
-        modules.push(serde_json::json!({"tag":component.tag,"module":data_url("text/javascript",component.code.into_bytes())}));
-        renderer.tags.insert((module, name), component.tag);
+        // Record candidate component entry path even if bundling fails, so fixing a broken JS file recovers cleanly.
+        if let Some((_, c)) = packages
+            .as_ref()
+            .and_then(|p| p.resolve_component(&module, &name))
+            && let Some(entry_path) = &c.fs_entry_path
+        {
+            record_path(&observed, entry_path);
+        } else {
+            for rel in html::web_component_script_candidates(&module, &name) {
+                record_path(&observed, &compiled.vroot().join(&rel));
+            }
+        }
+
+        let (component, hash) = if let Some(cache) = component_cache.as_deref_mut() {
+            cache
+                .build_cached(&compiled, packages.as_ref(), &module, &name)?
+                .ok_or_else(|| anyhow!("missing component {module}::{name}"))?
+        } else {
+            let component =
+                super::components::build(&compiled, packages.as_ref(), &module, &name)?
+                    .ok_or_else(|| anyhow!("missing component {module}::{name}"))?;
+            let hash = sha256_hex(component.code.as_bytes());
+            (component, hash)
+        };
+
+        record_path(&observed, &component.entry);
+        for input in &component.inputs {
+            record_path(&observed, input);
+        }
+        renderer.tags.insert((module, name), component.tag.clone());
+        modules.push(DeckModule {
+            tag: component.tag,
+            hash,
+            code: component.code,
+        });
     }
+
     for p in html::collect_resource_paths(&doc) {
         let url = renderer.resource(&p)?;
         renderer.paths.insert(p, url);
     }
+
     let presentation = doc.doc_attrs().and_then(|a| annotation(a, "Presentation"));
     let mut styles = renderer.stylesheet(
         field(presentation, "theme"),
@@ -285,7 +749,8 @@ fn render(entry: &Path, config: Option<&Path>, preview: bool) -> Result<String> 
         BlockKind::Fragment(items) => items.as_ref(),
         _ => std::slice::from_ref(body),
     };
-    let mut articles = String::new();
+
+    let mut slides = Vec::new();
     for page in items.split(|item| matches!(item.node().kind, BlockKind::Divider)) {
         let Some(first) = page.first() else { continue };
         let scene = annotation(&first.node().attrs, "Scene");
@@ -294,12 +759,12 @@ fn render(entry: &Path, config: Option<&Path>, preview: bool) -> Result<String> 
             matches!(effect, "cut" | "fade"),
             "Scene.transition must be cut or fade"
         );
-        let name = html::escape_attribute(string(scene, "name").unwrap_or(""));
+        let name = string(scene, "name").unwrap_or("").to_owned();
         let layout = field(scene, "layout")
             .filter(|l| !matches!(field(Some(l), "inherit"), Some(Data::Bool(true))))
             .or(default_layout);
         // Share rules and embedded assets between pages and their thumbnails.
-        let index = if let Some(index) = layouts.iter().position(|other| *other == layout) {
+        let layout_index = if let Some(index) = layouts.iter().position(|other| *other == layout) {
             index
         } else {
             let index = layouts.len();
@@ -311,30 +776,612 @@ fn render(entry: &Path, config: Option<&Path>, preview: bool) -> Result<String> 
             )?);
             index
         };
-        articles.push_str(&format!(
-            r#"<article data-effect="{effect}" data-name="{name}" data-layout="{index}"><div class="content">"#
-        ));
+
+        let mut content_html = String::new();
         for item in page {
-            html::render_block_to(item, &mut renderer, &mut articles);
-            if let Some(err) = renderer.error {
-                bail!(err)
+            html::render_block_to(item, &mut renderer, &mut content_html);
+            if let Some(err) = renderer.error.take() {
+                bail!(err);
             }
         }
-        articles.push_str("</div></article>");
+
+        let slide_index = slides.len();
+        let mut slide_hasher = Sha256::new();
+        slide_hasher.update(effect.as_bytes());
+        slide_hasher.update(b"\0");
+        slide_hasher.update(name.as_bytes());
+        slide_hasher.update(b"\0");
+        slide_hasher.update(layout_index.to_string().as_bytes());
+        slide_hasher.update(b"\0");
+        slide_hasher.update(content_html.as_bytes());
+        let slide_hash = format!("{:x}", slide_hasher.finalize());
+
+        slides.push(SlideData {
+            index: slide_index,
+            hash: slide_hash,
+            effect: effect.to_owned(),
+            name,
+            layout: layout_index,
+            content_html,
+        });
     }
-    let styles = styles.replace('<', r"\3c ");
-    if articles.is_empty() {
-        ensure!(preview, "empty document");
-        return Ok(include_str!("web/empty.html").trim().to_string());
+
+    let build_ms = started.elapsed().as_millis() as u64;
+    if slides.is_empty() {
+        return Ok(Deck {
+            revision: sha256_hex(b"notist-slides-empty-v1"),
+            empty: true,
+            title: extract_deck_title(&entry, &slides),
+            styles_hash: sha256_hex(b""),
+            styles: String::new(),
+            modules: Vec::new(),
+            slides: Vec::new(),
+            build_ms,
+        });
     }
-    let modules = serde_json::to_string(&modules)?.replace('<', "\\u003c");
+
+    let styles_hash = sha256_hex(styles.as_bytes());
+    let mut rev_hasher = Sha256::new();
+    rev_hasher.update(b"notist-slides-v2\0");
+    rev_hasher.update(styles_hash.as_bytes());
+    for m in &modules {
+        rev_hasher.update(b"\0m:");
+        rev_hasher.update(m.tag.as_bytes());
+        rev_hasher.update(b"=");
+        rev_hasher.update(m.hash.as_bytes());
+    }
+    for s in &slides {
+        rev_hasher.update(b"\0s:");
+        rev_hasher.update(s.hash.as_bytes());
+    }
+    let revision = format!("{:x}", rev_hasher.finalize());
+    let title = extract_deck_title(&entry, &slides);
+
+    Ok(Deck {
+        revision,
+        empty: false,
+        title,
+        styles_hash,
+        styles,
+        modules,
+        slides,
+        build_ms,
+    })
+}
+
+fn render_html(deck: &Deck, dev: bool) -> Result<String> {
+    let mut articles = String::new();
+    for slide in &deck.slides {
+        articles.push_str(&format!(
+            r#"<article data-effect="{}" data-name="{}" data-layout="{}" data-hash="{}"><div class="content">{}</div></article>"#,
+            html::escape_attribute(&slide.effect),
+            html::escape_attribute(&slide.name),
+            slide.layout,
+            html::escape_attribute(&slide.hash),
+            slide.content_html,
+        ));
+    }
+
+    let styles = deck.styles.replace('<', r"\3c ");
+    let payload = deck.payload(dev);
+    let modules_json = serde_json::to_string(&payload.modules)?.replace('<', "\\u003c");
+    let bootstrap_json = serde_json::to_string(&serde_json::json!({
+        "dev": dev,
+        "empty": deck.empty,
+        "title": deck.title,
+        "revision": deck.revision,
+        "stylesHash": deck.styles_hash,
+        "buildMs": deck.build_ms,
+    }))?
+    .replace('<', "\\u003c");
+
+    let dev_script = if dev {
+        include_str!("web/dev.js")
+    } else {
+        ""
+    };
+    let body_attrs = match (dev, deck.empty) {
+        (true, true) => r#" data-dev="true" data-empty="true""#,
+        (true, false) => r#" data-dev="true""#,
+        (false, true) => r#" data-empty="true""#,
+        (false, false) => "",
+    };
+
     Ok(format!(
-        r#"<!doctype html><html lang=zh-CN data-theme=light><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><link rel=icon href='data:,'><title>Notist Slides</title><style>{}{styles}</style><body>{}<main>{articles}</main><script type=module>{}
- const modules={modules};
- {}</script></body></html>"#,
-        include_str!("web/style.css"),
-        include_str!("web/shell.html"),
-        include_str!("../../notist-html/runtime/component-protocol.js"),
-        include_str!("web/app.js")
+        r#"<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>{title}</title><script>(function(){{try{{var s=localStorage.getItem("notist-slides-ui-theme");if(s==="light"||s==="dark")document.documentElement.dataset.uiTheme=s;}}catch(e){{}}}})();</script><style>{highlight_css}
+{app_css}</style><style id="notist-deck-styles">{styles}</style></head><body{body_attrs}>{shell}<main>{articles}</main><script type="module">{protocol}
+const modules = {modules_json};
+const bootstrap = {bootstrap_json};
+{app_js}
+{dev_script}</script></body></html>"#,
+        title = html::escape_text(&deck.title),
+        highlight_css = html::highlight::CSS,
+        app_css = include_str!("web/style.css"),
+        styles = styles,
+        body_attrs = body_attrs,
+        shell = include_str!("web/shell.html"),
+        articles = articles,
+        protocol = include_str!("../../notist-html/runtime/component-protocol.js"),
+        modules_json = modules_json,
+        bootstrap_json = bootstrap_json,
+        app_js = include_str!("web/app.js"),
+        dev_script = dev_script,
     ))
+}
+
+// ============================================================================
+// Event-Driven Dev Server (notify + SSE + Component/Resource Cache)
+// ============================================================================
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusEvent {
+    seq: u64,
+    status: &'static str,
+    revision: String,
+    empty: bool,
+    build_count: u64,
+    build_ms: u64,
+    error: Option<String>,
+    recovered: bool,
+}
+
+struct DevSnapshot {
+    last_good: Option<Deck>,
+    last_error: Option<String>,
+    had_error: bool,
+    building: bool,
+    build_count: u64,
+    last_build_ms: u64,
+    event_seq: u64,
+    status_event: StatusEvent,
+    components_by_hash: BTreeMap<String, String>,
+    observed: BTreeSet<PathBuf>,
+    input_stamps: BTreeMap<PathBuf, FileStamp>,
+}
+
+struct DevEngine {
+    entry: PathBuf,
+    config: Option<PathBuf>,
+    build_lock: Mutex<DevCaches>,
+    state: Mutex<DevSnapshot>,
+    events_cv: Condvar,
+    watch_sync_tx: Mutex<Option<mpsc::Sender<BTreeSet<PathBuf>>>>,
+}
+
+struct DevCaches {
+    components: ComponentCache,
+    resources: ResourceCache,
+}
+
+impl DevEngine {
+    fn new(entry: PathBuf, config: Option<PathBuf>) -> Result<Arc<Self>> {
+        let initial_event = StatusEvent {
+            seq: 0,
+            status: "building",
+            revision: String::new(),
+            empty: true,
+            build_count: 0,
+            build_ms: 0,
+            error: None,
+            recovered: false,
+        };
+        Ok(Arc::new(Self {
+            entry,
+            config,
+            build_lock: Mutex::new(DevCaches {
+                components: ComponentCache::new()?,
+                resources: ResourceCache::default(),
+            }),
+            state: Mutex::new(DevSnapshot {
+                last_good: None,
+                last_error: None,
+                had_error: false,
+                building: false,
+                build_count: 0,
+                last_build_ms: 0,
+                event_seq: 0,
+                status_event: initial_event,
+                components_by_hash: BTreeMap::new(),
+                observed: BTreeSet::new(),
+                input_stamps: BTreeMap::new(),
+            }),
+            events_cv: Condvar::new(),
+            watch_sync_tx: Mutex::new(None),
+        }))
+    }
+
+    fn attach_watch_sync(&self, tx: mpsc::Sender<BTreeSet<PathBuf>>) {
+        let observed = self.state.lock().unwrap().observed.clone();
+        *self.watch_sync_tx.lock().unwrap() = Some(tx.clone());
+        let _ = tx.send(observed);
+    }
+
+    fn inputs_dirty(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        if state.build_count == 0 {
+            return true;
+        }
+        state
+            .input_stamps
+            .iter()
+            .any(|(path, stamp)| FileStamp::of(path) != *stamp)
+    }
+
+    fn ensure_fresh(&self) {
+        if self.inputs_dirty() {
+            self.rebuild(false);
+        }
+    }
+
+    fn rebuild(&self, notify_building: bool) {
+        let mut caches = self.build_lock.lock().unwrap();
+        // Re-check under build_lock so concurrent triggers never double-build identical disk state.
+        if !self.inputs_dirty() {
+            return;
+        }
+
+        if notify_building {
+            let mut state = self.state.lock().unwrap();
+            state.building = true;
+            state.event_seq += 1;
+            let revision = state
+                .last_good
+                .as_ref()
+                .map(|d| d.revision.clone())
+                .unwrap_or_default();
+            let empty = state.last_good.as_ref().is_none_or(|d| d.empty);
+            state.status_event = StatusEvent {
+                seq: state.event_seq,
+                status: "building",
+                revision,
+                empty,
+                build_count: state.build_count,
+                build_ms: state.last_build_ms,
+                error: state.last_error.clone(),
+                recovered: false,
+            };
+            self.events_cv.notify_all();
+        }
+
+        let caches = &mut *caches;
+        let started = Instant::now();
+        let (result, observed_now) = build_deck(
+            &self.entry,
+            self.config.as_deref(),
+            Some(&mut caches.components),
+            Some(&mut caches.resources),
+        );
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        let new_observed = {
+            let mut state = self.state.lock().unwrap();
+            state.building = false;
+            state.build_count += 1;
+            state.last_build_ms = elapsed_ms;
+            state.event_seq += 1;
+
+            match result {
+                Ok(deck) => {
+                    let recovered = state.had_error;
+                    state.had_error = false;
+                    state.last_error = None;
+                    for m in &deck.modules {
+                        state
+                            .components_by_hash
+                            .insert(m.hash.clone(), m.code.clone());
+                    }
+                    state.observed = observed_now;
+                    state.input_stamps = state
+                        .observed
+                        .iter()
+                        .map(|p| (p.clone(), FileStamp::of(p)))
+                        .collect();
+                    state.status_event = StatusEvent {
+                        seq: state.event_seq,
+                        status: "ready",
+                        revision: deck.revision.clone(),
+                        empty: deck.empty,
+                        build_count: state.build_count,
+                        build_ms: deck.build_ms,
+                        error: None,
+                        recovered,
+                    };
+                    state.last_good = Some(deck);
+                }
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    state.had_error = true;
+                    state.last_error = Some(message.clone());
+                    // Keep union of previous and newly observed paths so fixing any file recovers.
+                    state.observed.extend(observed_now);
+                    state.input_stamps = state
+                        .observed
+                        .iter()
+                        .map(|p| (p.clone(), FileStamp::of(p)))
+                        .collect();
+                    let revision = state
+                        .last_good
+                        .as_ref()
+                        .map(|d| d.revision.clone())
+                        .unwrap_or_default();
+                    let empty = state.last_good.as_ref().is_none_or(|d| d.empty);
+                    state.status_event = StatusEvent {
+                        seq: state.event_seq,
+                        status: "error",
+                        revision,
+                        empty,
+                        build_count: state.build_count,
+                        build_ms: elapsed_ms,
+                        error: Some(message),
+                        recovered: false,
+                    };
+                }
+            }
+            self.events_cv.notify_all();
+            state.observed.clone()
+        };
+
+        if let Some(tx) = self.watch_sync_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(new_observed);
+        }
+    }
+}
+
+fn closest_regular_dir(path: &Path) -> Option<PathBuf> {
+    let mut closest = None;
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if !std::fs::symlink_metadata(ancestor).is_ok_and(|m| m.file_type().is_dir()) {
+            break;
+        }
+        closest = Some(ancestor.to_path_buf());
+    }
+    closest
+}
+
+fn watch_directories(observed: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let mut dirs = BTreeSet::new();
+    for path in observed {
+        if let Some(parent) = path.parent()
+            && let Some(dir) = closest_regular_dir(parent)
+        {
+            dirs.insert(dir);
+        }
+    }
+    dirs
+}
+
+fn start_watcher(dev: Arc<DevEngine>) -> Result<()> {
+    let (fs_tx, fs_rx) = mpsc::channel::<notify::Result<Event>>();
+    let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res| {
+        let _ = fs_tx.send(res);
+    })
+    .map_err(anyhow::Error::msg)?;
+
+    let (sync_tx, sync_rx) = mpsc::channel::<BTreeSet<PathBuf>>();
+    dev.attach_watch_sync(sync_tx);
+
+    thread::spawn(move || {
+        let mut active_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        let sync_watches = |watcher: &mut RecommendedWatcher,
+                            active: &mut BTreeSet<PathBuf>,
+                            observed: &BTreeSet<PathBuf>| {
+            let desired = watch_directories(observed);
+            for dir in active.clone() {
+                if !desired.contains(&dir) {
+                    let _ = watcher.unwatch(&dir);
+                    active.remove(&dir);
+                }
+            }
+            for dir in desired {
+                if !active.contains(&dir)
+                    && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+                {
+                    active.insert(dir);
+                }
+            }
+        };
+
+        // Drain initial watch set before entering loop.
+        while let Ok(observed) = sync_rx.try_recv() {
+            sync_watches(&mut watcher, &mut active_dirs, &observed);
+        }
+
+        let debounce = Duration::from_millis(35);
+        loop {
+            match fs_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(_event)) => {
+                    // Coalesce burst saves (truncate + write, temp + rename).
+                    let deadline = Instant::now() + debounce;
+                    loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match fs_rx.recv_timeout(remaining) {
+                            Ok(Ok(_)) => continue,
+                            _ => break,
+                        }
+                    }
+                    while let Ok(observed) = sync_rx.try_recv() {
+                        sync_watches(&mut watcher, &mut active_dirs, &observed);
+                    }
+                    if dev.inputs_dirty() {
+                        dev.rebuild(true);
+                    }
+                    while let Ok(observed) = sync_rx.try_recv() {
+                        sync_watches(&mut watcher, &mut active_dirs, &observed);
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    while let Ok(observed) = sync_rx.try_recv() {
+                        sync_watches(&mut watcher, &mut active_dirs, &observed);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
+    Ok(())
+}
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name, value).unwrap()
+}
+
+fn respond_text(request: tiny_http::Request, status: u16, mime: &str, body: String) {
+    let response = Response::from_string(body)
+        .with_status_code(status)
+        .with_header(header("Content-Type", &format!("{mime}; charset=utf-8")))
+        .with_header(header("Cache-Control", "no-store"));
+    let _ = request.respond(response);
+}
+
+fn serve_sse(request: tiny_http::Request, dev: Arc<DevEngine>) {
+    let mut writer = request.into_writer();
+    if writer
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n",
+        )
+        .and_then(|_| writer.flush())
+        .is_err()
+    {
+        return;
+    }
+
+    let mut last_seq: Option<u64> = None;
+    loop {
+        let message = {
+            let mut state = dev.state.lock().unwrap();
+            if last_seq == Some(state.event_seq) {
+                let (next_state, _) = dev
+                    .events_cv
+                    .wait_timeout(state, Duration::from_secs(15))
+                    .unwrap();
+                state = next_state;
+            }
+            if last_seq != Some(state.event_seq) {
+                last_seq = Some(state.event_seq);
+                let data = serde_json::to_string(&state.status_event).unwrap_or_default();
+                format!("event: status\ndata: {data}\n\n")
+            } else {
+                ": keepalive\n\n".to_owned()
+            }
+        };
+
+        if writer
+            .write_all(message.as_bytes())
+            .and_then(|_| writer.flush())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn run_dev(file: PathBuf, config: Option<PathBuf>, port: u16) -> Result<()> {
+    let server = Server::http(("127.0.0.1", port)).map_err(anyhow::Error::msg)?;
+    let dev = DevEngine::new(file, config)?;
+    // Perform initial build and arm file watcher before advertising the port.
+    dev.rebuild(false);
+    let _ = start_watcher(dev.clone());
+
+    println!("http://{}/", server.server_addr());
+    std::io::stdout().flush()?;
+
+    for request in server.incoming_requests() {
+        let path = request
+            .url()
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+
+        if path == "/events" {
+            let dev = dev.clone();
+            thread::spawn(move || serve_sse(request, dev));
+            continue;
+        }
+
+        if let Some(rest) = path.strip_prefix("/_notist/component/")
+            && let Some(hash) = rest.strip_suffix(".js")
+        {
+            let code = dev
+                .state
+                .lock()
+                .unwrap()
+                .components_by_hash
+                .get(hash)
+                .cloned();
+            match code {
+                Some(code) => {
+                    let response = Response::from_string(code)
+                        .with_status_code(200)
+                        .with_header(header("Content-Type", "text/javascript; charset=utf-8"))
+                        .with_header(header(
+                            "Cache-Control",
+                            "public, max-age=31536000, immutable",
+                        ));
+                    let _ = request.respond(response);
+                }
+                None => respond_text(request, 404, "text/plain", String::new()),
+            }
+            continue;
+        }
+
+        if path == "/_notist/status.json" {
+            let status = dev.state.lock().unwrap().status_event.clone();
+            let json = serde_json::to_string(&status).unwrap_or_default();
+            respond_text(request, 200, "application/json", json);
+            continue;
+        }
+
+        if path == "/_notist/deck.json" {
+            dev.ensure_fresh();
+            let state = dev.state.lock().unwrap();
+            if let Some(err) = &state.last_error {
+                let json = serde_json::to_string(&serde_json::json!({
+                    "error": err,
+                    "revision": state.last_good.as_ref().map(|d| d.revision.as_str()).unwrap_or(""),
+                    "buildCount": state.build_count,
+                    "buildMs": state.last_build_ms,
+                }))
+                .unwrap_or_default();
+                respond_text(request, 422, "application/json", json);
+            } else if let Some(deck) = &state.last_good {
+                let json = serde_json::to_string(&deck.payload(true)).unwrap_or_default();
+                respond_text(request, 200, "application/json", json);
+            } else {
+                respond_text(request, 503, "application/json", r#"{"error":"not ready"}"#.into());
+            }
+            continue;
+        }
+
+        if matches!(path.as_str(), "/" | "/revision") {
+            dev.ensure_fresh();
+            let state = dev.state.lock().unwrap();
+            if let Some(err) = &state.last_error {
+                respond_text(request, 422, "text/plain", err.clone());
+                continue;
+            }
+            let Some(deck) = &state.last_good else {
+                respond_text(request, 503, "text/plain", "preview not ready".into());
+                continue;
+            };
+            if path == "/revision" {
+                respond_text(request, 200, "text/plain", deck.revision.clone());
+            } else {
+                match render_html(deck, true) {
+                    Ok(html) => respond_text(request, 200, "text/html", html),
+                    Err(err) => respond_text(request, 500, "text/plain", format!("{err:#}")),
+                }
+            }
+            continue;
+        }
+
+        respond_text(request, 404, "text/plain", String::new());
+    }
+    Ok(())
 }

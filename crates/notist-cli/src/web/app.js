@@ -185,8 +185,78 @@ function setNotesOpen(open) {
   fit();
 }
 
+// Measure in canvas pixels. Headings often span the entire row even when
+// their text doesn't. Keep each endpoint's line breaks and inline styling.
+function morphTargets(page) {
+  const scale = page.getBoundingClientRect().width / page.offsetWidth;
+  const targets = new Map();
+  for (const el of page.querySelectorAll("[data-morph]")) {
+    if (el.parentElement.closest("[data-morph]")) continue;
+    const box = el.getBoundingClientRect();
+    let rect = box;
+    if (el.matches("h1,h2,h3,h4,h5,h6") && el.textContent.trim()) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      rect = range.getBoundingClientRect();
+    }
+    if (!scale || !rect.width || !rect.height) continue;
+    const x = rect.x + rect.width / 2;
+    const y = rect.y + rect.height / 2;
+    targets.set(el.dataset.morph, {
+      el, x: x / scale, y: y / scale,
+      width: rect.width / scale, height: rect.height / scale,
+      origin: `${(x - box.x) / scale}px ${(y - box.y) / scale}px`,
+    });
+  }
+  return targets;
+}
+
+let stopTransition;
+window.addEventListener("beforeprint", () => stopTransition?.());
+
+function transition(old, next, effect) {
+  if (effect === "cut" || !next.animate ||
+      matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+  // The opaque outgoing page backs the entire dissolve, including the
+  // moving elements. Only the incoming page changes opacity.
+  old.hidden = false;
+  old.inert = true;
+  const morph = effect === "morph";
+  const timing = { duration: morph ? 500 : 300, easing: "ease-in-out", fill: "both" };
+  const fade = next.animate({ opacity: [0, 1], zIndex: [1, 1] }, timing);
+  const animations = [fade];
+  const finish = () => {
+    if (stopTransition !== finish) return;
+    stopTransition = null;
+    old.hidden = true;
+    old.inert = false;
+    for (const animation of animations) animation.cancel();
+  };
+  stopTransition = finish;
+  fade.onfinish = fade.oncancel = finish;
+  if (!morph) return;
+
+  const from = morphTargets(old);
+  const to = morphTargets(next);
+  function move(a, b, reverse) {
+    const transform = `translate(${b.x - a.x}px, ${b.y - a.y}px) scale(${b.width / a.width}, ${b.height / a.height})`;
+    animations.push(a.el.animate({
+      transformOrigin: [a.origin, a.origin],
+      transform: reverse ? [transform, "none"] : ["none", transform],
+    }, timing));
+  }
+  for (const [key, a] of from) {
+    const b = to.get(key);
+    if (!b || ["x", "y", "width", "height"].every(k => Math.abs(a[k] - b[k]) < 0.1)) continue;
+    move(a, b, false);
+    move(b, a, true);
+  }
+}
+
 function show(index, { animate = true, syncHash = true, scrollNav = true, force = false } = {}) {
   if (pages.length === 0) {
+    stopTransition?.();
     current = -1;
     output.textContent = "00 / 00";
     if (hudCounter) hudCounter.textContent = "00 / 00";
@@ -200,7 +270,10 @@ function show(index, { animate = true, syncHash = true, scrollNav = true, force 
   }
   const clamped = Math.min(pages.length - 1, Math.max(0, index));
   if (clamped === current && !force) return;
+  stopTransition?.();
   const old = current >= 0 ? pages[current] : null;
+  // A transition belongs to the edge entering a scene in reading order.
+  const effect = pages[Math.max(current, clamped)].dataset.effect;
   current = clamped;
 
   pages.forEach((page, i) => {
@@ -210,17 +283,8 @@ function show(index, { animate = true, syncHash = true, scrollNav = true, force 
     }
   });
 
-  if (
-    animate &&
-    old &&
-    old !== pages[clamped] &&
-    pages[clamped].dataset.effect === "fade" &&
-    !matchMedia("(prefers-reduced-motion: reduce)").matches
-  ) {
-    pages[clamped].animate([{ opacity: 0 }, { opacity: 1 }], {
-      duration: 240,
-      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
-    });
+  if (animate && old && old !== pages[clamped]) {
+    transition(old, pages[clamped], effect);
   }
 
   const label = number(clamped + 1) + " / " + number(pages.length);
@@ -612,6 +676,7 @@ async function applyDeckUpdate(deck) {
 
   const prevNavScroll = nav.scrollTop;
   const total = deck.slides.length;
+  stopTransition?.();
   const totalChanged = pages.length !== total;
   slideNotes = deck.slides.map((s) => s.notesHtml || "");
 

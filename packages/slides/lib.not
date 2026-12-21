@@ -20,3 +20,4 @@ struct Scene {
 }
 
 struct Note;
+struct Morph(String);

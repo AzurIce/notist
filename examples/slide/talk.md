@@ -1,16 +1,18 @@
-#import "slides": Scene, Presentation, Cover
+#import "slides": Scene, Morph, Presentation, Cover
 #import "./slides.not": syntax_compare, pipeline
 
 @!Presentation {}
 
 @Scene { layout: Cover }
+@Morph("title")
 # **Notist** 交互文档演示
 
 用同一份文稿生成网页和幻灯片
 
 ---
 
-@Scene { transition: "fade" }
+@Scene { transition: "morph" }
+@Morph("title")
 ## 文档语法不同，内容结构相通
 
 #syntax_compare(read_text(p"./example.md"), read_text(p"./example.org"), read_text(p"./example.typ"))

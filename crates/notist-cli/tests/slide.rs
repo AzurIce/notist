@@ -797,3 +797,65 @@ fn dev_server_hot_updates_notes_and_keeps_source_sync_clean() {
     assert!(notes1.contains("<li>补充条</li>"), "{notes1}");
     assert!(!notes1.contains("data-notist-line="));
 }
+
+#[test]
+fn morph_uses_package_identity_and_unique_visible_keys_per_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let slides = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/slides")
+        .canonicalize()
+        .unwrap();
+    fs::write(
+        root.join("Notist.toml"),
+        format!("[package]\nname = \"demo\"\n[dependencies]\ndeck = {{ path = {slides:?} }}\n"),
+    )
+    .unwrap();
+    fs::write(root.join("local.not"), "struct Morph(String);").unwrap();
+    let build = |extra: &str| {
+        fs::write(
+            root.join("talk.md"),
+            format!(
+                r#"#import "deck": Scene, Morph, Note
+#import "./local.not" as local
+
+@Morph("a&b")
+# First
+
+@local.Morph("ignored")
+Text
+
+@Note
+@Morph("a&b")
+Notes
+
+---
+
+@Scene {{ transition: "morph" }}
+@Morph("a&b")
+## Next
+
+{extra}"#
+            ),
+        )
+        .unwrap();
+        run(root, &["slide", "build", "talk.md", "deck.html"])
+    };
+    success(build(""));
+    let html = fs::read_to_string(root.join("deck.html")).unwrap();
+    let main = html
+        .split_once("<main>")
+        .unwrap()
+        .1
+        .split_once("</main>")
+        .unwrap()
+        .0;
+    assert_eq!(main.matches(r#"data-morph="a&amp;b""#).count(), 2);
+    assert!(!main.contains("ignored"));
+    assert!(!html.contains(r#"data-morph=\"a&amp;b"#));
+    assert!(main.contains(r#"data-effect="morph""#));
+    let bad = build("@Morph(\"a&b\")\nAgain");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("slide 2: duplicate @Morph"));
+    assert!(!build("@Morph(42)\nInvalid").status.success());
+}

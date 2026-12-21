@@ -92,15 +92,19 @@ layout = { path = "packages/layout" }
 研究背景与目标
 ```
 
-`@Morph` 接受非空字符串，可标注标题、段落、图片或围栏代码块。每个键按相邻两页的可见元素数独立匹配。
+`@Morph` 接受非空字符串，可标注标题、段落、引用、图片或围栏代码块。每个键按相邻两页的可见元素数独立匹配。
 
-- 一对一时，两端同步移动和缩放。
-- 一对多时，后页各元素从前页同一位置展开。多对一时，前页各元素向后页同一位置汇聚。单个元素随页面淡入或淡出。
+- 一对一时，背景和边框随容器的位置和尺寸变化。
+- 一对多时，后页各元素从前页同一位置展开。多对一时，前页各元素向后页同一位置汇聚。重合时只保留一份完全不透明的文字。
 - 两页都出现多次的键仅叠化，不影响其他键。
 
 例如在第一页的代码围栏前写一次 `@Morph("md-base")`，第二页两栏内的代码围栏前各写一次，第三页再写一次。第二、三页都设置 `@Scene { transition: "morph" }`。完整示例见仓库中的 `examples/slide/morph.md`。
 
-未匹配的内容随整页淡化，嵌套标记只移动最外层。标题按文字范围计算，两端各保留自己的换行和样式，行数变化时会叠化两种排版。避免对已有变换或被父容器裁剪的元素使用此效果。
+未匹配的内容随整页淡化，嵌套标记只移动最外层。图片等非文本元素沿用整块变换。
+
+标题、段落、引用和代码按 Unicode 字素簇做最长公共子序列对齐，组合符和 emoji 随整个字素移动。共有字按浏览器排版坐标移动，字号变化时等比缩放，颜色取自两端的实际样式。删除的字在原位淡出，新增的字在目标位置淡入。空白和换行参与对齐。重复片段可能有多种对齐结果，调换语序的片段可能按增删处理。
+
+浏览器缺少 `Intl.Segmenter` 时文本随页面叠化。每次转场按配对两端 UTF-16 长度之和累计，预算为 4096，分支分别计入，超出剩余预算的组也随页面叠化。复杂连字、书写方向、祖先裁剪、已有变换和自定义伪元素可能影响中间帧。
 
 ### 演讲备注（`@Note`）
 
@@ -186,6 +190,8 @@ let logo: Layout = Layout {
 
 ```sh
 node crates/notist-cli/tests/browser/browser.cjs
+notist slide build examples/slide/morph.md dist/morph.html
+node crates/notist-cli/tests/browser/morph.cjs dist/morph.html
 node crates/notist-cli/tests/browser/html.cjs dist/page
 notist slide build examples/slide/layouts.md dist/layouts.html
 notist --offline html examples/slide/layouts.md --out-dir dist/layouts

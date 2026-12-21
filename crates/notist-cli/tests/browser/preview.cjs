@@ -51,6 +51,7 @@ const assert = require("node:assert/strict");
     ]);
     const html = fs.readFileSync(join(dir, "one.html"), "utf8");
     assert.equal(html, fs.readFileSync(join(dir, "second deck.html"), "utf8"));
+    assert.doesNotMatch(html, /source-sync|data-notist-line|_notist\/cursor/);
     assert.match(html, /notist-charts-.*-chart /);
     assert.ok(html.includes("data:image/svg+xml;base64,Y2hhcnQ="));
     assert.ok(html.includes("data:image/png;base64,cGhvdG8="));
@@ -88,6 +89,7 @@ const assert = require("node:assert/strict");
     assert.equal(response.status(), 200);
     assert.match(response.headers()["content-type"], /^text\/html/);
     await empty.waitFor();
+    assert.ok(await page.locator("#source-sync").isDisabled());
     await page.getByText("---", { exact: true }).waitFor();
     const revision = await fetch(origin + "/revision");
     assert.equal(revision.status, 200);
@@ -130,6 +132,49 @@ const assert = require("node:assert/strict");
     assert.ok(!fs.existsSync(join(dir, "Notist.lock")));
     assert.deepEqual(errors, []);
     await page.close();
+    server.kill();
+    // Drive both ends over the actual child pipes and browser event stream.
+    const session = require("node:crypto").randomBytes(32).toString("hex");
+    write(entry, "# 中文😀\r\n\r\n---\r\n\r\n## Two\r\n\r\n```js\r\nlet n = 1;\r\n```");
+    server = spawn(cli, [main, "dev", entry, "0"], {
+      cwd: dir,
+      env: { ...process.env, NOTIST_SLIDE_SESSION: session },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    const lines = require("node:readline").createInterface({ input: server.stdout })[Symbol.asyncIterator]();
+    const address = (await lines.next()).value;
+    assert.match(address, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+    const { revision: rev } = JSON.parse((await lines.next()).value);
+    const sync = await browser.newPage();
+    sync.setDefaultTimeout(5000);
+    await sync.goto(address);
+    const toggle = sync.locator("#source-sync:enabled");
+    assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+    const send = () => server.stdin.write(JSON.stringify({ revision: rev, line: 7 }) + "\n");
+    send();
+    await sync.waitForTimeout(120);
+    assert.ok(await sync.locator("main h1").isVisible());
+    await toggle.press("Space");
+    send();
+    const code = sync.locator("main pre");
+    await code.waitFor();
+    assert.ok(await code.evaluate(el => el.getAnimations().length));
+    const post = (revision, token, origin) => fetch(address + "_notist/cursor?" + revision + "/6", {
+      method: "POST",
+      headers: { Origin: origin, "X-Notist-Session": token },
+    }).then(r => r.status);
+    const local = new URL(address).origin;
+    assert.equal(await post(rev, "bad", local), 403);
+    assert.equal(await post(rev, session, "https://example.org"), 403);
+    assert.equal(await post("stale", session, local), 409);
+    const responsePromise = sync.waitForResponse(r => r.url().includes("/_notist/cursor"));
+    await code.click();
+    assert.equal((await responsePromise).status(), 204);
+    assert.deepEqual(JSON.parse((await lines.next()).value), { revision: rev, line: 6 });
+    write(entry, "# Updated");
+    await sync.locator("main h1").filter({ hasText: "Updated" }).waitFor();
+    assert.equal(await post(rev, session, local), 409);
+    await sync.close();
     server.kill();
     for (const input of process.argv.slice(2)) {
       server = spawn(cli, [main, "dev", input, "0"], {

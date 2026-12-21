@@ -48,7 +48,7 @@ pub fn run(command: Command, config: Option<&Path>) -> Result<()> {
                     && file.canonicalize()?.extension().is_none_or(|e| e != "html"),
                 "expected separate .html output"
             );
-            let (result, _) = build_deck(&file, config, None, None);
+            let (result, _) = build_deck(&file, config, None, None, false);
             let deck = result?;
             ensure!(!deck.empty, "empty document");
             let html = render_html(&deck, false)?;
@@ -149,6 +149,7 @@ struct SlideData {
 
 #[derive(Clone)]
 struct Deck {
+    source: Option<Arc<str>>,
     revision: String,
     empty: bool,
     title: String,
@@ -327,6 +328,7 @@ impl FileTree for ObservedFileTree {
 // ============================================================================
 
 struct Renderer<'a> {
+    source: Option<(&'a str, notist::LineIndex)>,
     annotations: notist_html::Annotations,
     packages: Option<&'a notist::packages::ResolvedPackageEnv>,
     vroot: PathBuf,
@@ -451,6 +453,22 @@ impl Renderer<'_> {
 }
 
 impl RenderHooks for Renderer<'_> {
+    fn write_block_span_attrs(&self, span: notist::Span, out: &mut String) {
+        let Some((text, index)) = &self.source else {
+            return;
+        };
+        let start = span.start as usize;
+        let end = span.end as usize;
+        if span.is_empty() || text.get(start..end).is_none() {
+            return;
+        }
+        let first = index.position(text, start).line;
+        let last = index.position(text, end - 1).line;
+        out.push_str(&format!(
+            r#" data-notist-line="{first}" data-notist-line-end="{last}""#
+        ));
+    }
+
     fn annotations(&self) -> Option<&notist_html::Annotations> {
         Some(&self.annotations)
     }
@@ -539,6 +557,7 @@ fn build_deck(
     config: Option<&Path>,
     component_cache: Option<&mut ComponentCache>,
     resource_cache: Option<&mut ResourceCache>,
+    sync_source: bool,
 ) -> (Result<Deck>, BTreeSet<PathBuf>) {
     let started = Instant::now();
     let observed: ObservedSet = Arc::default();
@@ -567,6 +586,7 @@ fn build_deck(
         observed.clone(),
         component_cache,
         resource_cache,
+        sync_source,
         started,
     );
     let paths = observed.lock().unwrap().clone();
@@ -579,6 +599,7 @@ fn build_deck_inner(
     observed: ObservedSet,
     mut component_cache: Option<&mut ComponentCache>,
     resource_cache: Option<&mut ResourceCache>,
+    sync_source: bool,
     started: Instant,
 ) -> Result<Deck> {
     let entry = entry
@@ -692,7 +713,19 @@ fn build_deck_inner(
         env.bind_vroot(compiled.vroot());
     }
 
+    let source = if sync_source {
+        compiled
+            .files()
+            .iter()
+            .find(|f| f.path == entry)
+            .map(|f| f.source.clone())
+    } else {
+        None
+    };
     let mut renderer = Renderer {
+        source: source
+            .as_deref()
+            .map(|text| (text, notist::LineIndex::new(text))),
         annotations: notist_html::Annotations::layout(
             packages.as_ref().and_then(|e| e.dependency_entry("layout")),
         ),
@@ -831,6 +864,7 @@ fn build_deck_inner(
     let build_ms = started.elapsed().as_millis() as u64;
     if slides.is_empty() {
         return Ok(Deck {
+            source,
             revision: sha256_hex(b"notist-slides-empty-v1"),
             empty: true,
             title: extract_deck_title(&entry, &slides),
@@ -845,6 +879,9 @@ fn build_deck_inner(
     let styles_hash = sha256_hex(styles.as_bytes());
     let mut rev_hasher = Sha256::new();
     rev_hasher.update(b"notist-slides-v2\0");
+    if let Some(text) = &source {
+        rev_hasher.update(text.as_bytes());
+    }
     rev_hasher.update(styles_hash.as_bytes());
     for m in &modules {
         rev_hasher.update(b"\0m:");
@@ -860,6 +897,7 @@ fn build_deck_inner(
     let title = extract_deck_title(&entry, &slides);
 
     Ok(Deck {
+        source,
         revision,
         empty: false,
         title,
@@ -949,6 +987,8 @@ struct StatusEvent {
 }
 
 struct DevSnapshot {
+    advertised: bool,
+    cursor: Option<(u64, String, u32)>,
     last_good: Option<Deck>,
     last_error: Option<String>,
     had_error: bool,
@@ -963,6 +1003,7 @@ struct DevSnapshot {
 }
 
 struct DevEngine {
+    editor_session: Option<String>,
     entry: PathBuf,
     config: Option<PathBuf>,
     build_lock: Mutex<DevCaches>,
@@ -989,6 +1030,7 @@ impl DevEngine {
             recovered: false,
         };
         Ok(Arc::new(Self {
+            editor_session: editor_session(),
             entry,
             config,
             build_lock: Mutex::new(DevCaches {
@@ -996,6 +1038,8 @@ impl DevEngine {
                 resources: ResourceCache::default(),
             }),
             state: Mutex::new(DevSnapshot {
+                advertised: false,
+                cursor: None,
                 last_good: None,
                 last_error: None,
                 had_error: false,
@@ -1073,6 +1117,7 @@ impl DevEngine {
             self.config.as_deref(),
             Some(&mut caches.components),
             Some(&mut caches.resources),
+            self.editor_session.is_some(),
         );
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
@@ -1109,6 +1154,9 @@ impl DevEngine {
                         error: None,
                         recovered,
                     };
+                    if state.advertised {
+                        publish_snapshot(&deck);
+                    }
                     state.last_good = Some(deck);
                 }
                 Err(err) => {
@@ -1261,6 +1309,56 @@ fn respond_text(request: tiny_http::Request, status: u16, mime: &str, body: Stri
     let _ = request.respond(response);
 }
 
+// Editor transport is opt-in. Only the parent pipe receives the source snapshot.
+fn editor_session() -> Option<String> {
+    std::env::var("NOTIST_SLIDE_SESSION")
+        .ok()
+        .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn publish_snapshot(deck: &Deck) {
+    if let Some(text) = &deck.source {
+        println!(
+            "{}",
+            serde_json::json!({"revision":deck.revision,"source":text})
+        );
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    revision: String,
+    line: u32,
+}
+
+impl DevSnapshot {
+    fn accepts(&self, cursor: &Cursor) -> bool {
+        !self.building
+            && self.last_error.is_none()
+            && self.last_good.as_ref().is_some_and(|deck| {
+                deck.revision == cursor.revision
+                    && deck.source.as_ref().is_some_and(|text| {
+                        (cursor.line as usize) <= text.bytes().filter(|&b| b == b'\n').count()
+                    })
+            })
+    }
+}
+
+fn read_editor(dev: Arc<DevEngine>) {
+    for line in std::io::stdin().lines().map_while(Result::ok) {
+        let Ok(cursor) = serde_json::from_str::<Cursor>(&line) else {
+            continue;
+        };
+        let mut state = dev.state.lock().unwrap();
+        if state.accepts(&cursor) {
+            let seq = state.cursor.as_ref().map_or(1, |c| c.0 + 1);
+            state.cursor = Some((seq, cursor.revision, cursor.line));
+            dev.events_cv.notify_all();
+        }
+    }
+}
+
 fn serve_sse(request: tiny_http::Request, dev: Arc<DevEngine>) {
     let mut writer = request.into_writer();
     if writer
@@ -1273,18 +1371,28 @@ fn serve_sse(request: tiny_http::Request, dev: Arc<DevEngine>) {
         return;
     }
 
+    if let Some(token) = &dev.editor_session {
+        let _ = write!(writer, "event: editor\ndata: {token}\n\n");
+    }
+    let mut seen = dev.state.lock().unwrap().cursor.as_ref().map(|c| c.0);
     let mut last_seq: Option<u64> = None;
     loop {
         let message = {
             let mut state = dev.state.lock().unwrap();
-            if last_seq == Some(state.event_seq) {
+            if last_seq == Some(state.event_seq) && seen == state.cursor.as_ref().map(|c| c.0) {
                 let (next_state, _) = dev
                     .events_cv
                     .wait_timeout(state, Duration::from_secs(15))
                     .unwrap();
                 state = next_state;
             }
-            if last_seq != Some(state.event_seq) {
+            if let Some((seq, revision, line)) = &state.cursor
+                && Some(*seq) != seen
+            {
+                seen = Some(*seq);
+                let data = serde_json::json!({"revision":revision,"line":line});
+                format!("event: cursor\ndata: {data}\n\n")
+            } else if last_seq != Some(state.event_seq) {
                 last_seq = Some(state.event_seq);
                 let data = serde_json::to_string(&state.status_event).unwrap_or_default();
                 format!("event: status\ndata: {data}\n\n")
@@ -1313,6 +1421,19 @@ fn run_dev(file: PathBuf, config: Option<PathBuf>, port: u16) -> Result<()> {
     println!("http://{}/", server.server_addr());
     std::io::stdout().flush()?;
 
+    let host = server.server_addr().to_string();
+    let origin = format!("http://{host}");
+    let session = &dev.editor_session;
+    if session.is_some() {
+        let mut state = dev.state.lock().unwrap();
+        state.advertised = true;
+        if let Some(deck) = &state.last_good {
+            publish_snapshot(deck);
+        }
+        let engine = dev.clone();
+        thread::spawn(move || read_editor(engine));
+    }
+
     for request in server.incoming_requests() {
         let path = request
             .url()
@@ -1321,6 +1442,48 @@ fn run_dev(file: PathBuf, config: Option<PathBuf>, port: u16) -> Result<()> {
             .unwrap_or_default()
             .to_owned();
 
+        let matches_header = |name: &'static str, value: &str| {
+            request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv(name) && h.value.as_str() == value)
+        };
+        if session.is_some() && !matches_header("Host", &host) {
+            respond_text(request, 403, "text/plain", String::new());
+            continue;
+        }
+        if path == "/_notist/cursor" {
+            let allowed = request.method() == &tiny_http::Method::Post
+                && matches_header("Origin", &origin)
+                && session
+                    .as_ref()
+                    .is_some_and(|s| matches_header("X-Notist-Session", s));
+            let cursor = request
+                .url()
+                .split_once('?')
+                .and_then(|(_, query)| query.split_once('/'))
+                .and_then(|(revision, line)| {
+                    Some(Cursor {
+                        revision: revision.to_owned(),
+                        line: line.parse().ok()?,
+                    })
+                });
+            let status = if !allowed {
+                403
+            } else if let Some(c) = cursor
+                && dev.state.lock().unwrap().accepts(&c)
+            {
+                println!(
+                    "{}",
+                    serde_json::json!({"revision":c.revision,"line":c.line})
+                );
+                204
+            } else {
+                409
+            };
+            respond_text(request, status, "text/plain", String::new());
+            continue;
+        }
         if path == "/events" {
             let dev = dev.clone();
             thread::spawn(move || serve_sse(request, dev));

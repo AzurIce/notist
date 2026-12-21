@@ -122,3 +122,99 @@ source.addEventListener("open", () => {
     setDevBadge("live", "实时");
   }
 });
+
+// A fresh page always starts with synchronization off.
+const syncButton = document.createElement("button");
+syncButton.type = "button";
+syncButton.className = "dev-status";
+syncButton.id = "source-sync";
+syncButton.setAttribute("aria-label", "同步定位源码与幻灯片");
+devStatusBtn.before(syncButton);
+let session = "";
+let syncing = false;
+let flash;
+
+function updateSync(enabled) {
+  syncing = enabled && !!session;
+  syncButton.disabled = !session;
+  syncButton.setAttribute("aria-pressed", String(syncing));
+  syncButton.textContent = syncing ? "同步开" : "同步关";
+  syncButton.title = session
+    ? "双向定位源码与幻灯片 · Enter 或空格切换"
+    : "未连接编辑器，请从 Celestite 启动 Slides";
+  syncButton.style.color = syncing ? "var(--ui-accent)" : "";
+  syncButton.style.borderColor = syncing ? "currentColor" : "";
+  if (!syncing) flash?.cancel();
+}
+updateSync(false);
+syncButton.onclick = () => updateSync(!syncing);
+source.addEventListener("editor", (event) => {
+  session = event.data;
+  updateSync(false);
+});
+source.addEventListener("error", () => {
+  session = "";
+  updateSync(false);
+});
+
+function canSync() {
+  return syncing && !document.body.classList.contains("playing") &&
+    !["error", "building", "offline"].includes(devStatusBtn.dataset.state);
+}
+
+source.addEventListener("cursor", (event) => {
+  const { revision, line } = JSON.parse(event.data);
+  if (!canSync() || revision !== currentRevision) return;
+  // Prefer the smallest enclosing block, then the nearest edge for gaps.
+  let best;
+  for (const [index, page] of pages.entries()) {
+    for (const block of page.querySelectorAll(".content [data-notist-line]")) {
+      const start = Number(block.dataset.notistLine);
+      const end = Number(block.dataset.notistLineEnd);
+      const distance = Math.max(start - line, line - end, 0);
+      const size = end - start;
+      if (!best || distance < best.distance ||
+          (distance === best.distance && size <= best.size)) {
+        best = { block, index, distance, size };
+      }
+    }
+  }
+  if (!best) return;
+  show(best.index, { animate: false });
+  best.block.scrollIntoView({ block: "center", inline: "nearest" });
+  flash?.cancel();
+  flash = best.block.animate([
+    { backgroundColor: "rgba(80,155,255,.28)", outline: "3px solid #509bff" },
+    { backgroundColor: "transparent", outline: "3px solid transparent" },
+  ], 1450);
+});
+
+let press;
+main.addEventListener("pointerdown", (event) => { press = event; });
+main.addEventListener("pointermove", (event) => {
+  if (press && Math.hypot(event.clientX - press.clientX, event.clientY - press.clientY) > 4) {
+    press = null;
+  }
+});
+main.addEventListener("click", async (event) => {
+  const down = press;
+  press = null;
+  if (!canSync() || !down || event.defaultPrevented || event.button ||
+      event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+      Math.hypot(event.clientX - down.clientX, event.clientY - down.clientY) > 4 ||
+      !getSelection()?.isCollapsed || interactive(event) ||
+      event.composedPath().some(el => el instanceof Element &&
+        (el.localName.includes("-") || el.matches("[role=button],[role=link],[tabindex],.notist-component")))) return;
+  const block = event.target.closest("[data-notist-line]");
+  if (!block || !pages[current]?.contains(block)) return;
+  const line = Number(block.dataset.notistLine);
+  if (!Number.isSafeInteger(line)) return;
+  try {
+    const response = await fetch(`/_notist/cursor?${currentRevision}/${line}`, {
+      method: "POST", headers: { "X-Notist-Session": session },
+    });
+    if (response.status === 403) updateSync(false);
+  } catch {
+    updateSync(false);
+  }
+});

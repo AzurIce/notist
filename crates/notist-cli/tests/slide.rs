@@ -799,7 +799,7 @@ fn dev_server_hot_updates_notes_and_keeps_source_sync_clean() {
 }
 
 #[test]
-fn morph_uses_package_identity_and_unique_visible_keys_per_page() {
+fn morph_uses_package_identity_and_allows_repeated_visible_keys() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let slides = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -854,8 +854,32 @@ Notes
     assert!(!main.contains("ignored"));
     assert!(!html.contains(r#"data-morph=\"a&amp;b"#));
     assert!(main.contains(r#"data-effect="morph""#));
-    let bad = build("@Morph(\"a&b\")\nAgain");
+    success(build(
+        r#"@Morph("a&b")
+```md
+Right
+```
+
+---
+
+@Scene { transition: "morph" }
+@Morph("a&b")
+```md
+Merged
+```"#,
+    ));
+    let html = fs::read_to_string(root.join("deck.html")).unwrap();
+    let main = html
+        .split_once("<main>")
+        .unwrap()
+        .1
+        .split_once("</main>")
+        .unwrap()
+        .0;
+    assert_eq!(main.matches(r#"data-morph="a&amp;b""#).count(), 4);
+    assert_eq!(main.matches(r#"<pre data-morph="a&amp;b""#).count(), 2);
+    let bad = build("@Morph(\"  \")\nInvalid");
     assert!(!bad.status.success());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("slide 2: duplicate @Morph"));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("slide 2: empty @Morph"));
     assert!(!build("@Morph(42)\nInvalid").status.success());
 }

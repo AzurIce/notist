@@ -202,7 +202,9 @@ function morphTargets(page) {
     if (!scale || !rect.width || !rect.height) continue;
     const x = rect.x + rect.width / 2;
     const y = rect.y + rect.height / 2;
-    targets.set(el.dataset.morph, {
+    const key = el.dataset.morph;
+    if (!targets.has(key)) targets.set(key, []);
+    targets.get(key).push({
       el, x: x / scale, y: y / scale,
       width: rect.width / scale, height: rect.height / scale,
       origin: `${(x - box.x) / scale}px ${(y - box.y) / scale}px`,
@@ -240,17 +242,25 @@ function transition(old, next, effect) {
   const from = morphTargets(old);
   const to = morphTargets(next);
   function move(a, b, reverse) {
+    if (["x", "y", "width", "height"].every(k => Math.abs(a[k] - b[k]) < 0.1)) return;
     const transform = `translate(${b.x - a.x}px, ${b.y - a.y}px) scale(${b.width / a.width}, ${b.height / a.height})`;
     animations.push(a.el.animate({
       transformOrigin: [a.origin, a.origin],
       transform: reverse ? [transform, "none"] : ["none", transform],
     }, timing));
   }
-  for (const [key, a] of from) {
-    const b = to.get(key);
-    if (!b || ["x", "y", "width", "height"].every(k => Math.abs(a[k] - b[k]) < 0.1)) continue;
-    move(a, b, false);
-    move(b, a, true);
+  // Move the many side in its own layout. The singleton is painted just
+  // once by the page dissolve, even when all moving boxes coincide.
+  // For 1:1 both loops run. Ambiguous many-to-many groups just dissolve.
+  for (const [key, sources] of from) {
+    const destinations = to.get(key);
+    if (!destinations) continue;
+    if (destinations.length === 1) {
+      for (const source of sources) move(source, destinations[0], false);
+    }
+    if (sources.length === 1) {
+      for (const destination of destinations) move(destination, sources[0], true);
+    }
   }
 }
 

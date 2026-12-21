@@ -796,17 +796,17 @@ fn build_deck_inner(
     let slides_entry = packages
         .as_ref()
         .and_then(|env| env.dependency_entry("slides"));
-    let morph_keys = Arc::new(Mutex::new(None::<Vec<_>>));
+    let empty_morph_key = Arc::new(Mutex::new(None::<bool>));
     if let Some(module) = slides_entry.as_deref() {
-        let keys = Arc::clone(&morph_keys);
+        let empty = Arc::clone(&empty_morph_key);
         renderer.annotations.register(
             notist_core::TypeId::new(module, "Morph"),
             move |_, value, attrs| {
                 if let Data::Struct(_, StructFields::Tuple(fields)) = value
                     && let [Data::String(key)] = fields.as_ref()
-                    && let Some(keys) = keys.lock().unwrap().as_mut()
+                    && let Some(found) = empty.lock().unwrap().as_mut()
                 {
-                    keys.push(key.clone());
+                    *found |= key.trim().is_empty();
                     attrs.data("morph", key);
                 }
             },
@@ -878,7 +878,7 @@ fn build_deck_inner(
         let mut content_html = String::new();
         renderer.emit_span_attrs = true;
         // Enable Morph only for canvas content, never for speaker notes.
-        *morph_keys.lock().unwrap() = Some(Vec::new());
+        *empty_morph_key.lock().unwrap() = Some(false);
         for item in visible_items {
             html::render_block_to(item, &mut renderer, &mut content_html);
             if let Some(err) = renderer.error.take() {
@@ -886,19 +886,11 @@ fn build_deck_inner(
             }
         }
 
-        let mut seen = BTreeSet::new();
-        for key in morph_keys.lock().unwrap().take().unwrap() {
-            ensure!(
-                !key.trim().is_empty(),
-                "slide {}: empty @Morph key",
-                slides.len() + 1
-            );
-            ensure!(
-                seen.insert(key.clone()),
-                "slide {}: duplicate @Morph key {key:?}",
-                slides.len() + 1
-            );
-        }
+        ensure!(
+            !empty_morph_key.lock().unwrap().take().unwrap(),
+            "slide {}: empty @Morph key",
+            slides.len() + 1
+        );
 
         let mut notes_html = String::new();
         renderer.emit_span_attrs = false;

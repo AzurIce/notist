@@ -9,6 +9,7 @@ use syntect::{
 };
 
 mod native;
+mod typst;
 
 /// Shared light/dark palette. Explicit `data-theme="light"` / `"dark"` on the
 /// document root overrides the system preference. No script is required.
@@ -21,6 +22,7 @@ pub fn highlight_str(language: &str, text: &str) -> Option<String> {
     let language = crate::code_language(language)?.to_ascii_lowercase();
     match language.as_str() {
         "not" | "notc" | "notist" => return Some(native::render(text, true)),
+        "typst" | "typ" => return Some(typst::render(text)),
         "text" | "txt" | "plaintext" | "plain" | "none" | "nohighlight" => return None,
         _ => {}
     }

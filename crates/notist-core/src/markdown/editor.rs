@@ -10,15 +10,16 @@
 use std::sync::Arc;
 
 use rushdown::ast::{
-    Arena, CodeBlockKind, HeadingKind, KindData, LinkKind, LinkReferenceKind, Node, NodeRef, Task,
-    TypeData,
+    Arena, CodeBlockKind, HeadingKind, HtmlBlock, HtmlBlockKind, KindData, LinkKind,
+    LinkReferenceKind, Node, NodeRef, Task, TypeData,
 };
-use rushdown::text::Lines;
+use rushdown::text::{Lines, MultilineValue};
 
 use crate::ast::Span;
 use crate::editor::{
     EditorDecor, EditorDecorKind, EditorDocument, TaskCheckbox, WidgetSlot, WidgetSlotKind,
 };
+use crate::markdown::comment::{CommentBlock, CommentInline};
 use crate::markdown::math::{MathBlock, MathInline};
 use crate::markdown::notist_ext::{
     AttrScan, NotistBlock, NotistBlockKind, NotistInline, scan_attr_end,
@@ -176,6 +177,31 @@ impl<'a> EditorExtractor<'a> {
                     self.push_widget_slot(WidgetSlotKind::MathBlock, span, true);
                     return Some(span);
                 }
+                if let Some(cb) = data.as_any().downcast_ref::<CommentBlock>() {
+                    let start = cb.start.min(self.src.len());
+                    let end = (*cb.end.borrow()).min(self.src.len()).max(start);
+                    let closed = *cb.closed.borrow();
+                    let span = mk_span(start, end);
+                    let open_end = (start + 2).min(end);
+                    let open = mk_span(start, open_end);
+                    let (markers, content) = if closed && end >= start + 4 {
+                        let close_start = end - 2;
+                        let close = mk_span(close_start, end);
+                        let content =
+                            (close_start > open_end).then(|| mk_span(open_end, close_start));
+                        (vec![open, close], content)
+                    } else {
+                        let content = (end > open_end).then(|| mk_span(open_end, end));
+                        (vec![open], content)
+                    };
+                    self.decors.push(EditorDecor {
+                        kind: EditorDecorKind::Comment { is_block: true },
+                        span,
+                        markers,
+                        content,
+                    });
+                    return Some(span);
+                }
                 None
             }
             KindData::Heading(h) => {
@@ -305,9 +331,8 @@ impl<'a> EditorExtractor<'a> {
                 self.push_widget_slot(WidgetSlotKind::Table, span, true);
                 Some(span)
             }
-            KindData::HtmlBlock(_) | KindData::LinkReferenceDefinition(_) => {
-                block_source_span(self.src, node)
-            }
+            KindData::HtmlBlock(hb) => self.visit_html_block(hb, node),
+            KindData::LinkReferenceDefinition(_) => block_source_span(self.src, node),
             _ => self.visit_blocks(node_ref),
         }
     }
@@ -531,18 +556,114 @@ impl<'a> EditorExtractor<'a> {
                         }
                     }
                 }
+                if let Some(ci) = data.as_any().downcast_ref::<CommentInline>() {
+                    let start = ci.start.min(self.src.len());
+                    let end = ci.end.min(self.src.len()).max(start);
+                    let span = mk_span(start, end);
+                    let open_end = (start + 2).min(end);
+                    let open = mk_span(start, open_end);
+                    let (markers, content) = if end >= start + 4 {
+                        let close_start = end - 2;
+                        let close = mk_span(close_start, end);
+                        let content =
+                            (close_start > open_end).then(|| mk_span(open_end, close_start));
+                        (vec![open, close], content)
+                    } else {
+                        (vec![open], None)
+                    };
+                    self.decors.push(EditorDecor {
+                        kind: EditorDecorKind::Comment { is_block: false },
+                        span,
+                        markers,
+                        content,
+                    });
+                    return Some(span);
+                }
                 None
             }
-            KindData::RawHtml(_) => node.pos().map(|p| {
-                let s = p.min(self.src.len());
-                let e = self.src[s..]
-                    .find('>')
-                    .map(|rel| s + rel + 1)
-                    .unwrap_or(s);
-                mk_span(s, e)
-            }),
+            KindData::RawHtml(rh) => {
+                let span = match rh.value() {
+                    MultilineValue::Indices(indices) if !indices.is_empty() => {
+                        let s = indices.first().unwrap().start().min(self.src.len());
+                        let e = indices.last().unwrap().stop().min(self.src.len()).max(s);
+                        Some(mk_span(s, e))
+                    }
+                    _ => node.pos().map(|p| {
+                        let s = p.min(self.src.len());
+                        let e = self.src[s..]
+                            .find('>')
+                            .map(|rel| s + rel + 1)
+                            .unwrap_or(s);
+                        mk_span(s, e)
+                    }),
+                };
+                if let Some(sp) = span {
+                    let s = sp.start as usize;
+                    let e = sp.end as usize;
+                    if e >= s + 7
+                        && self.src[s..e].starts_with("<!--")
+                        && self.src[s..e].ends_with("-->")
+                    {
+                        let open = mk_span(s, s + 4);
+                        let close = mk_span(e - 3, e);
+                        let content = (e - 3 > s + 4).then(|| mk_span(s + 4, e - 3));
+                        self.decors.push(EditorDecor {
+                            kind: EditorDecorKind::Comment { is_block: false },
+                            span: sp,
+                            markers: vec![open, close],
+                            content,
+                        });
+                    }
+                }
+                span
+            }
             _ => self.visit_inlines(node_ref),
         }
+    }
+
+    fn visit_html_block(&mut self, hb: &HtmlBlock, node: &Node) -> Option<Span> {
+        let raw_span = match hb.value() {
+            Lines::Segments(segs) if !segs.is_empty() => {
+                let first = segs.first().unwrap();
+                let last = segs.last().unwrap();
+                let start = first.start().min(self.src.len());
+                let end = trim_eol_offset(self.src, start, last.stop().min(self.src.len()));
+                Some(mk_span(start, end))
+            }
+            _ => block_source_span(self.src, node),
+        };
+        if let Some(raw) = raw_span
+            && hb.html_block_kind() == HtmlBlockKind::Kind2
+        {
+            let raw_s = raw.start as usize;
+            let raw_e = raw.end as usize;
+            let slice = &self.src[raw_s..raw_e];
+            let lead_ws = slice.len() - slice.trim_start_matches([' ', '\t']).len();
+            let start = raw_s + lead_ws;
+            if self.src[start..raw_e].starts_with("<!--") {
+                let open = mk_span(start, start + 4);
+                let (span, markers, content) =
+                    if let Some(rel) = self.src[start + 4..raw_e].find("-->") {
+                        let close_start = start + 4 + rel;
+                        let close_end = close_start + 3;
+                        let close = mk_span(close_start, close_end);
+                        let content =
+                            (close_start > start + 4).then(|| mk_span(start + 4, close_start));
+                        (mk_span(start, close_end), vec![open, close], content)
+                    } else {
+                        let content = (raw_e > start + 4).then(|| mk_span(start + 4, raw_e));
+                        (mk_span(start, raw_e), vec![open], content)
+                    };
+                self.decors.push(EditorDecor {
+                    kind: EditorDecorKind::Comment { is_block: true },
+                    span,
+                    markers,
+                    content,
+                });
+                return Some(span);
+            }
+        }
+        raw_span
     }
 
     fn extract_atx_heading(&self, start: usize, level: u8) -> (Span, Vec<Span>, Option<Span>) {
@@ -1222,5 +1343,111 @@ fn main() {}
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn extracts_obsidian_and_html_comment_decors() {
+        let src = "\
+%% 单行块注释 %%
+
+正文 %% 行内注释 %% 与 **%% 粗体内 %% 重点** 和 `%%` 与 $%%$。
+
+%%
+多行块注释
+第二行
+%%
+
+<!-- html block -->
+
+前 <!-- html inline --> 后 <span>tag</span>
+
+%%%%
+
+%%
+未闭合块注释";
+        let doc = parse_markdown_editor_decor(src);
+        let comments: Vec<_> = doc
+            .decors
+            .iter()
+            .filter(|d| matches!(d.kind, EditorDecorKind::Comment { .. }))
+            .collect();
+
+        // Expected comments in source order:
+        // 0. `%% 单行块注释 %%` (block)
+        // 1. `%% 行内注释 %%` (inline)
+        // 2. `%% 粗体内 %%` (inline, inside Strong)
+        // 3. `%%\n多行块注释\n第二行\n%%` (block)
+        // 4. `<!-- html block -->` (block)
+        // 5. `<!-- html inline -->` (inline)
+        // 6. `%%%%` (block, empty content)
+        // 7. `%%\n未闭合块注释` (block, unclosed -> 1 marker)
+        assert_eq!(comments.len(), 8, "comments: {comments:?}");
+
+        // 0: single-line block comment
+        assert_eq!(comments[0].kind, EditorDecorKind::Comment { is_block: true });
+        assert_eq!(slice(src, comments[0].span), "%% 单行块注释 %%");
+        assert_eq!(comments[0].markers.len(), 2);
+        assert_eq!(slice(src, comments[0].markers[0]), "%%");
+        assert_eq!(slice(src, comments[0].markers[1]), "%%");
+        assert_eq!(slice(src, comments[0].content.unwrap()), " 单行块注释 ");
+
+        // 1: inline comment
+        assert_eq!(comments[1].kind, EditorDecorKind::Comment { is_block: false });
+        assert_eq!(slice(src, comments[1].span), "%% 行内注释 %%");
+        assert_eq!(slice(src, comments[1].markers[0]), "%%");
+        assert_eq!(slice(src, comments[1].markers[1]), "%%");
+        assert_eq!(slice(src, comments[1].content.unwrap()), " 行内注释 ");
+
+        // 2: inline comment inside Strong, and Strong itself still resolves exact markers
+        assert_eq!(comments[2].kind, EditorDecorKind::Comment { is_block: false });
+        assert_eq!(slice(src, comments[2].span), "%% 粗体内 %%");
+        let strong = doc
+            .decors
+            .iter()
+            .find(|d| matches!(d.kind, EditorDecorKind::Strong))
+            .expect("strong decor");
+        assert_eq!(slice(src, strong.span), "**%% 粗体内 %% 重点**");
+        assert_eq!(slice(src, strong.markers[0]), "**");
+        assert_eq!(slice(src, strong.markers[1]), "**");
+
+        // 3: multiline block comment
+        assert_eq!(comments[3].kind, EditorDecorKind::Comment { is_block: true });
+        assert_eq!(slice(src, comments[3].span), "%%\n多行块注释\n第二行\n%%");
+        assert_eq!(comments[3].markers.len(), 2);
+        assert_eq!(slice(src, comments[3].markers[0]), "%%");
+        assert_eq!(slice(src, comments[3].markers[1]), "%%");
+        assert_eq!(slice(src, comments[3].content.unwrap()), "\n多行块注释\n第二行\n");
+
+        // 4: HTML block comment
+        assert_eq!(comments[4].kind, EditorDecorKind::Comment { is_block: true });
+        assert_eq!(slice(src, comments[4].span), "<!-- html block -->");
+        assert_eq!(slice(src, comments[4].markers[0]), "<!--");
+        assert_eq!(slice(src, comments[4].markers[1]), "-->");
+        assert_eq!(slice(src, comments[4].content.unwrap()), " html block ");
+
+        // 5: HTML inline comment (`<span>tag</span>` must NOT produce Comment)
+        assert_eq!(comments[5].kind, EditorDecorKind::Comment { is_block: false });
+        assert_eq!(slice(src, comments[5].span), "<!-- html inline -->");
+        assert_eq!(slice(src, comments[5].markers[0]), "<!--");
+        assert_eq!(slice(src, comments[5].markers[1]), "-->");
+        assert_eq!(slice(src, comments[5].content.unwrap()), " html inline ");
+
+        // 6: empty comment `%%%%`
+        assert_eq!(comments[6].kind, EditorDecorKind::Comment { is_block: true });
+        assert_eq!(slice(src, comments[6].span), "%%%%");
+        assert_eq!(comments[6].markers.len(), 2);
+        assert_eq!(comments[6].content, None);
+
+        // 7: unclosed block comment -> single open marker
+        assert_eq!(comments[7].kind, EditorDecorKind::Comment { is_block: true });
+        assert_eq!(slice(src, comments[7].span), "%%\n未闭合块注释");
+        assert_eq!(comments[7].markers.len(), 1);
+        assert_eq!(slice(src, comments[7].markers[0]), "%%");
+        assert_eq!(slice(src, comments[7].content.unwrap()), "\n未闭合块注释");
+
+        // UTF-16 projection preserves valid ranges
+        let utf16 = doc.to_utf16(&Utf16OffsetMap::new(src));
+        assert_eq!(utf16.decors.len(), doc.decors.len());
+        assert!(utf16.decors.iter().all(|d| d.span.from <= d.span.to));
     }
 }

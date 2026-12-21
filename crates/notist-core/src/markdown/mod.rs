@@ -4,6 +4,7 @@
 //! documents and `[...]` content literals inside `.not` code lower directly
 //! into `notist-core`'s frontend-agnostic AST IR (`BlockPiece` / `InlinePiece` / `Module`).
 
+mod comment;
 mod editor;
 mod math;
 mod notist_ext;
@@ -26,6 +27,9 @@ use crate::attrs::{attach_block_attrs, attach_inline_attrs};
 use crate::editor::{EditorDocument, EditorFrontend};
 use crate::frontend::{DocumentFrontend, build_document_module, embedded};
 use crate::lexer::ParseDiagnostic;
+use crate::markdown::comment::{
+    CommentBlock, CommentBlockParser, CommentInline, CommentInlineParser,
+};
 use crate::markdown::math::{MathBlock, MathBlockParser, MathInline, MathInlineParser};
 use crate::markdown::notist_ext::{
     AttrScan, NotistBlock, NotistBlockKind, NotistBlockParser, NotistInline, NotistInlineParser,
@@ -260,6 +264,9 @@ pub(super) fn parse_with_rushdown(
         allow_bare_ident,
         allow_top_level_directives,
     };
+    let comment_block_ext = CommentBlockParser {
+        source: Arc::clone(&source_arc),
+    };
 
     let extension = gfm_table()
         .and(gfm_strikethrough())
@@ -267,7 +274,13 @@ pub(super) fn parse_with_rushdown(
         .and(parser_extension(move |p| {
             let inline_ext = inline_ext.clone();
             let block_ext = block_ext.clone();
+            let comment_block_ext = comment_block_ext.clone();
             if !inline_only {
+                p.add_block_parser(
+                    move || AnyBlockParser::Extension(Box::new(comment_block_ext.clone())),
+                    NoParserOptions,
+                    330,
+                );
                 p.add_block_parser(
                     move || AnyBlockParser::Extension(Box::new(block_ext.clone())),
                     NoParserOptions,
@@ -281,6 +294,11 @@ pub(super) fn parse_with_rushdown(
             }
             p.add_inline_parser(
                 move || Box::new(inline_ext.clone()) as Box<dyn InlineParser>,
+                NoParserOptions,
+                150,
+            );
+            p.add_inline_parser(
+                || Box::new(CommentInlineParser) as Box<dyn InlineParser>,
                 NoParserOptions,
                 150,
             );
@@ -509,6 +527,8 @@ impl<'a> Lowerer<'a> {
                             attrs: Vec::new(),
                             span: self.span_map.map_span(mb.start, *mb.end.borrow()),
                         });
+                    } else if data.as_any().downcast_ref::<CommentBlock>().is_some() {
+                        // Obsidian `%% ... %%` block comments do not enter Content IR.
                     }
                 }
                 KindData::Heading(h) => {
@@ -535,8 +555,12 @@ impl<'a> Lowerer<'a> {
                             span: self.span_map.map_span(m.start, m.end),
                         });
                     } else {
-                        let inlines = self.lower_inlines(c);
-                        if !inlines.is_empty() {
+                        let (inlines, had_comment) = self.lower_inlines_tracking_comments(c);
+                        let only_ws_after_comment = had_comment
+                            && inlines
+                                .iter()
+                                .all(|p| matches!(p, InlinePiece::Text(t, _) if t.trim().is_empty()));
+                        if !inlines.is_empty() && !only_ws_after_comment {
                             blocks.push(BlockPiece::Paragraph {
                                 inlines,
                                 attrs: Vec::new(),
@@ -657,7 +681,12 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_inlines(&mut self, parent: NodeRef) -> Vec<InlinePiece> {
+        self.lower_inlines_tracking_comments(parent).0
+    }
+
+    fn lower_inlines_tracking_comments(&mut self, parent: NodeRef) -> (Vec<InlinePiece>, bool) {
         let mut pieces: Vec<InlinePiece> = Vec::new();
+        let mut had_comment = false;
         let mut text_buf = String::new();
         let mut text_start: Option<usize> = None;
         let mut text_end: usize = 0;
@@ -760,6 +789,15 @@ impl<'a> Lowerer<'a> {
                             kind: LinkKind::WikiLink,
                             span: wl_span,
                         });
+                    } else if data.as_any().downcast_ref::<CommentInline>().is_some() {
+                        flush_text(
+                            &mut pieces,
+                            &mut text_buf,
+                            &mut text_start,
+                            text_end,
+                            &self.span_map,
+                        );
+                        had_comment = true;
                     }
                 }
                 KindData::CodeSpan(cs) => {
@@ -858,7 +896,7 @@ impl<'a> Lowerer<'a> {
             text_end,
             &self.span_map,
         );
-        pieces
+        (pieces, had_comment)
     }
 
     fn collect_plain_text(&self, parent: NodeRef) -> String {

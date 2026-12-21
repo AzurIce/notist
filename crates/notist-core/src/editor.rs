@@ -106,6 +106,10 @@ pub enum EditorDecorKind<S = Span> {
         info_span: Option<S>,
     },
     Divider,
+    /// Source comment hidden from rendered output (e.g. `%% ... %%` or `<!-- ... -->`).
+    Comment {
+        is_block: bool,
+    },
     /// Top-level `#import ...` directive.
     NotistImport,
     /// Element `@...` or document `@!...` attribute annotation.
@@ -160,6 +164,9 @@ impl<S: Copy> EditorDecorKind<S> {
                 info_span: info_span.map(&mut *f),
             },
             Self::Divider => EditorDecorKind::Divider,
+            Self::Comment { is_block } => EditorDecorKind::Comment {
+                is_block: *is_block,
+            },
             Self::NotistImport => EditorDecorKind::NotistImport,
             Self::NotistAttr { is_doc } => EditorDecorKind::NotistAttr { is_doc: *is_doc },
             Self::WidgetSlot {

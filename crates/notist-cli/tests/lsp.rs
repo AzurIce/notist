@@ -554,6 +554,43 @@ fn incremental_sync_and_editor_decor_custom_request() {
     let mod_decor = server.request(5, "notist/editorDecor", json!({ "uri": mod_uri }));
     assert_eq!(mod_decor["result"]["version"], 1);
     assert!(mod_decor["result"]["decors"].as_array().unwrap().is_empty());
+
+    // Obsidian `%% ... %%` (inline + multiline block) & HTML `<!-- ... -->` comment decors
+    let comment_md = "😀 %% hi %%\n\n%%\nblock\n%%\n\n`%%` <!-- html -->\n";
+    let comment_decor = server.request(
+        6,
+        "notist/editorDecor",
+        json!({ "uri": doc_uri, "text": comment_md }),
+    );
+    let comment_decors: Vec<_> = comment_decor["result"]["decors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["kind"]["type"] == "comment")
+        .collect();
+    assert_eq!(comment_decors.len(), 3, "comment_decors: {comment_decors:?}");
+
+    // 0: `%% hi %%` after `😀 ` (3 UTF-16 units) -> [3, 11)
+    assert_eq!(comment_decors[0]["kind"], json!({ "type": "comment", "is_block": false }));
+    assert_eq!(comment_decors[0]["span"], json!({ "from": 3, "to": 11 }));
+    assert_eq!(
+        comment_decors[0]["markers"],
+        json!([{ "from": 3, "to": 5 }, { "from": 9, "to": 11 }])
+    );
+    assert_eq!(comment_decors[0]["content"], json!({ "from": 5, "to": 9 }));
+
+    // 1: `%%\nblock\n%%` starts at UTF-16 offset 13 -> [13, 24)
+    assert_eq!(comment_decors[1]["kind"], json!({ "type": "comment", "is_block": true }));
+    assert_eq!(comment_decors[1]["span"], json!({ "from": 13, "to": 24 }));
+    assert_eq!(
+        comment_decors[1]["markers"],
+        json!([{ "from": 13, "to": 15 }, { "from": 22, "to": 24 }])
+    );
+    assert_eq!(comment_decors[1]["content"], json!({ "from": 15, "to": 22 }));
+
+    // 2: `<!-- html -->` (`%%` inside backticks must NOT produce a comment decor)
+    assert_eq!(comment_decors[2]["kind"], json!({ "type": "comment", "is_block": false }));
+    assert_eq!(comment_decors[2]["span"], json!({ "from": 31, "to": 44 }));
 }
 
 #[test]

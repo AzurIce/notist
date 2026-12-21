@@ -368,3 +368,287 @@ fn typst_unclosed_and_malformed_snippets_remain_lossless() {
         assert!(!html.contains("<script>"), "{html}");
     }
 }
+
+#[test]
+fn notist_markdown_language_aliases_all_highlight_identically() {
+    let source = "# 标题\n#task(false)[待办任务]\n@Note { kind: \"info\" }\n";
+    let expected = highlight::highlight_str("md", source).unwrap();
+    assert!(
+        expected.starts_with("<span class=\"z-text z-markdown\">"),
+        "{expected}"
+    );
+    assert_eq!(text(&expected), source);
+    for lang in [
+        "markdown",
+        "notmd",
+        "nmd",
+        "notist-md",
+        "notist-markdown",
+        "MD",
+        "NotMD,ignore",
+        "notist-markdown flags",
+    ] {
+        let html = highlight::highlight_str(lang, source)
+            .unwrap_or_else(|| panic!("missing language: {lang}"));
+        assert_eq!(html, expected, "{lang}");
+    }
+}
+
+#[test]
+fn pure_markdown_snippet_highlights_standard_constructs() {
+    let source = concat!(
+        "# 一级标题\n",
+        "> 引用文本\n",
+        "普通、**加粗**、*斜体*\n",
+        "- `行内代码` · [链接](url)",
+    );
+    let html = highlight::highlight_str("md", source).unwrap();
+    assert_eq!(text(&html), source);
+    assert!(
+        html.starts_with("<span class=\"z-text z-markdown\">"),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            "<span class=\"z-markup z-heading\"><span class=\"z-punctuation z-definition z-heading\">#</span> 一级标题</span>"
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            "<span class=\"z-markup z-quote\"><span class=\"z-punctuation z-definition z-quote\">&gt;</span> 引用文本</span>"
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-markup z-bold\">**加粗**</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-markup z-italic\">*斜体*</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-punctuation z-definition z-list_item\">-</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-markup z-raw\">`行内代码`</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-markup z-underline z-link\">[链接]</span>(<span class=\"z-string z-other z-link\">url</span>)"),
+        "{html}"
+    );
+}
+
+#[test]
+fn gfm_and_obsidian_markdown_snippet_highlights_tasks_callouts_and_footnotes() {
+    let source = concat!(
+        "- [ ] 待办任务\n",
+        "- [x] 已完成任务\n",
+        "1. 有序列表\n",
+        "> [!NOTE] 提示内容\n",
+        "新增脚注[^1]\n",
+        "```rust\nfn main() {}\n```",
+    );
+    let html = highlight::highlight_str("markdown", source).unwrap();
+    assert_eq!(text(&html), source);
+    assert!(
+        html.contains("<span class=\"z-constant z-other z-checkbox\">[ ]</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-constant z-other z-checkbox\">[x]</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-punctuation z-definition z-list_item\">1.</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-support z-type\">[!NOTE]</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-constant z-other z-reference\">[^1]</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-markup z-raw\">```rust\nfn main() {}\n```</span>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn notist_markdown_snippet_highlights_directives_calls_attrs_wikilinks_comments_and_math() {
+    let source = concat!(
+        "#import \"./ui.not\": Note, task\n",
+        "#task(false)[待办任务]\n",
+        "@Note { kind: \"info\" }\n",
+        "@!Presentation { theme: Academic }\n",
+        "[[WikiLink]]\n",
+        "%% comment %%\n",
+        "$M + N$",
+    );
+    let html = highlight::highlight_str("notmd", source).unwrap();
+    assert_eq!(text(&html), source);
+    assert!(
+        !html.contains("z-markup z-heading"),
+        "#import and #task must not be highlighted as Markdown headings: {html}"
+    );
+    // #import "./ui.not": Note, task
+    assert!(
+        html.contains("<span class=\"z-keyword\">#</span><span class=\"z-keyword\">import</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-string\">\"./ui.not\"</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-storage z-type\">Note</span>"),
+        "{html}"
+    );
+    // #task(false)[待办任务]
+    assert!(
+        html.contains(
+            "<span class=\"z-keyword\">#</span><span class=\"z-entity z-name z-function\">task</span>(<span class=\"z-constant z-language\">false</span>)[待办任务]"
+        ),
+        "{html}"
+    );
+    // @Note { kind: "info" }
+    assert!(
+        html.contains(
+            "<span class=\"z-keyword\">@</span><span class=\"z-support z-type\">Note</span> { <span class=\"z-variable z-parameter\">kind</span>: <span class=\"z-string\">\"info\"</span> }"
+        ),
+        "{html}"
+    );
+    // @!Presentation { theme: Academic }
+    assert!(
+        html.contains(
+            "<span class=\"z-keyword\">@!</span><span class=\"z-support z-type\">Presentation</span> { <span class=\"z-variable z-parameter\">theme</span>: <span class=\"z-storage z-type\">Academic</span> }"
+        ),
+        "{html}"
+    );
+    // [[WikiLink]]
+    assert!(
+        html.contains("<span class=\"z-markup z-underline z-link\">[[<span class=\"z-constant\">WikiLink</span>]]</span>"),
+        "{html}"
+    );
+    // %% comment %%
+    assert!(
+        html.contains("<span class=\"z-comment\">%% comment %%</span>"),
+        "{html}"
+    );
+    // $M + N$
+    assert!(
+        html.contains("<span class=\"z-markup z-raw\">$M + N$</span>"),
+        "{html}"
+    );
+    assert_eq!(
+        html,
+        concat!(
+            "<span class=\"z-text z-markdown\">",
+            "<span class=\"z-keyword\">#</span><span class=\"z-keyword\">import</span> <span class=\"z-string\">\"./ui.not\"</span>: <span class=\"z-storage z-type\">Note</span>, task\n",
+            "<span class=\"z-keyword\">#</span><span class=\"z-entity z-name z-function\">task</span>(<span class=\"z-constant z-language\">false</span>)[待办任务]\n",
+            "<span class=\"z-keyword\">@</span><span class=\"z-support z-type\">Note</span> { <span class=\"z-variable z-parameter\">kind</span>: <span class=\"z-string\">\"info\"</span> }\n",
+            "<span class=\"z-keyword\">@!</span><span class=\"z-support z-type\">Presentation</span> { <span class=\"z-variable z-parameter\">theme</span>: <span class=\"z-storage z-type\">Academic</span> }\n",
+            "<span class=\"z-markup z-underline z-link\">[[<span class=\"z-constant\">WikiLink</span>]]</span>\n",
+            "<span class=\"z-comment\">%% comment %%</span>\n",
+            "<span class=\"z-markup z-raw\">$M + N$</span>",
+            "</span>",
+        )
+    );
+}
+
+#[test]
+fn notist_markdown_advanced_constructs_and_edge_cases() {
+    let source = concat!(
+        "#let title = \"hello\"\n",
+        "#fn greet(name: String) -> Inline { [Hi **#name**] }\n",
+        "#struct Badge { count: Int = 1 }\n",
+        "#if true { [yes] } else { [no] }\n",
+        "#for x in items { [- #x] }\n",
+        "#task(done: true)[**完成** `代码` · [文档](https://example.com) · [[dir/note|别名]]]\n",
+        "#[**内联内容块**]\n",
+        "$$E = mc^2$$\n",
+        "%% escaped \\%% still comment %%\n",
+        "%% unclosed comment on one line\n",
+        "# 下一行依然是标题\n",
+        "Prose: foo_bar_baz, 2 * 3 * 4, Price is $5 and $10, user@example.com, contact @Alice, #tag\n",
+    );
+    let html = highlight::highlight_str("notist-md", source).unwrap();
+    assert_eq!(text(&html), source);
+    for kw in ["let", "fn", "struct", "if", "else", "for", "in"] {
+        assert!(
+            html.contains(&format!("<span class=\"z-keyword\">{kw}</span>")),
+            "missing keyword {kw}: {html}"
+        );
+    }
+    assert!(
+        html.contains("<span class=\"z-markup z-bold\">**完成**</span>"),
+        "recursive bold inside #[...] failed: {html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-markup z-raw\">`代码`</span>"),
+        "recursive code inside #[...] failed: {html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-markup z-underline z-link\">[[<span class=\"z-constant\">dir/note</span>|<span class=\"z-string\">别名</span>]]</span>"),
+        "wikilink with alias failed: {html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-markup z-bold\">**内联内容块**</span>"),
+        "#[...] content block failed: {html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-markup z-raw\">$$E = mc^2$$</span>"),
+        "display math failed: {html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-comment\">%% escaped \\%% still comment %%</span>"),
+        "escaped %% inside comment failed: {html}"
+    );
+    assert!(
+        html.contains("<span class=\"z-comment\">%% unclosed comment on one line</span>\n<span class=\"z-markup z-heading\"><span class=\"z-punctuation z-definition z-heading\">#</span> 下一行依然是标题</span>"),
+        "unclosed %% must not swallow subsequent heading: {html}"
+    );
+    assert!(
+        !html.contains("<span class=\"z-markup z-italic\">_bar_</span>"),
+        "snake_case should not trigger italic: {html}"
+    );
+    assert!(
+        !html.contains("<span class=\"z-markup z-raw\">$5 and $</span>"),
+        "currency should not trigger math: {html}"
+    );
+    assert!(
+        !html.contains("z-support z-type\">Alice<"),
+        "prose @Alice should not trigger attribute: {html}"
+    );
+}
+
+#[test]
+fn cjk_and_utf8_stress_test_for_native_and_markdown_never_panics() {
+    let inputs = [
+        "> 提示内容",
+        "> [!NOTE] 提示内容\n> 多行中文引用 🚀✨\n",
+        "中文开头 -> 中文箭头 => 中文双箭头 == 中文 != 中文 <= 中文 >= 中文 && 中文 || 中文",
+        "fn 演示() { /* 嵌套 /* 中文注释 🚀 */ 未闭合",
+        "let x = \"转义\\中文\"; [未闭合内容块 **加粗 *斜体 `代码",
+        "#task(false)[待办任务 🚀 #inner[嵌套 **粗体** [[中文链接|别名]] <script>&\"']]",
+        "@!演示 { 键: \"值\", 主题: Academic }\n@笔记 { 内容: [> 提示内容] }",
+        "%% 未闭合中文注释\n$$未闭合公式\n```not\n> 提示内容",
+        "éàü 日本語 한국어 👨‍👩‍👧‍👦 𠀀",
+    ];
+    let deeply_nested = "#a[".repeat(120) + "中文🚀" + &"]".repeat(120);
+
+    for lang in ["not", "notc", "notist", "md", "markdown", "notmd", "nmd"] {
+        for input in inputs.iter().copied().chain(std::iter::once(deeply_nested.as_str())) {
+            let html = highlight::highlight_str(lang, input)
+                .unwrap_or_else(|| panic!("missing language: {lang}"));
+            assert_eq!(text(&html), input, "lossy output for {lang} on {input:?}: {html}");
+            assert!(!html.contains("<script>"), "unescaped script for {lang}: {html}");
+        }
+    }
+}

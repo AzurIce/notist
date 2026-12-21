@@ -472,3 +472,328 @@ fn dev_server_idle_cached_and_hot_updates_css_component_resource_and_errors() {
     assert_eq!(http_get(addr, "/").0, 200);
     assert_eq!(http_get(addr, "/revision").0, 200);
 }
+
+fn extract_main_html(doc_html: &str) -> &str {
+    let start = doc_html.find("<main>").expect("missing <main>");
+    let end = doc_html[start..]
+        .find("</main>")
+        .expect("missing </main>");
+    &doc_html[start..start + end + "</main>".len()]
+}
+
+fn extract_bootstrap_json(doc_html: &str) -> serde_json::Value {
+    let marker = "const bootstrap = ";
+    let start = doc_html.find(marker).expect("missing bootstrap") + marker.len();
+    let rest = &doc_html[start..];
+    let end = rest.find(";\n").expect("missing bootstrap terminator");
+    serde_json::from_str(&rest[..end]).expect("valid bootstrap json")
+}
+
+#[test]
+fn typed_notes_extract_rich_text_variants_and_isolate_from_canvas() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let slides = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/slides")
+        .canonicalize()
+        .unwrap();
+
+    fs::write(
+        root.join("Notist.toml"),
+        format!(
+            "[package]\nname = \"notes-demo\"\n[dependencies]\ndeck = {{ path = {:?} }}\n",
+            slides
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("local.not"), "struct Note;\n").unwrap();
+    fs::write(
+        root.join("talk.md"),
+        r#"#import "deck": Presentation, Scene, Note
+#import "deck" as ns
+#import "./local.not" as local
+
+@!Presentation {}
+
+@Scene { name: "开场" }
+# 封面标题
+
+可见正文 %% 行内源码注释 %% 继续
+
+%%
+多行块级源码注释
+不应进入备注
+%%
+
+@Note
+开场 **重点**，参考 `slide.rs` 与 [文档](https://example.com/docs)。
+
+---
+
+## 第二页
+
+@Note
+- 列表要点一
+- 列表要点二
+
+@Note
+> 口头引用提示
+
+@Note
+#[
+  多块第一段
+
+  - 嵌套清单项
+
+  多块末段
+]
+
+---
+
+@ns.Note
+命名空间别名备注。
+
+@ns.Scene { name: "别名页" }
+## 别名正文
+
+---
+
+## 无备注页
+
+@local.Note
+本地同名注解保留在画布中。
+"#,
+    )
+    .unwrap();
+
+    success(run(root, &["slide", "build", "talk.md", "deck.html"]));
+    let html = fs::read_to_string(root.join("deck.html")).unwrap();
+    let main_html = extract_main_html(&html);
+    let bootstrap = extract_bootstrap_json(&html);
+
+    assert_eq!(main_html.matches("<article data-effect").count(), 4);
+
+    // Canvas must contain visible content and unrelated local.Note, never slides::Note or %% comments.
+    assert!(main_html.contains("封面标题"));
+    assert!(main_html.contains("可见正文"));
+    assert!(main_html.contains("别名正文"));
+    assert!(main_html.contains(r#"data-name="别名页""#));
+    assert!(main_html.contains("本地同名注解保留在画布中。"));
+
+    for forbidden in [
+        "开场",
+        "slide.rs",
+        "列表要点一",
+        "口头引用提示",
+        "多块第一段",
+        "嵌套清单项",
+        "命名空间别名备注",
+        "行内源码注释",
+        "多行块级源码注释",
+        "不应进入备注",
+    ] {
+        if forbidden == "开场" {
+            // `data-name="开场"` is on the article attribute, while the note text must not appear in `.content`.
+            assert!(!main_html.contains("开场 <strong>重点</strong>"));
+            continue;
+        }
+        assert!(
+            !main_html.contains(forbidden),
+            "note or comment leaked into slide canvas: {forbidden}"
+        );
+    }
+    assert!(!html.contains("行内源码注释"));
+    assert!(!html.contains("多行块级源码注释"));
+    assert!(!html.contains("不应进入备注"));
+
+    // Bootstrap notes payload has one rich-text HTML entry per slide in order.
+    let notes = bootstrap["notes"].as_array().expect("bootstrap.notes array");
+    assert_eq!(notes.len(), 4);
+
+    let note0 = notes[0].as_str().unwrap();
+    assert!(note0.contains("<strong>重点</strong>"), "{note0}");
+    assert!(note0.contains("<code>slide.rs</code>"), "{note0}");
+    assert!(
+        note0.contains(r#"<a href="https://example.com/docs">文档</a>"#),
+        "{note0}"
+    );
+    assert!(!note0.contains("源码注释"));
+
+    let note1 = notes[1].as_str().unwrap();
+    let pos_list = note1.find("<li>列表要点一</li>").expect("list in note1");
+    let pos_quote = note1.find("<blockquote>").expect("quote in note1");
+    let pos_multi1 = note1.find("<p>多块第一段</p>").expect("multi1 in note1");
+    let pos_multi_item = note1.find("<li>嵌套清单项</li>").expect("nested list in note1");
+    let pos_multi2 = note1.find("<p>多块末段</p>").expect("multi2 in note1");
+    assert!(pos_list < pos_quote && pos_quote < pos_multi1 && pos_multi1 < pos_multi_item && pos_multi_item < pos_multi2);
+
+    let note2 = notes[2].as_str().unwrap();
+    assert!(note2.contains("<p>命名空间别名备注。</p>"), "{note2}");
+
+    assert_eq!(notes[3].as_str().unwrap(), "");
+
+    // Build output includes closed-by-default toggle/panel and playing/print hiding rules.
+    assert!(html.contains(r#"id="toggle-notes""#));
+    assert!(html.contains(r#"aria-pressed="false""#));
+    assert!(html.contains(r#"id="notes-panel""#));
+    assert!(html.contains("body.playing :is(header, nav, aside, #empty-state, #notes-panel)"));
+    let print_section = html
+        .split("@media print")
+        .nth(1)
+        .expect("missing @media print");
+    assert!(print_section.contains("#notes-panel"));
+    assert!(print_section.contains("header"));
+}
+
+#[test]
+fn dev_server_hot_updates_notes_and_keeps_source_sync_clean() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let slides = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/slides")
+        .canonicalize()
+        .unwrap();
+
+    fs::write(
+        root.join("Notist.toml"),
+        format!(
+            "[package]\nname = \"dev-notes\"\n[dependencies]\nslides = {{ path = {:?} }}\n",
+            slides
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("talk.md"),
+        r#"#import "slides": Presentation, Scene, Note
+
+@!Presentation {}
+
+# 第一页
+
+正文段落
+
+%% 隐藏注释 %%
+
+@Note
+初始备注 **V1**
+
+---
+
+## 第二页
+
+第二页正文
+"#,
+    )
+    .unwrap();
+
+    let session = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_notist"))
+        .current_dir(root)
+        .env("NOTIST_SLIDE_SESSION", session)
+        .env_remove("NOTIST_IMPORT_MAP")
+        .args(["slide", "dev", "talk.md", "0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    struct KillGuard(std::process::Child);
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let _guard = KillGuard(child);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let url = first_line.trim();
+    let addr = url
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/');
+
+    let (status, deck_json) = http_get(addr, "/_notist/deck.json");
+    assert_eq!(status, 200);
+    let deck1: serde_json::Value = serde_json::from_str(&deck_json).unwrap();
+    let rev1 = deck1["revision"].as_str().unwrap().to_owned();
+    let slide0_hash1 = deck1["slides"][0]["hash"].as_str().unwrap().to_owned();
+    let content0 = deck1["slides"][0]["contentHtml"].as_str().unwrap();
+    let notes0 = deck1["slides"][0]["notesHtml"].as_str().unwrap();
+
+    assert!(content0.contains("正文段落"));
+    assert!(content0.contains("data-notist-line="));
+    assert!(!content0.contains("初始备注"));
+    assert!(!content0.contains("隐藏注释"));
+    assert!(notes0.contains("初始备注 <strong>V1</strong>"));
+    assert!(!notes0.contains("data-notist-line="));
+    assert!(!notes0.contains("隐藏注释"));
+    assert_eq!(deck1["slides"][1]["notesHtml"].as_str().unwrap(), "");
+
+    // Edit only the @Note content on slide 1 and add a @Note on slide 2.
+    fs::write(
+        root.join("talk.md"),
+        r#"#import "slides": Presentation, Scene, Note
+
+@!Presentation {}
+
+# 第一页
+
+正文段落
+
+%% 隐藏注释 %%
+
+@Note
+更新后备注 **V2**
+
+---
+
+## 第二页
+
+第二页正文
+
+@Note
+#[
+  第二页新备注
+
+  - 补充条
+]
+"#,
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let deck2 = loop {
+        let (st, body) = http_get(addr, "/_notist/deck.json");
+        assert_eq!(st, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if parsed["revision"].as_str() != Some(rev1.as_str()) {
+            break parsed;
+        }
+        assert!(Instant::now() < deadline, "notes edit did not update revision");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+
+    assert_eq!(
+        deck2["slides"][0]["hash"].as_str().unwrap(),
+        slide0_hash1,
+        "editing only notes must keep visual slide content hash stable"
+    );
+    assert!(
+        deck2["slides"][0]["notesHtml"]
+            .as_str()
+            .unwrap()
+            .contains("更新后备注 <strong>V2</strong>")
+    );
+    let notes1 = deck2["slides"][1]["notesHtml"].as_str().unwrap();
+    assert!(notes1.contains("<p>第二页新备注</p>"), "{notes1}");
+    assert!(notes1.contains("<li>补充条</li>"), "{notes1}");
+    assert!(!notes1.contains("data-notist-line="));
+}

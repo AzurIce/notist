@@ -18,3 +18,5 @@ struct Scene {
     transition: String = "cut",
     layout: Layout = Layout { inherit: true },
 }
+
+struct Note;

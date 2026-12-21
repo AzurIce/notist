@@ -6,6 +6,11 @@ const prevBtn = $("#prev");
 const nextBtn = $("#next");
 const playBtn = $("#play");
 const toggleNavBtn = $("#toggle-nav");
+const toggleNotesBtn = $("#toggle-notes");
+const notesPanelEl = $("#notes-panel");
+const notesBodyEl = $("#notes-body");
+const notesPageEl = $("#notes-page");
+const notesCloseBtn = $("#notes-close");
 const themeToggleBtn = $("#theme-toggle");
 const deckTitleEl = $("#deck-title");
 const sceneMetaEl = $("#scene-meta");
@@ -21,6 +26,10 @@ const number = (n) => String(n).padStart(2, "0");
 
 let pages = [...document.querySelectorAll("main > article")];
 let thumbnails = [];
+let slideNotes = Array.isArray(bootstrap.notes) ? bootstrap.notes.slice() : [];
+let notesOpen = false;
+let renderedNotesHtml = null;
+let renderedNotesIndex = -1;
 let current = -1;
 let currentRevision = bootstrap.revision || "";
 let currentStylesHash = bootstrap.stylesHash || "";
@@ -131,6 +140,51 @@ function updateSceneMeta(index) {
   sceneMetaEl.textContent = name ? `${name} · 16:9` : "16:9";
 }
 
+function renderNotes(index, { force = false } = {}) {
+  const raw =
+    index >= 0 && index < slideNotes.length ? slideNotes[index] || "" : "";
+  const hasNotes = raw.trim().length > 0;
+  if (toggleNotesBtn) {
+    toggleNotesBtn.dataset.hasNotes = String(hasNotes);
+    toggleNotesBtn.setAttribute("aria-pressed", String(notesOpen));
+  }
+  if (notesPageEl) {
+    if (index >= 0 && pages.length > 0) {
+      const name = (pages[index]?.dataset.name || "").trim();
+      const num = number(index + 1) + " / " + number(pages.length);
+      notesPageEl.textContent = name ? `${num} · ${name}` : num;
+    } else {
+      notesPageEl.textContent = "";
+    }
+  }
+  if (!notesBodyEl) return;
+  const samePage = index === renderedNotesIndex;
+  if (!force && samePage && raw === renderedNotesHtml) return;
+  const prevScroll = samePage ? notesBodyEl.scrollTop : 0;
+  renderedNotesHtml = raw;
+  renderedNotesIndex = index;
+  if (hasNotes) {
+    notesBodyEl.innerHTML = raw;
+    rewriteVersionedTags(notesBodyEl);
+  } else {
+    notesBodyEl.innerHTML = '<p class="notes-empty">本页无备注</p>';
+  }
+  notesBodyEl.scrollTop = prevScroll;
+}
+
+function setNotesOpen(open) {
+  notesOpen = Boolean(open);
+  document.body.classList.toggle("notes-open", notesOpen);
+  if (notesPanelEl) notesPanelEl.hidden = !notesOpen;
+  if (toggleNotesBtn) {
+    toggleNotesBtn.setAttribute("aria-pressed", String(notesOpen));
+  }
+  if (!notesOpen && notesPanelEl?.contains(document.activeElement)) {
+    document.activeElement.blur?.();
+  }
+  fit();
+}
+
 function show(index, { animate = true, syncHash = true, scrollNav = true, force = false } = {}) {
   if (pages.length === 0) {
     current = -1;
@@ -141,6 +195,7 @@ function show(index, { animate = true, syncHash = true, scrollNav = true, force 
     if (hudPrev) hudPrev.disabled = true;
     if (hudNext) hudNext.disabled = true;
     updateSceneMeta(-1);
+    renderNotes(-1);
     return;
   }
   const clamped = Math.min(pages.length - 1, Math.max(0, index));
@@ -178,6 +233,7 @@ function show(index, { animate = true, syncHash = true, scrollNav = true, force 
   if (hudPrev) hudPrev.disabled = atStart;
   if (hudNext) hudNext.disabled = atEnd;
   updateSceneMeta(clamped);
+  renderNotes(clamped);
 
   if (scrollNav && thumbnails[clamped]) {
     thumbnails[clamped].scrollIntoView({ block: "nearest" });
@@ -231,6 +287,18 @@ if (toggleNavBtn) {
     const collapsed = document.body.classList.toggle("nav-collapsed");
     toggleNavBtn.setAttribute("aria-pressed", String(!collapsed));
     fit();
+  };
+}
+
+if (toggleNotesBtn) {
+  toggleNotesBtn.onclick = () => {
+    setNotesOpen(!notesOpen);
+  };
+}
+
+if (notesCloseBtn) {
+  notesCloseBtn.onclick = () => {
+    setNotesOpen(false);
   };
 }
 
@@ -370,7 +438,7 @@ document.addEventListener("keydown", (event) => {
 
 document.addEventListener("click", (event) => {
   // Only blur pointer clicks on chrome so keyboard focus rings remain intact.
-  if (event.detail > 0 && event.target.closest("nav,header")) {
+  if (event.detail > 0 && event.target.closest("nav,header,.notes-head")) {
     document.activeElement?.blur?.();
   }
   if (
@@ -532,6 +600,7 @@ async function applyDeckUpdate(deck) {
     nav.replaceChildren();
     pages = [];
     thumbnails = [];
+    slideNotes = [];
     current = -1;
     currentRevision = deck.revision || "";
     show(-1, { animate: false, syncHash: false, scrollNav: false, force: true });
@@ -544,6 +613,7 @@ async function applyDeckUpdate(deck) {
   const prevNavScroll = nav.scrollTop;
   const total = deck.slides.length;
   const totalChanged = pages.length !== total;
+  slideNotes = deck.slides.map((s) => s.notesHtml || "");
 
   for (let i = 0; i < total; i++) {
     const slide = deck.slides[i];
@@ -588,6 +658,9 @@ async function applyDeckUpdate(deck) {
       : Math.min(current, total - 1);
   currentRevision = deck.revision || "";
   show(targetIndex, { animate: false, syncHash: true, scrollNav: false, force: true });
+  if (updatedTags.size > 0 && notesBodyEl && hasCanonicalTag(notesBodyEl, updatedTags)) {
+    renderNotes(targetIndex, { force: true });
+  }
   fit();
   document.body.dataset.ready = "true";
 }

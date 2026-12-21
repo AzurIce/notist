@@ -145,6 +145,7 @@ struct SlideData {
     name: String,
     layout: usize,
     content_html: String,
+    notes_html: String,
 }
 
 #[derive(Clone)]
@@ -329,6 +330,7 @@ impl FileTree for ObservedFileTree {
 
 struct Renderer<'a> {
     source: Option<(&'a str, notist::LineIndex)>,
+    emit_span_attrs: bool,
     annotations: notist_html::Annotations,
     packages: Option<&'a notist::packages::ResolvedPackageEnv>,
     vroot: PathBuf,
@@ -454,6 +456,9 @@ impl Renderer<'_> {
 
 impl RenderHooks for Renderer<'_> {
     fn write_block_span_attrs(&self, span: notist::Span, out: &mut String) {
+        if !self.emit_span_attrs {
+            return;
+        }
         let Some((text, index)) = &self.source else {
             return;
         };
@@ -726,6 +731,7 @@ fn build_deck_inner(
         source: source
             .as_deref()
             .map(|text| (text, notist::LineIndex::new(text))),
+        emit_span_attrs: true,
         annotations: notist_html::Annotations::layout(
             packages.as_ref().and_then(|e| e.dependency_entry("layout")),
         ),
@@ -805,10 +811,31 @@ fn build_deck_inner(
     let items = body
         .ungrouped_children()
         .unwrap_or(std::slice::from_ref(body));
+    let note_type = slides_entry
+        .as_deref()
+        .map(|module| notist_core::TypeId::new(module, "Note"));
     let mut slides = Vec::new();
     for page in items.split(|item| matches!(item.node().kind, BlockKind::Divider)) {
         let Some(first) = page.first() else { continue };
-        let scene = annotation(&first.node().attrs, slides_entry.as_deref(), "Scene");
+        let mut visible_items = Vec::with_capacity(page.len());
+        let mut note_items = Vec::new();
+        for item in page {
+            if note_type
+                .as_ref()
+                .is_some_and(|id| item.node().attrs.has_typed(id))
+            {
+                note_items.push(item);
+            } else {
+                visible_items.push(item);
+            }
+        }
+        let scene = annotation(&first.node().attrs, slides_entry.as_deref(), "Scene").or_else(
+            || {
+                visible_items.first().and_then(|item| {
+                    annotation(&item.node().attrs, slides_entry.as_deref(), "Scene")
+                })
+            },
+        );
         let effect = string(scene, "transition").unwrap_or("cut");
         ensure!(
             matches!(effect, "cut" | "fade"),
@@ -833,12 +860,23 @@ fn build_deck_inner(
         };
 
         let mut content_html = String::new();
-        for item in page {
+        renderer.emit_span_attrs = true;
+        for item in visible_items {
             html::render_block_to(item, &mut renderer, &mut content_html);
             if let Some(err) = renderer.error.take() {
                 bail!(err);
             }
         }
+
+        let mut notes_html = String::new();
+        renderer.emit_span_attrs = false;
+        for item in note_items {
+            html::render_block_to(item, &mut renderer, &mut notes_html);
+            if let Some(err) = renderer.error.take() {
+                bail!(err);
+            }
+        }
+        renderer.emit_span_attrs = true;
 
         let slide_index = slides.len();
         let mut slide_hasher = Sha256::new();
@@ -858,6 +896,7 @@ fn build_deck_inner(
             name,
             layout: layout_index,
             content_html,
+            notes_html,
         });
     }
 
@@ -892,6 +931,8 @@ fn build_deck_inner(
     for s in &slides {
         rev_hasher.update(b"\0s:");
         rev_hasher.update(s.hash.as_bytes());
+        rev_hasher.update(b"\0n:");
+        rev_hasher.update(s.notes_html.as_bytes());
     }
     let revision = format!("{:x}", rev_hasher.finalize());
     let title = extract_deck_title(&entry, &slides);
@@ -925,6 +966,11 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
     let styles = deck.styles.replace('<', r"\3c ");
     let payload = deck.payload(dev);
     let modules_json = serde_json::to_string(&payload.modules)?.replace('<', "\\u003c");
+    let notes: Vec<&str> = deck
+        .slides
+        .iter()
+        .map(|slide| slide.notes_html.as_str())
+        .collect();
     let bootstrap_json = serde_json::to_string(&serde_json::json!({
         "dev": dev,
         "empty": deck.empty,
@@ -932,6 +978,7 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
         "revision": deck.revision,
         "stylesHash": deck.styles_hash,
         "buildMs": if dev { deck.build_ms } else { 0 },
+        "notes": notes,
     }))?
     .replace('<', "\\u003c");
 

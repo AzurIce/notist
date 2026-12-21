@@ -39,7 +39,7 @@ layout = { path = "packages/layout" }
 ```
 
 ```md
-#import "slides": Presentation, Scene, Cover
+#import "slides": Presentation, Scene, Cover, Note
 #import "slides" as layouts
 
 @!Presentation { layout: layouts.Center }
@@ -47,10 +47,21 @@ layout = { path = "packages/layout" }
 @Scene { layout: Cover }
 # 开场
 
+@Note
+开场控制在一分钟内，先交代背景。
+
 ---
 
 @Scene { name: "问题", transition: "fade" }
 我们要解决什么？
+
+@Note
+#[
+  **口头补充**
+
+  - 结合实际案例说明痛点
+  - 过渡到下一节的方法对比
+]
 
 ---
 
@@ -61,6 +72,14 @@ layout = { path = "packages/layout" }
 ```
 
 `@!Presentation` 配置文稿的 `theme` 与默认 `layout`。`@Scene` 紧贴页首块，未指定布局时沿用文稿设置。导航按钮的提示和无障碍名称依次取 `name`、首个标题、页码。转场支持 `cut`（默认）和 `fade`。使用缩略图、方向键或空格换页，按 Esc 退出放映。打印时每页对应一张纸，内容过长请手动拆页。
+
+### 演讲备注（`@Note`）
+
+`slides` 包导出单元结构体 `Note`，支持 `#import "slides": Note` 或命名空间形式（如 `@layouts.Note`）。在任意一页内用 `@Note` 修饰单块（段落、列表、引用等）或多块组合 `#[ ... ]`，即可为该页添加富文本备注；同一页的多个 `@Note` 块按出现顺序拼接：
+
+- `@Note` 块会从幻灯片画布与缩略图中移除，不出现在放映画面里；源码注释 `%% ... %%` 仍仅作注释处理，不会进入备注。
+- `notist slide dev` 预览和 `notist slide build` 离线导出的工具栏均提供「备注」开关（默认关闭；当前页有备注时按钮右上角显示提示点）。打开后在画布下方展示当前页富文本备注，翻页自动同步，`slide dev` 保存修改备注时原地增量刷新并保持页码与展开状态。
+- 进入全屏放映或打印导出 PDF 时，备注按钮与备注面板会自动隐藏；退出放映后恢复先前状态。
 
 | slides 导出的布局常量 | 用途 |
 |---|---|
@@ -96,7 +115,7 @@ layout = { path = "packages/layout" }
 - `widths` 按空白分隔，全部有效且数量等于列数时优先。否则整组忽略，逐列读取最后一个 `@layout.Column { width: "2fr" }`，无效或省略时为 `1fr`。可叠加 `@layout.Center` 让文字居中。完整示例见 `examples/slide/layouts.md`。
 - 尺寸接受非负十进制数加 `px`、`em`、`rem`、`%`、`vw`、`vh`、`ch`，零可省略单位。列宽还接受 `fr`。无效间距回退到 `1em`。分数列使用 `minmax(0, …fr)`，避免长内容撑开列。固定宽度或百分比与间距之和可能超出容器。
 - 分栏输出原生 HTML 和内联 Grid 样式。缩略图保留布局，用占位符替代交互组件。打印沿用相同列宽规则。
-- 宿主从直接依赖中按包声明名 `layout` 和 `slides` 分别定位唯一入口，支持依赖别名和导入别名。存在多个不同的同名入口时不自动选择。只有放映解释 `Presentation` 和 `Scene`。主题和页面布局的 CSS 是受信任的作者代码，分栏尺寸的限制不适用于它们。
+- 宿主从直接依赖中按包声明名 `layout` 和 `slides` 分别定位唯一入口，支持依赖别名和导入别名。存在多个不同的同名入口时不自动选择。只有放映解释 `Presentation`、`Scene` 和 `Note`。主题和页面布局的 CSS 是受信任的作者代码，分栏尺寸的限制不适用于它们。
 
 ## 自定义主题与布局
 

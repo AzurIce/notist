@@ -3,7 +3,8 @@
 // share the exact same Shadow DOM piercing, grapheme Magic Move, and
 // non-distorting container morph primitives.
 
-function hasMatchAncestor(el, stopAt) {
+function ancestorMatchElements(el, stopAt) {
+  const ancestors = [];
   let cur = el;
   while (cur && cur !== stopAt) {
     if (cur.assignedSlot) {
@@ -15,25 +16,31 @@ function hasMatchAncestor(el, stopAt) {
       cur = root instanceof ShadowRoot ? root.host : null;
     }
     if (cur && cur !== stopAt && cur.hasAttribute?.("data-match")) {
-      return true;
+      ancestors.push(cur);
     }
   }
-  return false;
+  return ancestors;
 }
 
 // Measure in 1280x720 canvas pixels relative to `page`, recursively piercing
-// open Shadow DOM trees while respecting nested `[data-match]` skipping rules.
-export function morphTargets(page) {
+// open Shadow DOM trees. By default, skips nested `[data-match]` descendants
+// for backwards compatibility; pass `{ includeNested: true }` to keep nested
+// targets (still skipping same-key descendants) with their `ancestorKeys` for
+// transition-level resolution.
+export function morphTargets(page, { includeNested = false } = {}) {
   const canvas = page.getBoundingClientRect();
   const scale = canvas.width / page.offsetWidth;
   const targets = new Map();
   if (!scale) return targets;
 
+  const collected = [];
+  const byEl = new Map();
+
   function walk(root) {
     for (const el of root.children) {
       if (el.hasAttribute("data-match")) {
         const key = el.dataset.match;
-        if (key && key.trim() && !hasMatchAncestor(el, page)) {
+        if (key && key.trim()) {
           const style = getComputedStyle(el);
           if (style.visibility !== "hidden") {
             const box = el.getBoundingClientRect();
@@ -48,24 +55,22 @@ export function morphTargets(page) {
               const top = (rect.top - canvas.top) / scale;
               const width = rect.width / scale;
               const height = rect.height / scale;
-              const x = left + width / 2;
-              const y = top + height / 2;
-              if (!targets.has(key)) targets.set(key, []);
-              targets.get(key).push({
+              const target = {
                 el,
+                key,
                 left,
                 top,
                 width,
                 height,
-                x,
-                y,
+                x: left + width / 2,
+                y: top + height / 2,
                 origin: `${(rect.left + rect.width / 2 - box.left) / scale}px ${(rect.top + rect.height / 2 - box.top) / scale}px`,
-              });
+              };
+              collected.push(target);
+              byEl.set(el, target);
             }
           }
         }
-        // Skip descendants and shadowRoot once an outer `[data-match]` matches.
-        continue;
       }
       if (el.shadowRoot) {
         walk(el.shadowRoot);
@@ -75,6 +80,29 @@ export function morphTargets(page) {
   }
 
   walk(page);
+
+  for (const target of collected) {
+    const ancestorKeys = [];
+    for (const ancestorEl of ancestorMatchElements(target.el, page)) {
+      const ancestor = byEl.get(ancestorEl);
+      if (ancestor && !ancestorKeys.includes(ancestor.key)) {
+        ancestorKeys.push(ancestor.key);
+      }
+    }
+    if (!includeNested) {
+      if (ancestorKeys.length > 0) continue;
+    } else if (ancestorKeys.includes(target.key)) {
+      // Same-key nesting (outer `foo` containing inner `foo`) always skips the inner target.
+      continue;
+    }
+    const { key, ...entry } = target;
+    if (includeNested) {
+      entry.ancestorKeys = ancestorKeys;
+    }
+    if (!targets.has(key)) targets.set(key, []);
+    targets.get(key).push(entry);
+  }
+
   return targets;
 }
 

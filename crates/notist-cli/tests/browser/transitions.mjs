@@ -318,6 +318,140 @@ export default function customSlide({ oldPage, nextPage, direction, duration, la
       cwd: deckDir,
     });
 
+    // 3. Build a focused 3-slide fixture (P2 -> P3 -> P4) for nested [data-match]
+    //    resolution inside open Shadow DOM:
+    //    - P2: inner `pipe-parse` (left) and `pipe-render` (right)
+    //    - P3: outer `pipe-core` wrapping `pipe-parse`, new `pipe-eval`, `pipe-render`,
+    //          plus a same-key nested `[data-match="pipe-core"]` label
+    //    - P4: single collapsed `pipe-core` card (also with a same-key nested label)
+    const nestedDir = path.join(workDir, "nested-deck");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(nestedDir, "Notist.toml"),
+      `[package]\nname = "nested-morph"\n[dependencies]\nslides = { path = ${JSON.stringify(SLIDES_PKG)} }\n`,
+    );
+    fs.writeFileSync(
+      path.join(nestedDir, "pipeline.not"),
+      "fn pipe(step: String) -> Block;\n",
+    );
+    fs.writeFileSync(
+      path.join(nestedDir, "pipe.js"),
+      `
+export default class extends HTMLElement {
+  connectedCallback() {
+    if (this.shadowRoot) return;
+    const step = this.getAttribute("notist-step") || "p2";
+    const root = this.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+    style.textContent = \`
+      .stage { position: relative; width: 1080px; height: 460px; }
+      .pipe-frame {
+        position: absolute;
+        left: 90px;
+        top: 90px;
+        width: 860px;
+        height: 240px;
+        box-sizing: border-box;
+        padding: 28px 24px;
+        border: 3px solid rgb(15, 118, 110);
+        border-radius: 18px;
+        background: rgb(240, 249, 248);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+      }
+      .card {
+        box-sizing: border-box;
+        width: 220px;
+        height: 120px;
+        padding: 16px;
+        border: 2px solid rgb(30, 64, 175);
+        border-radius: 12px;
+        background: rgb(239, 246, 255);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .card h4 { margin: 0; font: 700 22px/1.2 sans-serif; color: rgb(15, 23, 42); }
+      .p2-left { position: absolute; left: 40px; top: 150px; }
+      .p2-right { position: absolute; left: 780px; top: 150px; }
+      .collapsed {
+        position: absolute;
+        left: 420px;
+        top: 170px;
+        width: 220px;
+        height: 88px;
+        box-sizing: border-box;
+        border: 3px solid rgb(15, 118, 110);
+        border-radius: 12px;
+        background: rgb(224, 242, 241);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .badge {
+        position: absolute;
+        left: 16px;
+        top: 6px;
+        font: 600 12px/1 sans-serif;
+        color: rgb(15, 118, 110);
+      }
+    \`;
+    const stage = document.createElement("div");
+    stage.className = "stage";
+    if (step === "p2") {
+      stage.innerHTML = \`
+        <div class="card p2-left" data-match="pipe-parse"><h4>Parse</h4></div>
+        <div class="card p2-right" data-match="pipe-render"><h4>Render</h4></div>
+      \`;
+    } else if (step === "p3") {
+      stage.innerHTML = \`
+        <div class="pipe-frame" data-match="pipe-core">
+          <span class="badge" data-match="pipe-core">Core</span>
+          <div class="card" data-match="pipe-parse"><h4>Parse</h4></div>
+          <div class="card" data-match="pipe-eval"><h4>Eval</h4></div>
+          <div class="card" data-match="pipe-render"><h4>Render</h4></div>
+        </div>
+      \`;
+    } else {
+      stage.innerHTML = \`
+        <div class="collapsed" data-match="pipe-core">
+          <h4 data-match="pipe-core">Core Pipeline</h4>
+        </div>
+      \`;
+    }
+    root.append(style, stage);
+  }
+}
+`,
+    );
+    fs.writeFileSync(
+      path.join(nestedDir, "talk.md"),
+      `#import "slides": Presentation, Scene, Morph
+#import "./pipeline.not": pipe
+
+@!Presentation {}
+
+@Scene { name: "P2" }
+#pipe("p2")
+
+---
+
+@Scene { name: "P3", transition: Morph }
+#pipe("p3")
+
+---
+
+@Scene { name: "P4", transition: Morph }
+#pipe("p4")
+`,
+    );
+    const nestedHtml = path.join(workDir, "nested.html");
+    execFileSync(CLI, ["slide", "build", "talk.md", nestedHtml], {
+      cwd: nestedDir,
+    });
+
     await withHeadlessBrowser(async (cdp) => {
       // --- A. Verify grapheme Magic Move regression on morph.html ---
       await cdp.goto(morphHtml);
@@ -545,6 +679,174 @@ export default function customSlide({ oldPage, nextPage, direction, duration, la
       assert.equal(await cdp.eval('document.querySelectorAll("main [inert]").length'), 0);
       assert.equal(await cdp.eval('document.querySelectorAll("main article:not([hidden])").length'), 1);
       assert.equal(await cdp.eval('document.querySelector("main").dataset.transition === undefined'), true);
+      assert.deepEqual(cdp.errors, []);
+
+      // --- D. Verify nested [data-match] resolution (P2 -> P3 -> P4 & backward) ---
+      await cdp.goto(nestedHtml);
+
+      // Forward P2 -> P3: unmatched outer `pipe-core` on P3 must NOT suppress
+      // inner `pipe-parse` and `pipe-render` (2 boxes).
+      await cdp.pressKey("ArrowRight");
+      const p2ToP3 = await cdp.eval(`(() => {
+        const layer = document.querySelector(".morph-layer");
+        if (!layer) throw new Error("missing .morph-layer on P2 -> P3");
+        const boxes = [...layer.querySelectorAll(".morph-box")];
+        const animations = document.getAnimations();
+        animations.forEach(a => a.pause());
+        const pages = [...document.querySelectorAll("main > article")];
+        const p2Root = pages[0].querySelector("[notist-step]")?.shadowRoot;
+        const p3Root = pages[1].querySelector("[notist-step]")?.shadowRoot;
+        const samples = [0, 250, 500].map(time => {
+          animations.forEach(a => a.currentTime = time);
+          return boxes.map(box => {
+            const bs = getComputedStyle(box);
+            const headings = [...box.querySelectorAll(".morph-box-face h4")].map(h => h.textContent);
+            return {
+              left: parseFloat(bs.left),
+              width: parseFloat(bs.width),
+              height: parseFloat(bs.height),
+              headings,
+            };
+          });
+        });
+        animations.forEach(a => a.currentTime = 250);
+        const origOpacity = {
+          p2Parse: getComputedStyle(p2Root.querySelector('[data-match="pipe-parse"]')).opacity,
+          p2Render: getComputedStyle(p2Root.querySelector('[data-match="pipe-render"]')).opacity,
+          p3Frame: getComputedStyle(p3Root.querySelector('[data-match="pipe-core"]')).opacity,
+          p3Parse: getComputedStyle(p3Root.querySelector('[data-match="pipe-parse"]')).opacity,
+          p3Render: getComputedStyle(p3Root.querySelector('[data-match="pipe-render"]')).opacity,
+        };
+        animations.forEach(a => a.play());
+        return { samples, origOpacity };
+      })()`);
+      assert.equal(p2ToP3.samples[0].length, 2, `P2 -> P3 expected 2 boxes, got ${p2ToP3.samples[0].length}`);
+      const p2ParseStart = p2ToP3.samples[0].find((b) => b.headings[0] === "Parse");
+      const p2ParseMid = p2ToP3.samples[1].find((b) => b.headings[0] === "Parse");
+      const p2ParseEnd = p2ToP3.samples[2].find((b) => b.headings[0] === "Parse");
+      const p2RenderStart = p2ToP3.samples[0].find((b) => b.headings[0] === "Render");
+      const p2RenderEnd = p2ToP3.samples[2].find((b) => b.headings[0] === "Render");
+      assert(p2ParseStart && p2ParseMid && p2ParseEnd, "pipe-parse morph box missing on P2 -> P3");
+      assert(p2RenderStart && p2RenderEnd, "pipe-render morph box missing on P2 -> P3");
+      assert(p2ParseStart.left < p2ParseMid.left && p2ParseMid.left < p2ParseEnd.left);
+      assert(p2RenderEnd.left < p2RenderStart.left);
+      assert.equal(p2ToP3.origOpacity.p2Parse, "0");
+      assert.equal(p2ToP3.origOpacity.p2Render, "0");
+      assert.equal(p2ToP3.origOpacity.p3Parse, "0");
+      assert.equal(p2ToP3.origOpacity.p3Render, "0");
+      assert.equal(p2ToP3.origOpacity.p3Frame, "1", "unmatched outer pipe-core should dissolve with nextPage, not be hidden");
+      await cdp.waitFor('!document.querySelector(".morph-layer")', 3000);
+
+      // Forward P3 -> P4: matched outer `pipe-core` must morph as 1 box (same-key
+      // nested label skipped), hiding original P3 `.pipe-frame` so no inner cards
+      // poke outside the shrinking clipped `.morph-box`.
+      await cdp.pressKey("ArrowRight");
+      const p3ToP4 = await cdp.eval(`(() => {
+        const layer = document.querySelector(".morph-layer");
+        if (!layer) throw new Error("missing .morph-layer on P3 -> P4");
+        const boxes = [...layer.querySelectorAll(".morph-box")];
+        const animations = document.getAnimations();
+        animations.forEach(a => a.pause());
+        const pages = [...document.querySelectorAll("main > article")];
+        const p3Root = pages[1].querySelector("[notist-step]")?.shadowRoot;
+        const p4Root = pages[2].querySelector("[notist-step]")?.shadowRoot;
+        const samples = [0, 250, 500].map(time => {
+          animations.forEach(a => a.currentTime = time);
+          return boxes.map(box => {
+            const bs = getComputedStyle(box);
+            return {
+              width: parseFloat(bs.width),
+              height: parseFloat(bs.height),
+              overflow: bs.overflow,
+              fromTexts: [...box.querySelectorAll(".morph-box-face:first-child h4")].map(h => h.textContent),
+              toTexts: [...box.querySelectorAll(".morph-box-face:last-child h4")].map(h => h.textContent),
+            };
+          });
+        });
+        animations.forEach(a => a.currentTime = 250);
+        const origOpacity = {
+          p3Frame: getComputedStyle(p3Root.querySelector('[data-match="pipe-core"]')).opacity,
+          p4Collapsed: getComputedStyle(p4Root.querySelector('[data-match="pipe-core"]')).opacity,
+        };
+        animations.forEach(a => a.play());
+        return { samples, origOpacity };
+      })()`);
+      assert.equal(p3ToP4.samples[0].length, 1, `P3 -> P4 expected 1 box, got ${p3ToP4.samples[0].length}`);
+      const [cStart, cMid, cEnd] = p3ToP4.samples.map((s) => s[0]);
+      assert(Math.abs(cStart.width - 860) < 1 && Math.abs(cStart.height - 240) < 1);
+      assert(cMid.width > 220 && cMid.width < 860, `P3 -> P4 mid width not interpolated: ${cMid.width}`);
+      assert(cMid.height > 88 && cMid.height < 240, `P3 -> P4 mid height not interpolated: ${cMid.height}`);
+      assert(Math.abs(cEnd.width - 220) < 1 && Math.abs(cEnd.height - 88) < 1);
+      assert.equal(cMid.overflow, "hidden", ".morph-box must clip inner children while shrinking");
+      assert.deepEqual(cStart.fromTexts, ["Parse", "Eval", "Render"]);
+      assert.deepEqual(cStart.toTexts, ["Core Pipeline"]);
+      assert.equal(p3ToP4.origOpacity.p3Frame, "0", "original P3 .pipe-frame must be hidden so children cannot poke out");
+      assert.equal(p3ToP4.origOpacity.p4Collapsed, "0");
+      await cdp.waitFor('!document.querySelector(".morph-layer")', 3000);
+
+      // Backward P4 -> P3: identical 1-box expansion of outer `pipe-core`.
+      await cdp.pressKey("ArrowLeft");
+      const p4ToP3 = await cdp.eval(`(() => {
+        const layer = document.querySelector(".morph-layer");
+        if (!layer) throw new Error("missing .morph-layer on P4 -> P3");
+        const boxes = [...layer.querySelectorAll(".morph-box")];
+        const animations = document.getAnimations();
+        animations.forEach(a => a.pause());
+        const pages = [...document.querySelectorAll("main > article")];
+        const p3Root = pages[1].querySelector("[notist-step]")?.shadowRoot;
+        const p4Root = pages[2].querySelector("[notist-step]")?.shadowRoot;
+        const samples = [0, 250, 500].map(time => {
+          animations.forEach(a => a.currentTime = time);
+          return boxes.map(box => {
+            const bs = getComputedStyle(box);
+            return { width: parseFloat(bs.width), height: parseFloat(bs.height), overflow: bs.overflow };
+          });
+        });
+        animations.forEach(a => a.currentTime = 250);
+        const origOpacity = {
+          p3Frame: getComputedStyle(p3Root.querySelector('[data-match="pipe-core"]')).opacity,
+          p4Collapsed: getComputedStyle(p4Root.querySelector('[data-match="pipe-core"]')).opacity,
+        };
+        animations.forEach(a => a.play());
+        return { samples, origOpacity };
+      })()`);
+      assert.equal(p4ToP3.samples[0].length, 1, `P4 -> P3 expected 1 box, got ${p4ToP3.samples[0].length}`);
+      assert(Math.abs(p4ToP3.samples[0][0].width - 220) < 1 && Math.abs(p4ToP3.samples[0][0].height - 88) < 1);
+      assert(p4ToP3.samples[1][0].width > 220 && p4ToP3.samples[1][0].width < 860);
+      assert(Math.abs(p4ToP3.samples[2][0].width - 860) < 1 && Math.abs(p4ToP3.samples[2][0].height - 240) < 1);
+      assert.equal(p4ToP3.origOpacity.p3Frame, "0");
+      assert.equal(p4ToP3.origOpacity.p4Collapsed, "0");
+      await cdp.waitFor('!document.querySelector(".morph-layer")', 3000);
+
+      // Backward P3 -> P2: identical 2-box morph of inner `pipe-parse` & `pipe-render`.
+      await cdp.pressKey("ArrowLeft");
+      const p3ToP2 = await cdp.eval(`(() => {
+        const layer = document.querySelector(".morph-layer");
+        if (!layer) throw new Error("missing .morph-layer on P3 -> P2");
+        const boxes = [...layer.querySelectorAll(".morph-box")];
+        const animations = document.getAnimations();
+        animations.forEach(a => a.pause());
+        const samples = [0, 250, 500].map(time => {
+          animations.forEach(a => a.currentTime = time);
+          return boxes.map(box => {
+            const bs = getComputedStyle(box);
+            const headings = [...box.querySelectorAll(".morph-box-face h4")].map(h => h.textContent);
+            return { left: parseFloat(bs.left), headings };
+          });
+        });
+        animations.forEach(a => a.play());
+        return samples;
+      })()`);
+      assert.equal(p3ToP2[0].length, 2, `P3 -> P2 expected 2 boxes, got ${p3ToP2[0].length}`);
+      const bwdParseStart = p3ToP2[0].find((b) => b.headings[0] === "Parse");
+      const bwdParseEnd = p3ToP2[2].find((b) => b.headings[0] === "Parse");
+      const bwdRenderStart = p3ToP2[0].find((b) => b.headings[0] === "Render");
+      const bwdRenderEnd = p3ToP2[2].find((b) => b.headings[0] === "Render");
+      assert(bwdParseStart && bwdParseEnd && bwdParseEnd.left < bwdParseStart.left);
+      assert(bwdRenderStart && bwdRenderEnd && bwdRenderStart.left < bwdRenderEnd.left);
+      await cdp.waitFor('!document.querySelector(".morph-layer")', 3000);
+      assert.equal(await cdp.eval('document.querySelectorAll("main article:not([hidden])").length'), 1);
+      assert.equal(await cdp.eval('document.querySelectorAll("main [inert]").length'), 0);
       assert.deepEqual(cdp.errors, []);
 
       console.log("ALL HEADLESS TRANSITION & SHADOW DOM MORPH CHECKS PASSED");

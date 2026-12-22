@@ -87,6 +87,12 @@ enum Command {
         file: PathBuf,
         #[arg(long, default_value = "target/notist-html")]
         out_dir: PathBuf,
+        /// Bundle components as a classic IIFE script compatible with file:// (shorthand for --bundle iife)
+        #[arg(long)]
+        portable: bool,
+        /// Component bundle format (default: esm)
+        #[arg(long, value_enum)]
+        bundle: Option<HtmlBundleMode>,
     },
     /// Fetch git dependencies declared in Notist.toml and write/update Notist.lock
     Fetch,
@@ -98,6 +104,31 @@ enum Command {
     /// Run the language server over stdio
     #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
     Lsp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum HtmlBundleMode {
+    Esm,
+    Iife,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CliBundleMode {
+    Raw,
+    Esm,
+    Iife,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+impl From<CliBundleMode> for notist_ssg::BundleMode {
+    fn from(mode: CliBundleMode) -> Self {
+        match mode {
+            CliBundleMode::Raw => Self::Raw,
+            CliBundleMode::Esm => Self::Esm,
+            CliBundleMode::Iife => Self::Iife,
+        }
+    }
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
@@ -133,6 +164,18 @@ enum SsgCommand {
         /// Include pages annotated with `@!Page { draft: true }`
         #[arg(long)]
         drafts: bool,
+        /// Build a file://-ready offline site (base_url=relative, directory_urls=false, bundle=iife)
+        #[arg(long)]
+        portable: bool,
+        /// Override [site].base_url (HTTP(S) URL, root-relative path, or "relative")
+        #[arg(long, value_name = "URL|relative")]
+        base_url: Option<String>,
+        /// Override [site].directory_urls (true or false)
+        #[arg(long, value_name = "BOOL")]
+        directory_urls: Option<bool>,
+        /// Override [site].bundle (raw, esm, or iife)
+        #[arg(long, value_enum)]
+        bundle: Option<CliBundleMode>,
     },
     /// Preview the current package's site
     Serve {
@@ -217,6 +260,78 @@ mod jobs_tests {
         assert_eq!(format_version("0.1.0", Some("   ")), "0.1.0");
         assert_eq!(format_version("0.1.0", Some("02bcb89")), "0.1.0 (02bcb89)");
     }
+
+    #[test]
+    fn ssg_build_portable_and_orthogonal_flags_parse() {
+        let parsed = ssg_args(&[
+            "notist",
+            "ssg",
+            "build",
+            "--portable",
+            "--base-url",
+            "/sub/",
+            "--directory-urls",
+            "true",
+            "--bundle",
+            "esm",
+        ]);
+        match parsed.command {
+            SsgCommand::Build {
+                portable,
+                base_url,
+                directory_urls,
+                bundle,
+                ..
+            } => {
+                assert!(portable);
+                assert_eq!(base_url.as_deref(), Some("/sub/"));
+                assert_eq!(directory_urls, Some(true));
+                assert_eq!(bundle, Some(CliBundleMode::Esm));
+            }
+            _ => panic!("expected build"),
+        }
+
+        let parsed = ssg_args(&["notist", "ssg", "build", "--directory-urls=false", "--bundle=iife"]);
+        match parsed.command {
+            SsgCommand::Build {
+                portable,
+                base_url,
+                directory_urls,
+                bundle,
+                ..
+            } => {
+                assert!(!portable);
+                assert!(base_url.is_none());
+                assert_eq!(directory_urls, Some(false));
+                assert_eq!(bundle, Some(CliBundleMode::Iife));
+            }
+            _ => panic!("expected build"),
+        }
+
+        assert!(Cli::try_parse_from(["notist", "ssg", "build", "--bundle", "invalid"]).is_err());
+
+        match Cli::try_parse_from(["notist", "html", "doc.md", "--portable"]).unwrap().command {
+            Command::Html {
+                portable, bundle, ..
+            } => {
+                assert!(portable);
+                assert!(bundle.is_none());
+            }
+            _ => panic!("expected html"),
+        }
+        match Cli::try_parse_from(["notist", "html", "doc.md", "--bundle", "iife"])
+            .unwrap()
+            .command
+        {
+            Command::Html {
+                portable, bundle, ..
+            } => {
+                assert!(!portable);
+                assert_eq!(bundle, Some(HtmlBundleMode::Iife));
+            }
+            _ => panic!("expected html"),
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -296,29 +411,29 @@ fn run(cli: Cli) -> ExitCode {
                     packages,
                     dry_run,
                     drafts,
+                    portable,
+                    base_url,
+                    directory_urls,
+                    bundle,
                 } => {
-                    if dry_run {
-                        notist_ssg::host::check_with_site_options(
-                            config,
-                            workspace,
-                            &packages,
-                            ssg.jobs,
-                            &params,
-                            cli.offline,
+                    let options = notist_ssg::host::BuildOptions {
+                        output: out_dir,
+                        all: workspace,
+                        names: packages,
+                        jobs: ssg.jobs,
+                        params,
+                        dry_run,
+                        offline: cli.offline,
+                        overrides: notist_ssg::SiteOverrides {
+                            portable,
+                            base_url,
+                            directory_urls,
+                            bundle: bundle.map(Into::into),
                             drafts,
-                        )
-                    } else {
-                        notist_ssg::host::build_with_site_options(
-                            config,
-                            out_dir.as_deref(),
-                            workspace,
-                            &packages,
-                            ssg.jobs,
-                            &params,
-                            cli.offline,
-                            drafts,
-                        )
-                    }
+                        },
+                        bundler: Some(std::sync::Arc::new(components::SsgComponentBundler)),
+                    };
+                    notist_ssg::host::run_build(config, &options)
                 }
                 SsgCommand::Serve {
                     package,
@@ -366,7 +481,19 @@ fn run(cli: Cli) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Html { file, out_dir } => render_html_notc(&file, config, &out_dir, cli.offline),
+        Command::Html {
+            file,
+            out_dir,
+            portable,
+            bundle,
+        } => {
+            let mode = bundle.unwrap_or(if portable {
+                HtmlBundleMode::Iife
+            } else {
+                HtmlBundleMode::Esm
+            });
+            render_html_notc(&file, config, &out_dir, cli.offline, mode)
+        }
         Command::Fetch => cmd_fetch(config, cli.offline),
         Command::Update { packages } => cmd_update(config, &packages, cli.offline),
         #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
@@ -1446,7 +1573,13 @@ impl notist_html::RenderHooks for HtmlCliHooks<'_> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline: bool) -> ExitCode {
+fn render_html_notc(
+    file: &Path,
+    config: Option<&Path>,
+    out_dir: &Path,
+    offline: bool,
+    bundle_mode: HtmlBundleMode,
+) -> ExitCode {
     let Ok((engine, mut loaded_cfg)) = engine_for_file(file, config, offline) else {
         return ExitCode::FAILURE;
     };
@@ -1646,51 +1779,87 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline:
         pkg_env.bind_vroot(vroot);
     }
     let mut web_components = std::collections::BTreeMap::new();
+    let mut iife_entries: Vec<components::BundleEntry> = Vec::new();
     for (module_rel, name) in &custom_nodes {
-        let component =
-            match components::build(&compiled, loaded_cfg.packages.as_ref(), module_rel, name) {
-                Ok(Some(component)) => component,
-                Ok(None) => continue,
-                Err(err) => {
-                    eprintln!("{err:#}");
+        match bundle_mode {
+            HtmlBundleMode::Esm => {
+                let component = match components::build(
+                    &compiled,
+                    loaded_cfg.packages.as_ref(),
+                    module_rel,
+                    name,
+                ) {
+                    Ok(Some(component)) => component,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        eprintln!("{err:#}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let components::Component {
+                    tag,
+                    entry,
+                    output: entry_out,
+                    inputs,
+                    code,
+                } = component;
+                input_paths.extend(inputs);
+                match publish_plan.claim(
+                    &entry_out,
+                    notist::PublishOwner::ComponentAsset {
+                        component: name.clone(),
+                        source: entry.display().to_string(),
+                    },
+                    format!("component:{}", entry.display()),
+                ) {
+                    Ok(true) => {
+                        planned_bytes.insert(entry_out.clone(), code.into_bytes());
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                if let Err(err) = publish_plan.register_component(
+                    module_rel.clone(),
+                    name.clone(),
+                    tag.clone(),
+                    entry_out,
+                ) {
+                    eprintln!("{err}");
                     return ExitCode::FAILURE;
                 }
-            };
-        let components::Component {
-            tag,
-            entry,
-            output: entry_out,
-            inputs,
-            code,
-        } = component;
-        input_paths.extend(inputs);
-        match publish_plan.claim(
-            &entry_out,
-            notist::PublishOwner::ComponentAsset {
-                component: name.clone(),
-                source: entry.display().to_string(),
-            },
-            format!("component:{}", entry.display()),
-        ) {
-            Ok(true) => {
-                planned_bytes.insert(entry_out.clone(), code.into_bytes());
+                web_components.insert((module_rel.clone(), name.clone()), tag);
             }
-            Ok(false) => {}
-            Err(err) => {
-                eprintln!("{err}");
-                return ExitCode::FAILURE;
+            HtmlBundleMode::Iife => {
+                let (entry, entry_out) = match components::resolve_entry(
+                    &compiled,
+                    loaded_cfg.packages.as_ref(),
+                    module_rel,
+                    name,
+                ) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        eprintln!("{err:#}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let tag = entry.tag.clone();
+                if let Err(err) = publish_plan.register_component(
+                    module_rel.clone(),
+                    name.clone(),
+                    tag.clone(),
+                    entry_out,
+                ) {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+                iife_entries.push(entry);
+                web_components.insert((module_rel.clone(), name.clone()), tag);
             }
         }
-        if let Err(err) = publish_plan.register_component(
-            module_rel.clone(),
-            name.clone(),
-            tag.clone(),
-            entry_out,
-        ) {
-            eprintln!("{err}");
-            return ExitCode::FAILURE;
-        }
-        web_components.insert((module_rel.clone(), name.clone()), tag);
     }
 
     // 3. Typed `ResourcePath` assets (`p"..."`) — fail with source-located error when missing/invalid!
@@ -1807,11 +1976,28 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline:
     let page_script_path = PathBuf::from("_notist/page.js");
     let has_components = !publish_plan.is_components_empty();
     if has_components {
-        let page_registrations = match publish_plan.generate_component_script(&page_script_path) {
-            Ok(js) => js,
-            Err(err) => {
-                eprintln!("{err}");
-                return ExitCode::FAILURE;
+        let page_registrations = match bundle_mode {
+            HtmlBundleMode::Esm => match publish_plan.generate_component_script(&page_script_path) {
+                Ok(js) => js,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            HtmlBundleMode::Iife => {
+                match components::bundle_components(components::BundleFormat::Iife, &iife_entries) {
+                    Ok(bundled) => {
+                        for warning in &bundled.warnings {
+                            eprintln!("warning: {warning}");
+                        }
+                        input_paths.extend(bundled.inputs);
+                        bundled.code
+                    }
+                    Err(err) => {
+                        eprintln!("{err:#}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
         };
         if let Err(err) = publish_plan.claim(
@@ -1849,6 +2035,8 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline:
     notist_html::render_block_to(&sectioned, &mut hooks, &mut body);
     let script_tag = if !has_components {
         ""
+    } else if bundle_mode == HtmlBundleMode::Iife {
+        "\n<script defer src=\"./_notist/page.js\"></script>"
     } else {
         "\n<script type=\"module\" src=\"./_notist/page.js\"></script>"
     };

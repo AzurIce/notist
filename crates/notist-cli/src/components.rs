@@ -1,23 +1,57 @@
-//! Shared, offline Web Component bundling for HTML and slides.
+//! Shared, offline Web Component bundling for HTML, slides, and SSG.
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oxc::{
     allocator::Allocator,
-    ast::ast::{Argument, Expression, NewExpression},
+    ast::ast::{Argument, CallExpression, Expression, ImportMeta, NewExpression},
     ast_visit::{Visit, walk},
     parser::Parser,
     span::SourceType,
 };
-use rolldown::{Bundler, BundlerOptions, CodeSplittingMode, plugin::*};
+use rolldown::{
+    AddonOutputOption, Bundler, BundlerOptions, CodeSplittingMode, OutputFormat, plugin::*,
+};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
+    fmt::Write as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundleFormat {
+    Esm,
+    Iife,
+}
+
+impl BundleFormat {
+    fn rolldown(self) -> OutputFormat {
+        match self {
+            Self::Esm => OutputFormat::Esm,
+            Self::Iife => OutputFormat::Iife,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BundleEntry {
+    pub tag: String,
+    pub module: String,
+    pub name: String,
+    pub root: PathBuf,
+    pub entry: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct BundleResult {
+    pub code: String,
+    pub warnings: Vec<String>,
+    pub inputs: BTreeSet<PathBuf>,
+}
 
 #[derive(Clone)]
 pub struct Component {
@@ -79,12 +113,8 @@ pub struct ComponentCache {
 
 impl ComponentCache {
     pub fn new() -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
         Ok(Self {
-            runtime,
+            runtime: new_runtime()?,
             entries: BTreeMap::new(),
         })
     }
@@ -113,7 +143,15 @@ impl ComponentCache {
         {
             return Ok(Some((cached.component.clone(), cached.code_hash.clone())));
         }
-        let component = build_with_runtime(&self.runtime, root, entry.clone(), tag.clone(), output, module, name)?;
+        let component = build_with_runtime(
+            &self.runtime,
+            root,
+            entry.clone(),
+            tag.clone(),
+            output,
+            module,
+            name,
+        )?;
         let code_hash = format!("{:x}", Sha256::digest(component.code.as_bytes()));
         let mut input_stamps = BTreeMap::new();
         for path in &component.inputs {
@@ -135,6 +173,34 @@ impl ComponentCache {
         );
         Ok(Some((component, code_hash)))
     }
+}
+
+fn new_runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?)
+}
+
+pub fn resolve_entry(
+    compiled: &notist::Compiled,
+    packages: Option<&notist::packages::ResolvedPackageEnv>,
+    module: &str,
+    name: &str,
+) -> Result<Option<(BundleEntry, PathBuf)>> {
+    let Some((root, entry, tag, output)) = resolve_target(compiled, packages, module, name)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        BundleEntry {
+            tag,
+            module: module.to_owned(),
+            name: name.to_owned(),
+            root,
+            entry,
+        },
+        output,
+    )))
 }
 
 fn resolve_target(
@@ -176,18 +242,11 @@ fn resolve_target(
     }
 }
 
-fn build_with_runtime(
-    runtime: &tokio::runtime::Runtime,
-    root: PathBuf,
-    entry: PathBuf,
-    tag: String,
-    output: PathBuf,
-    module: &str,
-    name: &str,
-) -> Result<Component> {
-    let mut imports = BTreeMap::new();
-    let mut roots = vec![root.canonicalize()?];
-    let mut inputs = BTreeSet::new();
+fn load_import_map(
+    roots: &mut Vec<PathBuf>,
+    imports: &mut BTreeMap<String, PathBuf>,
+    inputs: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
     if let Some(map) = std::env::var_os("NOTIST_IMPORT_MAP") {
         let map = PathBuf::from(map).canonicalize()?;
         let values: BTreeMap<String, PathBuf> = serde_json::from_slice(&std::fs::read(&map)?)?;
@@ -198,13 +257,58 @@ fn build_with_runtime(
         }
         inputs.insert(map);
     }
+    Ok(())
+}
+
+fn resolve_entry_under_root(root: &Path, entry: &Path) -> Result<(PathBuf, PathBuf)> {
+    let norm_root = notist::resources::normalize(root);
+    let norm_entry = notist::resources::normalize(entry);
+    let canon_root = norm_root
+        .canonicalize()
+        .with_context(|| format!("missing component root {}", root.display()))?;
+    let rel = if let Ok(rel) = norm_entry.strip_prefix(&norm_root) {
+        rel.to_path_buf()
+    } else if let Ok(rel) = norm_entry.strip_prefix(&canon_root) {
+        rel.to_path_buf()
+    } else {
+        bail!(
+            "component entry {} is outside root {}",
+            entry.display(),
+            root.display()
+        );
+    };
+    Ok((canon_root.clone(), canon_root.join(rel)))
+}
+
+fn build_with_runtime(
+    runtime: &tokio::runtime::Runtime,
+    root: PathBuf,
+    entry: PathBuf,
+    tag: String,
+    output: PathBuf,
+    module: &str,
+    name: &str,
+) -> Result<Component> {
+    let (canon_root, resolved_entry) = resolve_entry_under_root(&root, &entry)?;
+    let mut imports = BTreeMap::new();
+    let mut roots = vec![canon_root];
+    let mut inputs = BTreeSet::new();
+    load_import_map(&mut roots, &mut imports, &mut inputs)?;
     let files = Arc::new(Files {
         roots,
         imports,
         inputs: Mutex::new(inputs),
     });
-    let code = bundle(runtime, files.clone(), &entry, &mut Vec::new())
-        .with_context(|| format!("component {module}::{name} ({})", entry.display()))?;
+    let mut warnings = Vec::new();
+    let code = bundle_target(
+        runtime,
+        files.clone(),
+        BundleInput::File(&resolved_entry),
+        BundleFormat::Esm,
+        &mut Vec::new(),
+        &mut warnings,
+    )
+    .with_context(|| format!("component {module}::{name} ({})", entry.display()))?;
     let inputs = files.inputs.lock().unwrap().clone();
     Ok(Component {
         tag,
@@ -224,13 +328,107 @@ pub fn build(
     let Some((root, entry, tag, output)) = resolve_target(compiled, packages, module, name)? else {
         return Ok(None);
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
+    let runtime = new_runtime()?;
     Ok(Some(build_with_runtime(
         &runtime, root, entry, tag, output, module, name,
     )?))
+}
+
+/// Bundle one or more Web Components and their `customElements.define(...)`
+/// registrations into a single offline ES module or classic IIFE script.
+pub fn bundle_components(format: BundleFormat, entries: &[BundleEntry]) -> Result<BundleResult> {
+    ensure!(!entries.is_empty(), "no components to bundle");
+    let runtime = new_runtime()?;
+    let mut roots = Vec::new();
+    let mut imports = BTreeMap::new();
+    let mut inputs = BTreeSet::new();
+    let mut virtual_entries = BTreeMap::new();
+    let mut entry_source = String::new();
+
+    for (idx, item) in entries.iter().enumerate() {
+        let (canon_root, resolved_entry) = resolve_entry_under_root(&item.root, &item.entry)
+            .with_context(|| {
+                format!(
+                    "component {}::{} ({})",
+                    item.module,
+                    item.name,
+                    item.entry.display()
+                )
+            })?;
+        if !roots.contains(&canon_root) {
+            roots.push(canon_root);
+        }
+        let virtual_spec = format!("\0notist:component-entry-{idx}");
+        virtual_entries.insert(virtual_spec.clone(), resolved_entry);
+        let spec_lit = notist::js_string_literal(&virtual_spec);
+        let tag_lit = notist::js_string_literal(&item.tag);
+        let _ = writeln!(
+            entry_source,
+            "import * as _c_{idx} from {spec_lit};\nif (!customElements.get({tag_lit})) {{ const C = _c_{idx}.default ?? Object.values(_c_{idx}).find(v => typeof v === 'function'); if (C) customElements.define({tag_lit}, C); }}"
+        );
+    }
+
+    load_import_map(&mut roots, &mut imports, &mut inputs)?;
+    let files = Arc::new(Files {
+        roots,
+        imports,
+        inputs: Mutex::new(inputs),
+    });
+    let mut warnings = Vec::new();
+    let code = bundle_target(
+        &runtime,
+        files.clone(),
+        BundleInput::VirtualEntry {
+            code: entry_source,
+            entries: virtual_entries,
+        },
+        format,
+        &mut Vec::new(),
+        &mut warnings,
+    )?;
+    let inputs = files.inputs.lock().unwrap().clone();
+    Ok(BundleResult {
+        code,
+        warnings,
+        inputs,
+    })
+}
+
+#[cfg(feature = "ssg")]
+#[derive(Debug, Default)]
+pub struct SsgComponentBundler;
+
+#[cfg(feature = "ssg")]
+impl notist_ssg::ComponentBundler for SsgComponentBundler {
+    fn bundle(
+        &self,
+        mode: notist_ssg::BundleMode,
+        entries: &[notist_ssg::ComponentEntry],
+    ) -> std::result::Result<notist_ssg::BundledComponents, String> {
+        let format = match mode {
+            notist_ssg::BundleMode::Raw => {
+                return Err("raw bundle mode does not invoke the component bundler".into());
+            }
+            notist_ssg::BundleMode::Esm => BundleFormat::Esm,
+            notist_ssg::BundleMode::Iife => BundleFormat::Iife,
+        };
+        let bundle_entries: Vec<BundleEntry> = entries
+            .iter()
+            .map(|e| BundleEntry {
+                tag: e.tag.clone(),
+                module: e.module.clone(),
+                name: e.name.clone(),
+                root: e.root.clone(),
+                entry: e.entry.clone(),
+            })
+            .collect();
+        let result = bundle_components(format, &bundle_entries).map_err(|e| format!("{e:#}"))?;
+        Ok(notist_ssg::BundledComponents {
+            code: result.code,
+            warnings: result.warnings,
+            inputs: result.inputs.into_iter().collect(),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -258,13 +456,29 @@ impl Files {
         Ok(bytes)
     }
 }
+
+enum BundleInput<'a> {
+    File(&'a Path),
+    VirtualEntry {
+        code: String,
+        entries: BTreeMap<String, PathBuf>,
+    },
+}
+
+const PELE: &str = "https://cdn.jsdelivr.net/npm/pele@1.9.0/dist/pele.js";
+const BUILTIN: &str = "\0notist:pele.js";
+const VIRTUAL_ENTRY: &str = "\0notist:components-entry.js";
+
 #[derive(Debug)]
 struct Offline {
     files: Arc<Files>,
     workers: Arc<Mutex<BTreeMap<String, PathBuf>>>,
+    warnings: Arc<Mutex<Vec<String>>>,
+    format: BundleFormat,
+    virtual_entry_code: Option<String>,
+    virtual_entries: BTreeMap<String, PathBuf>,
 }
-const PELE: &str = "https://cdn.jsdelivr.net/npm/pele@1.9.0/dist/pele.js";
-const BUILTIN: &str = "\0notist:pele.js";
+
 impl Plugin for Offline {
     fn name(&self) -> Cow<'static, str> {
         "notist-offline".into()
@@ -278,6 +492,14 @@ impl Plugin for Offline {
         args: &HookResolveIdArgs<'_>,
     ) -> HookResolveIdReturn {
         let id = args.specifier;
+        if id == VIRTUAL_ENTRY && self.virtual_entry_code.is_some() {
+            return Ok(Some(HookResolveIdOutput::from_id(VIRTUAL_ENTRY)));
+        }
+        if let Some(entry_path) = self.virtual_entries.get(id) {
+            return Ok(Some(HookResolveIdOutput::from_id(
+                entry_path.to_string_lossy().as_ref(),
+            )));
+        }
         if let Some(file) = self.files.imports.get(id) {
             return Ok(Some(HookResolveIdOutput::from_id(
                 file.to_string_lossy().as_ref(),
@@ -292,6 +514,14 @@ impl Plugin for Offline {
         Ok(None)
     }
     async fn load(&self, _: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if args.id == VIRTUAL_ENTRY
+            && let Some(code) = &self.virtual_entry_code
+        {
+            return Ok(Some(HookLoadOutput {
+                code: code.clone().into(),
+                ..Default::default()
+            }));
+        }
         let code = if args.id == BUILTIN {
             include_str!("web/pele-1.9.0.js").to_owned()
         } else {
@@ -324,6 +554,12 @@ impl Plugin for Offline {
                     code.replace_range(range, &format!("new URL(\"{url}\")"));
                 }
             }
+            if self.format == BundleFormat::Iife {
+                let found = collect_iife_warnings(&code, path);
+                if !found.is_empty() {
+                    self.warnings.lock().unwrap().extend(found);
+                }
+            }
             code
         };
         Ok(Some(HookLoadOutput {
@@ -340,7 +576,7 @@ fn asset_urls(code: &str) -> Vec<Asset> {
     struct Visitor(Vec<Asset>);
     impl<'a> Visit<'a> for Visitor {
         fn visit_new_expression(&mut self, node: &NewExpression<'a>) {
-            if matches!(&node.callee,Expression::Identifier(id) if id.name=="URL")
+            if matches!(&node.callee, Expression::Identifier(id) if id.name == "URL")
                 && let [
                     Argument::StringLiteral(value),
                     Argument::StaticMemberExpression(base),
@@ -364,23 +600,116 @@ fn asset_urls(code: &str) -> Vec<Asset> {
     visitor.0
 }
 
-fn bundle(
+/// Detect patterns that cannot be statically inlined for `bundle = "iife"` and
+/// are likely to fail under `file://` due to CORS or absent `import.meta`.
+fn collect_iife_warnings(code: &str, path: &Path) -> Vec<String> {
+    if !code.contains("import.meta") && !code.contains("fetch") {
+        return Vec::new();
+    }
+    #[derive(Default)]
+    struct Visitor {
+        has_import_meta: bool,
+        external_fetches: Vec<String>,
+    }
+    impl<'a> Visit<'a> for Visitor {
+        fn visit_import_meta(&mut self, _: &ImportMeta) {
+            self.has_import_meta = true;
+        }
+        fn visit_call_expression(&mut self, node: &CallExpression<'a>) {
+            let is_fetch = match &node.callee {
+                Expression::Identifier(id) => id.name == "fetch",
+                Expression::StaticMemberExpression(m) => m.property.name == "fetch",
+                _ => false,
+            };
+            if is_fetch && let Some(first) = node.arguments.first() {
+                let target = match first {
+                    Argument::StringLiteral(lit) => Some(lit.value.as_str()),
+                    Argument::NewExpression(new_expr)
+                        if matches!(&new_expr.callee, Expression::Identifier(id) if id.name == "URL") =>
+                    {
+                        match new_expr.arguments.first() {
+                            Some(Argument::StringLiteral(lit)) => Some(lit.value.as_str()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(url) = target
+                    && !url.starts_with("data:")
+                    && !url.starts_with("blob:")
+                {
+                    self.external_fetches.push(url.to_owned());
+                }
+            }
+            walk::walk_call_expression(self, node);
+        }
+    }
+    let arena = Allocator::default();
+    let parsed = Parser::new(&arena, code, SourceType::mjs()).parse();
+    let mut visitor = Visitor::default();
+    visitor.visit_program(&parsed.program);
+
+    let mut warnings = Vec::new();
+    if visitor.has_import_meta {
+        warnings.push(format!(
+            "{}: dynamic `import.meta` could not be statically inlined for `bundle = \"iife\"` and may fail under `file://`",
+            path.display()
+        ));
+    }
+    for url in visitor.external_fetches {
+        warnings.push(format!(
+            "{}: external `fetch({url:?})` in `bundle = \"iife\"` could not be inlined and may be blocked by CORS under `file://`",
+            path.display()
+        ));
+    }
+    warnings
+}
+
+fn bundle_target(
     runtime: &tokio::runtime::Runtime,
     files: Arc<Files>,
-    entry: &Path,
+    input: BundleInput<'_>,
+    format: BundleFormat,
     stack: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
 ) -> Result<String> {
-    let entry = notist::resources::normalize(entry);
-    ensure!(
-        !stack.contains(&entry),
-        "circular Worker URL: {}",
-        entry.display()
-    );
+    let (input_spec, display_name, stack_entry, virtual_entry_code, virtual_entries) = match input {
+        BundleInput::File(entry) => {
+            let entry = notist::resources::normalize(entry);
+            ensure!(
+                !stack.contains(&entry),
+                "circular Worker URL: {}",
+                entry.display()
+            );
+            (
+                entry.display().to_string(),
+                entry.display().to_string(),
+                Some(entry),
+                None,
+                BTreeMap::new(),
+            )
+        }
+        BundleInput::VirtualEntry { code, entries } => (
+            VIRTUAL_ENTRY.to_owned(),
+            "components bundle".to_owned(),
+            None,
+            Some(code),
+            entries,
+        ),
+    };
     let workers = Arc::new(Mutex::default());
+    let load_warnings = Arc::new(Mutex::new(Vec::new()));
     let plugin = Pluginable::new_shared(Offline {
         files: files.clone(),
         workers: workers.clone(),
+        warnings: load_warnings.clone(),
+        format,
+        virtual_entry_code,
+        virtual_entries,
     });
+    let intro = stack
+        .is_empty()
+        .then(|| AddonOutputOption::String(Some(include_str!("web/file-worker.js").to_owned())));
     // Keep the original path so RootedDir can reject symlinks before reading.
     let options = BundlerOptions {
         resolve: Some(rolldown::ResolveOptions {
@@ -388,7 +717,9 @@ fn bundle(
             ..Default::default()
         }),
         cwd: Some(files.roots[0].clone()),
-        input: Some(vec![entry.display().to_string().into()]),
+        input: Some(vec![input_spec.into()]),
+        format: Some(format.rolldown()),
+        intro,
         code_splitting: Some(CodeSplittingMode::Bool(false)),
         ..Default::default()
     };
@@ -397,11 +728,12 @@ fn bundle(
         bundler.generate().await
     })?;
     let [rolldown_common::Output::Chunk(chunk)] = result.assets.as_slice() else {
-        bail!("expected a single ES module for {}", entry.display())
+        bail!("expected a single output chunk for {display_name}")
     };
     for warning in result.warnings {
         eprintln!("{warning}")
     }
+    warnings.extend(std::mem::take(&mut *load_warnings.lock().unwrap()));
     // With splitting disabled Rolldown reports the current chunk for inlined imports.
     ensure!(
         chunk.imports.is_empty() && chunk.dynamic_imports.iter().all(|id| id == &chunk.filename),
@@ -416,14 +748,22 @@ fn bundle(
             concat!("/*! Pele 1.9.0\n", include_str!("web/pele-LICENSE"), "*/\n"),
         );
     }
-    if stack.is_empty() {
-        code.insert_str(0, include_str!("web/file-worker.js"));
+    let pushed = stack_entry.is_some();
+    if let Some(entry) = stack_entry {
+        stack.push(entry);
     }
-    stack.push(entry);
     // Re-enter Rolldown only once the parent bundle has completed tree shaking.
+    // Module workers always stay ESM regardless of the host script format.
     for (key, path) in std::mem::take(&mut *workers.lock().unwrap()) {
         if code.contains(&key) {
-            let worker = bundle(runtime, files.clone(), &path, stack)?;
+            let worker = bundle_target(
+                runtime,
+                files.clone(),
+                BundleInput::File(&path),
+                BundleFormat::Esm,
+                stack,
+                warnings,
+            )?;
             let url = format!(
                 "data:text/javascript,{}",
                 percent_encoding::utf8_percent_encode(&worker, percent_encoding::NON_ALPHANUMERIC)
@@ -431,6 +771,8 @@ fn bundle(
             code = code.replace(&key, &url);
         }
     }
-    stack.pop();
+    if pushed {
+        stack.pop();
+    }
     Ok(code)
 }

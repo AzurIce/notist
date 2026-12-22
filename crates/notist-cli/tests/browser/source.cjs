@@ -193,7 +193,7 @@ const assert = require("node:assert/strict");
       assert.match(await page.locator("#notes-body").innerText(), /封面备注 要点/);
 
       // Switch to Slide 2 (long page, long line, XSS payloads) via thumbnail.
-      await page.locator("nav button").nth(1).click();
+      await page.locator("nav > button").nth(1).click();
       assert.equal(await page.locator("output").innerText(), "02 / 03");
       assert.equal(await page.evaluate(() => window.__xss), undefined);
       assert.match(
@@ -360,7 +360,7 @@ const assert = require("node:assert/strict");
       await page.waitForSelector("body[data-ready]");
 
       await page.click('[data-view="split"]');
-      await page.locator("nav button").nth(1).click();
+      await page.locator("nav > button").nth(1).click();
       await page.evaluate(() => {
         document.querySelector("#source-scroll").scrollTop = 220;
       });

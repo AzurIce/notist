@@ -1618,6 +1618,7 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
 const modules = {modules_json};
 const transitions = {transitions_json};
 const bootstrap = {bootstrap_json};
+{thumbnail_js}
 {app_js}
 {dev_script}</script></body></html>"#,
         title = html::escape_text(&deck.title),
@@ -1632,6 +1633,7 @@ const bootstrap = {bootstrap_json};
         modules_json = modules_json,
         transitions_json = transitions_json,
         bootstrap_json = bootstrap_json,
+        thumbnail_js = include_str!("web/thumbnails.js"),
         app_js = include_str!("web/app.js"),
         dev_script = dev_script,
     ))

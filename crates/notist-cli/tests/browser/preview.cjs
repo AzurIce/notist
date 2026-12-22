@@ -117,10 +117,14 @@ const assert = require("node:assert/strict");
     }
     write(entry, talk);
     await page.locator("main").getByText("Intro", { exact: true }).waitFor();
+    await page.locator("nav").getByText("Initial", { exact: true }).waitFor();
+    assert.ok(page.url().endsWith("#1"));
     await page.keyboard.press("ArrowRight");
-    await page.getByText("Initial", { exact: true }).waitFor();
+    await page.locator("main").getByText("Initial", { exact: true }).waitFor();
     write("vendor/dist/label.js", 'export default "Updated"');
+    await page.locator("nav").getByText("Updated", { exact: true }).waitFor();
     await page
+      .locator("main")
       .getByText("Updated", { exact: true })
       .waitFor({ timeout: 10000 });
     write("notes/talk/data.txt", "Refreshed");
@@ -129,6 +133,17 @@ const assert = require("node:assert/strict");
       .getByText("Refreshed", { exact: true })
       .waitFor({ timeout: 10000 });
     assert.ok(page.url().endsWith("#2"));
+    await page.locator("nav").getByText("Refreshed", { exact: true }).waitFor();
+    await page.evaluate(() => {
+      window.detachedPage = document.querySelector("main > article:nth-child(2) .content");
+      window.detachedStage = document.querySelector("nav > button:nth-child(2) .thumb-stage");
+      window.cached = detachedStage.firstChild;
+    });
+    write(entry, "# First");
+    await page.locator("main").getByText("First", { exact: true }).waitFor();
+    await page.evaluate(() => { detachedPage.textContent = "late mutation"; });
+    await page.waitForTimeout(250);
+    assert.ok(await page.evaluate(() => !detachedStage.isConnected && detachedStage.firstChild === cached));
     assert.ok(!fs.existsSync(join(dir, "Notist.lock")));
     assert.deepEqual(errors, []);
     await page.close();

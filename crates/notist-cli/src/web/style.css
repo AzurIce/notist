@@ -597,7 +597,7 @@ nav {
   user-select: none;
 }
 
-nav button {
+nav > button {
   display: block;
   width: 100%;
   flex: 0 0 auto;
@@ -609,7 +609,7 @@ nav button {
   scroll-margin: 18px;
   transition: box-shadow 120ms ease;
 }
-nav button::before {
+nav > button::before {
   position: absolute;
   right: calc(100% + 9px);
   top: 2px;
@@ -624,20 +624,20 @@ nav button::before {
   color: var(--ui-text-subtle);
   transition: color 120ms ease;
 }
-nav button:hover:not([aria-current="true"]) {
+nav > button:hover:not([aria-current="true"]) {
   box-shadow: var(--ui-thumb-hover-shadow);
 }
-nav button:hover:not([aria-current="true"])::before {
+nav > button:hover:not([aria-current="true"])::before {
   color: var(--ui-text-muted);
 }
-nav button[aria-current="true"] {
+nav > button[aria-current="true"] {
   box-shadow: var(--ui-thumb-active-shadow);
 }
-nav button[aria-current="true"]::before {
+nav > button[aria-current="true"]::before {
   color: var(--ui-accent);
   font-weight: 700;
 }
-nav button:focus-visible {
+nav > button:focus-visible {
   outline: 2px solid var(--ui-accent);
   outline-offset: 3px;
 }
@@ -1298,8 +1298,7 @@ main article {
   color: var(--accent);
 }
 
-:where(article) blockquote,
-:where(article) .placeholder {
+:where(article) blockquote {
   background: color-mix(in srgb, var(--accent) 6.5%, var(--paper, white));
   padding: 20px 28px;
   border-left: 5px solid var(--accent);
@@ -1346,16 +1345,6 @@ main article {
 :where(article) th {
   border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent);
   padding: 10px 14px;
-}
-:where(article) .placeholder {
-  padding: 112px 24px;
-  text-align: center;
-  letter-spacing: 0.1em;
-  font-size: 20px;
-  font-weight: 600;
-  color: var(--accent);
-  border-radius: 10px;
-  border: 1.5px dashed color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 /* ============================================================================

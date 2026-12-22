@@ -88,7 +88,7 @@ const { execFileSync } = require("node:child_process");
       await page.waitForSelector("body[data-ready]");
       assert.deepEqual(
         await page
-          .locator("nav button")
+          .locator("nav > button")
           .evaluateAll((items) => items.map((el) => el.title)),
         [
           "Notist",
@@ -100,7 +100,7 @@ const { execFileSync } = require("node:child_process");
           "回到默认布局",
         ],
       );
-      assert.equal(await page.locator("nav [notist-source]").count(), 0);
+      assert.ok(await page.locator("nav span[notist-source]").count() > 0);
       assert.equal(await page.locator("nav .notist-columns").count(), 4);
       await checkWidths(page.locator("nav"));
       const pages = page.locator("main article");
@@ -110,7 +110,7 @@ const { execFileSync } = require("node:child_process");
           .evaluate((el) => getComputedStyle(el).backgroundImage),
         /data:image\/svg/,
       );
-      await page.locator("nav button").nth(1).click();
+      await page.locator("nav > button").nth(1).click();
       assert.equal(
         await pages
           .nth(1)
@@ -119,7 +119,7 @@ const { execFileSync } = require("node:child_process");
       );
       await checkColumns(page.locator("main"));
       await page.screenshot({ path: "columns-slide.png" });
-      await page.locator("nav button").nth(4).click();
+      await page.locator("nav > button").nth(4).click();
       const widths = await pages
         .nth(4)
         .locator(".notist-columns")
@@ -135,9 +135,9 @@ const { execFileSync } = require("node:child_process");
         widths[2][1] > 0 && Math.abs(widths[2][0] - 2 * widths[2][1]) <= 2,
       );
       await page.screenshot({ path: "columns-nested.png" });
-      await page.locator("nav button").nth(1).click();
+      await page.locator("nav > button").nth(1).click();
       assert.equal(await page.locator("output").innerText(), "02 / 07");
-      await page.locator("nav button").nth(5).click();
+      await page.locator("nav > button").nth(5).click();
       assert.ok(
         await pages
           .nth(5)

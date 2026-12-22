@@ -44,7 +44,7 @@ const { chromium } = require("playwright-core"),
       await page.setViewportSize({ width, height });
       for (let i = 1; i <= 6; i++) {
         await page
-          .locator("nav button")
+          .locator("nav > button")
           .nth(i - 1)
           .click();
         await check(i);
@@ -90,8 +90,8 @@ const { chromium } = require("playwright-core"),
           await page.screenshot({ path: "dist/slide-" + i + ".png" });
       }
     }
-    assert.equal(await page.locator("[notist-content]").count(), 2);
-    assert.equal(await page.locator("[notist-markdown] tbody tr").count(), 5);
+    assert.equal(await page.locator("main [notist-content]").count(), 2);
+    assert.equal(await page.locator("main [notist-markdown] tbody tr").count(), 5);
     await key("ArrowRight");
     await check(6);
     await key("ArrowLeft");
@@ -101,7 +101,7 @@ const { chromium } = require("playwright-core"),
     // Backward navigation uses the outgoing scene's transition.
     await key("ArrowLeft"); // 6 -> 5: Cut
     await check(5);
-    await page.locator("nav button").nth(1).click(); // 5 -> 2: Fade
+    await page.locator("nav > button").nth(1).click(); // 5 -> 2: Fade
     assert.ok(
       await page.evaluate(
         () =>
@@ -116,7 +116,7 @@ const { chromium } = require("playwright-core"),
       { timeout: 2500 },
     );
     await check(2);
-    await page.locator("[notist-markdown] td").first().click();
+    await page.locator("main [notist-markdown] td").first().click();
     await check(2);
     await key("ArrowRight");
     await check(3);
@@ -130,17 +130,17 @@ const { chromium } = require("playwright-core"),
     );
     await page.mouse.click(800, 500);
     await check(4);
-    await page.locator("[notist-source] button").last().click();
+    await page.locator("main [notist-source] button").last().click();
     await check(4);
     assert.match(
-      await page.locator("[notist-source] pre").textContent(),
+      await page.locator("main [notist-source] pre").textContent(),
       /一级标题/,
     );
     await key("Space");
     await check(4);
     assert.ok(
       await page
-        .locator("[notist-source] pre")
+        .locator("main [notist-source] pre")
         .evaluate(
           (el) =>
             el.getBoundingClientRect().bottom <
@@ -149,7 +149,7 @@ const { chromium } = require("playwright-core"),
               .getBoundingClientRect().top,
         ),
     );
-    await page.locator("[notist-source] button").first().click();
+    await page.locator("main [notist-source] button").first().click();
     await key("Escape");
     await page.waitForFunction(
       () => !document.body.classList.contains("playing"),

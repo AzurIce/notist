@@ -103,39 +103,17 @@ function updateFooterNumbers(article, i, total) {
   }
 }
 
-function buildPreviewClone(page) {
-  const preview = page.cloneNode(true);
-  preview.hidden = false;
-  preview.inert = true;
-  preview
-    .querySelectorAll("[notist-content],iframe,video,audio")
-    .forEach((host) => {
-      const box = document.createElement("div");
-      box.className = "placeholder";
-      const canonical = activeToCanonical.get(host.localName) || host.localName;
-      box.textContent = canonical
-        .split("-")
-        .slice(-2)
-        .join(" ")
-        .toUpperCase();
-      host.replaceWith(box);
-    });
-  preview.querySelectorAll("[id]").forEach((el) => el.removeAttribute("id"));
-  return preview;
-}
+const thumbnailViews = new WeakMap();
 
 function buildThumbnailButton(page, i) {
-  const label = slideLabel(page, i);
   const button = document.createElement("button");
   button.type = "button";
-  button.setAttribute("aria-label", label);
-  button.title = label;
   button.dataset.index = number(i + 1);
+  button.onclick = () => show(i);
   const stage = document.createElement("span");
   stage.className = "thumb-stage";
-  stage.append(buildPreviewClone(page));
   button.append(stage);
-  button.onclick = () => show(i);
+  thumbnailViews.set(button, watchThumbnail(page, stage, i));
   return button;
 }
 
@@ -143,15 +121,7 @@ function refreshThumbnail(button, page, i) {
   const label = slideLabel(page, i);
   button.setAttribute("aria-label", label);
   button.title = label;
-  button.dataset.index = number(i + 1);
-  button.onclick = () => show(i);
-  let stage = button.querySelector(":scope > .thumb-stage");
-  if (!stage) {
-    stage = document.createElement("span");
-    stage.className = "thumb-stage";
-    button.replaceChildren(stage);
-  }
-  stage.replaceChildren(buildPreviewClone(page));
+  thumbnailViews.get(button).render();
 }
 
 function setDeckTitle(title) {
@@ -828,22 +798,16 @@ function attrSignature(el) {
 }
 
 function rewriteVersionedTags(root) {
-  const rewrites = [];
-  for (const [canonical, info] of loadedModules.entries()) {
-    if (info.activeTag !== canonical) {
-      rewrites.push([canonical, info.activeTag]);
+  for (const oldEl of root.querySelectorAll("*")) {
+    const canonical = activeToCanonical.get(oldEl.localName);
+    const activeTag = loadedModules.get(canonical)?.activeTag;
+    if (!activeTag || activeTag === oldEl.localName) continue;
+    const replacement = oldEl.ownerDocument.createElement(activeTag);
+    for (const attr of oldEl.attributes) {
+      replacement.setAttribute(attr.name, attr.value);
     }
-  }
-  if (rewrites.length === 0) return;
-  for (const [canonical, activeTag] of rewrites) {
-    for (const oldEl of [...root.querySelectorAll(canonical)]) {
-      const replacement = document.createElement(activeTag);
-      for (const attr of oldEl.attributes) {
-        replacement.setAttribute(attr.name, attr.value);
-      }
-      replacement.append(...oldEl.childNodes);
-      oldEl.replaceWith(replacement);
-    }
+    replacement.append(...oldEl.childNodes);
+    oldEl.replaceWith(replacement);
   }
 }
 
@@ -954,8 +918,7 @@ function createSlideArticle(slide, total) {
   article.dataset.hash = slide.hash;
   const content = document.createElement("div");
   content.className = "content";
-  content.innerHTML = slide.contentHtml;
-  rewriteVersionedTags(content);
+  morphSlideContent(content, slide.contentHtml, new Set());
   article.append(content, makeFooter(slide.index, total));
   return article;
 }
@@ -966,7 +929,8 @@ async function applyDeckUpdate(deck) {
     syncTransitions(deck.transitions || []),
   ]);
 
-  if (deck.stylesHash !== currentStylesHash && deckStylesEl) {
+  const stylesChanged = deck.stylesHash !== currentStylesHash;
+  if (stylesChanged && deckStylesEl) {
     deckStylesEl.textContent = deck.styles || "";
     currentStylesHash = deck.stylesHash || "";
   }
@@ -978,6 +942,7 @@ async function applyDeckUpdate(deck) {
     if (emptyStateEl) emptyStateEl.hidden = false;
     if (document.body.classList.contains("playing")) exitPlaying();
     main.replaceChildren();
+    thumbnails.forEach(button => thumbnailViews.get(button).dispose());
     nav.replaceChildren();
     pages = [];
     thumbnails = [];
@@ -1008,9 +973,13 @@ async function applyDeckUpdate(deck) {
     if (i < pages.length) {
       const existing = pages[i];
       const needsComponentSwap = updatedTags.size > 0 && hasCanonicalTag(existing, updatedTags);
-      if (existing.dataset.hash === slide.hash && !needsComponentSwap) {
+      if (existing.dataset.hash === slide.hash) {
+        // A module-only edit must not reconnect unrelated live components.
+        if (needsComponentSwap) rewriteVersionedTags(existing.firstElementChild);
         if (totalChanged) {
           updateFooterNumbers(existing, i, total);
+        }
+        if (totalChanged || stylesChanged || needsComponentSwap) {
           refreshThumbnail(thumbnails[i], existing, i);
         }
         continue;
@@ -1032,12 +1001,15 @@ async function applyDeckUpdate(deck) {
       const btn = buildThumbnailButton(article, i);
       nav.append(btn);
       thumbnails.push(btn);
+      refreshThumbnail(btn, article, i);
     }
   }
 
   while (pages.length > total) {
     pages.pop().remove();
-    thumbnails.pop().remove();
+    const button = thumbnails.pop();
+    thumbnailViews.get(button).dispose();
+    button.remove();
   }
 
   nav.scrollTop = prevNavScroll;
@@ -1092,5 +1064,6 @@ if (bootstrap.empty || pages.length === 0) {
   show(initialIndex, { animate: false, syncHash: true, scrollNav: true, force: true });
   fit();
   await Promise.all([registerComponents(modules), syncTransitions(transitions)]);
+  pages.forEach((page, i) => refreshThumbnail(thumbnails[i], page, i));
   document.body.dataset.ready = "true";
 }

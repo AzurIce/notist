@@ -36,19 +36,26 @@ pub enum Command {
         file: PathBuf,
         #[arg(default_value = "dist/slides.html")]
         output: PathBuf,
+        /// Embed raw entry Notist source in the offline HTML for the source viewer (exposes original manuscript, %% comments, annotations, and @Note blocks; never embeds filesystem paths)
+        #[arg(long)]
+        embed_source: bool,
     },
 }
 
 pub fn run(command: Command, config: Option<&Path>) -> Result<()> {
     match command {
-        Command::Build { file, output } => {
+        Command::Build {
+            file,
+            output,
+            embed_source,
+        } => {
             ensure!(
                 output.extension().is_some_and(|e| e == "html")
                     && !output.is_symlink()
                     && file.canonicalize()?.extension().is_none_or(|e| e != "html"),
                 "expected separate .html output"
             );
-            let (result, _) = build_deck(&file, config, None, None, false);
+            let (result, _) = build_deck(&file, config, None, None, false, embed_source);
             let deck = result?;
             ensure!(!deck.empty, "empty document");
             let html = render_html(&deck, false)?;
@@ -109,6 +116,15 @@ struct DeckTransition {
     code: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceBlock {
+    start_line: usize,
+    end_line: usize,
+    raw: String,
+    lines_html: Vec<String>,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SlideData {
@@ -120,11 +136,15 @@ struct SlideData {
     layout: usize,
     content_html: String,
     notes_html: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<SourceBlock>,
 }
 
 #[derive(Clone)]
 struct Deck {
     source: Option<Arc<str>>,
+    include_source: bool,
+    source_header: Option<SourceBlock>,
     revision: String,
     empty: bool,
     title: String,
@@ -163,6 +183,9 @@ struct DeckPayload {
     transitions: Vec<TransitionPayload>,
     slides: Vec<SlideData>,
     build_ms: u64,
+    source_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_header: Option<SourceBlock>,
 }
 
 impl Deck {
@@ -201,6 +224,12 @@ impl Deck {
             transitions,
             slides: self.slides.clone(),
             build_ms: self.build_ms,
+            source_available: self.include_source,
+            source_header: if self.include_source {
+                self.source_header.clone()
+            } else {
+                None
+            },
         }
     }
 }
@@ -552,12 +581,313 @@ fn extract_deck_title(entry: &Path, slides: &[SlideData]) -> String {
         .to_owned()
 }
 
+fn source_language_for(entry: &Path) -> &'static str {
+    let ext = entry
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "not" | "notc" | "notist" => "notist",
+        "typ" | "typst" => "typst",
+        _ => "notist-markdown",
+    }
+}
+
+fn line_start_offset(src: &str, offset: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = offset.min(bytes.len());
+    while i > 0 && bytes[i - 1] != b'\n' {
+        i -= 1;
+    }
+    i
+}
+
+fn line_end_after_eol(src: &str, offset: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = offset.min(bytes.len());
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn tag_name(open_tag: &str) -> &str {
+    let inner = open_tag
+        .strip_prefix('<')
+        .unwrap_or(open_tag)
+        .trim_start();
+    inner
+        .split(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+        .next()
+        .unwrap_or("span")
+}
+
+/// Split highlighted HTML (containing only inline `<span>` tags and escaped text)
+/// into per-line HTML fragments with balanced tags on every line.
+fn split_highlighted_lines(highlighted: &str) -> Vec<String> {
+    let bytes = highlighted.as_bytes();
+    let mut open_tags: Vec<&str> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                if let Some(rel_gt) = bytes[i..].iter().position(|&b| b == b'>') {
+                    let end = i + rel_gt + 1;
+                    let tag = &highlighted[i..end];
+                    if tag.starts_with("</") {
+                        open_tags.pop();
+                    } else if !tag.ends_with("/>") {
+                        open_tags.push(tag);
+                    }
+                    cur.push_str(tag);
+                    i = end;
+                } else {
+                    cur.push_str(&highlighted[i..]);
+                    i = bytes.len();
+                }
+            }
+            b'\n' => {
+                for tag in open_tags.iter().rev() {
+                    cur.push_str("</");
+                    cur.push_str(tag_name(tag));
+                    cur.push('>');
+                }
+                lines.push(std::mem::take(&mut cur));
+                for tag in &open_tags {
+                    cur.push_str(tag);
+                }
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'<' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                cur.push_str(&highlighted[start..i]);
+            }
+        }
+    }
+    for tag in open_tags.iter().rev() {
+        cur.push_str("</");
+        cur.push_str(tag_name(tag));
+        cur.push('>');
+    }
+    lines.push(cur);
+    lines
+}
+
+fn build_source_block(
+    src: &str,
+    line_index: &notist::LineIndex,
+    start: usize,
+    end: usize,
+    lang: &str,
+) -> Option<SourceBlock> {
+    let start = start.min(src.len());
+    let end = end.min(src.len()).max(start);
+    let slice = src.get(start..end)?;
+    if slice.is_empty() {
+        return None;
+    }
+
+    let mut raw_lines: Vec<(usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for part in slice.split('\n') {
+        let line_text = part.strip_suffix('\r').unwrap_or(part);
+        raw_lines.push((start + offset, line_text));
+        offset += part.len() + 1;
+    }
+
+    let first_non_blank = raw_lines.iter().position(|(_, l)| !l.trim().is_empty())?;
+    let last_non_blank = raw_lines
+        .iter()
+        .rposition(|(_, l)| !l.trim().is_empty())
+        .unwrap_or(first_non_blank);
+    let kept = &raw_lines[first_non_blank..=last_non_blank];
+
+    let start_line = line_index.position(src, kept[0].0).line as usize + 1;
+    let end_line = start_line + kept.len() - 1;
+    let raw = kept
+        .iter()
+        .map(|(_, l)| *l)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let highlighted = html::highlight::highlight_str(lang, &raw)
+        .unwrap_or_else(|| html::escape_text(&raw));
+    let mut lines_html = split_highlighted_lines(&highlighted);
+    if lines_html.len() != kept.len() {
+        lines_html = kept.iter().map(|(_, l)| html::escape_text(l)).collect();
+    }
+
+    Some(SourceBlock {
+        start_line,
+        end_line,
+        raw,
+        lines_html,
+    })
+}
+
+fn block_piece_first_offset(piece: &notist_core::BlockPiece) -> usize {
+    let (attrs, span) = match piece {
+        notist_core::BlockPiece::Attr { attrs, span }
+        | notist_core::BlockPiece::Paragraph { attrs, span, .. }
+        | notist_core::BlockPiece::Heading { attrs, span, .. }
+        | notist_core::BlockPiece::CodeBlock { attrs, span, .. }
+        | notist_core::BlockPiece::List { attrs, span, .. }
+        | notist_core::BlockPiece::Quote { attrs, span, .. }
+        | notist_core::BlockPiece::Divider { attrs, span }
+        | notist_core::BlockPiece::Table { attrs, span, .. }
+        | notist_core::BlockPiece::Math { attrs, span, .. }
+        | notist_core::BlockPiece::Expr { attrs, span, .. } => (attrs, *span),
+    };
+    attrs
+        .first()
+        .map_or(span.start, |attr| attr.span.start.min(span.start)) as usize
+}
+
+struct AstDivider {
+    span: notist::Span,
+    cut_start: usize,
+    cut_end: usize,
+}
+
+fn extract_entry_sources(
+    entry: &Path,
+    src: &str,
+    items: &[notist::Block],
+) -> (Option<SourceBlock>, Vec<Option<SourceBlock>>) {
+    let lang = source_language_for(entry);
+    let line_index = notist::LineIndex::new(src);
+    let entry_name = entry
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("doc.md");
+    let parsed = notist_core::parse_file(entry_name, src);
+
+    let doc_fn = parsed.program.root.declarations.iter().find_map(|decl| {
+        if let notist_core::Decl::Function(func) = decl
+            && func.name == notist_core::DOC_ENTRY
+            && let Some(body) = &func.body
+            && let notist_core::ExprKind::Document { attrs, body } = &body.kind
+            && let notist_core::ExprKind::BlockLiteral(pieces) = &body.kind
+        {
+            Some((attrs.as_slice(), pieces.as_slice()))
+        } else {
+            None
+        }
+    });
+
+    let Some((doc_attrs, pieces)) = doc_fn else {
+        // Non-Markdown entry (e.g. a `.not` module): expose the entry source as a whole.
+        let whole = build_source_block(src, &line_index, 0, src.len(), lang);
+        let page_count = items
+            .split(|item| matches!(item.node().kind, BlockKind::Divider))
+            .filter(|page| !page.is_empty())
+            .count();
+        return (None, vec![whole; page_count]);
+    };
+
+    let first_body_start = pieces
+        .first()
+        .map(block_piece_first_offset)
+        .unwrap_or(src.len());
+    let first_body_line_start = line_start_offset(src, first_body_start);
+
+    let mut preamble_end = 0usize;
+    for decl in &parsed.program.root.declarations {
+        if let notist_core::Decl::Import(imp) = decl
+            && (imp.span.start as usize) < first_body_start
+        {
+            let end = line_end_after_eol(src, imp.span.end.saturating_sub(1) as usize);
+            preamble_end = preamble_end.max(end);
+        }
+    }
+    for attr in doc_attrs {
+        if (attr.span.start as usize) < first_body_start {
+            let end = line_end_after_eol(src, attr.span.end.saturating_sub(1) as usize);
+            preamble_end = preamble_end.max(end);
+        }
+    }
+    preamble_end = preamble_end.min(first_body_line_start);
+
+    let source_header = if preamble_end > 0 {
+        build_source_block(src, &line_index, 0, preamble_end, lang)
+    } else {
+        None
+    };
+
+    let mut ast_divs = Vec::new();
+    for piece in pieces {
+        if let notist_core::BlockPiece::Divider { attrs, span } = piece {
+            let raw_start = attrs
+                .first()
+                .map_or(span.start, |attr| attr.span.start.min(span.start))
+                as usize;
+            let cut_start = line_start_offset(src, raw_start);
+            let cut_end = line_end_after_eol(src, span.start as usize);
+            ast_divs.push(AstDivider {
+                span: *span,
+                cut_start,
+                cut_end,
+            });
+        }
+    }
+
+    let mut raw_segments = Vec::with_capacity(ast_divs.len() + 1);
+    let mut seg_start = preamble_end;
+    for div in &ast_divs {
+        let seg_end = div.cut_start.max(seg_start);
+        raw_segments.push((seg_start, seg_end));
+        seg_start = div.cut_end.max(seg_end);
+    }
+    raw_segments.push((seg_start, src.len()));
+
+    let mut slide_sources = Vec::new();
+    let mut seg_idx = 0usize;
+    let mut page_has_items = false;
+    let mut page_seg_idx = 0usize;
+
+    for item in items {
+        if matches!(item.node().kind, BlockKind::Divider) {
+            if page_has_items {
+                let (s, e) = raw_segments[page_seg_idx];
+                slide_sources.push(build_source_block(src, &line_index, s, e, lang));
+                page_has_items = false;
+            }
+            if let Some(rel) = ast_divs[seg_idx..]
+                .iter()
+                .position(|div| item.node().span == div.span)
+            {
+                seg_idx += rel + 1;
+            }
+        } else if !page_has_items {
+            page_has_items = true;
+            page_seg_idx = seg_idx;
+        }
+    }
+    if page_has_items {
+        let (s, e) = raw_segments[page_seg_idx];
+        slide_sources.push(build_source_block(src, &line_index, s, e, lang));
+    }
+
+    (source_header, slide_sources)
+}
+
 fn build_deck(
     entry: &Path,
     config: Option<&Path>,
     bundler: Option<&mut ModuleBundler>,
     resource_cache: Option<&mut ResourceCache>,
     sync_source: bool,
+    include_source: bool,
 ) -> (Result<Deck>, BTreeSet<PathBuf>) {
     let started = Instant::now();
     let observed: ObservedSet = Arc::default();
@@ -587,6 +917,7 @@ fn build_deck(
         bundler,
         resource_cache,
         sync_source,
+        include_source,
         started,
     );
     let paths = observed.lock().unwrap().clone();
@@ -600,6 +931,7 @@ fn build_deck_inner(
     mut bundler: Option<&mut ModuleBundler>,
     resource_cache: Option<&mut ResourceCache>,
     sync_source: bool,
+    include_source: bool,
     started: Instant,
 ) -> Result<Deck> {
     let entry = entry
@@ -713,7 +1045,7 @@ fn build_deck_inner(
         env.bind_vroot(compiled.vroot());
     }
 
-    let source = if sync_source {
+    let entry_source = if sync_source || include_source {
         compiled
             .files()
             .iter()
@@ -722,11 +1054,16 @@ fn build_deck_inner(
     } else {
         None
     };
+    let source = if sync_source {
+        entry_source.clone()
+    } else {
+        None
+    };
     let mut renderer = Renderer {
         source: source
             .as_deref()
             .map(|text| (text, notist::LineIndex::new(text))),
-        emit_span_attrs: true,
+        emit_span_attrs: sync_source,
         annotations: notist_html::Annotations::layout(
             packages.as_ref().and_then(|e| e.dependency_entry("layout")),
         ),
@@ -831,6 +1168,16 @@ fn build_deck_inner(
     let items = body
         .ungrouped_children()
         .unwrap_or(std::slice::from_ref(body));
+    let (source_header, mut slide_sources) = if include_source {
+        if let Some(raw_src) = entry_source.as_deref() {
+            extract_entry_sources(&entry, raw_src, items)
+        } else {
+            (None, Vec::new())
+        }
+    } else {
+        (None, Vec::new())
+    };
+    let mut slide_source_iter = slide_sources.drain(..);
     let note_type = slides_entry
         .as_deref()
         .map(|module| notist_core::TypeId::new(module, "Note"));
@@ -841,6 +1188,7 @@ fn build_deck_inner(
         layout: usize,
         content_html: String,
         notes_html: String,
+        source: Option<SourceBlock>,
         transition: Option<(String, i64, &'a Data)>,
     }
 
@@ -918,7 +1266,7 @@ fn build_deck_inner(
         };
 
         let mut content_html = String::new();
-        renderer.emit_span_attrs = true;
+        renderer.emit_span_attrs = sync_source;
         // Enable Match only for canvas content, never for speaker notes.
         *empty_match_key.lock().unwrap() = Some(false);
         for item in visible_items {
@@ -942,7 +1290,7 @@ fn build_deck_inner(
                 bail!(err);
             }
         }
-        renderer.emit_span_attrs = true;
+        renderer.emit_span_attrs = sync_source;
 
         pending_slides.push(PendingSlide {
             index: pending_slides.len(),
@@ -950,6 +1298,11 @@ fn build_deck_inner(
             layout: layout_index,
             content_html,
             notes_html,
+            source: if include_source {
+                slide_source_iter.next().flatten()
+            } else {
+                None
+            },
             transition: transition_spec,
         });
     }
@@ -1035,6 +1388,7 @@ fn build_deck_inner(
             layout: pending.layout,
             content_html: pending.content_html,
             notes_html: pending.notes_html,
+            source: pending.source,
         });
     }
 
@@ -1042,6 +1396,8 @@ fn build_deck_inner(
     if slides.is_empty() {
         return Ok(Deck {
             source,
+            include_source,
+            source_header: None,
             revision: sha256_hex(b"notist-slides-empty-v1"),
             empty: true,
             title: extract_deck_title(&entry, &slides),
@@ -1076,12 +1432,26 @@ fn build_deck_inner(
         rev_hasher.update(s.hash.as_bytes());
         rev_hasher.update(b"\0n:");
         rev_hasher.update(s.notes_html.as_bytes());
+        if let Some(src) = &s.source {
+            rev_hasher.update(b"\0src:");
+            rev_hasher.update(src.start_line.to_string().as_bytes());
+            rev_hasher.update(b":");
+            rev_hasher.update(src.raw.as_bytes());
+        }
+    }
+    if let Some(hdr) = &source_header {
+        rev_hasher.update(b"\0hdr:");
+        rev_hasher.update(hdr.start_line.to_string().as_bytes());
+        rev_hasher.update(b":");
+        rev_hasher.update(hdr.raw.as_bytes());
     }
     let revision = format!("{:x}", rev_hasher.finalize());
     let title = extract_deck_title(&entry, &slides);
 
     Ok(Deck {
         source,
+        include_source,
+        source_header,
         revision,
         empty: false,
         title,
@@ -1117,7 +1487,7 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
         .iter()
         .map(|slide| slide.notes_html.as_str())
         .collect();
-    let bootstrap_json = serde_json::to_string(&serde_json::json!({
+    let mut bootstrap_value = serde_json::json!({
         "dev": dev,
         "empty": deck.empty,
         "title": deck.title,
@@ -1125,8 +1495,18 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
         "stylesHash": deck.styles_hash,
         "buildMs": if dev { deck.build_ms } else { 0 },
         "notes": notes,
-    }))?
-    .replace('<', "\\u003c");
+        "sourceAvailable": deck.include_source,
+    });
+    if deck.include_source {
+        let sources: Vec<Option<&SourceBlock>> = deck
+            .slides
+            .iter()
+            .map(|slide| slide.source.as_ref())
+            .collect();
+        bootstrap_value["sourceHeader"] = serde_json::to_value(&deck.source_header)?;
+        bootstrap_value["sources"] = serde_json::to_value(&sources)?;
+    }
+    let bootstrap_json = serde_json::to_string(&bootstrap_value)?.replace('<', "\\u003c");
 
     let dev_script = if dev {
         include_str!("web/dev.js")
@@ -1315,6 +1695,7 @@ impl DevEngine {
             Some(&mut caches.bundler),
             Some(&mut caches.resources),
             self.editor_session.is_some(),
+            true,
         );
         let elapsed_ms = started.elapsed().as_millis() as u64;
 

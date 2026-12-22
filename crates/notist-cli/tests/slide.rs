@@ -1126,3 +1126,235 @@ fn dev_server_hot_reloads_custom_transition_module_edits() {
     assert_eq!(js_st2, 200);
     assert!(js2.contains("TX_V2"));
 }
+
+#[test]
+fn slide_source_view_maps_real_dividers_preamble_notes_and_escapes_html() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let slides = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/slides")
+        .canonicalize()
+        .unwrap();
+
+    fs::write(
+        root.join("Notist.toml"),
+        format!(
+            "[package]\nname = \"src-demo\"\n[dependencies]\nslides = {{ path = {:?} }}\n",
+            slides
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("helper.not"), "fn badge(s: String) -> Block { para(text(s)) }\n").unwrap();
+    let entry = root.join("deck.md");
+    fs::write(
+        &entry,
+        concat!(
+            "#import \"slides\": Presentation, Scene, Note, Default\r\n",
+            "#import \"./helper.not\": badge\r\n",
+            "\r\n",
+            "@!Presentation {\r\n",
+            "  layout: Default,\r\n",
+            "}\r\n",
+            "\r\n",
+            "---\r\n",
+            "\r\n",
+            "%% empty segment between dividers %%\r\n",
+            "\r\n",
+            "---\r\n",
+            "\r\n",
+            "@Scene { name: \"第一页\" }\r\n",
+            "# 标题一\r\n",
+            "\r\n",
+            "  缩进保留\r\n",
+            "\r\n",
+            "%% 私密草稿注释 SECRET_COMMENT_TOKEN %%\r\n",
+            "\r\n",
+            "@Note\r\n",
+            "演讲备注内容\r\n",
+            "\r\n",
+            "---\r\n",
+            "***\r\n",
+            "\r\n",
+            "## 第二页：假分隔线与转义\r\n",
+            "\r\n",
+            "```md\r\n",
+            "---\r\n",
+            "</script><img src=x onerror=alert(1)>\r\n",
+            "```\r\n",
+            "\r\n",
+            "> ---\r\n",
+            "> 引用中的分隔线\r\n",
+            "\r\n",
+            "Setext 标题\r\n",
+            "---\r\n",
+            "\r\n",
+            "#badge(\"<script>alert(1)</script>\")\r\n",
+            "\r\n",
+            "---\r\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. Default offline build MUST NOT embed raw source, comments, or filesystem paths.
+    success(run(root, &["slide", "build", "deck.md", "default.html"]));
+    let default_html = fs::read_to_string(root.join("default.html")).unwrap();
+    let default_bootstrap = extract_bootstrap_json(&default_html);
+    assert_eq!(default_bootstrap["sourceAvailable"], false);
+    assert!(default_bootstrap.get("sources").is_none());
+    assert!(default_bootstrap.get("sourceHeader").is_none());
+    assert!(!default_html.contains("SECRET_COMMENT_TOKEN"));
+    assert!(!default_html.contains("@!Presentation"));
+    assert!(!default_html.contains("data-notist-line="));
+    assert!(!default_html.contains(&root.display().to_string()));
+
+    // 2. Explicit --embed-source build embeds real source deterministically without paths.
+    success(run(
+        root,
+        &["slide", "build", "deck.md", "with-source-1.html", "--embed-source"],
+    ));
+    success(run(
+        root,
+        &[
+            "slide",
+            "build",
+            entry.to_str().unwrap(),
+            "with-source-2.html",
+            "--embed-source",
+        ],
+    ));
+    let html1 = fs::read_to_string(root.join("with-source-1.html")).unwrap();
+    let html2 = fs::read_to_string(root.join("with-source-2.html")).unwrap();
+    assert_eq!(html1, html2, "--embed-source build must be deterministic");
+    assert!(!html1.contains(&root.display().to_string()));
+    assert!(!html1.contains("data-notist-line="));
+    // Must never allow raw `</script>` inside bootstrap JSON or highlighted HTML.
+    assert_eq!(html1.matches("</script>").count(), 2, "only head theme script and main module script may close");
+
+    let boot = extract_bootstrap_json(&html1);
+    assert_eq!(boot["sourceAvailable"], true);
+
+    let header = &boot["sourceHeader"];
+    assert_eq!(header["startLine"], 1);
+    assert_eq!(header["endLine"], 6);
+    assert_eq!(
+        header["raw"].as_str().unwrap(),
+        "#import \"slides\": Presentation, Scene, Note, Default\n#import \"./helper.not\": badge\n\n@!Presentation {\n  layout: Default,\n}"
+    );
+    assert_eq!(header["linesHtml"].as_array().unwrap().len(), 6);
+    assert!(header["linesHtml"][0].as_str().unwrap().contains("z-keyword"));
+
+    let sources = boot["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2, "leading, empty, consecutive, and trailing dividers must be skipped");
+
+    assert_eq!(sources[0]["startLine"], 14);
+    assert_eq!(sources[0]["endLine"], 22);
+    let raw0 = sources[0]["raw"].as_str().unwrap();
+    assert!(raw0.starts_with("@Scene { name: \"第一页\" }\n# 标题一\n\n  缩进保留"));
+    assert!(raw0.contains("SECRET_COMMENT_TOKEN"));
+    assert!(raw0.contains("@Note\n演讲备注内容"));
+    assert_eq!(sources[0]["linesHtml"].as_array().unwrap().len(), 9);
+
+    assert_eq!(sources[1]["startLine"], 27);
+    assert_eq!(sources[1]["endLine"], 40);
+    let raw1 = sources[1]["raw"].as_str().unwrap();
+    assert!(raw1.contains("```md\n---\n</script><img src=x onerror=alert(1)>\n```"));
+    assert!(raw1.contains("> ---\n> 引用中的分隔线"));
+    assert!(raw1.contains("Setext 标题\n---"));
+    assert!(raw1.contains("#badge(\"<script>alert(1)</script>\")"));
+    let lines1: String = sources[1]["linesHtml"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(lines1.contains("&lt;/script&gt;&lt;img"));
+    assert!(!lines1.contains("<script"));
+    assert!(!lines1.contains("<img"));
+}
+
+#[test]
+fn dev_server_exposes_and_hot_updates_slide_source() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let slides = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/slides")
+        .canonicalize()
+        .unwrap();
+
+    fs::write(
+        root.join("Notist.toml"),
+        format!(
+            "[package]\nname = \"dev-src\"\n[dependencies]\nslides = {{ path = {:?} }}\n",
+            slides
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("talk.md"),
+        "#import \"slides\": Presentation, Scene\n\n@!Presentation {}\n\n@Scene { name: \"S1\" }\n# Slide One\n\n%% comment v1 %%\n\n---\n\n## Slide Two\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_notist"))
+        .current_dir(root)
+        .env_remove("NOTIST_IMPORT_MAP")
+        .args(["slide", "dev", "talk.md", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    struct KillGuard(std::process::Child);
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let _guard = KillGuard(child);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let addr = first_line
+        .trim()
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/');
+
+    let (st, body) = http_get(addr, "/_notist/deck.json");
+    assert_eq!(st, 200);
+    let deck1: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(deck1["sourceAvailable"], true);
+    assert_eq!(deck1["sourceHeader"]["startLine"], 1);
+    assert_eq!(deck1["slides"][0]["source"]["startLine"], 5);
+    assert!(deck1["slides"][0]["source"]["raw"].as_str().unwrap().contains("comment v1"));
+    let rev1 = deck1["revision"].as_str().unwrap().to_owned();
+    let hash0 = deck1["slides"][0]["hash"].as_str().unwrap().to_owned();
+
+    // Edit only comment in slide 1 + append slide 3: slide 1 canvas hash stays stable, revision & source update.
+    fs::write(
+        root.join("talk.md"),
+        "#import \"slides\": Presentation, Scene\n\n@!Presentation {}\n\n@Scene { name: \"S1\" }\n# Slide One\n\n%% comment v2 %%\n\n---\n\n## Slide Two\n\n---\n\n## Slide Three\n",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let deck2 = loop {
+        let (_, b) = http_get(addr, "/_notist/deck.json");
+        let parsed: serde_json::Value = serde_json::from_str(&b).unwrap();
+        if parsed["revision"].as_str() != Some(rev1.as_str()) {
+            break parsed;
+        }
+        assert!(Instant::now() < deadline, "source edit did not trigger rebuild");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert_eq!(deck2["slides"][0]["hash"].as_str().unwrap(), hash0);
+    assert!(deck2["slides"][0]["source"]["raw"].as_str().unwrap().contains("comment v2"));
+    assert_eq!(deck2["slides"].as_array().unwrap().len(), 3);
+    assert!(deck2["slides"][2]["source"]["raw"].as_str().unwrap().contains("## Slide Three"));
+}

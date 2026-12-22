@@ -7,6 +7,20 @@ const nextBtn = $("#next");
 const playBtn = $("#play");
 const toggleNavBtn = $("#toggle-nav");
 const toggleNotesBtn = $("#toggle-notes");
+const viewModeEl = $("#view-mode");
+const viewModeBtns = [...document.querySelectorAll(".view-mode-btn")];
+const sourcePanelEl = $("#source-panel");
+const sourceMetaEl = $("#source-meta");
+const sourceScrollEl = $("#source-scroll");
+const sourceHeaderBlockEl = $("#source-header-block");
+const sourceHeaderMetaEl = $("#source-header-meta");
+const sourceHeaderCodeEl = $("#source-header-code");
+const sourceHeaderCopyBtn = $("#source-header-copy");
+const sourceEmptyEl = $("#source-empty");
+const sourcePreEl = $("#source-pre");
+const sourceCodeEl = $("#source-code");
+const sourceWrapBtn = $("#source-wrap");
+const sourceCopyBtn = $("#source-copy");
 const notesPanelEl = $("#notes-panel");
 const notesBodyEl = $("#notes-body");
 const notesPageEl = $("#notes-page");
@@ -27,6 +41,15 @@ const number = (n) => String(n).padStart(2, "0");
 let pages = [...document.querySelectorAll("main > article")];
 let thumbnails = [];
 let slideNotes = Array.isArray(bootstrap.notes) ? bootstrap.notes.slice() : [];
+let sourceAvailable = Boolean(bootstrap.sourceAvailable);
+let sourceHeader = bootstrap.sourceHeader || null;
+let slideSources = Array.isArray(bootstrap.sources) ? bootstrap.sources.slice() : [];
+let viewMode = "preview";
+let sourceWrap = false;
+let sourceInteracting = false;
+let renderedSourceKey = null;
+let renderedSourceIndex = -1;
+let renderedHeaderKey = null;
 let notesOpen = false;
 let renderedNotesHtml = null;
 let renderedNotesIndex = -1;
@@ -193,6 +216,177 @@ function setNotesOpen(open) {
   fit();
 }
 
+function formatLineRange(block) {
+  if (!block) return "";
+  return block.startLine === block.endLine
+    ? `L${block.startLine}`
+    : `L${block.startLine}–L${block.endLine}`;
+}
+
+function renderSourceLines(codeEl, block) {
+  if (!codeEl || !block) return;
+  const lines = Array.isArray(block.linesHtml) ? block.linesHtml : [];
+  const rawLines = typeof block.raw === "string" ? block.raw.split("\n") : [];
+  const start = block.startLine || 1;
+  const last = block.endLine || start + Math.max(lines.length - 1, 0);
+  const digits = Math.max(2, String(last).length);
+  codeEl.style.setProperty("--source-ln-width", `calc(${digits}ch + 28px)`);
+  let out = "";
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = start + i;
+    const body = rawLines[i] === "" ? "<br>" : lines[i];
+    out +=
+      `<div class="source-line" data-line="${lineNo}">` +
+      `<span class="source-ln" aria-hidden="true">${lineNo}</span>` +
+      `<span class="source-text">${body}</span>` +
+      `</div>`;
+  }
+  codeEl.innerHTML = out;
+}
+
+function syncSourceControls() {
+  const active = sourceAvailable && pages.length > 0;
+  if (!sourceAvailable && viewMode !== "preview") {
+    viewMode = "preview";
+  }
+  if (viewModeEl) {
+    viewModeEl.hidden = !active;
+  }
+  for (const btn of viewModeBtns) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.view === viewMode));
+  }
+  document.body.dataset.view = active ? viewMode : "preview";
+  if (sourcePanelEl) {
+    sourcePanelEl.hidden = !active || viewMode === "preview";
+    sourcePanelEl.classList.toggle("source-wrap", sourceWrap);
+  }
+  if (sourceWrapBtn) {
+    sourceWrapBtn.setAttribute("aria-pressed", String(sourceWrap));
+  }
+}
+
+function renderSource(index, { force = false } = {}) {
+  syncSourceControls();
+  if (!sourceAvailable || !sourcePanelEl) return;
+
+  if (sourceHeaderBlockEl && sourceHeaderCodeEl) {
+    if (sourceHeader && sourceHeader.raw) {
+      const headerKey = `${sourceHeader.startLine}:${sourceHeader.raw}`;
+      sourceHeaderBlockEl.hidden = false;
+      if (sourceHeaderMetaEl) {
+        sourceHeaderMetaEl.textContent = formatLineRange(sourceHeader);
+      }
+      if (force || headerKey !== renderedHeaderKey) {
+        renderedHeaderKey = headerKey;
+        renderSourceLines(sourceHeaderCodeEl, sourceHeader);
+      }
+    } else {
+      sourceHeaderBlockEl.hidden = true;
+      renderedHeaderKey = null;
+      sourceHeaderCodeEl.innerHTML = "";
+    }
+  }
+
+  const block = index >= 0 && index < slideSources.length ? slideSources[index] : null;
+  if (sourceMetaEl) {
+    if (index >= 0 && pages.length > 0) {
+      const num = number(index + 1) + " / " + number(pages.length);
+      const range = formatLineRange(block);
+      sourceMetaEl.textContent = range ? `${num} · ${range}` : num;
+    } else {
+      sourceMetaEl.textContent = "";
+    }
+  }
+  if (sourceCopyBtn) {
+    sourceCopyBtn.disabled = !block || !block.raw;
+  }
+
+  const key = block ? `${index}:${block.startLine}:${block.raw}` : `${index}:empty`;
+  const samePage = index === renderedSourceIndex;
+  if (!force && samePage && key === renderedSourceKey) return;
+
+  const prevTop = samePage && sourceScrollEl ? sourceScrollEl.scrollTop : 0;
+  const prevLeft = samePage && sourceScrollEl ? sourceScrollEl.scrollLeft : 0;
+  renderedSourceKey = key;
+  renderedSourceIndex = index;
+
+  if (block && Array.isArray(block.linesHtml) && block.linesHtml.length > 0) {
+    if (sourceEmptyEl) sourceEmptyEl.hidden = true;
+    if (sourcePreEl) sourcePreEl.hidden = false;
+    renderSourceLines(sourceCodeEl, block);
+  } else {
+    if (sourceEmptyEl) sourceEmptyEl.hidden = false;
+    if (sourcePreEl) sourcePreEl.hidden = true;
+    if (sourceCodeEl) sourceCodeEl.innerHTML = "";
+  }
+
+  if (sourceScrollEl) {
+    sourceScrollEl.scrollTop = prevTop;
+    sourceScrollEl.scrollLeft = prevLeft;
+  }
+}
+
+function setViewMode(mode) {
+  if (!["preview", "split", "source"].includes(mode)) return;
+  const next = sourceAvailable ? mode : "preview";
+  if (next === viewMode && document.body.dataset.view === next) return;
+  viewMode = next;
+  sourceInteracting = false;
+  if (viewMode === "source") {
+    stopTransition?.();
+  }
+  if (viewMode === "preview" && sourcePanelEl?.contains(document.activeElement)) {
+    document.activeElement.blur?.();
+  }
+  renderSource(current);
+  fit();
+}
+
+let copyTimers = new WeakMap();
+async function copySourceText(text, btn) {
+  if (!text) return;
+  let ok = false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {}
+  }
+  if (!ok) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+    document.body.append(ta);
+    ta.select();
+    try {
+      ok = document.execCommand("copy");
+    } catch {}
+    ta.remove();
+  }
+  if (!ok || !btn) return;
+  const label = btn.querySelector(".source-copy-label");
+  btn.dataset.copied = "true";
+  if (label) label.textContent = "已复制";
+  clearTimeout(copyTimers.get(btn));
+  copyTimers.set(
+    btn,
+    setTimeout(() => {
+      delete btn.dataset.copied;
+      if (label) label.textContent = "复制";
+    }, 1500),
+  );
+}
+
+function selectionInSource() {
+  const sel = getSelection();
+  if (!sel || sel.isCollapsed || !sourcePanelEl) return false;
+  return (
+    (sel.anchorNode && sourcePanelEl.contains(sel.anchorNode)) ||
+    (sel.focusNode && sourcePanelEl.contains(sel.focusNode))
+  );
+}
+
 let stopTransition;
 window.addEventListener("beforeprint", () => stopTransition?.());
 
@@ -285,15 +479,16 @@ function show(index, { animate = true, syncHash = true, scrollNav = true, force 
     if (hudNext) hudNext.disabled = true;
     updateSceneMeta(-1);
     renderNotes(-1);
+    renderSource(-1);
     return;
   }
   const clamped = Math.min(pages.length - 1, Math.max(0, index));
   if (clamped === current && !force) return;
   stopTransition?.();
-  const old = current >= 0 ? pages[current] : null;
+  const old = current >= 0 && current < pages.length ? pages[current] : null;
   const direction = old ? (clamped > current ? 1 : -1) : 1;
   // A transition belongs to the edge entering a scene in reading order.
-  const edgePage = pages[Math.max(current, clamped)];
+  const edgePage = old ? pages[Math.max(current, clamped)] : pages[clamped];
   const transitionHash = edgePage.dataset.transition || "";
   const transitionDuration = Number(edgePage.dataset.duration) || 0;
   current = clamped;
@@ -305,7 +500,12 @@ function show(index, { animate = true, syncHash = true, scrollNav = true, force 
     }
   });
 
-  if (animate && old && old !== pages[clamped]) {
+  if (
+    animate &&
+    old &&
+    old !== pages[clamped] &&
+    (document.body.classList.contains("playing") || viewMode !== "source")
+  ) {
     runTransition(old, pages[clamped], transitionHash, transitionDuration, direction);
   }
 
@@ -320,6 +520,7 @@ function show(index, { animate = true, syncHash = true, scrollNav = true, force 
   if (hudNext) hudNext.disabled = atEnd;
   updateSceneMeta(clamped);
   renderNotes(clamped);
+  renderSource(clamped);
 
   if (scrollNav && thumbnails[clamped]) {
     thumbnails[clamped].scrollIntoView({ block: "nearest" });
@@ -388,6 +589,53 @@ if (notesCloseBtn) {
   };
 }
 
+for (const btn of viewModeBtns) {
+  btn.onclick = () => {
+    setViewMode(btn.dataset.view);
+  };
+}
+
+if (sourceWrapBtn) {
+  sourceWrapBtn.onclick = () => {
+    sourceWrap = !sourceWrap;
+    syncSourceControls();
+  };
+}
+
+if (sourceCopyBtn) {
+  sourceCopyBtn.onclick = () => {
+    const block = current >= 0 ? slideSources[current] : null;
+    if (block?.raw) copySourceText(block.raw, sourceCopyBtn);
+  };
+}
+
+if (sourceHeaderCopyBtn) {
+  sourceHeaderCopyBtn.onclick = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (sourceHeader?.raw) copySourceText(sourceHeader.raw, sourceHeaderCopyBtn);
+  };
+}
+
+if (sourceScrollEl) {
+  sourceScrollEl.addEventListener("pointerdown", () => {
+    sourceInteracting = true;
+  });
+  sourceScrollEl.addEventListener(
+    "wheel",
+    () => {
+      sourceInteracting = true;
+    },
+    { passive: true },
+  );
+}
+
+document.addEventListener("pointerdown", (event) => {
+  if (sourceInteracting && sourcePanelEl && !sourcePanelEl.contains(event.target)) {
+    sourceInteracting = false;
+  }
+});
+
 // ============================================================================
 // Playing Mode & Auto-Hiding HUD
 // ============================================================================
@@ -429,10 +677,12 @@ function exitPlaying() {
   if (document.fullscreenElement) {
     document.exitFullscreen().catch(() => {
       document.body.classList.remove("playing");
+      renderSource(current);
       fit();
     });
   } else {
     document.body.classList.remove("playing");
+    renderSource(current);
     fit();
   }
 }
@@ -447,7 +697,10 @@ playBtn.onclick = () => enterPlaying();
 document.addEventListener("fullscreenchange", () => {
   const isFs = !!document.fullscreenElement;
   document.body.classList.toggle("playing", isFs);
-  if (!isFs) hideHud();
+  if (!isFs) {
+    hideHud();
+    renderSource(current);
+  }
   fit();
   if (!isFs && thumbnails[current]) {
     thumbnails[current].scrollIntoView({ block: "nearest" });
@@ -467,7 +720,7 @@ function interactive(event) {
       (el) =>
         el instanceof Element &&
         el.matches(
-          "[notist-content],a,button,input,textarea,select,summary,video,audio,[contenteditable],#play-hud,#dev-error",
+          "[notist-content],a,button,input,textarea,select,summary,video,audio,[contenteditable],#play-hud,#dev-error,#source-panel",
         ),
     );
 }
@@ -485,9 +738,36 @@ document.addEventListener("keydown", (event) => {
     event.altKey ||
     event.ctrlKey ||
     event.metaKey ||
-    interactive(event)
+    interactive(event) ||
+    selectionInSource()
   ) {
     return;
+  }
+  if (sourceInteracting && sourcePanelEl && !sourcePanelEl.hidden && sourceScrollEl) {
+    const scrollDelta = {
+      ArrowDown: [0, 48],
+      ArrowUp: [0, -48],
+      PageDown: [0, Math.max(120, sourceScrollEl.clientHeight * 0.85)],
+      PageUp: [0, -Math.max(120, sourceScrollEl.clientHeight * 0.85)],
+      " ": [0, Math.max(120, sourceScrollEl.clientHeight * 0.85)],
+      ArrowRight: [64, 0],
+      ArrowLeft: [-64, 0],
+    }[event.key];
+    if (scrollDelta) {
+      event.preventDefault();
+      sourceScrollEl.scrollBy(scrollDelta[0], scrollDelta[1]);
+      return;
+    }
+    if (event.key === "Home") {
+      event.preventDefault();
+      sourceScrollEl.scrollTop = 0;
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      sourceScrollEl.scrollTop = sourceScrollEl.scrollHeight;
+      return;
+    }
   }
   if (pages.length === 0) return;
 
@@ -524,7 +804,7 @@ document.addEventListener("keydown", (event) => {
 
 document.addEventListener("click", (event) => {
   // Only blur pointer clicks on chrome so keyboard focus rings remain intact.
-  if (event.detail > 0 && event.target.closest("nav,header,.notes-head")) {
+  if (event.detail > 0 && event.target.closest("nav,header,.notes-head,.source-head")) {
     document.activeElement?.blur?.();
   }
   if (
@@ -702,6 +982,9 @@ async function applyDeckUpdate(deck) {
     pages = [];
     thumbnails = [];
     slideNotes = [];
+    sourceAvailable = Boolean(deck.sourceAvailable);
+    sourceHeader = null;
+    slideSources = [];
     current = -1;
     currentRevision = deck.revision || "";
     show(-1, { animate: false, syncHash: false, scrollNav: false, force: true });
@@ -716,6 +999,9 @@ async function applyDeckUpdate(deck) {
   stopTransition?.();
   const totalChanged = pages.length !== total;
   slideNotes = deck.slides.map((s) => s.notesHtml || "");
+  sourceAvailable = Boolean(deck.sourceAvailable);
+  sourceHeader = deck.sourceHeader || null;
+  slideSources = deck.slides.map((s) => s.source || null);
 
   for (let i = 0; i < total; i++) {
     const slide = deck.slides[i];

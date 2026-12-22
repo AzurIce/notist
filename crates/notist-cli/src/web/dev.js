@@ -144,6 +144,7 @@ function updateSync(enabled) {
     : "未连接编辑器，请从 Celestite 启动 Slides";
   syncButton.style.color = syncing ? "var(--ui-accent)" : "";
   syncButton.style.borderColor = syncing ? "currentColor" : "";
+  document.body.dataset.syncActive = String(syncing);
   if (!syncing) flash?.cancel();
 }
 updateSync(false);
@@ -160,6 +161,36 @@ source.addEventListener("error", () => {
 function canSync() {
   return syncing && !document.body.classList.contains("playing") &&
     !["error", "building", "offline"].includes(devStatusBtn.dataset.state);
+}
+
+let sourceFlashTimer = 0;
+function highlightSourceLine(oneBasedLine) {
+  if (!sourcePanelEl || sourcePanelEl.hidden) return;
+  let row = sourceCodeEl?.querySelector(`.source-line[data-line="${oneBasedLine}"]`);
+  if (!row && sourceHeaderCodeEl && sourceHeaderBlockEl && !sourceHeaderBlockEl.hidden) {
+    row = sourceHeaderCodeEl.querySelector(`.source-line[data-line="${oneBasedLine}"]`);
+    if (row) sourceHeaderBlockEl.open = true;
+  }
+  if (!row) return;
+  sourcePanelEl.querySelectorAll(".source-line-flash").forEach((el) =>
+    el.classList.remove("source-line-flash"),
+  );
+  row.scrollIntoView({ block: "center", inline: "nearest" });
+  row.classList.add("source-line-flash");
+  clearTimeout(sourceFlashTimer);
+  sourceFlashTimer = setTimeout(() => row.classList.remove("source-line-flash"), 1450);
+}
+
+async function postEditorCursor(line) {
+  if (!Number.isSafeInteger(line) || line < 0) return;
+  try {
+    const response = await fetch(`/_notist/cursor?${currentRevision}/${line}`, {
+      method: "POST", headers: { "X-Notist-Session": session },
+    });
+    if (response.status === 403) updateSync(false);
+  } catch {
+    updateSync(false);
+  }
 }
 
 source.addEventListener("cursor", (event) => {
@@ -181,12 +212,15 @@ source.addEventListener("cursor", (event) => {
   }
   if (!best) return;
   show(best.index, { animate: false });
-  best.block.scrollIntoView({ block: "center", inline: "nearest" });
-  flash?.cancel();
-  flash = best.block.animate([
-    { backgroundColor: "rgba(80,155,255,.28)", outline: "3px solid #509bff" },
-    { backgroundColor: "transparent", outline: "3px solid transparent" },
-  ], 1450);
+  if (viewMode !== "source") {
+    best.block.scrollIntoView({ block: "center", inline: "nearest" });
+    flash?.cancel();
+    flash = best.block.animate([
+      { backgroundColor: "rgba(80,155,255,.28)", outline: "3px solid #509bff" },
+      { backgroundColor: "transparent", outline: "3px solid transparent" },
+    ], 1450);
+  }
+  highlightSourceLine(line + 1);
 });
 
 let press;
@@ -207,14 +241,17 @@ main.addEventListener("click", async (event) => {
         (el.localName.includes("-") || el.matches("[role=button],[role=link],[tabindex],.notist-component")))) return;
   const block = event.target.closest("[data-notist-line]");
   if (!block || !pages[current]?.contains(block)) return;
-  const line = Number(block.dataset.notistLine);
-  if (!Number.isSafeInteger(line)) return;
-  try {
-    const response = await fetch(`/_notist/cursor?${currentRevision}/${line}`, {
-      method: "POST", headers: { "X-Notist-Session": session },
-    });
-    if (response.status === 403) updateSync(false);
-  } catch {
-    updateSync(false);
-  }
+  await postEditorCursor(Number(block.dataset.notistLine));
 });
+
+if (sourcePanelEl) {
+  sourcePanelEl.addEventListener("click", async (event) => {
+    if (!canSync() || event.defaultPrevented || event.button ||
+        event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+        !getSelection()?.isCollapsed) return;
+    const gutter = event.target.closest(".source-ln");
+    const row = gutter?.closest(".source-line");
+    if (!row) return;
+    await postEditorCursor(Number(row.dataset.line) - 1);
+  });
+}

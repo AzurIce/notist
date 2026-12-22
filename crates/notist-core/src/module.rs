@@ -556,6 +556,7 @@ impl CheckedProject {
             &self.replacements,
         )
         .map_err(|_| ExecutionError::UnknownEntry(entry.into()))?;
+        program.module_paths = inner.module_paths.clone();
         program.struct_schemas = collect_struct_schemas(&inner.structs);
         program.package_context = Some(Arc::clone(&inner.import_context));
         Ok(program)

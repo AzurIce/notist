@@ -772,9 +772,31 @@ struct DebugDocument {
     doc: notist::Block,
     // Multiple rendered pages may come from one expression.
     segments: Vec<std::ops::Range<usize>>,
+    line_byte_ranges: Vec<[usize; 2]>,
+    source_byte_len: usize,
+}
+
+fn compute_line_byte_ranges(src: &str) -> Vec<[usize; 2]> {
+    let mut ranges = Vec::new();
+    let mut offset = 0usize;
+    for part in src.split('\n') {
+        let line_len = part.strip_suffix('\r').map_or(part.len(), str::len);
+        ranges.push([offset, offset + line_len]);
+        offset += part.len() + 1;
+    }
+    ranges
 }
 
 impl DebugDocument {
+    fn symbols(&self) -> BTreeMap<String, String> {
+        self.program
+            .function_symbols()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, sym)| (idx.to_string(), sym))
+            .collect()
+    }
+
     fn trees(&self, index: usize) -> Result<serde_json::Value> {
         use notist_core::Decl;
         let (attrs, pieces) =
@@ -1263,6 +1285,8 @@ fn build_deck_inner(
                 program: prepared.into_program(),
                 doc: doc.clone(),
                 segments: sources.segments,
+                line_byte_ranges: compute_line_byte_ranges(src),
+                source_byte_len: src.len(),
             }));
         }
     }
@@ -1555,7 +1579,34 @@ fn build_deck_inner(
     })
 }
 
+fn empty_dev_deck() -> Deck {
+    Deck {
+        debug: None,
+        source: None,
+        include_source: true,
+        source_header: None,
+        revision: String::new(),
+        empty: true,
+        title: String::new(),
+        styles_hash: String::new(),
+        styles: String::new(),
+        modules: Vec::new(),
+        transitions: Vec::new(),
+        slides: Vec::new(),
+        build_ms: 0,
+    }
+}
+
 fn render_html(deck: &Deck, dev: bool) -> Result<String> {
+    render_html_with_options(deck, dev, None, None)
+}
+
+fn render_html_with_options(
+    deck: &Deck,
+    dev: bool,
+    initial_view: Option<&str>,
+    initial_error: Option<&str>,
+) -> Result<String> {
     let mut articles = String::new();
     for slide in &deck.slides {
         articles.push_str(&format!(
@@ -1588,6 +1639,12 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
         "notes": notes,
         "sourceAvailable": deck.include_source,
     });
+    if let Some(view) = initial_view {
+        bootstrap_value["initialView"] = serde_json::json!(view);
+    }
+    if let Some(err) = initial_error {
+        bootstrap_value["initialError"] = serde_json::json!(err);
+    }
     if deck.include_source {
         let sources: Vec<Option<&SourceBlock>> = deck
             .slides
@@ -1599,8 +1656,13 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
     }
     let bootstrap_json = serde_json::to_string(&bootstrap_value)?.replace('<', "\\u003c");
 
+    let dev_css = if dev {
+        include_str!("web/debug.css")
+    } else {
+        ""
+    };
     let dev_script = if dev {
-        include_str!("web/dev.js")
+        concat!(include_str!("web/dev.js"), "\n", include_str!("web/debug.js"))
     } else {
         ""
     };
@@ -1613,7 +1675,8 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
 
     Ok(format!(
         r#"<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>{title}</title><script>(function(){{try{{var s=localStorage.getItem("notist-slides-ui-theme");if(s==="light"||s==="dark")document.documentElement.dataset.uiTheme=s;}}catch(e){{}}}})();</script><style>{highlight_css}
-{app_css}</style><style id="notist-deck-styles">{styles}</style></head><body{body_attrs}>{shell}<main>{articles}</main><script type="module">{protocol}
+{app_css}
+{dev_css}</style><style id="notist-deck-styles">{styles}</style></head><body{body_attrs}>{shell}<main>{articles}</main><script type="module">{protocol}
 {transition_helpers}
 const modules = {modules_json};
 const transitions = {transitions_json};
@@ -1624,6 +1687,7 @@ const bootstrap = {bootstrap_json};
         title = html::escape_text(&deck.title),
         highlight_css = html::highlight::CSS,
         app_css = include_str!("web/style.css"),
+        dev_css = dev_css,
         styles = styles,
         body_attrs = body_attrs,
         shell = include_str!("web/shell.html"),
@@ -2194,12 +2258,15 @@ fn run_dev(file: PathBuf, config: Option<PathBuf>, port: u16) -> Result<()> {
         }
 
         if path == "/debug" {
-            respond_text(
-                request,
-                200,
-                "text/html",
-                include_str!("web/debug.html").into(),
-            );
+            dev.ensure_fresh();
+            let state = dev.state.lock().unwrap();
+            let err = state.last_error.clone();
+            let deck = state.last_good.clone().unwrap_or_else(empty_dev_deck);
+            drop(state);
+            match render_html_with_options(&deck, true, Some("debug"), err.as_deref()) {
+                Ok(html) => respond_text(request, 200, "text/html", html),
+                Err(e) => respond_text(request, 500, "text/plain", format!("{e:#}")),
+            }
             continue;
         }
         if let Some(number) = path.strip_prefix("/_notist/debug/") {
@@ -2225,14 +2292,25 @@ fn run_dev(file: PathBuf, config: Option<PathBuf>, port: u16) -> Result<()> {
                 let header = deck.source_header.as_ref().map(raw);
                 let debug = deck.debug.clone();
                 drop(state);
-                let result = debug
-                    .ok_or_else(|| anyhow!("缺少入口源码"))
-                    .and_then(|d| d.trees(page - 1));
+                let result = debug.ok_or_else(|| anyhow!("缺少入口源码")).and_then(|d| {
+                    let trees = d.trees(page - 1)?;
+                    Ok((trees, d.symbols(), d.line_byte_ranges.clone(), d.source_byte_len))
+                });
                 let (code, payload) = match result {
-                    Ok(trees) => (200, serde_json::json!({
-                        "status": status, "page": page, "count": count,
-                        "source": source, "header": header, "trees": trees,
-                    })),
+                    Ok((trees, symbols, line_byte_ranges, source_byte_len)) => (
+                        200,
+                        serde_json::json!({
+                            "status": status,
+                            "page": page,
+                            "count": count,
+                            "source": source,
+                            "header": header,
+                            "trees": trees,
+                            "symbols": symbols,
+                            "lineByteRanges": line_byte_ranges,
+                            "sourceByteLen": source_byte_len,
+                        }),
+                    ),
                     Err(e) => (500, serde_json::json!({"error": e.to_string()})),
                 };
                 respond_text(request, code, "application/json", payload.to_string());

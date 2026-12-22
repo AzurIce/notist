@@ -48,8 +48,36 @@ pub struct CheckedProgram {
     /// Top-level entry lookup, not a table of lexical bindings.
     pub(crate) function_names: HashMap<String, FunctionId>,
     pub(crate) functions: Vec<CheckedFunction>,
+    pub(crate) module_paths: Vec<String>,
     pub(crate) struct_schemas: HashMap<TypeId, StructSigKind>,
     pub(crate) package_context: Option<Arc<PackageImportContext>>,
+}
+
+fn short_module_name(path: &str) -> Option<&str> {
+    if path.is_empty() || path.starts_with('<') {
+        return None;
+    }
+    fn extract(s: &str) -> Option<&str> {
+        let trimmed = s
+            .strip_suffix("/lib.not")
+            .or_else(|| s.strip_suffix("/mod.not"))
+            .or_else(|| s.strip_suffix(".not"))
+            .or_else(|| s.strip_suffix(".md"))
+            .unwrap_or(s)
+            .trim_end_matches('/');
+        let seg = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        let seg = seg.strip_prefix("path+").unwrap_or(seg);
+        if seg.is_empty() || seg == "." || seg == ".." || seg == "lib" || seg == "mod" {
+            None
+        } else {
+            Some(seg)
+        }
+    }
+    if let Some((before_hash, after_hash)) = path.rsplit_once('#') {
+        extract(after_hash).or_else(|| extract(before_hash))
+    } else {
+        extract(path)
+    }
 }
 
 impl CheckedProgram {
@@ -74,10 +102,30 @@ impl CheckedProgram {
     pub fn function_count(&self) -> usize {
         self.functions.len()
     }
+
+    /// Readable symbol names indexed by `FunctionId` (e.g. `"components::pipeline_demo"`).
+    pub fn function_symbols(&self) -> Vec<String> {
+        self.functions
+            .iter()
+            .map(|f| {
+                let raw_mod = if f.module == ModuleId::NOTIST {
+                    Some("notist")
+                } else {
+                    self.module_paths.get(f.module.0).map(String::as_str)
+                };
+                match raw_mod.and_then(short_module_name) {
+                    Some(m) => format!("{m}::{}", f.name),
+                    None => f.name.clone(),
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct CheckedFunction {
+    pub(crate) name: String,
+    pub(crate) module: ModuleId,
     pub(crate) constant: Option<String>,
     /// Concrete regular parameter types after specialization (excluding default slot).
     pub(crate) params: Vec<Type>,
@@ -630,6 +678,7 @@ pub fn check(program: &Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
                 .collect::<Vec<_>>()
         },
     )?;
+    prog.module_paths = paths;
     prog.struct_schemas = collect_struct_schemas(&structs);
     Ok(prog)
 }
@@ -1106,6 +1155,8 @@ impl<'a> LowerCtx<'a> {
                 let returns =
                     substitute_type(&decl.returns, &decl.type_params, &instance.type_args);
                 Ok(CheckedFunction {
+                    name: decl.name.clone(),
+                    module: instance.decl.module,
                     constant: decl.constant.then(|| decl.name.clone()),
                     params,
                     default_slot,
@@ -1220,6 +1271,7 @@ pub(crate) fn specialize_roots(
     Ok(CheckedProgram {
         function_names,
         functions: lowered.functions,
+        module_paths: Vec::new(),
         struct_schemas: HashMap::new(),
         package_context: None,
     })
@@ -6920,5 +6972,24 @@ fn find_let_name_span(source: &str, let_start: u32, name: &str) -> Option<Span> 
         Some(Span::new(start as u32, end as u32))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_module_name;
+
+    #[test]
+    fn short_module_name_formats_package_and_relative_paths() {
+        assert_eq!(short_module_name("__Notist/components/lib.not"), Some("components"));
+        assert_eq!(short_module_name("path+__Notist/components#lib.not"), Some("components"));
+        assert_eq!(short_module_name("path+packages/slides#lib.not"), Some("slides"));
+        assert_eq!(
+            short_module_name("git+https://github.com/AzurIce/notist#slides/lib.not"),
+            Some("slides")
+        );
+        assert_eq!(short_module_name("slides.not"), Some("slides"));
+        assert_eq!(short_module_name("pair.not"), Some("pair"));
+        assert_eq!(short_module_name("<root>"), None);
     }
 }

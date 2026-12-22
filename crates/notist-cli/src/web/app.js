@@ -8,7 +8,18 @@ const playBtn = $("#play");
 const toggleNavBtn = $("#toggle-nav");
 const toggleNotesBtn = $("#toggle-notes");
 const viewModeEl = $("#view-mode");
-const viewModeBtns = [...document.querySelectorAll(".view-mode-btn")];
+const allowedViewModes = new Set(["preview", "split", "source"]);
+if (typeof bootstrap.initialView === "string" && bootstrap.initialView) {
+  allowedViewModes.add(bootstrap.initialView);
+}
+const viewModeListeners = [];
+const pageChangeListeners = [];
+const deckUpdateListeners = [];
+
+function registerExtraView(mode, onChange) {
+  allowedViewModes.add(mode);
+  if (typeof onChange === "function") viewModeListeners.push(onChange);
+}
 const sourcePanelEl = $("#source-panel");
 const sourceMetaEl = $("#source-meta");
 const sourceScrollEl = $("#source-scroll");
@@ -44,7 +55,10 @@ let slideNotes = Array.isArray(bootstrap.notes) ? bootstrap.notes.slice() : [];
 let sourceAvailable = Boolean(bootstrap.sourceAvailable);
 let sourceHeader = bootstrap.sourceHeader || null;
 let slideSources = Array.isArray(bootstrap.sources) ? bootstrap.sources.slice() : [];
-let viewMode = "preview";
+let viewMode =
+  typeof bootstrap.initialView === "string" && bootstrap.initialView
+    ? bootstrap.initialView
+    : "preview";
 let sourceWrap = false;
 let sourceInteracting = false;
 let renderedSourceKey = null;
@@ -222,16 +236,19 @@ function syncSourceControls() {
   if (viewModeEl) {
     viewModeEl.hidden = !active;
   }
-  for (const btn of viewModeBtns) {
+  for (const btn of document.querySelectorAll(".view-mode-btn")) {
     btn.setAttribute("aria-pressed", String(btn.dataset.view === viewMode));
   }
   document.body.dataset.view = active ? viewMode : "preview";
   if (sourcePanelEl) {
-    sourcePanelEl.hidden = !active || viewMode === "preview";
+    sourcePanelEl.hidden = !active || (viewMode !== "split" && viewMode !== "source");
     sourcePanelEl.classList.toggle("source-wrap", sourceWrap);
   }
   if (sourceWrapBtn) {
     sourceWrapBtn.setAttribute("aria-pressed", String(sourceWrap));
+  }
+  for (const fn of viewModeListeners) {
+    fn(viewMode, active);
   }
 }
 
@@ -297,7 +314,7 @@ function renderSource(index, { force = false } = {}) {
 }
 
 function setViewMode(mode) {
-  if (!["preview", "split", "source"].includes(mode)) return;
+  if (!allowedViewModes.has(mode)) return;
   const next = sourceAvailable ? mode : "preview";
   if (next === viewMode && document.body.dataset.view === next) return;
   viewMode = next;
@@ -305,7 +322,7 @@ function setViewMode(mode) {
   if (viewMode === "source") {
     stopTransition?.();
   }
-  if (viewMode === "preview" && sourcePanelEl?.contains(document.activeElement)) {
+  if (viewMode !== "split" && viewMode !== "source" && sourcePanelEl?.contains(document.activeElement)) {
     document.activeElement.blur?.();
   }
   renderSource(current);
@@ -450,6 +467,7 @@ function show(index, { animate = true, syncHash = true, scrollNav = true, force 
     updateSceneMeta(-1);
     renderNotes(-1);
     renderSource(-1);
+    for (const fn of pageChangeListeners) fn(-1, 0);
     return;
   }
   const clamped = Math.min(pages.length - 1, Math.max(0, index));
@@ -491,6 +509,7 @@ function show(index, { animate = true, syncHash = true, scrollNav = true, force 
   updateSceneMeta(clamped);
   renderNotes(clamped);
   renderSource(clamped);
+  for (const fn of pageChangeListeners) fn(clamped, pages.length);
 
   if (scrollNav && thumbnails[clamped]) {
     thumbnails[clamped].scrollIntoView({ block: "nearest" });
@@ -539,6 +558,24 @@ if (themeToggleBtn) {
   };
 }
 
+window.addEventListener("storage", (event) => {
+  if (event.key !== "notist-slides-ui-theme") return;
+  if (event.newValue === "light" || event.newValue === "dark") {
+    document.documentElement.dataset.uiTheme = event.newValue;
+  } else {
+    delete document.documentElement.dataset.uiTheme;
+  }
+});
+
+window.addEventListener("hashchange", () => {
+  if (pages.length === 0) return;
+  const target =
+    Math.min(pages.length, Math.max(1, parseInt(location.hash.slice(1), 10) || 1)) - 1;
+  if (target !== current) {
+    show(target, { animate: false, syncHash: true, scrollNav: true });
+  }
+});
+
 if (toggleNavBtn) {
   toggleNavBtn.onclick = () => {
     const collapsed = document.body.classList.toggle("nav-collapsed");
@@ -559,10 +596,11 @@ if (notesCloseBtn) {
   };
 }
 
-for (const btn of viewModeBtns) {
-  btn.onclick = () => {
-    setViewMode(btn.dataset.view);
-  };
+if (viewModeEl) {
+  viewModeEl.addEventListener("click", (event) => {
+    const btn = event.target.closest(".view-mode-btn");
+    if (btn?.dataset.view) setViewMode(btn.dataset.view);
+  });
 }
 
 if (sourceWrapBtn) {
@@ -953,6 +991,7 @@ async function applyDeckUpdate(deck) {
     current = -1;
     currentRevision = deck.revision || "";
     show(-1, { animate: false, syncHash: false, scrollNav: false, force: true });
+    for (const fn of deckUpdateListeners) fn(deck);
     return;
   }
 
@@ -1024,6 +1063,7 @@ async function applyDeckUpdate(deck) {
   }
   fit();
   document.body.dataset.ready = "true";
+  for (const fn of deckUpdateListeners) fn(deck);
 }
 
 // ============================================================================

@@ -1376,4 +1376,14 @@ fn dev_server_exposes_and_hot_updates_slide_source() {
     assert_eq!(page["trees"]["lowered"]["blocks"].as_array().unwrap(), &expected.as_array().unwrap()[3..]);
     assert_eq!(page["trees"]["evaluated"]["blocks"].as_array().unwrap().len(), 1);
     assert!(page["trees"]["ast"]["blocks"][0]["Quote"]["body"][0]["Divider"].is_object());
+    assert!(page["lineByteRanges"].as_array().unwrap().len() >= 10);
+    assert!(page["symbols"].is_object());
+
+    // Unified /debug route serves the main player shell with initialView="debug" (not legacy debug.html).
+    let (debug_status, debug_html) = http_get(addr, "/debug");
+    assert_eq!(debug_status, 200);
+    assert!(debug_html.contains(r#""initialView":"debug""#));
+    assert!(debug_html.contains("Notist"));
+    assert!(debug_html.contains("debug-panel"));
+    assert!(!debug_html.contains("#2e58b4"));
 }

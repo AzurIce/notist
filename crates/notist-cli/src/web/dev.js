@@ -5,6 +5,7 @@ const devErrorBox = $("#dev-error");
 const devErrorBody = $("#dev-error-body");
 const devErrorToggle = $("#dev-error-toggle");
 
+const devStatusListeners = [];
 let settleTimer = 0;
 let patchQueue = Promise.resolve();
 
@@ -55,6 +56,9 @@ if (devStatusBtn && devErrorBox) {
 }
 
 setDevBadge("live", "实时");
+if (bootstrap.initialError) {
+  showDevError(bootstrap.initialError);
+}
 
 async function fetchAndPatch(event) {
   const res = await fetch("/_notist/deck.json", { cache: "no-store" });
@@ -87,6 +91,7 @@ source.addEventListener("status", (ev) => {
   } catch {
     return;
   }
+  for (const fn of devStatusListeners) fn(payload);
   if (payload.status === "building") {
     setDevBadge("building", "编译中…");
     return;
@@ -115,6 +120,7 @@ source.addEventListener("status", (ev) => {
 
 source.addEventListener("error", () => {
   setDevBadge("offline", "连接断开 · 重连中");
+  for (const fn of devStatusListeners) fn({ status: "offline" });
 });
 
 source.addEventListener("open", () => {
@@ -164,21 +170,32 @@ function canSync() {
 }
 
 let sourceFlashTimer = 0;
-function highlightSourceLine(oneBasedLine) {
+function highlightSourceLine(startLine, endLine = startLine) {
   if (!sourcePanelEl || sourcePanelEl.hidden) return;
-  let row = sourceCodeEl?.querySelector(`.source-line[data-line="${oneBasedLine}"]`);
-  if (!row && sourceHeaderCodeEl && sourceHeaderBlockEl && !sourceHeaderBlockEl.hidden) {
-    row = sourceHeaderCodeEl.querySelector(`.source-line[data-line="${oneBasedLine}"]`);
-    if (row) sourceHeaderBlockEl.open = true;
-  }
-  if (!row) return;
+  const from = Math.min(startLine, endLine);
+  const to = Math.max(startLine, endLine);
   sourcePanelEl.querySelectorAll(".source-line-flash").forEach((el) =>
     el.classList.remove("source-line-flash"),
   );
-  row.scrollIntoView({ block: "center", inline: "nearest" });
-  row.classList.add("source-line-flash");
+  let firstRow = null;
+  for (let lineNo = from; lineNo <= to; lineNo++) {
+    let row = sourceCodeEl?.querySelector(`.source-line[data-line="${lineNo}"]`);
+    if (!row && sourceHeaderCodeEl && sourceHeaderBlockEl && !sourceHeaderBlockEl.hidden) {
+      row = sourceHeaderCodeEl.querySelector(`.source-line[data-line="${lineNo}"]`);
+      if (row) sourceHeaderBlockEl.open = true;
+    }
+    if (!row) continue;
+    if (!firstRow) firstRow = row;
+    row.classList.add("source-line-flash");
+  }
+  if (!firstRow) return;
+  firstRow.scrollIntoView({ block: "center", inline: "nearest" });
   clearTimeout(sourceFlashTimer);
-  sourceFlashTimer = setTimeout(() => row.classList.remove("source-line-flash"), 1450);
+  sourceFlashTimer = setTimeout(() => {
+    sourcePanelEl.querySelectorAll(".source-line-flash").forEach((el) =>
+      el.classList.remove("source-line-flash"),
+    );
+  }, 1600);
 }
 
 async function postEditorCursor(line) {
@@ -255,12 +272,3 @@ if (sourcePanelEl) {
     await postEditorCursor(Number(row.dataset.line) - 1);
   });
 }
-
-const debugButton = document.createElement("button");
-debugButton.type = "button";
-debugButton.className = "toolbar-btn";
-debugButton.id = "open-debug";
-debugButton.textContent = "调试";
-debugButton.title = "在新标签页查看 AST 和 IR";
-debugButton.onclick = () => window.open("/debug#" + (current + 1), "_blank", "noopener");
-$("#view-mode").after(debugButton);

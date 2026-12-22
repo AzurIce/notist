@@ -98,7 +98,10 @@ const { chromium } = require("playwright-core"),
     await check(5);
     await key("Space");
     await check(6);
-    await page.locator("nav button").nth(1).click();
+    // Backward navigation uses the outgoing scene's transition.
+    await key("ArrowLeft"); // 6 -> 5: Cut
+    await check(5);
+    await page.locator("nav button").nth(1).click(); // 5 -> 2: Fade
     assert.ok(
       await page.evaluate(
         () =>

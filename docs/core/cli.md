@@ -7,7 +7,7 @@
 | 命令 | 说明 |
 | :--- | :--- |
 | `notist check [file\|dir]` | 使用与 `notist lsp` 同源的静态分析器校验单文件或目录（按所属 `Notist.toml` 自动分组；默认 `.`） |
-| `notist html <file> [--out-dir <dir>]` | 导出单页 HTML 与已用组件目录（默认 `target/notist-html`） |
+| `notist html <file> [--out-dir <dir>] [--portable] [--bundle <esm\|iife>]` | 导出单页 HTML 与已用组件目录（默认 `target/notist-html`；加 `--portable` 可直接 `file://` 打开） |
 | `notist fetch` | 拉取 `Notist.toml` 声明的 Git 依赖并写入/补全 `Notist.lock` |
 | `notist update [packages...]` | 刷新 Git 依赖提交并原子重写 `Notist.lock`（拒绝 `--offline`） |
 | `notist lsp` | 通过 stdio 启动多项目隔离 Language Server |
@@ -29,12 +29,12 @@
 
 ```sh
 notist html examples/slide/talk.md --out-dir dist/page
-notist --offline html examples/slide/talk.md --out-dir dist/page
+notist --offline html examples/slide/talk.md --out-dir dist/page --portable
 ```
 
 - 输出目录包含 `index.html`、按需引用的图片/包资源、`_notist/page.js`（仅当页面使用了组件时生成）与 `_notist/html-manifest.json`（用于重复构建时安全清理过期托管产物，不误删无关文件）。
-- 目录版 `dist/page` 需要通过静态 HTTP 服务访问，浏览器才能按原生 ES Module 规则加载 `_notist/page.js`。
-- `notist html` 与 `notist slide` 共用 CLI 内嵌的 Rust Rolldown 打包器，无需安装 Node.js 或 Bun：
+- 默认 `--bundle esm` 输出原生 ES Module（需通过静态 HTTP 服务访问）；加上 `--portable`（等价于 `--bundle iife`）时会将组件打包为单个经典 IIFE 脚本并输出 `<script defer src="./_notist/page.js"></script>`，可直接通过 `file://` 打开。
+- `notist html`、`notist slide` 与 `notist ssg build --bundle esm|iife` 共用 CLI 内嵌的 Rust Rolldown 打包器，无需安装 Node.js 或 Bun：
   - 仅打包实际用到的组件入口与依赖，支持静态导入、字面量动态导入及相对模块解析的 `new URL("./asset", import.meta.url)`；
   - JS Worker 入口递归打包，Wasm 与二进制资产转为 data URL；包组件导入应位于 `components/` 或 `[[component]]` 入口的资产目录内；
   - 打包器不联网拉取远端 JS；内置了 `https://cdn.jsdelivr.net/npm/pele@1.9.0/dist/pele.js` 对应的 Pele 1.9.0；其他 HTTP(S) 模块可通过环境变量 `NOTIST_IMPORT_MAP` 指定本地 JSON 映射文件（形如 `{"https://example.org/widget.js":"./widget.js"}`，显式映射优先于内置项）。

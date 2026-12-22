@@ -60,7 +60,7 @@ export default class Card extends HTMLElement {
 | 区域 | 定位与核心特性 | 入口文档 |
 | :--- | :--- | :--- |
 | **Core（核心语言与工具链）** | Markdown 扩展（数学、WikiLink、`%%` 注释、`#[...]`）、静态类型 `.not` 模块、类型化元数据 `@` / `@!`、通用 `layout` 排版、去中心化 `path`/`git` 包与 `Notist.lock`、编译期 IR 声明替换 `[[extensions]]`、单页 HTML + 内嵌 Rust Rolldown 离线组件打包、多项目隔离 `notist lsp` | [手册首页](docs/index.md) · [快速开始](docs/getting-started.md) · [CLI 与 LSP](docs/core/cli.md) |
-| **SSG（静态站点生成）** | `notist ssg build` / `notist ssg serve`、Workspace 多站点、内置 `builtins.book` 主题与 `SUMMARY.md`、`@!Page` 元数据、Tera 模板与 Sass、`before_compile` / `before_template` 外部命令扩展、全站链接与 `#anchor` 校验 | [SSG 概览与 CLI](docs/ssg/README.md) · [站点配置](docs/ssg/configuration.md) |
+| **SSG（静态站点生成）** | `notist ssg build` / `notist ssg serve`、正交构建原语（`base_url` / `directory_urls` / `bundle`）与 `--portable` 离线直开模式、Workspace 多站点、内置 `builtins.book` 主题与 `SUMMARY.md`、`@!Page` 元数据、Tera 模板与 Sass、`before_compile` / `before_template` 外部命令扩展、全站链接与 `#anchor` 校验 | [SSG 概览与 CLI](docs/ssg/README.md) · [站点配置](docs/ssg/configuration.md) |
 | **Slides（幻灯片）** | `notist slide dev` / `notist slide build`、顶层 `---` 分页、六种布局常量与可复用主题包、`@Note` 演讲备注、字素级 Morph 转场、单文件离线 HTML（支持 `file://` 直接打开）、与 Celestite 编辑器双向源码同步 | [Slides 概览](docs/slides/README.md) · [转场与 Morph](docs/slides/morph.md) |
 
 > 官方富交互组件包（`pele`、`grammar`、`katex`、`mermaid`、`shader`、`typst` 等）托管在 [`AzurIce/notist-components`](https://github.com/AzurIce/notist-components)，通过 `Notist.toml` 按需引入。
@@ -77,8 +77,9 @@ notist fetch
 notist check docs/
 notist html examples/slide/talk.md --out-dir dist/page
 
-# SSG：构建或热重载预览文档站（支持 -p <package> 与 --workspace）
+# SSG：构建 Web 站点、离线直开便携版或热重载预览（支持 -p <package> 与 --workspace）
 notist ssg build
+notist ssg build --portable --out-dir notist-output/notist-docs-portable
 notist ssg serve
 
 # Slides：预览或导出单文件离线幻灯片

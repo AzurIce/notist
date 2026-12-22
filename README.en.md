@@ -60,7 +60,7 @@ export default class Card extends HTMLElement {
 | Area | Capabilities | Documentation |
 | :--- | :--- | :--- |
 | **Core (Language & Toolchain)** | Extended Markdown (math, WikiLinks, `%%` comments, `#[...]`), statically typed `.not` modules, typed `@` / `@!` annotations, cross-target `layout` package, decentralized `path`/`git` packages with `Notist.lock`, compile-time IR replacements (`[[extensions]]`), single-page HTML with embedded Rust Rolldown component bundling, multi-project `notist lsp` | [Manual Home](docs/index.md) · [Getting Started](docs/getting-started.md) · [CLI & LSP](docs/core/cli.md) |
-| **SSG (Static Site Generator)** | `notist ssg build` / `notist ssg serve`, multi-site workspaces, built-in `builtins.book` theme & `SUMMARY.md`, `@!Page` metadata, Tera templates & Sass, `before_compile` / `before_template` command extensions, site-wide link & `#anchor` validation | [SSG Overview & CLI](docs/ssg/README.md) · [Site Configuration](docs/ssg/configuration.md) |
+| **SSG (Static Site Generator)** | `notist ssg build` / `notist ssg serve`, orthogonal build primitives (`base_url` / `directory_urls` / `bundle`) & `--portable` offline `file://` mode, multi-site workspaces, built-in `builtins.book` theme & `SUMMARY.md`, `@!Page` metadata, Tera templates & Sass, `before_compile` / `before_template` command extensions, site-wide link & `#anchor` validation | [SSG Overview & CLI](docs/ssg/README.md) · [Site Configuration](docs/ssg/configuration.md) |
 | **Slides (Presentations)** | `notist slide dev` / `notist slide build`, top-level `---` pagination, six built-in layout constants & reusable theme packages, `@Note` speaker notes, grapheme-level Morph transitions, single-file offline HTML (`file://`-ready), bidirectional source sync with Celestite | [Slides Overview](docs/slides/README.md) · [Transitions & Morph](docs/slides/morph.md) |
 
 > Official interactive component packages (`pele`, `grammar`, `katex`, `mermaid`, `shader`, `typst`, etc.) live in [`AzurIce/notist-components`](https://github.com/AzurIce/notist-components) and are imported via `Notist.toml`.
@@ -77,8 +77,9 @@ notist fetch
 notist check docs/
 notist html examples/slide/talk.md --out-dir dist/page
 
-# SSG: build or live-preview sites (supports -p <package> and --workspace)
+# SSG: build web sites, file://-ready portable sites, or live-preview (supports -p <package> and --workspace)
 notist ssg build
+notist ssg build --portable --out-dir notist-output/notist-docs-portable
 notist ssg serve
 
 # Slides: live-preview or export a standalone offline slide deck

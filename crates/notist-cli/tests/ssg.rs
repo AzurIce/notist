@@ -72,7 +72,7 @@ for line in sys.stdin:
         "second-response.json",
         r##"{"version":2,"event":"before_compile","documents":{"index.md":"# Final\n\n[New](new/page.md)","new/page.md":"# New"}}"##,
     );
-    let result = command(root).args(["build"]).output().unwrap();
+    let result = command(root).args(["ssg", "build"]).output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -98,7 +98,7 @@ for line in sys.stdin:
         "second-response.json",
         r##"{"version":2,"event":"before_compile","errors":["missing manifest"]}"##,
     );
-    let result = command(root).args(["build"]).output().unwrap();
+    let result = command(root).args(["ssg", "build"]).output().unwrap();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("missing manifest"));
     assert_eq!(
@@ -112,7 +112,7 @@ for line in sys.stdin:
     );
     assert!(
         command(root)
-            .args(["build"])
+            .args(["ssg", "build"])
             .output()
             .unwrap()
             .status
@@ -157,7 +157,7 @@ for line in sys.stdin:
         .port();
     let address = format!("127.0.0.1:{port}");
     let mut child = command(&root)
-        .args(["serve", "--address", &address, "--no-clear-screen"])
+        .args(["ssg", "serve", "--address", &address, "--no-clear-screen"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -248,7 +248,7 @@ fn preview_watches_concrete_hidden_data_inputs() {
         .port();
     let address = format!("127.0.0.1:{port}");
     let mut child = command(root)
-        .args(["serve", "--address", &address, "--no-clear-screen"])
+        .args(["ssg", "serve", "--address", &address, "--no-clear-screen"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -292,7 +292,7 @@ fn site_publication_prunes_stale_files_and_keeps_last_success_on_failure() {
     write(root, "content/index.md", "# Home");
     write(root, "content/sub/page.md", "# Page");
     write(root, "static/extra.txt", "asset");
-    let result = command(root).args(["build"]).output().unwrap();
+    let result = command(root).args(["ssg", "build"]).output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -308,7 +308,7 @@ fn site_publication_prunes_stale_files_and_keeps_last_success_on_failure() {
     );
     assert!(
         !command(root)
-            .args(["build"])
+            .args(["ssg", "build"])
             .output()
             .unwrap()
             .status
@@ -322,7 +322,7 @@ fn site_publication_prunes_stale_files_and_keeps_last_success_on_failure() {
     std::fs::remove_file(root.join("content/sub/page.md")).unwrap();
     assert!(
         command(root)
-            .args(["build"])
+            .args(["ssg", "build"])
             .output()
             .unwrap()
             .status
@@ -332,7 +332,7 @@ fn site_publication_prunes_stale_files_and_keeps_last_success_on_failure() {
     write(root, "unowned/keep.txt", "keep");
     assert!(
         !command(root)
-            .args(["build", "--out-dir", "unowned"])
+            .args(["ssg", "build", "--out-dir", "unowned"])
             .output()
             .unwrap()
             .status
@@ -363,6 +363,7 @@ fn preview_serves_byte_ranges_and_dev_only_mounts() {
     let mount = format!("/game={}", mounted.display());
     let mut child = command(&root)
         .args([
+            "ssg",
             "serve",
             "--address",
             &address,
@@ -440,7 +441,7 @@ fn site_preview_uses_local_urls_watches_templates_and_retains_failed_build() {
         .port();
     let address = format!("127.0.0.1:{port}");
     let mut child = command(root)
-        .args(["serve", "--address", &address, "--no-clear-screen"])
+        .args(["ssg", "serve", "--address", &address, "--no-clear-screen"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -516,7 +517,7 @@ fn layout_applies_to_prerendered_and_deferred_pages() {
         "content/other.md",
         &format!("#import \"grid\" as g\n#import \"./widget.not\": card\n\n{grid}\n\n#card()"),
     );
-    let result = command(root).args(["--offline", "build"]).output().unwrap();
+    let result = command(root).args(["--offline", "ssg", "build"]).output().unwrap();
     assert!(
         result.status.success(),
         "{}",

@@ -113,7 +113,7 @@ fn r1_package_logical_root_is_always_manifest_dir_regardless_of_site_content_dir
     let site_out = tempfile::tempdir().unwrap();
     let build_res = notist_cmd(
         root,
-        &["build", "--out-dir", site_out.path().to_str().unwrap()],
+        &["ssg", "build", "--out-dir", site_out.path().to_str().unwrap()],
     );
     assert!(
         build_res.status.success(),
@@ -246,7 +246,7 @@ bar = { path = "pkg/nested" }
     let site_out = tempfile::tempdir().unwrap();
     let build_res = notist_cmd(
         root,
-        &["build", "--out-dir", site_out.path().to_str().unwrap()],
+        &["ssg", "build", "--out-dir", site_out.path().to_str().unwrap()],
     );
     assert!(
         build_res.status.success(),
@@ -407,7 +407,7 @@ to = "pb.target_p2p"
     let site_out = tempfile::tempdir().unwrap();
     let build_res = notist_cmd(
         root,
-        &["build", "--out-dir", site_out.path().to_str().unwrap()],
+        &["ssg", "build", "--out-dir", site_out.path().to_str().unwrap()],
     );
     assert!(
         build_res.status.success(),
@@ -616,7 +616,7 @@ fn d5_cli_build_skips_drafts_by_default_and_includes_with_drafts_flag() {
     let out_default = tempfile::tempdir().unwrap();
     let res1 = notist_cmd(
         root,
-        &["build", "--out-dir", out_default.path().to_str().unwrap()],
+        &["ssg", "build", "--out-dir", out_default.path().to_str().unwrap()],
     );
     assert!(res1.status.success(), "{}", String::from_utf8_lossy(&res1.stderr));
     assert!(out_default.path().join("index.html").is_file());
@@ -629,6 +629,7 @@ fn d5_cli_build_skips_drafts_by_default_and_includes_with_drafts_flag() {
     let res2 = notist_cmd(
         root,
         &[
+            "ssg",
             "build",
             "--drafts",
             "--out-dir",
@@ -691,7 +692,7 @@ path = ".dist/chart.js"
     let site_out = tempfile::tempdir().unwrap();
     let b = notist_cmd(
         root,
-        &["build", "--out-dir", site_out.path().to_str().unwrap()],
+        &["ssg", "build", "--out-dir", site_out.path().to_str().unwrap()],
     );
     assert!(b.status.success(), "build failed: {}", String::from_utf8_lossy(&b.stderr));
     let comp_js = std::fs::read_to_string(site_out.path().join("_notist/components.js")).unwrap();

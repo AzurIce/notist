@@ -37,14 +37,14 @@ fn verbose_build_reports_nested_stages_without_changing_stdout() {
             ),
         );
         write(root, page, "# Home");
-        let normal = command(root).arg("build").output().unwrap();
+        let normal = command(root).args(["ssg", "build"]).output().unwrap();
         assert!(
             normal.status.success(),
             "{}",
             String::from_utf8_lossy(&normal.stderr)
         );
         assert!(normal.stderr.is_empty());
-        for args in [["-v", "build"], ["build", "--verbose"]] {
+        for args in [["-v", "ssg", "build"], ["ssg", "build", "--verbose"]] {
             let result = command(root).args(args).output().unwrap();
             let log = String::from_utf8_lossy(&result.stderr);
             assert!(result.status.success(), "{log}");
@@ -64,7 +64,7 @@ fn verbose_build_reports_nested_stages_without_changing_stdout() {
             assert!(!log.contains('✗'), "{log}");
         }
         write(root, page, "# Broken\n\n![Missing](missing.png)");
-        let result = command(root).args(["build", "-v"]).output().unwrap();
+        let result = command(root).args(["ssg", "build", "-v"]).output().unwrap();
         let log = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success());
         assert!(log.contains("✗ Build test"), "{log}");
@@ -112,7 +112,7 @@ fn build_replaces_owned_sites_prunes_stale_pages_and_preserves_output_on_errors(
     );
     write(root, "README.md", "# Home\n\n[Guide](guide/README.md)");
     write(root, "guide/README.md", "# Guide\n\nContent");
-    let result = command(root).args(["build"]).output().unwrap();
+    let result = command(root).args(["ssg", "build"]).output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -122,12 +122,12 @@ fn build_replaces_owned_sites_prunes_stale_pages_and_preserves_output_on_errors(
     let original = std::fs::read(&page).unwrap();
     assert!(root.join("public/guide/index.html").is_file());
     write(root, "README.md", "# Home\n\n![Missing](bad.png)");
-    let result = command(root).args(["build"]).output().unwrap();
+    let result = command(root).args(["ssg", "build"]).output().unwrap();
     assert!(!result.status.success());
     assert_eq!(std::fs::read(&page).unwrap(), original);
     write(root, "README.md", "# Updated");
     std::fs::remove_dir_all(root.join("guide")).unwrap();
-    let result = command(root).args(["build"]).output().unwrap();
+    let result = command(root).args(["ssg", "build"]).output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -137,7 +137,7 @@ fn build_replaces_owned_sites_prunes_stale_pages_and_preserves_output_on_errors(
     assert!(std::fs::read_to_string(page).unwrap().contains("Updated"));
     write(root, "unowned/keep.txt", "Preserve me");
     let result = command(root)
-        .args(["build", "--out-dir", "unowned"])
+        .args(["ssg", "build", "--out-dir", "unowned"])
         .output()
         .unwrap();
     assert!(!result.status.success());
@@ -146,7 +146,7 @@ fn build_replaces_owned_sites_prunes_stale_pages_and_preserves_output_on_errors(
         "Preserve me"
     );
     let result = command(root)
-        .args(["build", "--out-dir", "."])
+        .args(["ssg", "build", "--out-dir", "."])
         .output()
         .unwrap();
     assert!(!result.status.success());
@@ -164,7 +164,7 @@ fn book_build_defaults_output_and_resolves_cli_output_from_working_directory() {
         write(root, "vault/README.md", "# Home");
         write(root, "vault/Notist.toml", config);
         let result = command(root)
-            .args(["build", "--config", "vault/Notist.toml"])
+            .args(["ssg", "build", "--config", "vault/Notist.toml"])
             .output()
             .unwrap();
         assert!(
@@ -176,6 +176,7 @@ fn book_build_defaults_output_and_resolves_cli_output_from_working_directory() {
 
         let result = command(root)
             .args([
+                "ssg",
                 "build",
                 "--config",
                 "vault/Notist.toml",
@@ -217,7 +218,7 @@ fn book_build_publishes_mounted_assets_and_prunes_unreferenced_files() {
     write(root, "art/drill/model.glb", "model bytes");
     write(root, "art/drill/private.blend", "unused");
     let result = command(root)
-        .args(["build", "--config", "docs/Notist.toml"])
+        .args(["ssg", "build", "--config", "docs/Notist.toml"])
         .output()
         .unwrap();
     assert!(
@@ -233,7 +234,7 @@ fn book_build_publishes_mounted_assets_and_prunes_unreferenced_files() {
     assert!(!root.join("public/art/drill/private.blend").exists());
     write(root, "art/drill/README.md", "# Drill updated");
     let result = command(root)
-        .args(["build", "--config", "docs/Notist.toml"])
+        .args(["ssg", "build", "--config", "docs/Notist.toml"])
         .output()
         .unwrap();
     assert!(
@@ -262,7 +263,7 @@ fn book_mounts_reject_symlink_sources_and_resources() {
     write(root, "real/README.md", "# Art");
     std::os::unix::fs::symlink(root.join("real"), root.join("art")).unwrap();
     let result = command(root)
-        .args(["build", "--config", "docs/Notist.toml"])
+        .args(["ssg", "build", "--config", "docs/Notist.toml"])
         .output()
         .unwrap();
     assert!(!result.status.success());
@@ -272,7 +273,7 @@ fn book_mounts_reject_symlink_sources_and_resources() {
     write(root, "outside.png", "image");
     std::os::unix::fs::symlink(root.join("outside.png"), root.join("art/image.png")).unwrap();
     let result = command(root)
-        .args(["build", "--config", "docs/Notist.toml"])
+        .args(["ssg", "build", "--config", "docs/Notist.toml"])
         .output()
         .unwrap();
     assert!(!result.status.success());
@@ -302,7 +303,7 @@ fn site_publication_rejects_symlink_component_resources() {
     );
     std::os::unix::fs::symlink(root.join("component.js"), root.join("widgets/badge.js")).unwrap();
     let result = command(root)
-        .args(["build", "--out-dir", "published"])
+        .args(["ssg", "build", "--out-dir", "published"])
         .output()
         .unwrap();
     assert!(!result.status.success());
@@ -334,7 +335,7 @@ fn html_export_is_independent_of_book_structure_and_theme() {
     assert!(page.contains("<h1>Standalone</h1>"));
     assert!(!page.contains("book-nav"));
     assert!(!root.join("document/_notist/theme").exists());
-    let built = command(root).args(["build"]).output().unwrap();
+    let built = command(root).args(["ssg", "build"]).output().unwrap();
     assert!(!built.status.success());
 }
 
@@ -350,7 +351,7 @@ impl Server {
     fn with_options(root: &Path, options: &[&str]) -> Self {
         let log = tempfile::NamedTempFile::new().unwrap();
         let mut child = command(root)
-            .args(["serve", "--address", "127.0.0.1:0"])
+            .args(["ssg", "serve", "--address", "127.0.0.1:0"])
             .args(options)
             .stdout(Stdio::piped())
             .stderr(log.reopen().unwrap())
@@ -770,7 +771,7 @@ fn summary_limits_build_output_and_served_pages() {
         write(root, "_logs/entry.md", "# Log entry");
         write(root, "later.md", "# Later");
         write(root, summary, "- [Home](README.md)\n- [Logs](_logs/)");
-        let result = command(root).args(["build"]).output().unwrap();
+        let result = command(root).args(["ssg", "build"]).output().unwrap();
         assert!(
             result.status.success(),
             "{}",
@@ -820,7 +821,7 @@ fn broken_hyperlinks_warn_without_failing_build_or_live_reload() {
         "README.md",
         "# Home\n\n[Missing](missing.md?view=full#section)",
     );
-    let result = command(root).args(["build"]).output().unwrap();
+    let result = command(root).args(["ssg", "build"]).output().unwrap();
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{stderr}");
     assert!(stderr.contains("warning[semantic]"), "{stderr}");
@@ -875,7 +876,7 @@ fn outside_hyperlinks_warn_and_stay_out_of_build_and_serve() {
         "private/secret.md",
         "# Private content must stay outside the book",
     );
-    let result = command(&root).args(["build"]).output().unwrap();
+    let result = command(&root).args(["ssg", "build"]).output().unwrap();
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{stderr}");
     assert!(stderr.contains("warning[semantic]"), "{stderr}");

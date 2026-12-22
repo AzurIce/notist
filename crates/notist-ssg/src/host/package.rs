@@ -150,7 +150,7 @@ impl Package {
             .iter()
             .position(|p| name.map_or(p.manifest == current, |name| p.name == name))
             .ok_or(
-                "package not found or workspace root has no package site; use -p <package> for serve",
+                "package not found or workspace root has no package site; use -p <package> for ssg serve",
             )?;
         if scope.packages[index].output.is_none() {
             return Err(format!(

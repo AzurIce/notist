@@ -47,10 +47,6 @@ struct Cli {
     /// Show detailed, tree-shaped build progress on stderr
     #[arg(short, long, global = true)]
     verbose: bool,
-    /// Maximum build workers shared by all stages (default: available CPUs)
-    #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
-    #[arg(short = 'j', long, global = true, value_name = "N")]
-    jobs: Option<std::num::NonZeroUsize>,
     #[command(subcommand)]
     command: Command,
     /// Use this Notist.toml instead of automatic configuration discovery
@@ -62,50 +58,13 @@ struct Cli {
     /// Use cached packages and Notist.lock only, without invoking network git commands
     #[arg(long, global = true)]
     offline: bool,
-    /// Define a site template parameter, exposed as site.params.KEY
-    #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
-    #[arg(short = 'D', long = "define", global = true, value_name = "KEY=VALUE")]
-    defines: Vec<String>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build the current package's site
+    /// Build and preview static sites
     #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
-    Build {
-        /// Build every workspace package that declares a site
-        #[arg(long)]
-        workspace: bool,
-        /// Select workspace packages by name (repeatable)
-        #[arg(short = 'p', long = "package", conflicts_with = "workspace")]
-        packages: Vec<String>,
-        /// Override site output (relative to cwd)
-        #[arg(long, conflicts_with = "dry_run")]
-        out_dir: Option<PathBuf>,
-        /// Assemble and validate the site without writing output files
-        #[arg(long)]
-        dry_run: bool,
-        /// Include pages annotated with `@!Page { draft: true }`
-        #[arg(long)]
-        drafts: bool,
-    },
-    /// Preview the current package's site
-    #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
-    Serve {
-        /// Select a workspace package by name
-        #[arg(short = 'p', long = "package")]
-        package: Option<String>,
-        /// Serve an extra directory at a URL prefix (dev preview only, repeatable)
-        #[arg(long = "mount", value_name = "URL=DIR")]
-        mounts: Vec<String>,
-        #[command(flatten)]
-        listen: ListenOptions,
-        #[arg(long)]
-        no_clear_screen: bool,
-        /// Include pages annotated with `@!Page { draft: true }`
-        #[arg(long)]
-        drafts: bool,
-    },
+    Ssg(SsgArgs),
     /// Check a document or directory using the same static analyzer as `notist lsp`
     Check {
         /// File or directory to check (defaults to the current directory)
@@ -121,7 +80,7 @@ enum Command {
     Query { file: PathBuf, selector: String },
     /// Present a document or export a standalone slide deck
     #[cfg(not(target_arch = "wasm32"))]
-    #[command(subcommand)]
+    #[command(subcommand, alias = "slides")]
     Slide(slide::Command),
     /// Build HTML and the used component resources
     Html {
@@ -143,6 +102,58 @@ enum Command {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
 #[derive(Args)]
+struct SsgArgs {
+    /// Maximum build workers shared by all stages (default: available CPUs)
+    #[arg(short = 'j', long, global = true, value_name = "N")]
+    jobs: Option<std::num::NonZeroUsize>,
+    /// Define a site template parameter, exposed as site.params.KEY
+    #[arg(short = 'D', long = "define", global = true, value_name = "KEY=VALUE")]
+    defines: Vec<String>,
+    #[command(subcommand)]
+    command: SsgCommand,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+#[derive(Subcommand)]
+enum SsgCommand {
+    /// Build the current package's site
+    Build {
+        /// Build every workspace package that declares a site
+        #[arg(long)]
+        workspace: bool,
+        /// Select workspace packages by name (repeatable)
+        #[arg(short = 'p', long = "package", conflicts_with = "workspace")]
+        packages: Vec<String>,
+        /// Override site output (relative to cwd)
+        #[arg(long, conflicts_with = "dry_run")]
+        out_dir: Option<PathBuf>,
+        /// Assemble and validate the site without writing output files
+        #[arg(long)]
+        dry_run: bool,
+        /// Include pages annotated with `@!Page { draft: true }`
+        #[arg(long)]
+        drafts: bool,
+    },
+    /// Preview the current package's site
+    Serve {
+        /// Select a workspace package by name
+        #[arg(short = 'p', long = "package")]
+        package: Option<String>,
+        /// Serve an extra directory at a URL prefix (dev preview only, repeatable)
+        #[arg(long = "mount", value_name = "URL=DIR")]
+        mounts: Vec<String>,
+        #[command(flatten)]
+        listen: ListenOptions,
+        #[arg(long)]
+        no_clear_screen: bool,
+        /// Include pages annotated with `@!Page { draft: true }`
+        #[arg(long)]
+        drafts: bool,
+    },
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+#[derive(Args)]
 struct ListenOptions {
     /// Host or IP address to listen on
     #[arg(long, default_value = "127.0.0.1")]
@@ -159,25 +170,44 @@ struct ListenOptions {
 mod jobs_tests {
     use super::*;
 
+    fn ssg_args(args: &[&str]) -> SsgArgs {
+        match Cli::try_parse_from(args).unwrap().command {
+            Command::Ssg(ssg) => ssg,
+            _ => panic!("expected `notist ssg` command"),
+        }
+    }
+
     #[test]
-    fn jobs_is_global_and_uses_one_positive_value() {
+    fn jobs_and_define_are_ssg_scoped_and_validated() {
         for args in [
-            vec!["notist", "-j", "3", "build"],
-            vec!["notist", "build", "--jobs", "3"],
-            vec!["notist", "serve", "-j3"],
-            vec!["notist", "-j3", "build", "--workspace"],
+            vec!["notist", "ssg", "-j", "3", "build"],
+            vec!["notist", "ssg", "build", "--jobs", "3"],
+            vec!["notist", "ssg", "serve", "-j3"],
+            vec!["notist", "ssg", "-j3", "build", "--workspace"],
         ] {
-            assert_eq!(Cli::try_parse_from(args).unwrap().jobs.unwrap().get(), 3);
+            assert_eq!(ssg_args(&args).jobs.unwrap().get(), 3);
         }
-        assert!(
-            Cli::try_parse_from(["notist", "build"])
-                .unwrap()
-                .jobs
-                .is_none()
-        );
+        assert!(ssg_args(&["notist", "ssg", "build"]).jobs.is_none());
         for value in ["0", "-1", "invalid"] {
-            assert!(Cli::try_parse_from(["notist", "build", "--jobs", value]).is_err());
+            assert!(Cli::try_parse_from(["notist", "ssg", "build", "--jobs", value]).is_err());
         }
+        assert_eq!(
+            ssg_args(&["notist", "ssg", "-D", "a=1", "--define", "b=2", "build"]).defines,
+            vec!["a=1".to_string(), "b=2".to_string()]
+        );
+        assert_eq!(
+            ssg_args(&["notist", "ssg", "build", "-D", "a=1", "--define", "b=2"]).defines,
+            vec!["a=1".to_string(), "b=2".to_string()]
+        );
+        assert_eq!(
+            ssg_args(&["notist", "ssg", "serve", "-D", "target=pages"]).defines,
+            vec!["target=pages".to_string()]
+        );
+        assert!(Cli::try_parse_from(["notist", "build"]).is_err());
+        assert!(Cli::try_parse_from(["notist", "serve"]).is_err());
+        assert!(Cli::try_parse_from(["notist", "-D", "a=1", "check"]).is_err());
+        assert!(Cli::try_parse_from(["notist", "slide", "build", "talk.md"]).is_ok());
+        assert!(Cli::try_parse_from(["notist", "slides", "build", "talk.md"]).is_ok());
     }
 
     #[test]
@@ -194,7 +224,13 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     progress::observe(cli.verbose, || {
         #[cfg(feature = "ssg")]
-        let is_serve = matches!(&cli.command, Command::Serve { .. });
+        let is_serve = matches!(
+            &cli.command,
+            Command::Ssg(SsgArgs {
+                command: SsgCommand::Serve { .. },
+                ..
+            })
+        );
         #[cfg(not(feature = "ssg"))]
         let is_serve = false;
         if cli.timings.is_empty() || is_serve {
@@ -243,75 +279,77 @@ fn definitions(values: &[String]) -> Result<std::collections::BTreeMap<String, S
 fn run(cli: Cli) -> ExitCode {
     let config = cli.config.as_deref();
     let evaluate = cli.eval;
-    #[cfg(feature = "ssg")]
-    let params = match definitions(&cli.defines) {
-        Ok(params) => params,
-        Err(error) => {
-            eprintln!("{error}");
-            return ExitCode::FAILURE;
-        }
-    };
     match cli.command {
         #[cfg(feature = "ssg")]
-        Command::Build {
-            out_dir,
-            workspace,
-            packages,
-            dry_run,
-            drafts,
-        } => {
-            if dry_run {
-                notist_ssg::host::check_with_site_options(
-                    config,
-                    workspace,
-                    &packages,
-                    cli.jobs,
-                    &params,
-                    cli.offline,
-                    drafts,
-                )
-            } else {
-                notist_ssg::host::build_with_site_options(
-                    config,
-                    out_dir.as_deref(),
-                    workspace,
-                    &packages,
-                    cli.jobs,
-                    &params,
-                    cli.offline,
-                    drafts,
-                )
-            }
-        }
-        #[cfg(feature = "ssg")]
-        Command::Serve {
-            package,
-            listen,
-            mounts,
-            no_clear_screen,
-            drafts,
-        } => {
-            let options = notist_ssg::host::ServeOptions {
-                listen: notist_ssg::host::ListenOptions {
-                    host: listen.host,
-                    port: listen.port,
-                    address: listen.address,
-                },
-                mounts,
-                no_clear_screen,
-                verbose: cli.verbose,
-                jobs: cli.jobs,
-                timings: !cli.timings.is_empty(),
-                offline: cli.offline,
-                drafts,
+        Command::Ssg(ssg) => {
+            let params = match definitions(&ssg.defines) {
+                Ok(params) => params,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
             };
-            notist_ssg::host::serve(
-                config,
-                package.as_deref(),
-                &options,
-                &params,
-                |verbose, f| progress::observe(verbose, f),
-            )
+            match ssg.command {
+                SsgCommand::Build {
+                    out_dir,
+                    workspace,
+                    packages,
+                    dry_run,
+                    drafts,
+                } => {
+                    if dry_run {
+                        notist_ssg::host::check_with_site_options(
+                            config,
+                            workspace,
+                            &packages,
+                            ssg.jobs,
+                            &params,
+                            cli.offline,
+                            drafts,
+                        )
+                    } else {
+                        notist_ssg::host::build_with_site_options(
+                            config,
+                            out_dir.as_deref(),
+                            workspace,
+                            &packages,
+                            ssg.jobs,
+                            &params,
+                            cli.offline,
+                            drafts,
+                        )
+                    }
+                }
+                SsgCommand::Serve {
+                    package,
+                    listen,
+                    mounts,
+                    no_clear_screen,
+                    drafts,
+                } => {
+                    let options = notist_ssg::host::ServeOptions {
+                        listen: notist_ssg::host::ListenOptions {
+                            host: listen.host,
+                            port: listen.port,
+                            address: listen.address,
+                        },
+                        mounts,
+                        no_clear_screen,
+                        verbose: cli.verbose,
+                        jobs: ssg.jobs,
+                        timings: !cli.timings.is_empty(),
+                        offline: cli.offline,
+                        drafts,
+                    };
+                    notist_ssg::host::serve(
+                        config,
+                        package.as_deref(),
+                        &options,
+                        &params,
+                        |verbose, f| progress::observe(verbose, f),
+                    )
+                }
+            }
         }
         Command::Check { file } => {
             let target = file.as_deref().unwrap_or_else(|| Path::new("."));
@@ -370,6 +408,7 @@ fn engine_for_file(
         eprintln!("{err}");
         ExitCode::FAILURE
     })?;
+    #[cfg_attr(not(feature = "ssg"), allow(unused_mut))]
     let mut engine = loaded.context.configure_engine(notist::Engine::fs());
     #[cfg(feature = "ssg")]
     {

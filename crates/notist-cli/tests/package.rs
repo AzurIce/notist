@@ -72,7 +72,7 @@ fn global_jobs_controls_builds_without_the_obsolete_evaluation_environment() {
     }
     let output = root.join("notist-output/manual");
     let mut expected = None;
-    for args in [&["-j1", "build"][..], &["build", "--jobs", "4"][..]] {
+    for args in [&["ssg", "-j1", "build"][..], &["ssg", "build", "--jobs", "4"][..]] {
         let result = Command::new(env!("CARGO_BIN_EXE_notist"))
             .current_dir(root)
             .args(args)
@@ -87,7 +87,7 @@ fn global_jobs_controls_builds_without_the_obsolete_evaluation_environment() {
             expected = Some(files);
         }
     }
-    failure(run(root, &["build", "--jobs", "0"]), "invalid value");
+    failure(run(root, &["ssg", "build", "--jobs", "0"]), "invalid value");
 }
 
 #[test]
@@ -107,14 +107,14 @@ fn define_flags_expose_build_time_site_params_and_override_manifest_values() {
     );
     success(run(
         root,
-        &["build", "-D", "target=cn", "--define", "note=a=b"],
+        &["ssg", "build", "-D", "target=cn", "--define", "note=a=b"],
     ));
     assert!(
         std::fs::read_to_string(root.join("notist-output/manual/index.html"))
             .unwrap()
             .starts_with("cn|a=b|")
     );
-    failure(run(root, &["build", "-D", "broken"]), "expected KEY=VALUE");
+    failure(run(root, &["ssg", "build", "-D", "broken"]), "expected KEY=VALUE");
 }
 
 #[test]
@@ -134,7 +134,7 @@ fn workspace_build_accepts_the_same_global_jobs_option() {
             &format!("# {name}"),
         );
     }
-    success(run(root, &["-j2", "build", "--workspace"]));
+    success(run(root, &["ssg", "-j2", "build", "--workspace"]));
     for name in ["a", "b"] {
         assert!(
             root.join(format!("notist-output/{name}/index.html"))
@@ -149,7 +149,7 @@ fn nearest_package_builds_one_site_into_its_named_output_directory() {
     let root = temp.path();
     write(root, "Notist.toml", SITE);
     write(root, "content/deep/index.md", "# Home");
-    success(run(&root.join("content/deep"), &["build"]));
+    success(run(&root.join("content/deep"), &["ssg", "build"]));
     assert!(root.join("notist-output/manual/deep/index.html").is_file());
     assert!(!root.join("dist").exists());
     assert!(!root.join(".notist-target-manual.toml").exists());
@@ -165,11 +165,12 @@ fn explicit_config_roots_all_paths_at_the_manifest_not_the_callers_directory() {
         &format!("{SITE}\noutput='../published'"),
     );
     write(root, "docs/content/index.md", "# Docs");
-    success(run(root, &["build", "--config", "docs/Notist.toml"]));
+    success(run(root, &["ssg", "build", "--config", "docs/Notist.toml"]));
     assert!(root.join("published/index.html").is_file());
     success(run(
         root,
         &[
+            "ssg",
             "build",
             "--config",
             "docs/Notist.toml",
@@ -194,10 +195,10 @@ fn parent_configuration_and_sibling_packages_do_not_participate_in_a_build() {
             "# Independent",
         );
     }
-    success(run(&root.join("book/content"), &["build"]));
+    success(run(&root.join("book/content"), &["ssg", "build"]));
     assert!(root.join("book/notist-output/manual/index.html").is_file());
     assert!(!root.join("website/notist-output").exists());
-    success(run(root, &["build", "--config", "website/Notist.toml"]));
+    success(run(root, &["ssg", "build", "--config", "website/Notist.toml"]));
     assert!(
         root.join("website/notist-output/manual/index.html")
             .is_file()
@@ -215,7 +216,7 @@ fn document_extensions_belong_to_the_nearest_package_only() {
     );
     write(root, "child/Notist.toml", BOOK);
     write(root, "child/README.md", "# Child\n\n$x$");
-    success(run(&root.join("child"), &["build"]));
+    success(run(&root.join("child"), &["ssg", "build"]));
     success(run(&root.join("child"), &["check", "README.md"]));
 }
 
@@ -234,7 +235,7 @@ fn site_and_single_file_commands_use_the_same_module_imports() {
         "docs/README.md",
         "#import \"./custom.not\" as custom\n\n# Math\n\n#custom.formula(\"x\")",
     );
-    success(run(root, &["build", "--config", "docs/Notist.toml"]));
+    success(run(root, &["ssg", "build", "--config", "docs/Notist.toml"]));
     success(run(
         root,
         &["html", "docs/README.md", "--out-dir", "single"],
@@ -264,8 +265,8 @@ fn module_only_packages_support_single_files_but_have_no_site_to_build_or_serve(
     write(root, "Notist.toml", "[package]\nname='content-library'");
     write(root, "README.md", "# Library");
     success(run(root, &["check", "README.md"]));
-    failure(run(root, &["build"]), "has no [site]");
-    failure(run(root, &["serve"]), "has no [site]");
+    failure(run(root, &["ssg", "build"]), "has no [site]");
+    failure(run(root, &["ssg", "serve"]), "has no [site]");
 }
 
 #[test]
@@ -288,7 +289,7 @@ fn site_requires_package_identity_but_does_not_accept_target_or_document_layers(
         ),
     ] {
         write(root, "Notist.toml", manifest);
-        failure(run(root, &["build"]), message);
+        failure(run(root, &["ssg", "build"]), message);
     }
 }
 
@@ -304,7 +305,7 @@ fn obsolete_manifest_shapes_are_rejected_by_build() {
         "[ssg]\noutput='public'",
     ] {
         write(root, "Notist.toml", manifest);
-        failure(run(root, &["build"]), "use [package] and optional [site]");
+        failure(run(root, &["ssg", "build"]), "use [package] and optional [site]");
     }
 }
 
@@ -312,8 +313,8 @@ fn obsolete_manifest_shapes_are_rejected_by_build() {
 fn obsolete_selection_flags_are_not_part_of_the_cli() {
     let temp = tempfile::tempdir().unwrap();
     for args in [
-        vec!["build", "--target", "p"],
-        vec!["serve", "--project", "p"],
+        vec!["ssg", "build", "--target", "p"],
+        vec!["ssg", "serve", "--project", "p"],
     ] {
         failure(run(temp.path(), &args), "unexpected argument");
     }
@@ -327,11 +328,11 @@ fn output_cannot_replace_package_inputs_and_publication_still_requires_ownership
     write(root, "content/index.md", "# Home");
     write(root, "unowned/keep.txt", "Keep");
     failure(
-        run(root, &["build", "--out-dir", "."]),
+        run(root, &["ssg", "build", "--out-dir", "."]),
         "output would replace package inputs",
     );
     failure(
-        run(root, &["build", "--out-dir", "unowned"]),
+        run(root, &["ssg", "build", "--out-dir", "unowned"]),
         "refusing to replace",
     );
     assert_eq!(
@@ -339,7 +340,7 @@ fn output_cannot_replace_package_inputs_and_publication_still_requires_ownership
         "Keep"
     );
     failure(
-        run(root, &["build", "--out-dir", ""]),
+        run(root, &["ssg", "build", "--out-dir", ""]),
         "a value is required",
     );
 }
@@ -356,7 +357,7 @@ fn a_sibling_package_requires_an_explicit_publication_mount() {
     );
     write(root, "website/Notist.toml", SITE);
     write(root, "website/content/index.md", "# Other");
-    let output = run(&root.join("book"), &["build"]);
+    let output = run(&root.join("book"), &["ssg", "build"]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("outside the content directory"));
     success(output);
     assert!(!root.join("book/notist-output/manual/website").exists());
@@ -370,7 +371,7 @@ fn a_sibling_package_requires_an_explicit_publication_mount() {
         "book/SUMMARY.md",
         "- [Home](README.md)\n- [Website](website/index.md)",
     );
-    success(run(&root.join("book"), &["build"]));
+    success(run(&root.join("book"), &["ssg", "build"]));
     assert!(
         root.join("book/notist-output/manual/website/index.html")
             .is_file()
@@ -404,21 +405,21 @@ fn workspace_outputs_are_shared_and_member_builds_remain_isolated() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     workspace(root);
-    success(run(&root.join("a/content"), &["build"]));
+    success(run(&root.join("a/content"), &["ssg", "build"]));
     assert!(root.join("notist-output/a/index.html").is_file());
     assert!(!root.join("a/notist-output").exists());
     assert!(!root.join("notist-output/b").exists());
-    success(run(root, &["build"]));
+    success(run(root, &["ssg", "build"]));
     assert!(root.join("notist-output/b/index.html").is_file());
     assert!(!root.join("notist-output/library").exists());
     write(root, "b/content/index.md", "# Changed B");
-    success(run(root, &["build", "--config", "a/Notist.toml"]));
+    success(run(root, &["ssg", "build", "--config", "a/Notist.toml"]));
     assert!(
         !std::fs::read_to_string(root.join("notist-output/b/index.html"))
             .unwrap()
             .contains("Changed B")
     );
-    success(run(&root.join("a"), &["build", "--workspace"]));
+    success(run(&root.join("a"), &["ssg", "build", "--workspace"]));
     assert!(
         std::fs::read_to_string(root.join("notist-output/b/index.html"))
             .unwrap()
@@ -431,21 +432,21 @@ fn package_names_select_members_from_root_and_siblings() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     workspace(root);
-    success(run(root, &["build", "-p", "a"]));
+    success(run(root, &["ssg", "build", "-p", "a"]));
     assert!(root.join("notist-output/a/index.html").is_file());
     assert!(!root.join("notist-output/b").exists());
-    success(run(&root.join("a"), &["build", "--package", "b"]));
+    success(run(&root.join("a"), &["ssg", "build", "--package", "b"]));
     assert!(root.join("notist-output/b/index.html").is_file());
-    success(run(root, &["build", "-p", "a", "-p", "b"]));
-    failure(run(root, &["build", "-p", "missing"]), "unknown package");
-    failure(run(root, &["build", "-p", "library"]), "has no [site]");
-    failure(run(root, &["serve", "-p", "missing"]), "package not found");
+    success(run(root, &["ssg", "build", "-p", "a", "-p", "b"]));
+    failure(run(root, &["ssg", "build", "-p", "missing"]), "unknown package");
+    failure(run(root, &["ssg", "build", "-p", "library"]), "has no [site]");
+    failure(run(root, &["ssg", "serve", "-p", "missing"]), "package not found");
     failure(
-        run(root, &["build", "-p", "a", "--workspace"]),
+        run(root, &["ssg", "build", "-p", "a", "--workspace"]),
         "cannot be used with",
     );
     failure(
-        run(root, &["build", "-p", "a", "-p", "b", "--out-dir", "out"]),
+        run(root, &["ssg", "build", "-p", "a", "-p", "b", "--out-dir", "out"]),
         "exactly one package site",
     );
 }
@@ -461,10 +462,10 @@ fn workspace_root_package_is_automatic_but_default_build_only_selects_it() {
         "[workspace]\nmembers=['a','b','library']\n[package]\nname='root'\n[site]",
     );
     write(root, "content/index.md", "# Root");
-    success(run(root, &["build"]));
+    success(run(root, &["ssg", "build"]));
     assert!(root.join("notist-output/root/index.html").is_file());
     assert!(!root.join("notist-output/a").exists());
-    success(run(root, &["build", "--workspace"]));
+    success(run(root, &["ssg", "build", "--workspace"]));
     assert!(root.join("notist-output/a/index.html").is_file());
     assert!(root.join("notist-output/b/index.html").is_file());
 }
@@ -484,13 +485,14 @@ fn workspace_output_setting_changes_only_the_default_collection_root() {
         "b/Notist.toml",
         "[package]\nname='b'\n[site]\noutput='../published'",
     );
-    success(run(root, &["build"]));
+    success(run(root, &["ssg", "build"]));
     assert!(root.join("artifacts/a/index.html").is_file());
     assert!(root.join("published/index.html").is_file());
     assert!(!root.join("artifacts/b").exists());
     success(run(
         root,
         &[
+            "ssg",
             "build",
             "--config",
             "a/Notist.toml",
@@ -501,7 +503,7 @@ fn workspace_output_setting_changes_only_the_default_collection_root() {
     assert!(root.join("override/index.html").is_file());
     assert!(!root.join("override/a").exists());
     failure(
-        run(root, &["build", "--out-dir", "shared"]),
+        run(root, &["ssg", "build", "--out-dir", "shared"]),
         "requires exactly one package site",
     );
 }
@@ -517,21 +519,21 @@ fn workspace_checks_every_output_and_name_before_publishing_selected_packages() 
         "[package]\nname='b'\n[site]\noutput='../notist-output/a/nested'",
     );
     failure(
-        run(&root.join("a"), &["build"]),
+        run(&root.join("a"), &["ssg", "build"]),
         "overlapping package outputs",
     );
     assert!(!root.join("notist-output").exists());
     write(root, "b/Notist.toml", "[package]\nname='a'\n[site]");
-    failure(run(root, &["build"]), "duplicate package name");
+    failure(run(root, &["ssg", "build"]), "duplicate package name");
     write(root, "b/Notist.toml", "[package]\nname='b'\n[site]");
     failure(
-        run(&root.join("a"), &["build", "--out-dir", "../b"]),
+        run(&root.join("a"), &["ssg", "build", "--out-dir", "../b"]),
         "output would replace package inputs",
     );
     failure(
         run(
             &root.join("a"),
-            &["build", "--out-dir", "../notist-output/b"],
+            &["ssg", "build", "--out-dir", "../notist-output/b"],
         ),
         "overlapping package outputs",
     );
@@ -547,18 +549,18 @@ fn workspace_membership_is_explicit_and_nested_workspaces_are_rejected() {
         "unlisted/Notist.toml",
         "[package]\nname='unlisted'\n[site]",
     );
-    failure(run(&root.join("unlisted"), &["build"]), "is not a member");
+    failure(run(&root.join("unlisted"), &["ssg", "build"]), "is not a member");
     write(root, "Notist.toml", "[workspace]\nmembers=['a','./a']");
-    failure(run(root, &["build"]), "duplicate workspace member");
+    failure(run(root, &["ssg", "build"]), "duplicate workspace member");
     write(root, "Notist.toml", "[workspace]\nmembers=['missing']");
-    failure(run(root, &["build"]), "invalid workspace member");
+    failure(run(root, &["ssg", "build"]), "invalid workspace member");
     write(root, "Notist.toml", "[workspace]\nmembers=['a']");
     write(
         root,
         "a/Notist.toml",
         "[workspace]\nmembers=[]\n[package]\nname='a'\n[site]",
     );
-    failure(run(root, &["build"]), "nested workspaces");
+    failure(run(root, &["ssg", "build"]), "nested workspaces");
 }
 
 #[test]
@@ -572,7 +574,7 @@ fn aggregate_outputs_are_never_discovered_as_source_content() {
     );
     write(root, "index.md", "# Home");
     write(root, "notist-output/other/stale.md", "#missing()");
-    success(run(root, &["build"]));
+    success(run(root, &["ssg", "build"]));
     assert!(root.join("notist-output/manual/index.html").is_file());
     assert!(!root.join("notist-output/manual/notist-output").exists());
 }
@@ -588,7 +590,7 @@ fn custom_workspace_collections_are_excluded_and_cannot_contain_package_inputs()
     );
     write(root, "index.md", "# Home");
     write(root, "artifacts/other/stale.md", "#missing()");
-    success(run(root, &["build"]));
+    success(run(root, &["ssg", "build"]));
     assert!(root.join("artifacts/manual/index.html").is_file());
     write(
         root,
@@ -596,7 +598,7 @@ fn custom_workspace_collections_are_excluded_and_cannot_contain_package_inputs()
         "[workspace]\nmembers=[]\noutput='.'\n[package]\nname='manual'\n[site]",
     );
     failure(
-        run(root, &["build"]),
+        run(root, &["ssg", "build"]),
         "output collection must not contain package inputs",
     );
 }
@@ -640,8 +642,8 @@ content = "content"
 
     // Static check, dry-run build, and full site build
     success(run(root, &["check"]));
-    success(run(root, &["build", "--dry-run"]));
-    success(run(root, &["build"]));
+    success(run(root, &["ssg", "build", "--dry-run"]));
+    success(run(root, &["ssg", "build"]));
     let site_html = std::fs::read_to_string(root.join("notist-output/math-demo/index.html")).unwrap();
     assert!(site_html.contains(r#"<notist-modules-katex-math notist-content="inline""#));
     assert!(site_html.contains(r#"notist-text="a + b""#));
@@ -687,7 +689,7 @@ to = "bad.math"
 content = "content"
 "#,
     );
-    failure(run(root, &["build"]), "missing.not");
+    failure(run(root, &["ssg", "build"]), "missing.not");
     failure(run(root, &["check", "content/index.md"]), "missing.not");
 }
 
@@ -806,7 +808,7 @@ content = "content"
     );
 
     success(run(&root.join("site"), &["check"]));
-    success(run(&root.join("site"), &["build"]));
+    success(run(&root.join("site"), &["ssg", "build"]));
 
     let out_site = root.join("notist-output/site");
     let pkg_root = std::fs::canonicalize(root.join("modules/katex")).unwrap();
@@ -961,7 +963,7 @@ content = "content"
 
     // 1. `--offline` fails before `fetch`
     failure(
-        run_with_env(&proj, &["--offline", "build"], &env),
+        run_with_env(&proj, &["--offline", "ssg", "build"], &env),
         "Notist.lock",
     );
 
@@ -973,7 +975,7 @@ content = "content"
 
     // 3. Offline `check`, `build`, and `html` work cleanly from cache + Notist.lock
     success(run_with_env(&proj, &["--offline", "check"], &env));
-    success(run_with_env(&proj, &["--offline", "build"], &env));
+    success(run_with_env(&proj, &["--offline", "ssg", "build"], &env));
     success(run_with_env(
         &proj,
         &["--offline", "html", "content/index.md", "--out-dir", "html-out"],
@@ -1022,7 +1024,7 @@ fn badge_v() -> Inline { text(\"v2\") }
     assert_ne!(sha1_v1, sha1_v2);
 
     // Normal `build` stays PINNED to locked `sha1_v1`!
-    success(run_with_env(&proj, &["build"], &env));
+    success(run_with_env(&proj, &["ssg", "build"], &env));
     let pinned_html =
         std::fs::read_to_string(proj.join("notist-output/consumer/index.html")).unwrap();
     assert!(pinned_html.contains("Version v1"), "pinned: {pinned_html}");
@@ -1037,7 +1039,7 @@ fn badge_v() -> Inline { text(\"v2\") }
     success(run_with_env(&proj, &["update", "diag"], &env));
     let updated_lock = std::fs::read_to_string(proj.join("Notist.lock")).unwrap();
     assert!(updated_lock.contains(&sha1_v2), "lock: {updated_lock}");
-    success(run_with_env(&proj, &["--offline", "build"], &env));
+    success(run_with_env(&proj, &["--offline", "ssg", "build"], &env));
     let updated_html =
         std::fs::read_to_string(proj.join("notist-output/consumer/index.html")).unwrap();
     assert!(updated_html.contains("Version v2"), "updated: {updated_html}");
@@ -1133,7 +1135,7 @@ content = "content"
 
     success(run_with_env(&site, &["fetch"], &env));
     success(run_with_env(&site, &["--offline", "check"], &env));
-    success(run_with_env(&site, &["--offline", "build"], &env));
+    success(run_with_env(&site, &["--offline", "ssg", "build"], &env));
     let html = std::fs::read_to_string(site.join("notist-output/site/index.html")).unwrap();
     assert!(
         html.contains("git-root|git-sub|git-nested|dup-file|dup-dir|path-card|path-grid"),

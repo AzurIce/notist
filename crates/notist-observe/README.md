@@ -49,10 +49,10 @@ compile-work intervals. `cache=shared_empty` denotes the empty import fast path.
 ## CLI reports
 
 ```sh
-notist build --timings
-notist build --timings=html,json
+notist ssg build --timings
+notist ssg build --timings=html,json
 notist check document.not --timings=json
-notist serve --timings
+notist ssg serve --timings
 ```
 
 Finite commands write timestamped reports to `target/notist-timings/` relative to

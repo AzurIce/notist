@@ -419,10 +419,20 @@ const SNAPSHOT_PROPS = [
   "objectPosition",
 ];
 
-function snapshotSvg(src) {
+function snapshotTransforms(clone, style, isRoot = false) {
+  // The animated box already uses the matched root's transformed bounds.
+  // Clear inline transforms left by cloneNode, but preserve descendant layout.
+  for (const prop of ["transform", "translate", "scale", "rotate"]) {
+    clone.style[prop] = isRoot ? "none" : style[prop];
+  }
+  if (!isRoot) clone.style.transformOrigin = style.transformOrigin;
+}
+
+function snapshotSvg(src, isRoot) {
   const clone = src.cloneNode(true);
   clone.removeAttribute("id");
   const s = getComputedStyle(src);
+  snapshotTransforms(clone, s, isRoot);
   clone.style.display = s.display;
   clone.style.width = s.width;
   clone.style.height = s.height;
@@ -432,6 +442,7 @@ function snapshotSvg(src) {
   const dstNodes = clone.querySelectorAll("*");
   for (let i = 0; i < srcNodes.length && i < dstNodes.length; i++) {
     const cs = getComputedStyle(srcNodes[i]);
+    snapshotTransforms(dstNodes[i], cs);
     dstNodes[i].style.fill = cs.fill;
     dstNodes[i].style.stroke = cs.stroke;
     dstNodes[i].style.strokeWidth = cs.strokeWidth;
@@ -463,7 +474,7 @@ function snapshotSubtree(node, isRoot = false) {
     return frag;
   }
   if (node instanceof SVGElement) {
-    return snapshotSvg(node);
+    return snapshotSvg(node, isRoot);
   }
 
   const clone = tag.includes("-")
@@ -473,6 +484,7 @@ function snapshotSubtree(node, isRoot = false) {
   clone.removeAttribute("data-match");
 
   const s = getComputedStyle(node);
+  snapshotTransforms(clone, s, isRoot);
   for (const prop of SNAPSHOT_PROPS) {
     clone.style[prop] = s[prop];
   }
@@ -548,7 +560,6 @@ function createBoxFace(target, standaloneMedia) {
     snap.style.background = "transparent";
     snap.style.borderColor = "transparent";
     snap.style.boxShadow = "none";
-    snap.style.transform = "none";
     return snap;
   }
 
@@ -579,7 +590,6 @@ function createBoxFace(target, standaloneMedia) {
   snap.style.backgroundImage = "none";
   snap.style.borderColor = "transparent";
   snap.style.boxShadow = "none";
-  snap.style.transform = "none";
   face.append(snap);
   return face;
 }

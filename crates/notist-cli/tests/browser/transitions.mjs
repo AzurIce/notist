@@ -215,6 +215,13 @@ export default class extends HTMLElement {
       }
       .card h4 { margin: 0; font: 700 22px/1.2 sans-serif; color: rgb(22, 47, 65); }
       .card p { margin: 0; font: 400 16px/1.4 monospace; color: rgb(60, 80, 95); }
+      .marker {
+        position: absolute; left: 50%; top: 4px;
+        width: 80px; height: 8px; background: teal;
+        transform: translateX(-50%);
+        transform-origin: 12px 4px;
+        translate: 0 2px; scale: 1 0.5; rotate: 360deg;
+      }
       .big { left: 40px; top: 30px; width: 280px; height: 248px; }
       .compact { left: 620px; top: 180px; width: 186px; height: 74px; border-radius: 8px; background: rgb(232, 246, 243); }
       .split-src { left: 40px; top: 310px; width: 240px; height: 110px; }
@@ -226,7 +233,8 @@ export default class extends HTMLElement {
     wrap.className = "wrap";
     if (mode === "one") {
       wrap.innerHTML = \`
-        <div class="card big" data-match="hero-card">
+        <div class="card big" data-match="hero-card" style="translate: 0 8px">
+          <span class="marker"></span>
           <h4 data-match="nested-ignored">Source Code Card</h4>
           <p>fn compile(src)</p>
         </div>
@@ -236,7 +244,8 @@ export default class extends HTMLElement {
       \`;
     } else if (mode === "two") {
       wrap.innerHTML = \`
-        <div class="card compact" data-match="hero-card">
+        <div class="card compact" data-match="hero-card" style="translate: 0 8px">
+          <span class="marker"></span>
           <h4>Node</h4>
         </div>
         <div class="card split-a" data-match="split-card"><h4>Lexer</h4></div>
@@ -407,8 +416,17 @@ export default function customSlide({ oldPage, nextPage, direction, duration, la
               const fs = getComputedStyle(face);
               const fm = new DOMMatrix(fs.transform);
               const heading = face.querySelector("h4");
+              const marker = face.querySelector(".marker");
+              const centerX = el => {
+                const rect = el.getBoundingClientRect();
+                return rect.left + rect.width / 2;
+              };
               const hs = heading ? getComputedStyle(heading) : null;
               return {
+                offsetX: marker && centerX(marker) - centerX(box),
+                rootTranslate: getComputedStyle(face.firstElementChild).translate,
+                markerStyles: marker && ["transformOrigin", "translate", "scale", "rotate"]
+                  .map(prop => getComputedStyle(marker)[prop]),
                 scaleX: fm.a,
                 scaleY: fm.d,
                 skewB: fm.b,
@@ -438,6 +456,15 @@ export default function customSlide({ oldPage, nextPage, direction, duration, la
       const heroMid = fwdSamples[1].find((b) => b.faces[0].text === "Source Code Card");
       const heroEnd = fwdSamples[2].find((b) => b.faces[0].text === "Source Code Card");
       assert(heroStart && heroMid && heroEnd, "hero-card morph box not found");
+
+      const offsets = heroMid.faces.map(face => face.offsetX);
+      console.log("Shadow DOM midpoint offsets (CSS px)", offsets);
+      for (const face of heroMid.faces) {
+        assert(Number.isFinite(face.offsetX) && Math.abs(face.offsetX) < 0.5,
+          `marker drifted by ${face.offsetX} CSS px`);
+        assert.equal(face.rootTranslate, "none", "root translation already included in box geometry");
+        assert.deepEqual(face.markerStyles, ["12px 4px", "0px 2px", "1 0.5", "360deg"]);
+      }
 
       // Verify smooth outer geometry interpolation (280x248 -> ~233x161 -> 186x74)
       assert(Math.abs(heroStart.width - 280) < 1 && Math.abs(heroStart.height - 248) < 1);

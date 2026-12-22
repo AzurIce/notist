@@ -822,29 +822,28 @@ fn morph_uses_package_identity_and_allows_repeated_visible_keys() {
         format!("[package]\nname = \"demo\"\n[dependencies]\ndeck = {{ path = {slides:?} }}\n"),
     )
     .unwrap();
-    fs::write(root.join("local.not"), "struct Morph(String);").unwrap();
+    fs::write(root.join("local.not"), "struct Match(String);").unwrap();
     let build = |extra: &str| {
         fs::write(
             root.join("talk.md"),
             format!(
-                r#"#import "deck": Scene, Morph, Note
-#import "deck/transitions" as tx
+                r#"#import "deck": Scene, Morph, Match, Note
 #import "./local.not" as local
 
-@Morph("a&b")
+@Match("a&b")
 # First
 
-@local.Morph("ignored")
+@local.Match("ignored")
 Text
 
 @Note
-@Morph("a&b")
+@Match("a&b")
 Notes
 
 ---
 
-@Scene {{ transition: tx.Morph }}
-@Morph("a&b")
+@Scene {{ transition: Morph }}
+@Match("a&b")
 ## Next
 
 {extra}"#
@@ -862,21 +861,21 @@ Notes
         .split_once("</main>")
         .unwrap()
         .0;
-    assert_eq!(main.matches(r#"data-morph="a&amp;b""#).count(), 2);
+    assert_eq!(main.matches(r#"data-match="a&amp;b""#).count(), 2);
     assert!(!main.contains("ignored"));
-    assert!(!html.contains(r#"data-morph=\"a&amp;b"#));
+    assert!(!html.contains(r#"data-match=\"a&amp;b"#));
     assert!(main.contains(r#"data-duration="500""#));
     assert!(html.contains(".morph-layer .morph-box"));
     success(build(
-        r#"@Morph("a&b")
+        r#"@Match("a&b")
 ```md
 Right
 ```
 
 ---
 
-@Scene { transition: tx.Morph }
-@Morph("a&b")
+@Scene { transition: Morph }
+@Match("a&b")
 ```md
 Merged
 ```"#,
@@ -889,12 +888,12 @@ Merged
         .split_once("</main>")
         .unwrap()
         .0;
-    assert_eq!(main.matches(r#"data-morph="a&amp;b""#).count(), 4);
-    assert_eq!(main.matches(r#"<pre data-morph="a&amp;b""#).count(), 2);
-    let bad = build("@Morph(\"  \")\nInvalid");
+    assert_eq!(main.matches(r#"data-match="a&amp;b""#).count(), 4);
+    assert_eq!(main.matches(r#"<pre data-match="a&amp;b""#).count(), 2);
+    let bad = build("@Match(\"  \")\nInvalid");
     assert!(!bad.status.success());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("slide 2: empty @Morph"));
-    assert!(!build("@Morph(42)\nInvalid").status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("slide 2: empty @Match"));
+    assert!(!build("@Match(42)\nInvalid").status.success());
 }
 
 fn extract_transitions_json(doc_html: &str) -> serde_json::Value {
@@ -957,12 +956,11 @@ let Wipe: Transition = Transition {
     .unwrap();
     fs::write(
         root.join("talk.md"),
-        r#"#import "slides": Presentation, Scene, Morph
-#import "slides/transitions" as tx
+        r#"#import "slides": Presentation, Scene, Cut, Fade, Morph, Match
 #import "./custom.not": Wipe
 #import "./widgets.not": card
 
-@!Presentation { transition: tx.Fade }
+@!Presentation { transition: Fade }
 
 @Scene { name: "One" }
 #card()
@@ -974,13 +972,13 @@ Inherits Presentation Fade
 
 ---
 
-@Scene { name: "Three", transition: tx.Cut }
+@Scene { name: "Three", transition: Cut }
 Explicit Cut
 
 ---
 
-@Scene { name: "Four", transition: tx.Morph }
-@Morph("box")
+@Scene { name: "Four", transition: Morph }
+@Match("box")
 Morph page
 
 ---

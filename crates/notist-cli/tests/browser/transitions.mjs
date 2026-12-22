@@ -1,6 +1,6 @@
 // Zero-dependency headless Chromium (--headless=new) CDP verification for
 // Notist slide transitions: built-in Cut/Fade/Morph, grapheme Magic Move,
-// Shadow DOM [data-morph] piercing, non-distorting container/card boxMorph
+// Shadow DOM [data-match] piercing, non-distorting container/card boxMorph
 // (1->1, 1->N, N->1, forward & backward), rapid interrupts, and custom transitions.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -178,7 +178,7 @@ async function run() {
       cwd: REPO_ROOT,
     });
 
-    // 2. Build a comprehensive fixture covering Shadow DOM [data-morph] piercing,
+    // 2. Build a comprehensive fixture covering Shadow DOM [data-match] piercing,
     //    non-distorting container/card Morph (1->1, 1->N, N->1), and a custom transition.
     const deckDir = path.join(workDir, "deck");
     fs.mkdirSync(deckDir, { recursive: true });
@@ -226,25 +226,25 @@ export default class extends HTMLElement {
     wrap.className = "wrap";
     if (mode === "one") {
       wrap.innerHTML = \`
-        <div class="card big" data-morph="hero-card">
-          <h4 data-morph="nested-ignored">Source Code Card</h4>
+        <div class="card big" data-match="hero-card">
+          <h4 data-match="nested-ignored">Source Code Card</h4>
           <p>fn compile(src)</p>
         </div>
-        <div class="card split-src" data-morph="split-card">
+        <div class="card split-src" data-match="split-card">
           <h4>Pipeline Stage</h4>
         </div>
       \`;
     } else if (mode === "two") {
       wrap.innerHTML = \`
-        <div class="card compact" data-morph="hero-card">
+        <div class="card compact" data-match="hero-card">
           <h4>Node</h4>
         </div>
-        <div class="card split-a" data-morph="split-card"><h4>Lexer</h4></div>
-        <div class="card split-b" data-morph="split-card"><h4>Parser</h4></div>
+        <div class="card split-a" data-match="split-card"><h4>Lexer</h4></div>
+        <div class="card split-b" data-match="split-card"><h4>Parser</h4></div>
       \`;
     } else {
       wrap.innerHTML = \`
-        <div class="card merged" data-morph="split-card">
+        <div class="card merged" data-match="split-card">
           <h4>Unified IR</h4>
         </div>
       \`;
@@ -280,8 +280,7 @@ export default function customSlide({ oldPage, nextPage, direction, duration, la
     );
     fs.writeFileSync(
       path.join(deckDir, "talk.md"),
-      `#import "slides": Presentation, Scene, Transition
-#import "slides/transitions" as tx
+      `#import "slides": Presentation, Scene, Transition, Morph
 #import "./cards.not": stage
 
 @!Presentation {}
@@ -291,12 +290,12 @@ export default function customSlide({ oldPage, nextPage, direction, duration, la
 
 ---
 
-@Scene { name: "Two", transition: tx.Morph }
+@Scene { name: "Two", transition: Morph }
 #stage("two")
 
 ---
 
-@Scene { name: "Three", transition: tx.Morph }
+@Scene { name: "Three", transition: Morph }
 #stage("three")
 
 ---
@@ -315,12 +314,12 @@ export default function customSlide({ oldPage, nextPage, direction, duration, la
       await cdp.goto(morphHtml);
       await cdp.eval(`(() => {
         const pages = document.querySelectorAll("main article");
-        const code = (x, extra) => '<pre data-morph="code" style="margin-left:' + x + 'px"><code>' + extra + '<span style="color:rgb(10,20,30)">#</span> 中́\\n\\t👨‍👧</code></pre>';
+        const code = (x, extra) => '<pre data-match="code" style="margin-left:' + x + 'px"><code>' + extra + '<span style="color:rgb(10,20,30)">#</span> 中́\\n\\t👨‍👧</code></pre>';
         pages[0].querySelector(".content").innerHTML =
-          code(80, "") + '<blockquote data-morph="q">删<strong>e</strong>́</blockquote>';
+          code(80, "") + '<blockquote data-match="q">删<strong>e</strong>́</blockquote>';
         pages[1].querySelector(".content").innerHTML =
           code(0, "") + code(160, "#import\\n") +
-          '<blockquote data-morph="q" style="font-size:40px">é增</blockquote>';
+          '<blockquote data-match="q" style="font-size:40px">é增</blockquote>';
       })()`);
       await cdp.pressKey("ArrowRight");
       const graphemeFrames = await cdp.eval(`(() => {

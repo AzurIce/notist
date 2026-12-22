@@ -16,12 +16,12 @@ const { chromium } = require("playwright-core");
     await page.waitForSelector("body[data-ready]");
     await page.evaluate(() => {
       const pages = document.querySelectorAll("main article");
-      const code = (x, extra) => `<pre data-morph="code" style="margin-left:${x}px"><code>${extra}<span style="color:rgb(10,20,30)">#</span> 中́\n\t👨‍👧</code></pre>`;
+      const code = (x, extra) => `<pre data-match="code" style="margin-left:${x}px"><code>${extra}<span style="color:rgb(10,20,30)">#</span> 中́\n\t👨‍👧</code></pre>`;
       pages[0].querySelector(".content").innerHTML =
-        code(80, "") + '<blockquote data-morph="q">删<strong>e</strong>́</blockquote>';
+        code(80, "") + '<blockquote data-match="q">删<strong>e</strong>́</blockquote>';
       pages[1].querySelector(".content").innerHTML =
         code(0, "") + code(160, "#import\n") +
-        '<blockquote data-morph="q" style="font-size:40px">é增</blockquote>';
+        '<blockquote data-match="q" style="font-size:40px">é增</blockquote>';
     });
     await page.keyboard.press("ArrowRight");
     const frames = await page.evaluate(() => {

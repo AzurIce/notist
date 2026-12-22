@@ -3,7 +3,7 @@
 // share the exact same Shadow DOM piercing, grapheme Magic Move, and
 // non-distorting container morph primitives.
 
-function hasMorphAncestor(el, stopAt) {
+function hasMatchAncestor(el, stopAt) {
   let cur = el;
   while (cur && cur !== stopAt) {
     if (cur.assignedSlot) {
@@ -14,7 +14,7 @@ function hasMorphAncestor(el, stopAt) {
       const root = cur.getRootNode?.();
       cur = root instanceof ShadowRoot ? root.host : null;
     }
-    if (cur && cur !== stopAt && cur.hasAttribute?.("data-morph")) {
+    if (cur && cur !== stopAt && cur.hasAttribute?.("data-match")) {
       return true;
     }
   }
@@ -22,7 +22,7 @@ function hasMorphAncestor(el, stopAt) {
 }
 
 // Measure in 1280x720 canvas pixels relative to `page`, recursively piercing
-// open Shadow DOM trees while respecting nested `[data-morph]` skipping rules.
+// open Shadow DOM trees while respecting nested `[data-match]` skipping rules.
 export function morphTargets(page) {
   const canvas = page.getBoundingClientRect();
   const scale = canvas.width / page.offsetWidth;
@@ -31,9 +31,9 @@ export function morphTargets(page) {
 
   function walk(root) {
     for (const el of root.children) {
-      if (el.hasAttribute("data-morph")) {
-        const key = el.dataset.morph;
-        if (key && key.trim() && !hasMorphAncestor(el, page)) {
+      if (el.hasAttribute("data-match")) {
+        const key = el.dataset.match;
+        if (key && key.trim() && !hasMatchAncestor(el, page)) {
           const style = getComputedStyle(el);
           if (style.visibility !== "hidden") {
             const box = el.getBoundingClientRect();
@@ -64,7 +64,7 @@ export function morphTargets(page) {
             }
           }
         }
-        // Skip descendants and shadowRoot once an outer `[data-morph]` matches.
+        // Skip descendants and shadowRoot once an outer `[data-match]` matches.
         continue;
       }
       if (el.shadowRoot) {
@@ -470,7 +470,7 @@ function snapshotSubtree(node, isRoot = false) {
     ? document.createElement("div")
     : node.cloneNode(false);
   clone.removeAttribute("id");
-  clone.removeAttribute("data-morph");
+  clone.removeAttribute("data-match");
 
   const s = getComputedStyle(node);
   for (const prop of SNAPSHOT_PROPS) {

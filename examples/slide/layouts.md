@@ -1,6 +1,5 @@
-#import "slides": Presentation, Scene
+#import "slides": Presentation, Scene, Fade
 #import "slides" as layouts
-#import "slides/transitions": Fade
 #import "layout" as layout
 #import "ink" as ink
 #import "./slides.not": pipeline

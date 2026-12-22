@@ -799,18 +799,18 @@ fn build_deck_inner(
     let slides_entry = packages
         .as_ref()
         .and_then(|env| env.dependency_entry("slides"));
-    let empty_morph_key = Arc::new(Mutex::new(None::<bool>));
+    let empty_match_key = Arc::new(Mutex::new(None::<bool>));
     if let Some(module) = slides_entry.as_deref() {
-        let empty = Arc::clone(&empty_morph_key);
+        let empty = Arc::clone(&empty_match_key);
         renderer.annotations.register(
-            notist_core::TypeId::new(module, "Morph"),
+            notist_core::TypeId::new(module, "Match"),
             move |_, value, attrs| {
                 if let Data::Struct(_, StructFields::Tuple(fields)) = value
                     && let [Data::String(key)] = fields.as_ref()
                     && let Some(found) = empty.lock().unwrap().as_mut()
                 {
                     *found |= key.trim().is_empty();
-                    attrs.data("morph", key);
+                    attrs.data("match", key);
                 }
             },
         );
@@ -919,8 +919,8 @@ fn build_deck_inner(
 
         let mut content_html = String::new();
         renderer.emit_span_attrs = true;
-        // Enable Morph only for canvas content, never for speaker notes.
-        *empty_morph_key.lock().unwrap() = Some(false);
+        // Enable Match only for canvas content, never for speaker notes.
+        *empty_match_key.lock().unwrap() = Some(false);
         for item in visible_items {
             html::render_block_to(item, &mut renderer, &mut content_html);
             if let Some(err) = renderer.error.take() {
@@ -929,8 +929,8 @@ fn build_deck_inner(
         }
 
         ensure!(
-            !empty_morph_key.lock().unwrap().take().unwrap(),
-            "slide {}: empty @Morph key",
+            !empty_match_key.lock().unwrap().take().unwrap(),
+            "slide {}: empty @Match key",
             pending_slides.len() + 1
         );
 

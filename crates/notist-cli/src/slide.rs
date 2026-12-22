@@ -17,11 +17,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, mpsc},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use tiny_http::{Header, Response, Server};
 
-use super::components::ComponentCache;
+use super::bundler::{FileStamp, ModuleBundler, ModuleEntry};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -66,39 +66,6 @@ pub fn run(command: Command, config: Option<&Path>) -> Result<()> {
 // Structured Deck & Caching
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
-    exists: bool,
-    len: u64,
-    modified: Option<SystemTime>,
-    digest: Option<[u8; 32]>,
-}
-
-impl FileStamp {
-    fn of(path: &Path) -> Self {
-        match std::fs::metadata(path) {
-            Ok(meta) if meta.is_file() => {
-                let len = meta.len();
-                let digest = (len <= 256 * 1024)
-                    .then(|| std::fs::read(path).ok().map(|b| Sha256::digest(&b).into()))
-                    .flatten();
-                Self {
-                    exists: true,
-                    len,
-                    modified: meta.modified().ok(),
-                    digest,
-                }
-            }
-            _ => Self {
-                exists: false,
-                len: 0,
-                modified: None,
-                digest: None,
-            },
-        }
-    }
-}
-
 #[derive(Default)]
 struct ResourceCache {
     entries: BTreeMap<PathBuf, (FileStamp, String)>,
@@ -136,12 +103,19 @@ struct DeckModule {
     code: String,
 }
 
+#[derive(Clone)]
+struct DeckTransition {
+    hash: String,
+    code: String,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SlideData {
     index: usize,
     hash: String,
-    effect: String,
+    transition: String,
+    duration: i64,
     name: String,
     layout: usize,
     content_html: String,
@@ -157,6 +131,7 @@ struct Deck {
     styles_hash: String,
     styles: String,
     modules: Vec<DeckModule>,
+    transitions: Vec<DeckTransition>,
     slides: Vec<SlideData>,
     build_ms: u64,
 }
@@ -171,6 +146,13 @@ struct ModulePayload {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct TransitionPayload {
+    hash: String,
+    module: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DeckPayload {
     revision: String,
     empty: bool,
@@ -178,23 +160,35 @@ struct DeckPayload {
     styles_hash: String,
     styles: String,
     modules: Vec<ModulePayload>,
+    transitions: Vec<TransitionPayload>,
     slides: Vec<SlideData>,
     build_ms: u64,
 }
 
 impl Deck {
     fn payload(&self, dev: bool) -> DeckPayload {
+        let module_url = |hash: &str, code: &str| {
+            if dev {
+                format!("/_notist/module/{hash}.js")
+            } else {
+                data_url("text/javascript", code.as_bytes())
+            }
+        };
         let modules = self
             .modules
             .iter()
             .map(|m| ModulePayload {
                 tag: m.tag.clone(),
                 hash: m.hash.clone(),
-                module: if dev {
-                    format!("/_notist/component/{}.js", m.hash)
-                } else {
-                    data_url("text/javascript", m.code.as_bytes())
-                },
+                module: module_url(&m.hash, &m.code),
+            })
+            .collect();
+        let transitions = self
+            .transitions
+            .iter()
+            .map(|t| TransitionPayload {
+                hash: t.hash.clone(),
+                module: module_url(&t.hash, &t.code),
             })
             .collect();
         DeckPayload {
@@ -204,6 +198,7 @@ impl Deck {
             styles_hash: self.styles_hash.clone(),
             styles: self.styles.clone(),
             modules,
+            transitions,
             slides: self.slides.clone(),
             build_ms: self.build_ms,
         }
@@ -560,7 +555,7 @@ fn extract_deck_title(entry: &Path, slides: &[SlideData]) -> String {
 fn build_deck(
     entry: &Path,
     config: Option<&Path>,
-    component_cache: Option<&mut ComponentCache>,
+    bundler: Option<&mut ModuleBundler>,
     resource_cache: Option<&mut ResourceCache>,
     sync_source: bool,
 ) -> (Result<Deck>, BTreeSet<PathBuf>) {
@@ -589,7 +584,7 @@ fn build_deck(
         entry,
         config,
         observed.clone(),
-        component_cache,
+        bundler,
         resource_cache,
         sync_source,
         started,
@@ -602,7 +597,7 @@ fn build_deck_inner(
     entry: &Path,
     config: Option<&Path>,
     observed: ObservedSet,
-    mut component_cache: Option<&mut ComponentCache>,
+    mut bundler: Option<&mut ModuleBundler>,
     resource_cache: Option<&mut ResourceCache>,
     sync_source: bool,
     started: Instant,
@@ -750,8 +745,10 @@ fn build_deck_inner(
         error: None,
     };
 
+    let mut owned_bundler: Option<ModuleBundler> = None;
+    let custom_nodes = html::collect_custom_nodes(&doc);
     let mut modules = Vec::new();
-    for (module, name) in html::collect_custom_nodes(&doc) {
+    for (module, name) in custom_nodes {
         // Record candidate component entry path even if bundling fails, so fixing a broken JS file recovers cleanly.
         if let Some((_, c)) = packages
             .as_ref()
@@ -765,17 +762,23 @@ fn build_deck_inner(
             }
         }
 
-        let (component, hash) = if let Some(cache) = component_cache.as_deref_mut() {
-            cache
-                .build_cached(&compiled, packages.as_ref(), &module, &name)?
-                .ok_or_else(|| anyhow!("missing component {module}::{name}"))?
-        } else {
-            let component =
-                super::components::build(&compiled, packages.as_ref(), &module, &name)?
-                    .ok_or_else(|| anyhow!("missing component {module}::{name}"))?;
-            let hash = sha256_hex(component.code.as_bytes());
-            (component, hash)
+        let active_bundler = match bundler.as_deref_mut() {
+            Some(b) => b,
+            None => {
+                if owned_bundler.is_none() {
+                    owned_bundler = Some(ModuleBundler::new()?);
+                }
+                owned_bundler.as_mut().unwrap()
+            }
         };
+        let component = super::components::build_with(
+            active_bundler,
+            &compiled,
+            packages.as_ref(),
+            &module,
+            &name,
+        )?
+        .ok_or_else(|| anyhow!("missing component {module}::{name}"))?;
 
         record_path(&observed, &component.entry);
         for input in &component.inputs {
@@ -784,7 +787,7 @@ fn build_deck_inner(
         renderer.tags.insert((module, name), component.tag.clone());
         modules.push(DeckModule {
             tag: component.tag,
-            hash,
+            hash: component.hash,
             code: component.code,
         });
     }
@@ -822,6 +825,7 @@ fn build_deck_inner(
     )?;
     let mut layouts = Vec::new();
     let default_layout = field(presentation, "layout");
+    let default_transition = field(presentation, "transition");
 
     let body = doc.doc_body();
     let items = body
@@ -830,7 +834,19 @@ fn build_deck_inner(
     let note_type = slides_entry
         .as_deref()
         .map(|module| notist_core::TypeId::new(module, "Note"));
-    let mut slides = Vec::new();
+
+    struct PendingSlide<'a> {
+        index: usize,
+        name: String,
+        layout: usize,
+        content_html: String,
+        notes_html: String,
+        transition: Option<(String, i64, &'a Data)>,
+    }
+
+    let mut pending_slides = Vec::new();
+    let mut transition_entries: Vec<ModuleEntry> = Vec::new();
+
     for page in items.split(|item| matches!(item.node().kind, BlockKind::Divider)) {
         let Some(first) = page.first() else { continue };
         let mut visible_items = Vec::with_capacity(page.len());
@@ -852,11 +868,37 @@ fn build_deck_inner(
                 })
             },
         );
-        let effect = string(scene, "transition").unwrap_or("cut");
-        ensure!(
-            matches!(effect, "cut" | "fade" | "morph"),
-            "Scene.transition must be cut, fade or morph"
-        );
+        let transition_data = field(scene, "transition")
+            .filter(|t| !matches!(field(Some(t), "inherit"), Some(Data::Bool(true))))
+            .or(default_transition);
+        let transition_spec = if let Some(t) = transition_data {
+            let Some(Data::Path(module_path)) = field(Some(t), "module") else {
+                bail!("Scene.transition.module must be a Path");
+            };
+            let duration = match field(Some(t), "duration") {
+                Some(Data::Int(ms)) => {
+                    ensure!(*ms >= 0, "Scene.transition.duration must be non-negative");
+                    *ms
+                }
+                None => 400,
+                Some(_) => bail!("Scene.transition.duration must be an Int"),
+            };
+            let entry = ModuleBundler::resolve_resource(
+                &compiled,
+                packages.as_ref(),
+                module_path,
+                format!("transition ({module_path})"),
+            )?;
+            if let Some(fs_path) = entry.entry_path() {
+                record_path(&observed, fs_path);
+            }
+            let key = entry.key.clone();
+            transition_entries.push(entry);
+            Some((key, duration, t))
+        } else {
+            None
+        };
+
         let name = string(scene, "name").unwrap_or("").to_owned();
         let layout = field(scene, "layout")
             .filter(|l| !matches!(field(Some(l), "inherit"), Some(Data::Bool(true))))
@@ -889,7 +931,7 @@ fn build_deck_inner(
         ensure!(
             !empty_morph_key.lock().unwrap().take().unwrap(),
             "slide {}: empty @Morph key",
-            slides.len() + 1
+            pending_slides.len() + 1
         );
 
         let mut notes_html = String::new();
@@ -902,25 +944,97 @@ fn build_deck_inner(
         }
         renderer.emit_span_attrs = true;
 
-        let slide_index = slides.len();
-        let mut slide_hasher = Sha256::new();
-        slide_hasher.update(effect.as_bytes());
-        slide_hasher.update(b"\0");
-        slide_hasher.update(name.as_bytes());
-        slide_hasher.update(b"\0");
-        slide_hasher.update(layout_index.to_string().as_bytes());
-        slide_hasher.update(b"\0");
-        slide_hasher.update(content_html.as_bytes());
-        let slide_hash = format!("{:x}", slide_hasher.finalize());
-
-        slides.push(SlideData {
-            index: slide_index,
-            hash: slide_hash,
-            effect: effect.to_owned(),
+        pending_slides.push(PendingSlide {
+            index: pending_slides.len(),
             name,
             layout: layout_index,
             content_html,
             notes_html,
+            transition: transition_spec,
+        });
+    }
+
+    let mut transitions = Vec::new();
+    let mut transition_hash_by_key: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_transition_hashes: BTreeSet<String> = BTreeSet::new();
+    if !transition_entries.is_empty() {
+        let active_bundler = match bundler {
+            Some(b) => b,
+            None => {
+                if owned_bundler.is_none() {
+                    owned_bundler = Some(ModuleBundler::new()?);
+                }
+                owned_bundler.as_mut().unwrap()
+            }
+        };
+        for bundled in active_bundler.bundle_many(&transition_entries)? {
+            if let Some(fs_path) = &bundled.entry {
+                record_path(&observed, fs_path);
+            }
+            for input in &bundled.inputs {
+                record_path(&observed, input);
+            }
+            transition_hash_by_key.insert(bundled.key.clone(), bundled.hash.clone());
+            if seen_transition_hashes.insert(bundled.hash.clone()) {
+                transitions.push(DeckTransition {
+                    hash: bundled.hash,
+                    code: bundled.code,
+                });
+            }
+        }
+    }
+
+    let mut styled_transitions: Vec<(String, &Data)> = Vec::new();
+    let mut slides = Vec::with_capacity(pending_slides.len());
+    for pending in pending_slides {
+        let (transition_hash, duration) = if let Some((key, duration, t)) = pending.transition {
+            let hash = transition_hash_by_key
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| anyhow!("missing bundled transition for {key}"))?;
+            let css_empty = string(Some(t), "css").is_none_or(|c| c.trim().is_empty());
+            let assets_empty = match field(Some(t), "assets") {
+                Some(Data::List(items)) => items.is_empty(),
+                _ => true,
+            };
+            if (!css_empty || !assets_empty)
+                && !styled_transitions
+                    .iter()
+                    .any(|(h, other)| h == &hash && *other == t)
+            {
+                styled_transitions.push((hash.clone(), t));
+                styles.push_str(&renderer.stylesheet(
+                    Some(t),
+                    "transition",
+                    &format!("main[data-transition='{hash}']"),
+                )?);
+            }
+            (hash, duration)
+        } else {
+            (String::new(), 0)
+        };
+
+        let mut slide_hasher = Sha256::new();
+        slide_hasher.update(transition_hash.as_bytes());
+        slide_hasher.update(b"\0");
+        slide_hasher.update(duration.to_string().as_bytes());
+        slide_hasher.update(b"\0");
+        slide_hasher.update(pending.name.as_bytes());
+        slide_hasher.update(b"\0");
+        slide_hasher.update(pending.layout.to_string().as_bytes());
+        slide_hasher.update(b"\0");
+        slide_hasher.update(pending.content_html.as_bytes());
+        let slide_hash = format!("{:x}", slide_hasher.finalize());
+
+        slides.push(SlideData {
+            index: pending.index,
+            hash: slide_hash,
+            transition: transition_hash,
+            duration,
+            name: pending.name,
+            layout: pending.layout,
+            content_html: pending.content_html,
+            notes_html: pending.notes_html,
         });
     }
 
@@ -934,6 +1048,7 @@ fn build_deck_inner(
             styles_hash: sha256_hex(b""),
             styles: String::new(),
             modules: Vec::new(),
+            transitions: Vec::new(),
             slides: Vec::new(),
             build_ms,
         });
@@ -952,6 +1067,10 @@ fn build_deck_inner(
         rev_hasher.update(b"=");
         rev_hasher.update(m.hash.as_bytes());
     }
+    for t in &transitions {
+        rev_hasher.update(b"\0t:");
+        rev_hasher.update(t.hash.as_bytes());
+    }
     for s in &slides {
         rev_hasher.update(b"\0s:");
         rev_hasher.update(s.hash.as_bytes());
@@ -969,6 +1088,7 @@ fn build_deck_inner(
         styles_hash,
         styles,
         modules,
+        transitions,
         slides,
         build_ms,
     })
@@ -978,8 +1098,9 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
     let mut articles = String::new();
     for slide in &deck.slides {
         articles.push_str(&format!(
-            r#"<article data-effect="{}" data-name="{}" data-layout="{}" data-hash="{}"><div class="content">{}</div></article>"#,
-            html::escape_attribute(&slide.effect),
+            r#"<article data-transition="{}" data-duration="{}" data-name="{}" data-layout="{}" data-hash="{}"><div class="content">{}</div></article>"#,
+            html::escape_attribute(&slide.transition),
+            slide.duration,
             html::escape_attribute(&slide.name),
             slide.layout,
             html::escape_attribute(&slide.hash),
@@ -990,6 +1111,7 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
     let styles = deck.styles.replace('<', r"\3c ");
     let payload = deck.payload(dev);
     let modules_json = serde_json::to_string(&payload.modules)?.replace('<', "\\u003c");
+    let transitions_json = serde_json::to_string(&payload.transitions)?.replace('<', "\\u003c");
     let notes: Vec<&str> = deck
         .slides
         .iter()
@@ -1021,7 +1143,9 @@ fn render_html(deck: &Deck, dev: bool) -> Result<String> {
     Ok(format!(
         r#"<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>{title}</title><script>(function(){{try{{var s=localStorage.getItem("notist-slides-ui-theme");if(s==="light"||s==="dark")document.documentElement.dataset.uiTheme=s;}}catch(e){{}}}})();</script><style>{highlight_css}
 {app_css}</style><style id="notist-deck-styles">{styles}</style></head><body{body_attrs}>{shell}<main>{articles}</main><script type="module">{protocol}
+{transition_helpers}
 const modules = {modules_json};
+const transitions = {transitions_json};
 const bootstrap = {bootstrap_json};
 {app_js}
 {dev_script}</script></body></html>"#,
@@ -1033,7 +1157,9 @@ const bootstrap = {bootstrap_json};
         shell = include_str!("web/shell.html"),
         articles = articles,
         protocol = include_str!("../../notist-html/runtime/component-protocol.js"),
+        transition_helpers = include_str!("../../../packages/slides/transitions/helpers.js"),
         modules_json = modules_json,
+        transitions_json = transitions_json,
         bootstrap_json = bootstrap_json,
         app_js = include_str!("web/app.js"),
         dev_script = dev_script,
@@ -1068,7 +1194,7 @@ struct DevSnapshot {
     last_build_ms: u64,
     event_seq: u64,
     status_event: StatusEvent,
-    components_by_hash: BTreeMap<String, String>,
+    modules_by_hash: BTreeMap<String, String>,
     observed: BTreeSet<PathBuf>,
     input_stamps: BTreeMap<PathBuf, FileStamp>,
 }
@@ -1084,7 +1210,7 @@ struct DevEngine {
 }
 
 struct DevCaches {
-    components: ComponentCache,
+    bundler: ModuleBundler,
     resources: ResourceCache,
 }
 
@@ -1105,7 +1231,7 @@ impl DevEngine {
             entry,
             config,
             build_lock: Mutex::new(DevCaches {
-                components: ComponentCache::new()?,
+                bundler: ModuleBundler::new()?,
                 resources: ResourceCache::default(),
             }),
             state: Mutex::new(DevSnapshot {
@@ -1119,7 +1245,7 @@ impl DevEngine {
                 last_build_ms: 0,
                 event_seq: 0,
                 status_event: initial_event,
-                components_by_hash: BTreeMap::new(),
+                modules_by_hash: BTreeMap::new(),
                 observed: BTreeSet::new(),
                 input_stamps: BTreeMap::new(),
             }),
@@ -1186,7 +1312,7 @@ impl DevEngine {
         let (result, observed_now) = build_deck(
             &self.entry,
             self.config.as_deref(),
-            Some(&mut caches.components),
+            Some(&mut caches.bundler),
             Some(&mut caches.resources),
             self.editor_session.is_some(),
         );
@@ -1206,8 +1332,13 @@ impl DevEngine {
                     state.last_error = None;
                     for m in &deck.modules {
                         state
-                            .components_by_hash
+                            .modules_by_hash
                             .insert(m.hash.clone(), m.code.clone());
+                    }
+                    for t in &deck.transitions {
+                        state
+                            .modules_by_hash
+                            .insert(t.hash.clone(), t.code.clone());
                     }
                     state.observed = observed_now;
                     state.input_stamps = state
@@ -1561,14 +1692,14 @@ fn run_dev(file: PathBuf, config: Option<PathBuf>, port: u16) -> Result<()> {
             continue;
         }
 
-        if let Some(rest) = path.strip_prefix("/_notist/component/")
+        if let Some(rest) = path.strip_prefix("/_notist/module/")
             && let Some(hash) = rest.strip_suffix(".js")
         {
             let code = dev
                 .state
                 .lock()
                 .unwrap()
-                .components_by_hash
+                .modules_by_hash
                 .get(hash)
                 .cloned();
             match code {

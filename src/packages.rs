@@ -1250,9 +1250,15 @@ impl ResolvedPackageEnv {
         if rel.is_empty() {
             return None;
         }
-        let comps = self.package_components.get(pkg_id)?;
-        let fs_root = comps.fs_root.as_ref()?;
-        Some(fs_root.join(rel))
+        Some(self.package_fs_root(pkg_id)?.join(rel))
+    }
+
+    /// Real filesystem root directory of a disk-backed package.
+    pub fn package_fs_root(&self, pkg_id: &PackageId) -> Option<&Path> {
+        self.package_components
+            .get(pkg_id)?
+            .fs_root
+            .as_deref()
     }
 
     /// Resolve all `[[extensions]]` replacement rules from `manifest` into

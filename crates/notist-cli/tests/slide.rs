@@ -34,7 +34,7 @@ fn paging_transitions_empty_and_invalid_input() {
     .unwrap();
     success(build());
     let html = fs::read_to_string(root.join("deck.html")).unwrap();
-    assert_eq!(html.matches("<article data-effect").count(), 3);
+    assert_eq!(html.matches("<article data-transition").count(), 3);
     assert!(html.contains(notist_html::highlight::CSS));
     fs::write(&entry, "").unwrap();
     assert!(!build().status.success());
@@ -263,9 +263,20 @@ A paragraph
         "#import \"slides\" as s\n\n@s.Scene { transition: \"oops\" }\n## Hello",
     )
     .unwrap();
+    assert!(!run(root, &["slide", "build", "talk.md", "bad.html"]).status.success());
+    fs::write(
+        root.join("bad_tx.js"),
+        "export default function() {}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("talk.md"),
+        "#import \"slides\": Scene, Transition\n\n@Scene { transition: Transition { module: p\"./bad_tx.js\", duration: -5 } }\n## Hello",
+    )
+    .unwrap();
     assert!(
         String::from_utf8_lossy(&run(root, &["slide", "build", "talk.md", "bad.html"]).stderr)
-            .contains("Scene.transition")
+            .contains("Scene.transition.duration")
     );
 }
 
@@ -449,7 +460,7 @@ fn dev_server_idle_cached_and_hot_updates_css_component_resource_and_errors() {
     let after_comp: serde_json::Value = serde_json::from_str(&body).unwrap();
     let next_mod_hash = after_comp["modules"][0]["hash"].as_str().unwrap().to_owned();
     assert_ne!(next_mod_hash, initial_mod_hash);
-    let (js_status, js_body) = http_get(addr, &format!("/_notist/component/{next_mod_hash}.js"));
+    let (js_status, js_body) = http_get(addr, &format!("/_notist/module/{next_mod_hash}.js"));
     assert_eq!(js_status, 200);
     assert!(js_body.contains("V2"));
 
@@ -571,7 +582,7 @@ fn typed_notes_extract_rich_text_variants_and_isolate_from_canvas() {
     let main_html = extract_main_html(&html);
     let bootstrap = extract_bootstrap_json(&html);
 
-    assert_eq!(main_html.matches("<article data-effect").count(), 4);
+    assert_eq!(main_html.matches("<article data-transition").count(), 4);
 
     // Canvas must contain visible content and unrelated local.Note, never slides::Note or %% comments.
     assert!(main_html.contains("封面标题"));
@@ -817,6 +828,7 @@ fn morph_uses_package_identity_and_allows_repeated_visible_keys() {
             root.join("talk.md"),
             format!(
                 r#"#import "deck": Scene, Morph, Note
+#import "deck/transitions" as tx
 #import "./local.not" as local
 
 @Morph("a&b")
@@ -831,7 +843,7 @@ Notes
 
 ---
 
-@Scene {{ transition: "morph" }}
+@Scene {{ transition: tx.Morph }}
 @Morph("a&b")
 ## Next
 
@@ -853,7 +865,8 @@ Notes
     assert_eq!(main.matches(r#"data-morph="a&amp;b""#).count(), 2);
     assert!(!main.contains("ignored"));
     assert!(!html.contains(r#"data-morph=\"a&amp;b"#));
-    assert!(main.contains(r#"data-effect="morph""#));
+    assert!(main.contains(r#"data-duration="500""#));
+    assert!(html.contains(".morph-layer .morph-box"));
     success(build(
         r#"@Morph("a&b")
 ```md
@@ -862,7 +875,7 @@ Right
 
 ---
 
-@Scene { transition: "morph" }
+@Scene { transition: tx.Morph }
 @Morph("a&b")
 ```md
 Merged
@@ -882,4 +895,236 @@ Merged
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("slide 2: empty @Morph"));
     assert!(!build("@Morph(42)\nInvalid").status.success());
+}
+
+fn extract_transitions_json(doc_html: &str) -> serde_json::Value {
+    let marker = "const transitions = ";
+    let start = doc_html.find(marker).expect("missing transitions") + marker.len();
+    let rest = &doc_html[start..];
+    let end = rest.find(";\n").expect("missing transitions terminator");
+    serde_json::from_str(&rest[..end]).expect("valid transitions json")
+}
+
+#[test]
+fn generic_bundler_handles_builtin_custom_transitions_and_components_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let slides = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/slides")
+        .canonicalize()
+        .unwrap();
+
+    fs::write(
+        root.join("Notist.toml"),
+        format!(
+            "[package]\nname = \"tx-demo\"\n[dependencies]\nslides = {{ path = {slides:?} }}\n"
+        ),
+    )
+    .unwrap();
+    // Shared JS helper imported by BOTH a Web Component and a custom Transition!
+    fs::write(
+        root.join("shared.js"),
+        "export const SHARED_TOKEN = 'SHARED_HELPER_TOKEN';\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("widgets.not"),
+        "fn card() -> Block;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("card.js"),
+        "import { SHARED_TOKEN } from './shared.js';\nexport default class extends HTMLElement { connectedCallback() { this.textContent = SHARED_TOKEN; } }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("custom_tx.js"),
+        "import { SHARED_TOKEN } from './shared.js';\nexport default function customWipe({ nextPage, direction, play }) {\n  const x = direction >= 0 ? '40px' : '-40px';\n  nextPage.dataset.customToken = SHARED_TOKEN;\n  play(nextPage, [{ opacity: 0, transform: `translateX(${x})` }, { opacity: 1, transform: 'none' }]);\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("mask.svg"), "<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+    fs::write(
+        root.join("custom.not"),
+        r#"import "slides": Transition;
+let Wipe: Transition = Transition {
+    module: p"./custom_tx.js",
+    duration: 360,
+    css: ".custom-wipe-marker { background-image: var(--transition-0); }",
+    assets: (p"./mask.svg",),
+};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("talk.md"),
+        r#"#import "slides": Presentation, Scene, Morph
+#import "slides/transitions" as tx
+#import "./custom.not": Wipe
+#import "./widgets.not": card
+
+@!Presentation { transition: tx.Fade }
+
+@Scene { name: "One" }
+#card()
+
+---
+
+@Scene { name: "Two" }
+Inherits Presentation Fade
+
+---
+
+@Scene { name: "Three", transition: tx.Cut }
+Explicit Cut
+
+---
+
+@Scene { name: "Four", transition: tx.Morph }
+@Morph("box")
+Morph page
+
+---
+
+@Scene { name: "Five", transition: Wipe }
+Custom transition page
+
+---
+
+@Scene { name: "Six", transition: Wipe }
+Second custom transition page (deduplicated)
+"#,
+    )
+    .unwrap();
+
+    success(run(root, &["slide", "build", "talk.md", "deck.html"]));
+    let html = fs::read_to_string(root.join("deck.html")).unwrap();
+    let transitions = extract_transitions_json(&html);
+    let list = transitions.as_array().expect("transitions array");
+    // 4 distinct transition modules: Fade (slides 1,2), Cut (slide 3), Morph (slide 4), Wipe (slides 5,6)
+    assert_eq!(list.len(), 4, "transitions should be deduplicated across slides: {list:?}");
+
+    let decoded_bundles: Vec<String> = list
+        .iter()
+        .map(|item| {
+            let url = item["module"].as_str().unwrap();
+            let b64 = url
+                .strip_prefix("data:text/javascript;base64,")
+                .expect("data url");
+            String::from_utf8(STANDARD.decode(b64).unwrap()).unwrap()
+        })
+        .collect();
+    assert!(
+        decoded_bundles
+            .iter()
+            .any(|code| code.contains("SHARED_HELPER_TOKEN") && code.contains("customToken")),
+        "custom transition should bundle shared JS imports"
+    );
+    assert!(
+        decoded_bundles
+            .iter()
+            .any(|code| code.contains("boxMorph") && code.contains("textMorph")),
+        "built-in Morph transition should bundle from packages/slides/transitions/morph.js"
+    );
+    // Custom transition CSS + embedded asset should be scoped and deduplicated.
+    assert_eq!(html.matches(".custom-wipe-marker").count(), 1);
+    assert!(html.contains("--transition-0: url('data:image/svg+xml;base64,"));
+    // Slide durations: Fade=300, Cut=0, Morph=500, Wipe=360.
+    let main_html = extract_main_html(&html);
+    assert_eq!(main_html.matches(r#"data-duration="300""#).count(), 2);
+    assert_eq!(main_html.matches(r#"data-duration="0""#).count(), 1);
+    assert_eq!(main_html.matches(r#"data-duration="500""#).count(), 1);
+    assert_eq!(main_html.matches(r#"data-duration="360""#).count(), 2);
+}
+
+#[test]
+fn dev_server_hot_reloads_custom_transition_module_edits() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let slides = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/slides")
+        .canonicalize()
+        .unwrap();
+
+    fs::write(
+        root.join("Notist.toml"),
+        format!(
+            "[package]\nname = \"dev-tx\"\n[dependencies]\nslides = {{ path = {slides:?} }}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("helper.js"), "export const VER = 'TX_V1';\n").unwrap();
+    fs::write(
+        root.join("my_tx.js"),
+        "import { VER } from './helper.js';\nexport default function tx({ nextPage, play }) { nextPage.dataset.ver = VER; play(nextPage, { opacity: [0, 1] }); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("talk.md"),
+        r#"#import "slides": Scene, Transition
+
+# Slide 1
+
+---
+
+@Scene { transition: Transition { module: p"./my_tx.js", duration: 250 } }
+## Slide 2
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_notist"))
+        .current_dir(root)
+        .env_remove("NOTIST_IMPORT_MAP")
+        .args(["slide", "dev", "talk.md", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    struct KillGuard(std::process::Child);
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let _guard = KillGuard(child);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let addr = first_line
+        .trim()
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/');
+
+    let (st, body) = http_get(addr, "/_notist/deck.json");
+    assert_eq!(st, 200);
+    let deck1: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let hash1 = deck1["transitions"][0]["hash"].as_str().unwrap().to_owned();
+    let (js_st, js1) = http_get(addr, &format!("/_notist/module/{hash1}.js"));
+    assert_eq!(js_st, 200);
+    assert!(js1.contains("TX_V1"));
+
+    // Edit transitive dependency of the custom transition and verify live invalidation.
+    fs::write(root.join("helper.js"), "export const VER = 'TX_V2';\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let hash2 = loop {
+        let (_, body) = http_get(addr, "/_notist/deck.json");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let next_hash = parsed["transitions"][0]["hash"].as_str().unwrap().to_owned();
+        if next_hash != hash1 {
+            break next_hash;
+        }
+        assert!(Instant::now() < deadline, "transition JS edit did not invalidate hash");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    let (js_st2, js2) = http_get(addr, &format!("/_notist/module/{hash2}.js"));
+    assert_eq!(js_st2, 200);
+    assert!(js2.contains("TX_V2"));
 }

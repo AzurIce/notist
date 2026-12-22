@@ -1,0 +1,17 @@
+import "../lib.not": Transition;
+
+let Cut: Transition = Transition {
+    module: p"./cut.js",
+    duration: 0,
+};
+
+let Fade: Transition = Transition {
+    module: p"./fade.js",
+    duration: 300,
+};
+
+let Morph: Transition = Transition {
+    module: p"./morph.js",
+    duration: 500,
+    css: read_text(p"./morph.css"),
+};

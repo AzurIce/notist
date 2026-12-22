@@ -22,7 +22,6 @@ const { chromium } = require("playwright-core");
       pages[1].querySelector(".content").innerHTML =
         code(0, "") + code(160, "#import\n") +
         '<blockquote data-morph="q" style="font-size:40px">é增</blockquote>';
-      pages[1].dataset.effect = "morph";
     });
     await page.keyboard.press("ArrowRight");
     const frames = await page.evaluate(() => {

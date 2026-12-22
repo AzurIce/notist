@@ -41,6 +41,7 @@ layout = { path = "packages/layout" }
 ```md
 #import "slides": Presentation, Scene, Cover, Note
 #import "slides" as layouts
+#import "slides/transitions": Fade
 
 @!Presentation { layout: layouts.Center }
 
@@ -52,7 +53,7 @@ layout = { path = "packages/layout" }
 
 ---
 
-@Scene { name: "问题", transition: "fade" }
+@Scene { name: "问题", transition: Fade }
 我们要解决什么？
 
 @Note
@@ -71,36 +72,42 @@ layout = { path = "packages/layout" }
 ## 结果
 ```
 
-`@!Presentation` 配置文稿的 `theme` 与默认 `layout`。`@Scene` 紧贴页首块，未指定布局时沿用文稿设置。导航按钮的提示和无障碍名称依次取 `name`、首个标题、页码。使用缩略图、方向键或空格换页，按 Esc 退出放映。打印时每页对应一张纸，内容过长请手动拆页。
+`@!Presentation` 配置文稿的 `theme`、默认 `layout` 与默认 `transition`。`@Scene` 紧贴页首块，未指定布局或转场时沿用文稿设置。导航按钮的提示和无障碍名称依次取 `name`、首个标题、页码。使用缩略图、方向键或空格换页，按 Esc 退出放映。打印时每页对应一张纸，内容过长请手动拆页。
 
 ### 转场和共享元素
 
-在后一页的 `@Scene` 上指定转场，回退时沿用同一效果。默认 `cut` 直接切换。`fade` 让新页在旧页上方淡入，约 300 ms。`morph` 在约 500 ms 内同步移动、缩放同名元素，两页内容同时叠化。开启系统减少动态效果或缺少 Web Animations API 时直接切换。
+在后一页的 `@Scene` 上指定类型化 `Transition` 转场（或通过 `@!Presentation { transition: ... }` 设置默认转场），回退时沿用同一效果。`slides/transitions` 子模块内置导出 `Cut`、`Fade`、`Morph` 三个预设，均以标准包内 ES 模块实现并经统一 Rolldown 打包器打包：
+
+- `Cut`（默认，0 ms）：直接切换。
+- `Fade`（300 ms）：新页在旧页上方淡入。
+- `Morph`（500 ms）：同步移动并过渡同名共享元素，两页内容同时叠化；支持穿透开放 Shadow DOM 匹配 Web Component 内部 `[data-morph]` 元素，非纯文本容器/卡片平滑插值外框几何与边框样式并交叉淡化未拉伸快照，避免文字压扁变形。
+- 自定义转场：通过 `Transition { module: p"./custom.js", duration: 400, css: "..." }` 声明任意本地或包内 ES 模块（默认导出 `function transition({ oldPage, nextPage, direction, duration, layer, play, helpers })`），与内置转场共享同一运行时契约、`play` 动画管理与 `helpers`（`morphTargets`、`isTextMorphTarget`、`textMorph`、`boxMorph`）。开启系统减少动态效果或缺少 Web Animations API 时直接切换。
 
 ```md
 #import "slides": Scene, Morph
+#import "slides/transitions" as tx
 
 @Morph("title")
 # 研究问题
 
 ---
 
-@Scene { transition: "morph" }
+@Scene { transition: tx.Morph }
 @Morph("title")
 ## 研究问题
 
 研究背景与目标
 ```
 
-`@Morph` 接受非空字符串，可标注标题、段落、引用、图片或围栏代码块。每个键按相邻两页的可见元素数独立匹配。
+`@Morph` 接受非空字符串，可标注标题、段落、引用、图片、容器块或围栏代码块，也可在 Web Component 开放 Shadow DOM 内使用 `data-morph="..."`。每个键按相邻两页的可见元素数独立匹配。
 
 - 一对一时，背景和边框随容器的位置和尺寸变化。
 - 一对多时，后页各元素从前页同一位置展开。多对一时，前页各元素向后页同一位置汇聚。重合时只保留一份完全不透明的文字。
 - 两页都出现多次的键仅叠化，不影响其他键。
 
-例如在第一页的代码围栏前写一次 `@Morph("md-base")`，第二页两栏内的代码围栏前各写一次，第三页再写一次。第二、三页都设置 `@Scene { transition: "morph" }`。完整示例见仓库中的 `examples/slide/morph.md`。
+例如在第一页的代码围栏前写一次 `@Morph("md-base")`，第二页两栏内的代码围栏前各写一次，第三页再写一次。第二、三页都设置 `@Scene { transition: tx.Morph }`。完整示例见仓库中的 `examples/slide/morph.md`。
 
-未匹配的内容随整页淡化，嵌套标记只移动最外层。图片等非文本元素沿用整块变换。
+未匹配的内容随整页淡化，嵌套标记只移动最外层（跨 Shadow DOM 同样成立）。容器/卡片类非纯文本元素在 `.morph-layer` 上插值外框几何并交叉淡化自然比例快照，不产生非均匀缩放拉伸；独立媒体元素随外框缩放。
 
 标题、段落、引用和代码按 Unicode 字素簇做最长公共子序列对齐，组合符和 emoji 随整个字素移动。共有字按浏览器排版坐标移动，字号变化时等比缩放，颜色取自两端的实际样式。删除的字在原位淡出，新增的字在目标位置淡入。空白和换行参与对齐。重复片段可能有多种对齐结果，调换语序的片段可能按增删处理。
 

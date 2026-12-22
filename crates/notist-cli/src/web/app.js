@@ -39,6 +39,14 @@ let componentGen = 0;
 const loadedModules = new Map();
 // Maps active (possibly versioned in dev) tag -> canonical tag
 const activeToCanonical = new Map();
+// Maps bundled transition module hash -> transition(ctx) function
+const loadedTransitions = new Map();
+const transitionHelpers = {
+  morphTargets,
+  isTextMorphTarget,
+  textMorph,
+  boxMorph,
+};
 
 function slideLabel(page, i) {
   const name = (page.dataset.name || "").trim();
@@ -185,288 +193,84 @@ function setNotesOpen(open) {
   fit();
 }
 
-// Measure in canvas pixels. Headings often span the entire row even when
-// their text doesn't. Keep each endpoint's line breaks and inline styling.
-function morphTargets(page) {
-  const scale = page.getBoundingClientRect().width / page.offsetWidth;
-  const targets = new Map();
-  for (const el of page.querySelectorAll("[data-morph]")) {
-    if (el.parentElement.closest("[data-morph]")) continue;
-    const box = el.getBoundingClientRect();
-    let rect = box;
-    if (el.matches("h1,h2,h3,h4,h5,h6") && el.textContent.trim()) {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      rect = range.getBoundingClientRect();
-    }
-    if (!scale || !rect.width || !rect.height) continue;
-    const x = rect.x + rect.width / 2;
-    const y = rect.y + rect.height / 2;
-    const key = el.dataset.morph;
-    if (!targets.has(key)) targets.set(key, []);
-    targets.get(key).push({
-      el, x: x / scale, y: y / scale,
-      width: rect.width / scale, height: rect.height / scale,
-      origin: `${(x - box.x) / scale}px ${(y - box.y) / scale}px`,
-    });
-  }
-  return targets;
-}
-
-// Prefer contiguous runs among equal-length subsequences. A repeated "#"
-// in an inserted import should not steal the start of a preserved heading.
-function alignGlyphs(a, b) {
-  const stride = b.length + 1;
-  const scores = new Uint32Array((a.length + 1) * stride);
-  const unit = Math.max(a.length, b.length) + 1;
-  for (let i = a.length - 1; i >= 0; i--) {
-    for (let j = b.length - 1; j >= 0; j--) {
-      const k = i * stride + j;
-      const same = a[i].text === b[j].text;
-      const adjacent = a[i + 1]?.text === b[j + 1]?.text;
-      scores[k] = Math.max(scores[k + stride], scores[k + 1],
-        same ? scores[k + stride + 1] + unit + Number(adjacent) : 0);
-    }
-  }
-  const matches = new Map();
-  for (let i = 0, j = 0; i < a.length && j < b.length;) {
-    const k = i * stride + j;
-    const adjacent = a[i + 1]?.text === b[j + 1]?.text;
-    if (a[i].text === b[j].text &&
-        scores[k] === scores[k + stride + 1] + unit + Number(adjacent)) {
-      matches.set(b[j++], a[i++]);
-    } else if (scores[k] === scores[k + 1]) j++;
-    else i++;
-  }
-  return matches;
-}
-
-function textSnapshot(el, page, segmenter) {
-  const canvas = page.getBoundingClientRect();
-  const scale = canvas.width / page.offsetWidth;
-  function position(rect) {
-    return {
-      left: (rect.left - canvas.left) / scale + "px",
-      top: (rect.top - canvas.top) / scale + "px",
-      width: rect.width / scale + "px",
-      height: rect.height / scale + "px",
-    };
-  }
-  function panel(node) {
-    const s = getComputedStyle(node);
-    return {
-      ...position(node.getBoundingClientRect()),
-      backgroundColor: s.backgroundColor, backgroundImage: s.backgroundImage,
-      borderTop: s.borderTop, borderBottom: s.borderBottom,
-      borderLeft: s.borderLeft, borderRight: s.borderRight,
-      borderRadius: s.borderRadius, boxShadow: s.boxShadow,
-    };
-  }
-  const panels = [panel(el)];
-  // Some themes draw a line-number gutter as a clipped code pseudo-element.
-  const code = el.querySelector(":scope > code");
-  const before = code && getComputedStyle(code, "::before");
-  if (before?.position === "absolute" && before.content.startsWith('"')) {
-    panels.push({
-      ...position(code.getBoundingClientRect()), overflow: "hidden",
-      "--gutter": before.content, fontFamily: before.fontFamily,
-      fontSize: before.fontSize, lineHeight: before.lineHeight,
-      fontVariantNumeric: before.fontVariantNumeric, color: before.color,
-      textAlign: before.textAlign, "--rule": before.borderRight,
-      "--pad": before.paddingRight, "--width": before.width,
-    });
-  }
-  for (const node of el.querySelectorAll("strong,em,code")) {
-    const s = getComputedStyle(node);
-    if (s.backgroundColor !== "rgba(0, 0, 0, 0)" || parseFloat(s.borderBottomWidth)) {
-      panels.push(panel(node));
-    }
-  }
-
-  // Segment across syntax spans. Range offsets and Segmenter indices both
-  // count UTF-16 code units, even for a cluster spanning several nodes.
-  const nodes = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-  let node = nodes.nextNode(), offset = 0;
-  function seek(index) {
-    while (index >= offset + node.length && nodes.nextNode()) {
-      offset += node.length;
-      node = nodes.currentNode;
-    }
-  }
-  const range = new Range();
-  const glyphs = [];
-  for (const { segment: text, index } of segmenter.segment(el.textContent)) {
-    seek(index);
-    range.setStart(node, index - offset);
-    const s = getComputedStyle(node.parentElement);
-    seek(index + text.length - 1);
-    range.setEnd(node, index + text.length - offset);
-    const rect = range.getBoundingClientRect();
-    const glyph = { text };
-    glyphs.push(glyph);
-    // Invisible spaces and newlines still anchor the alignment. The Range
-    // positions of following characters already include tabs and wrapping.
-    if (!rect.width || !rect.height || /^\s+$/u.test(text) || s.visibility !== "visible") continue;
-    glyph.x = (rect.left - canvas.left) / scale;
-    glyph.y = (rect.top + rect.height / 2 - canvas.top) / scale;
-    glyph.size = parseFloat(s.fontSize);
-    glyph.style = {
-      fontFamily: s.fontFamily, fontWeight: s.fontWeight, fontStyle: s.fontStyle,
-      fontStretch: s.fontStretch, fontVariant: s.fontVariant,
-      fontFeatureSettings: s.fontFeatureSettings, fontVariationSettings: s.fontVariationSettings,
-      letterSpacing: s.letterSpacing, color: s.color, textShadow: s.textShadow,
-      textDecoration: s.textDecoration, textTransform: s.textTransform,
-    };
-  }
-  return { panels, glyphs };
-}
-
-// Render above both pages so the page dissolve never attenuates moving ink.
-function textLayer() {
-  const layer = document.createElement("div");
-  layer.inert = true;
-  layer.className = "morph-layer";
-  layer.style.cssText = "position:absolute;inset:50% auto auto 50%;width:1280px;height:720px;" +
-    "transform:translate(-50%,-50%) scale(var(--scale,0.5));overflow:hidden;z-index:2;pointer-events:none";
-  return layer;
-}
-
-function animateText(layer, single, branches, merging, play) {
-  const used = new Set();
-  function paint(kind, start, end, duplicate, text = "") {
-    const node = document.createElement("span");
-    node.className = "morph-" + kind;
-    node.style.cssText = "position:absolute;left:0;top:0;box-sizing:border-box;white-space:pre;" +
-      "transform-origin:0 50%;line-height:normal";
-    node.textContent = text;
-    if (text) node.style.zIndex = "1";
-    layer.append(node);
-    // Only animate properties that change. Most glyphs need one transform
-    // or opacity track, and stationary text needs no animation at all.
-    start = { ...start };
-    end = { ...end };
-    for (const key of Object.keys(start)) {
-      if (start[key] !== end[key] || (duplicate && key === "opacity")) continue;
-      if (key.startsWith("--")) node.style.setProperty(key, start[key]);
-      else node.style[key] = start[key];
-      delete start[key];
-      delete end[key];
-    }
-    if (!duplicate && !Object.keys(start).length && !Object.keys(end).length) return;
-    const frames = [start, end];
-    // Keep only one full-opacity copy while branches coincide.
-    if (duplicate) {
-      frames[0] = { ...start, opacity: 0 };
-      frames.splice(1, 0, { offset: 0.15, opacity: 1 });
-    }
-    if (merging) {
-      frames.reverse();
-      if (duplicate) frames[1].offset = 0.85;
-    }
-    play(node, frames);
-  }
-  function glyph(a, b, duplicate = false) {
-    const base = a || b;
-    function frame(g) {
-      const { x, y, size, style } = g || base;
-      return {
-        ...style, fontSize: base.size + "px", opacity: g ? 1 : 0,
-        transform: `translate(${x}px, calc(${y}px - 50%)) scale(${size / base.size})`,
-      };
-    }
-    paint("glyph", frame(a), frame(b), duplicate, base.text);
-  }
-  for (const [index, branch] of branches.entries()) {
-    for (let i = 0; i < Math.max(single.panels.length, branch.panels.length); i++) {
-      const a = single.panels[i], b = branch.panels[i];
-      if (!b && index) continue;
-      paint("panel", a || { ...b, opacity: 0 }, b || { ...a, opacity: 0 }, index && a);
-    }
-    const matches = alignGlyphs(single.glyphs, branch.glyphs);
-    for (const b of branch.glyphs) {
-      if (!b.style) continue;
-      const a = matches.get(b);
-      if (a?.style) {
-        glyph(a, b, used.has(a));
-        used.add(a);
-      } else glyph(null, b);
-    }
-  }
-  for (const a of single.glyphs) {
-    if (a.style && !used.has(a)) glyph(a, null);
-  }
-}
-
 let stopTransition;
 window.addEventListener("beforeprint", () => stopTransition?.());
 
-function transition(old, next, effect) {
-  if (effect === "cut" || !next.animate ||
-      matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+function runTransition(oldPage, nextPage, hash, duration, direction) {
+  if (
+    !hash ||
+    !nextPage.animate ||
+    matchMedia("(prefers-reduced-motion: reduce)").matches
+  ) {
+    return;
+  }
+  const fn = loadedTransitions.get(hash);
+  if (typeof fn !== "function") return;
 
-  // The opaque outgoing page backs the entire dissolve, including the
-  // moving elements. Only the incoming page changes opacity.
-  old.hidden = false;
-  old.inert = true;
-  const morph = effect === "morph";
-  const timing = { duration: morph ? 500 : 300, easing: "ease-in-out", fill: "both" };
-  const fade = next.animate({ opacity: [0, 1], zIndex: [1, 1] }, timing);
-  const animations = [fade];
-  let layer;
-  const play = (node, frames) => animations.push(node.animate(frames, timing));
+  oldPage.hidden = false;
+  oldPage.inert = true;
+  main.dataset.transition = hash;
+
+  const defaultTiming = { duration, easing: "ease-in-out", fill: "both" };
+  const animations = [];
+  const layer = document.createElement("div");
+  layer.inert = true;
+  layer.className = "transition-layer";
+  layer.style.cssText =
+    "position:absolute;inset:50% auto auto 50%;width:1280px;height:720px;" +
+    "transform:translate(-50%,-50%) scale(var(--scale,0.5));overflow:hidden;z-index:2;pointer-events:none";
+
+  const play = (node, keyframes, opts) => {
+    const timing =
+      typeof opts === "number"
+        ? { ...defaultTiming, duration: opts }
+        : opts
+          ? { ...defaultTiming, ...opts }
+          : defaultTiming;
+    const animation = node.animate(keyframes, timing);
+    animations.push(animation);
+    return animation;
+  };
+
+  const cleanup = () => {
+    layer.remove();
+    delete main.dataset.transition;
+    oldPage.hidden = true;
+    oldPage.inert = false;
+    for (const animation of animations) animation.cancel();
+  };
+
+  try {
+    fn({
+      oldPage,
+      nextPage,
+      direction,
+      duration,
+      layer,
+      play,
+      helpers: transitionHelpers,
+    });
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+
+  if (animations.length === 0) {
+    cleanup();
+    return;
+  }
+
+  if (layer.childNodes.length > 0) {
+    main.append(layer);
+  }
+
   const finish = () => {
     if (stopTransition !== finish) return;
     stopTransition = null;
-    layer?.remove();
-    old.hidden = true;
-    old.inert = false;
-    for (const animation of animations) animation.cancel();
+    cleanup();
   };
   stopTransition = finish;
-  fade.onfinish = fade.oncancel = finish;
-  if (!morph) return;
-
-  const from = morphTargets(old);
-  const to = morphTargets(next);
-  function move(a, b, reverse) {
-    if (["x", "y", "width", "height"].every(k => Math.abs(a[k] - b[k]) < 0.1)) return;
-    const transform = `translate(${b.x - a.x}px, ${b.y - a.y}px) scale(${b.width / a.width}, ${b.height / a.height})`;
-    animations.push(a.el.animate({
-      transformOrigin: [a.origin, a.origin],
-      transform: reverse ? [transform, "none"] : ["none", transform],
-    }, timing));
-  }
-  const segmenter = typeof Intl.Segmenter === "function"
-    ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
-  // Bound both the quadratic alignment table and the number of live nodes.
-  let budget = 4096;
-  for (const [key, sources] of from) {
-    const destinations = to.get(key);
-    if (!destinations || (sources.length > 1 && destinations.length > 1)) continue;
-    const group = [...sources, ...destinations];
-    if (group.every(({ el }) => el.matches("pre,code,p,blockquote,h1,h2,h3,h4,h5,h6") &&
-        !el.querySelector("img,svg,video,canvas,iframe,math") && el.textContent)) {
-      const backward = old.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_PRECEDING;
-      const merging = sources.length > 1 || (destinations.length === 1 && backward);
-      const [single] = merging ? destinations : sources;
-      const branches = merging ? sources : destinations;
-      const cost = branches.reduce((n, b) => n + b.el.textContent.length + single.el.textContent.length, 0);
-      if (!segmenter || cost > budget) continue;
-      budget -= cost;
-      layer ??= textLayer();
-      animateText(layer, textSnapshot(single.el, merging ? next : old, segmenter),
-        branches.map(b => textSnapshot(b.el, merging ? old : next, segmenter)), merging, play);
-      for (const { el } of group) play(el, { opacity: [0, 0] });
-      continue;
-    }
-    if (destinations.length === 1) {
-      for (const source of sources) move(source, destinations[0], false);
-    }
-    if (sources.length === 1) {
-      for (const destination of destinations) move(destination, sources[0], true);
-    }
-  }
-  if (layer) main.append(layer);
+  Promise.allSettled(animations.map((a) => a.finished)).then(finish);
 }
 
 function show(index, { animate = true, syncHash = true, scrollNav = true, force = false } = {}) {
@@ -487,8 +291,11 @@ function show(index, { animate = true, syncHash = true, scrollNav = true, force 
   if (clamped === current && !force) return;
   stopTransition?.();
   const old = current >= 0 ? pages[current] : null;
+  const direction = old ? (clamped > current ? 1 : -1) : 1;
   // A transition belongs to the edge entering a scene in reading order.
-  const effect = pages[Math.max(current, clamped)].dataset.effect;
+  const edgePage = pages[Math.max(current, clamped)];
+  const transitionHash = edgePage.dataset.transition || "";
+  const transitionDuration = Number(edgePage.dataset.duration) || 0;
   current = clamped;
 
   pages.forEach((page, i) => {
@@ -499,7 +306,7 @@ function show(index, { animate = true, syncHash = true, scrollNav = true, force 
   });
 
   if (animate && old && old !== pages[clamped]) {
-    transition(old, pages[clamped], effect);
+    runTransition(old, pages[clamped], transitionHash, transitionDuration, direction);
   }
 
   const label = number(clamped + 1) + " / " + number(pages.length);
@@ -847,9 +654,21 @@ async function syncModules(nextModules) {
   return updatedTags;
 }
 
+async function syncTransitions(nextTransitions) {
+  for (const item of nextTransitions) {
+    if (!item?.hash || loadedTransitions.has(item.hash)) continue;
+    const mod = await import(item.module);
+    if (typeof mod.default !== "function") {
+      throw new Error(`Transition module ${item.hash} must export a default function`);
+    }
+    loadedTransitions.set(item.hash, mod.default);
+  }
+}
+
 function createSlideArticle(slide, total) {
   const article = document.createElement("article");
-  article.dataset.effect = slide.effect;
+  article.dataset.transition = slide.transition || "";
+  article.dataset.duration = String(slide.duration ?? 0);
   article.dataset.name = slide.name;
   article.dataset.layout = String(slide.layout);
   article.dataset.hash = slide.hash;
@@ -862,7 +681,10 @@ function createSlideArticle(slide, total) {
 }
 
 async function applyDeckUpdate(deck) {
-  const updatedTags = await syncModules(deck.modules || []);
+  const [updatedTags] = await Promise.all([
+    syncModules(deck.modules || []),
+    syncTransitions(deck.transitions || []),
+  ]);
 
   if (deck.stylesHash !== currentStylesHash && deckStylesEl) {
     deckStylesEl.textContent = deck.styles || "";
@@ -907,7 +729,8 @@ async function applyDeckUpdate(deck) {
         }
         continue;
       }
-      existing.dataset.effect = slide.effect;
+      existing.dataset.transition = slide.transition || "";
+      existing.dataset.duration = String(slide.duration ?? 0);
       existing.dataset.name = slide.name;
       existing.dataset.layout = String(slide.layout);
       existing.dataset.hash = slide.hash;
@@ -982,6 +805,6 @@ if (bootstrap.empty || pages.length === 0) {
 
   show(initialIndex, { animate: false, syncHash: true, scrollNav: true, force: true });
   fit();
-  await registerComponents(modules);
+  await Promise.all([registerComponents(modules), syncTransitions(transitions)]);
   document.body.dataset.ready = "true";
 }

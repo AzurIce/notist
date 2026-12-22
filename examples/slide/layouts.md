@@ -1,5 +1,6 @@
 #import "slides": Presentation, Scene
 #import "slides" as layouts
+#import "slides/transitions": Fade
 #import "layout" as layout
 #import "ink" as ink
 #import "./slides.not": pipeline
@@ -36,7 +37,7 @@
 
 ---
 
-@Scene { layout: layouts.Center, transition: "fade" }
+@Scene { layout: layouts.Center, transition: Fade }
 没有标题，导航使用页码。
 
 ---

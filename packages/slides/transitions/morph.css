@@ -1,0 +1,31 @@
+.morph-layer .morph-panel::before {
+  content: var(--gutter, none);
+  display: block;
+  width: var(--width);
+  padding-right: var(--pad);
+  border-right: var(--rule);
+}
+
+.morph-layer .morph-box {
+  position: absolute;
+  box-sizing: border-box;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.morph-layer .morph-box-face {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.morph-layer .morph-box-media {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}

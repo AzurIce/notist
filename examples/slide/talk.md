@@ -1,4 +1,5 @@
 #import "slides": Scene, Morph, Presentation, Cover
+#import "slides/transitions" as tx
 #import "./slides.not": syntax_compare, pipeline
 
 @!Presentation {}
@@ -11,7 +12,7 @@
 
 ---
 
-@Scene { transition: "morph" }
+@Scene { transition: tx.Morph }
 @Morph("title")
 ## 文档语法不同，内容结构相通
 
@@ -21,7 +22,7 @@
 
 ---
 
-@Scene { transition: "cut" }
+@Scene { transition: tx.Cut }
 ## 扩展语法的代价
 
 当作者想在段落之间插入一张交互式对照表，编译器需要理解多少细节？
@@ -34,7 +35,7 @@
 
 ---
 
-@Scene { transition: "fade" }
+@Scene { transition: tx.Fade }
 ## 用类型约束文档扩展
 
 以刚才的对照表为例，选择编译阶段查看同一个元素的不同表示。
@@ -43,7 +44,7 @@
 
 ---
 
-@Scene { transition: "fade" }
+@Scene { transition: tx.Fade }
 ## 同一份内容如何用于放映？
 
 顶层分隔线开启新页，标题仍然表示文稿结构。
@@ -51,7 +52,7 @@
 ```md
 ---
 
-@Scene { transition: "fade" }
+@Scene { transition: tx.Fade }
 ## 用类型约束文档扩展
 ```
 
@@ -60,7 +61,7 @@
 
 ---
 
-@Scene { transition: "cut" }
+@Scene { transition: tx.Cut }
 ## 下一步如何验证可扩展性？
 
 - **扩展成本**　新增一种内容元素，记录需要修改的模块。

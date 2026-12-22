@@ -1266,11 +1266,3 @@ body.playing .play-hud.visible {
     break-after: auto;
   }
 }
-
-.morph-layer .morph-panel::before {
-  content: var(--gutter, none);
-  display: block;
-  width: var(--width);
-  padding-right: var(--pad);
-  border-right: var(--rule);
-}

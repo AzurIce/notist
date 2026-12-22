@@ -1,4 +1,5 @@
 #import "slides": Scene, Morph
+#import "slides/transitions" as tx
 #import "layout" as layout
 
 ## 从 Markdown 开始
@@ -10,7 +11,7 @@
 
 ---
 
-@Scene { transition: "morph" }
+@Scene { transition: tx.Morph }
 ## 两种提示框写法
 
 @layout.Columns { widths: "1fr 1fr" }
@@ -35,7 +36,7 @@
 
 ---
 
-@Scene { transition: "morph" }
+@Scene { transition: tx.Morph }
 ## 统一为注解
 
 @Morph("md-base")

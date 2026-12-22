@@ -1,5 +1,12 @@
 struct Theme { css: String, assets: List<Path> = () }
 struct Layout { css: String = "", inherit: Bool = false, assets: List<Path> = () }
+struct Transition {
+    module: Path,
+    duration: Int = 400,
+    css: String = "",
+    assets: List<Path> = (),
+    inherit: Bool = false,
+}
 
 let Default: Layout = Layout {};
 let Cover: Layout = Layout { css: read_text(p"./cover.css"), assets: (p"./cover.svg",) };
@@ -11,11 +18,12 @@ let Full: Layout = Layout { css: read_text(p"./full.css") };
 struct Presentation {
     theme: Theme = Theme { css: read_text(p"./paper.css") },
     layout: Layout = Layout {},
+    transition: Transition = Transition { module: p"./transitions/cut.js", duration: 0 },
 }
 
 struct Scene {
     name: String = "",
-    transition: String = "cut",
+    transition: Transition = Transition { module: p"./transitions/cut.js", duration: 0, inherit: true },
     layout: Layout = Layout { inherit: true },
 }
 

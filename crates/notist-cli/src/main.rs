@@ -1,4 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
+mod bundler;
+#[cfg(not(target_arch = "wasm32"))]
 mod components;
 #[cfg(not(target_arch = "wasm32"))]
 mod config;
@@ -1607,20 +1609,37 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline:
         pkg_env.bind_vroot(vroot);
     }
     let mut web_components = std::collections::BTreeMap::new();
+    let mut js_bundler = if custom_nodes.is_empty() {
+        None
+    } else {
+        match bundler::ModuleBundler::new() {
+            Ok(b) => Some(b),
+            Err(err) => {
+                eprintln!("{err:#}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
     for (module_rel, name) in &custom_nodes {
-        let component =
-            match components::build(&compiled, loaded_cfg.packages.as_ref(), module_rel, name) {
-                Ok(Some(component)) => component,
-                Ok(None) => continue,
-                Err(err) => {
-                    eprintln!("{err:#}");
-                    return ExitCode::FAILURE;
-                }
-            };
+        let component = match components::build_with(
+            js_bundler.as_mut().expect("bundler initialized"),
+            &compiled,
+            loaded_cfg.packages.as_ref(),
+            module_rel,
+            name,
+        ) {
+            Ok(Some(component)) => component,
+            Ok(None) => continue,
+            Err(err) => {
+                eprintln!("{err:#}");
+                return ExitCode::FAILURE;
+            }
+        };
         let components::Component {
             tag,
             entry,
             output: entry_out,
+            hash: _,
             inputs,
             code,
         } = component;

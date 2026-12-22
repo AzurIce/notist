@@ -221,7 +221,10 @@ impl Document {
 
         let title = typed_title
             .or_else(|| outline.first().map(|h| h.title.clone()))
-            .or_else(|| (route.url == "/").then(|| site_title.to_owned()))
+            .or_else(|| {
+                (route.url == "/" || route.output == Path::new("index.html"))
+                    .then(|| site_title.to_owned())
+            })
             .unwrap_or_else(|| {
                 route
                     .path

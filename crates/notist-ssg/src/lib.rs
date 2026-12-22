@@ -23,13 +23,49 @@ pub use builtins::{
     SSG_BOOK_REL_PATH, SSG_BOOK_SOURCE, SSG_LIB_REL_PATH, SSG_LIB_SOURCE, book_collapsed_type_id,
     mount_virtual_modules, ssg_page_type_id, virtual_modules,
 };
-pub use config::{Mount, SiteConfig};
+pub use config::{BundleMode, Mount, SiteConfig, SiteOverrides};
 pub use diag::{Diagnostic, DiagnosticCode, Phase, SourceDiagnostic, TextRange, TextSize};
 pub use document::{Heading, Page, PageMetadata, extract_page_metadata};
 pub use notist::{Executor, ReplacementEndpoint, ReplacementRule, ResolvedReplacement};
 pub use routes::Route;
 pub use vault::{Vault, VaultError};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
+
+/// Descriptor for one Web Component to be bundled into `_notist/components.js`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentEntry {
+    /// Custom element tag name (e.g. `notist-pele-diagram`).
+    pub tag: String,
+    /// Module virtual path where the component was declared.
+    pub module: String,
+    /// Component function name.
+    pub name: String,
+    /// Filesystem root allowed for relative imports and asset inlining.
+    pub root: PathBuf,
+    /// Filesystem entry script path.
+    pub entry: PathBuf,
+}
+
+/// Output of a host-provided Web Component bundler.
+#[derive(Debug, Clone, Default)]
+pub struct BundledComponents {
+    /// JavaScript source written to `_notist/components.js`.
+    pub code: String,
+    /// Non-fatal build warnings (e.g., external assets that could not be inlined).
+    pub warnings: Vec<String>,
+    /// Additional input files read during bundling (for watch/observation).
+    pub inputs: Vec<PathBuf>,
+}
+
+/// Host-supplied bundler hook used when `SiteConfig.bundle` is `Esm` or `Iife`.
+/// Keeps `notist-ssg` free of native JS bundler dependencies and WASM-compatible.
+pub trait ComponentBundler: std::fmt::Debug + Send + Sync {
+    fn bundle(
+        &self,
+        mode: BundleMode,
+        entries: &[ComponentEntry],
+    ) -> Result<BundledComponents, String>;
+}
 
 /// Site build driver, with native extensions followed by configured commands.
 #[derive(Debug, Default)]
@@ -40,6 +76,7 @@ pub struct Builder {
     resolved_replacements: Vec<ResolvedReplacement>,
     #[cfg(not(target_arch = "wasm32"))]
     package_env: Option<Arc<notist::packages::ResolvedPackageEnv>>,
+    bundler: Option<Arc<dyn ComponentBundler>>,
     executor: Option<Arc<Executor>>,
 }
 impl Builder {
@@ -84,6 +121,12 @@ impl Builder {
         self
     }
 
+    /// Attach a host-provided Web Component bundler for `bundle = "esm"` and `bundle = "iife"`.
+    pub fn with_component_bundler(mut self, bundler: Arc<dyn ComponentBundler>) -> Self {
+        self.bundler = Some(bundler);
+        self
+    }
+
     fn executor(&self) -> Result<Arc<Executor>, Error> {
         match &self.executor {
             Some(executor) => Ok(executor.clone()),
@@ -117,6 +160,7 @@ impl Builder {
             &self.resolved_replacements,
             #[cfg(not(target_arch = "wasm32"))]
             self.package_env.as_deref(),
+            self.bundler.as_deref(),
             false,
             &executor,
         )
@@ -138,6 +182,7 @@ impl Builder {
             &self.resolved_replacements,
             #[cfg(not(target_arch = "wasm32"))]
             self.package_env.as_deref(),
+            None,
             true,
             &executor,
         )

@@ -9,6 +9,6 @@
 </head>
 <body>
   <main>{{page.html | safe}}</main>
-  {% if assets.components %}<script type="module" src="{{assets.components}}"></script>{% endif %}
+  {% if assets.components %}{% if assets.components_module %}<script type="module" src="{{assets.components}}"></script>{% else %}<script defer src="{{assets.components}}"></script>{% endif %}{% endif %}
 </body>
 </html>

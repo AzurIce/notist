@@ -1,5 +1,6 @@
 use crate::{
-    Diagnostic, DiagnosticCode, Error, Page, Phase, SiteConfig, SourceDiagnostic, TextRange, Vault,
+    BundleMode, ComponentBundler, ComponentEntry, Diagnostic, DiagnosticCode, Error, Page, Phase,
+    SiteConfig, SourceDiagnostic, TextRange, Vault,
     assets,
     document::diagnostic,
     prepared::{PathRef, PreparedPage, Reference},
@@ -29,6 +30,7 @@ pub struct BuildOutput {
     pub files: BTreeMap<PathBuf, Vec<u8>>,
     pub pages: Vec<Page>,
     pub warnings: Vec<SourceDiagnostic>,
+    pub bundle_warnings: Vec<String>,
     pub diagnostics: Vec<SourceDiagnostic>,
     pub data: BTreeMap<String, serde_json::Value>,
 }
@@ -52,6 +54,7 @@ struct TemplateContext {
 impl TemplateContext {
     fn new(
         config: &SiteConfig,
+        bundle_mode: BundleMode,
         pages: &[Page],
         directories: &BTreeMap<String, Directory>,
         data: &BTreeMap<String, serde_json::Value>,
@@ -102,6 +105,7 @@ impl TemplateContext {
         let site = Value::from(BTreeMap::from([
             ("title", Value::from(config.title.as_str())),
             ("base_url", Value::from(config.base_url.as_str())),
+            ("bundle", Value::from(bundle_mode.as_str())),
             ("pages", Value::from(pages.clone())),
             ("directories", Value::from(directories.clone())),
             (
@@ -127,6 +131,7 @@ impl TemplateContext {
 #[derive(Serialize)]
 struct PageAssets<'a> {
     components: Option<&'a String>,
+    components_module: bool,
     highlight: String,
     styles: Vec<String>,
     scripts: Vec<String>,
@@ -459,7 +464,11 @@ fn resolve_link(
         url.push_str(&fragment(&decoded));
     }
     if url.is_empty() {
-        url.push_str("./");
+        if directory_urls {
+            url.push_str("./");
+        } else {
+            url.push_str(&relative_url(&route.output, &route.output, false));
+        }
     }
     Ok(Some(url))
 }
@@ -528,7 +537,11 @@ fn resolve_wikilink_ssg(
                 url.push_str(&fragment(&a));
             }
             if url.is_empty() {
-                url.push_str("./");
+                if directory_urls {
+                    url.push_str("./");
+                } else {
+                    url.push_str(&relative_url(&route.output, &route.output, false));
+                }
             }
             Ok(Some(url))
         }
@@ -622,12 +635,14 @@ fn resolve_resource_path(
 
 /// Rendering uses only immutable prepared values. Resource reads, document
 /// hooks and publication remain ordered host operations.
+#[allow(clippy::too_many_arguments)]
 fn render_templates(
     engine: &tera::Tera,
     config: &SiteConfig,
     pages: &[Page],
     values: &TemplateContext,
     components: &BTreeMap<PathBuf, String>,
+    components_module: bool,
     highlight_css: &Path,
     executor: &notist::Executor,
 ) -> Result<Vec<Vec<u8>>, Error> {
@@ -654,6 +669,7 @@ fn render_templates(
                 "assets",
                 &PageAssets {
                     components: components.get(&page.route.path),
+                    components_module,
                     highlight: relative_url(&page.route.output, highlight_css, false),
                     styles: config
                         .styles
@@ -695,6 +711,7 @@ pub(crate) fn build<R: Resources + Send>(
     replacement_specs: &[notist::ReplacementSpec],
     resolved_replacements: &[crate::ResolvedReplacement],
     #[cfg(not(target_arch = "wasm32"))] package_env: Option<&notist::packages::ResolvedPackageEnv>,
+    bundler: Option<&dyn ComponentBundler>,
     recover: bool,
     executor: &notist::Executor,
 ) -> Result<BuildOutput, Error> {
@@ -1142,8 +1159,15 @@ pub(crate) fn build<R: Resources + Send>(
                 document.ids.clear();
             }
             let mut warnings = vec![];
+            let mut bundle_warnings = vec![];
             let mut pages = vec![];
             let mut components: BTreeMap<PathBuf, String> = BTreeMap::new();
+            let effective_bundle = if recover {
+                BundleMode::Raw
+            } else {
+                config.bundle
+            };
+            let mut bundled_entries: BTreeMap<(String, String), ComponentEntry> = BTreeMap::new();
             #[allow(unused_mut)]
             let mut pkg_published_paths: BTreeMap<ResourcePath, PathBuf> = BTreeMap::new();
             let rendering = notist::progress::Span::stage("site.render", || {
@@ -1295,29 +1319,55 @@ pub(crate) fn build<R: Resources + Send>(
                                 .and_then(|env| env.resolve_component(module_rel, name));
                             #[cfg(not(target_arch = "wasm32"))]
                             if let Some((comps, comp)) = pkg_match {
-                                let pkg_assets = comps
-                                    .collect_assets_for(&[comp.name.as_str()])
-                                    .map_err(Error::Message)?;
-                                if let Some(files) = &comps.files {
-                                    for (pkg_rel, mount_rel) in pkg_assets {
-                                        let out_path = PathBuf::from(&mount_rel);
-                                        if publish_plan
-                                            .claim(
-                                                &out_path,
-                                                notist::PublishOwner::ComponentAsset {
-                                                    component: comp.name.clone(),
-                                                    source: pkg_rel.clone(),
-                                                },
-                                                format!("pkg:{}/{}", comps.pkg_id.as_str(), pkg_rel),
-                                            )
-                                            .map_err(Error::Message)?
-                                        {
-                                            let bytes = files
-                                                .read(&pkg_rel)
-                                                .map_err(|e| Error::Message(e.to_string()))?;
-                                            assets.generated(out_path, bytes.to_vec())?;
+                                if effective_bundle == BundleMode::Raw {
+                                    let pkg_assets = comps
+                                        .collect_assets_for(&[comp.name.as_str()])
+                                        .map_err(Error::Message)?;
+                                    if let Some(files) = &comps.files {
+                                        for (pkg_rel, mount_rel) in pkg_assets {
+                                            let out_path = PathBuf::from(&mount_rel);
+                                            if publish_plan
+                                                .claim(
+                                                    &out_path,
+                                                    notist::PublishOwner::ComponentAsset {
+                                                        component: comp.name.clone(),
+                                                        source: pkg_rel.clone(),
+                                                    },
+                                                    format!("pkg:{}/{}", comps.pkg_id.as_str(), pkg_rel),
+                                                )
+                                                .map_err(Error::Message)?
+                                            {
+                                                let bytes = files
+                                                    .read(&pkg_rel)
+                                                    .map_err(|e| Error::Message(e.to_string()))?;
+                                                assets.generated(out_path, bytes.to_vec())?;
+                                            }
                                         }
                                     }
+                                } else {
+                                    let mut root = comps.fs_root.clone().ok_or_else(|| {
+                                        Error::Message(format!(
+                                            "cannot bundle component `{module_rel}::{name}`: missing filesystem package root"
+                                        ))
+                                    })?;
+                                    if let Some(dir) = &comp.pkg_asset_dir {
+                                        root.push(dir);
+                                    }
+                                    let entry = comp.fs_entry_path.clone().ok_or_else(|| {
+                                        Error::Message(format!(
+                                            "cannot bundle component `{module_rel}::{name}`: missing filesystem entry path"
+                                        ))
+                                    })?;
+                                    bundled_entries.insert(
+                                        key.clone(),
+                                        ComponentEntry {
+                                            tag: comp.tag.clone(),
+                                            module: module_rel.clone(),
+                                            name: name.clone(),
+                                            root,
+                                            entry,
+                                        },
+                                    );
                                 }
                                 let entry_out = PathBuf::from(&comp.mount_entry_rel);
                                 publish_plan
@@ -1336,15 +1386,35 @@ pub(crate) fn build<R: Resources + Send>(
                                 .iter()
                                 .find(|f| f.virtual_path == *module_rel)
                                 .map(|f| f.path.as_path());
-                            if let Some((tag, entry_out)) = resolve_ssg_web_component(
-                                vault.resources(),
-                                &vroot,
-                                module_rel,
-                                module_fs_override,
-                                name,
-                                &mut assets,
-                                &mut publish_plan,
-                            )? {
+                            if effective_bundle == BundleMode::Raw {
+                                if let Some((tag, entry_out)) = resolve_ssg_web_component(
+                                    vault.resources(),
+                                    &vroot,
+                                    module_rel,
+                                    module_fs_override,
+                                    name,
+                                    &mut assets,
+                                    &mut publish_plan,
+                                )? {
+                                    publish_plan
+                                        .register_component(
+                                            module_rel.clone(),
+                                            name.clone(),
+                                            tag.clone(),
+                                            entry_out,
+                                        )
+                                        .map_err(Error::Message)?;
+                                    page_web_components.insert(key, tag);
+                                }
+                            } else if let Some((tag, entry_fs, entry_out)) =
+                                locate_ssg_web_component(
+                                    vault.resources(),
+                                    &vroot,
+                                    module_rel,
+                                    module_fs_override,
+                                    name,
+                                )?
+                            {
                                 publish_plan
                                     .register_component(
                                         module_rel.clone(),
@@ -1353,6 +1423,16 @@ pub(crate) fn build<R: Resources + Send>(
                                         entry_out,
                                     )
                                     .map_err(Error::Message)?;
+                                bundled_entries.insert(
+                                    key.clone(),
+                                    ComponentEntry {
+                                        tag: tag.clone(),
+                                        module: module_rel.clone(),
+                                        name: name.clone(),
+                                        root: vroot.clone(),
+                                        entry: entry_fs,
+                                    },
+                                );
                                 page_web_components.insert(key, tag);
                             }
                         }
@@ -1372,9 +1452,29 @@ pub(crate) fn build<R: Resources + Send>(
             }
             if !publish_plan.is_components_empty() {
                 let component_path = PathBuf::from("_notist/components.js");
-                let registrations = publish_plan
-                    .generate_component_script(&component_path)
-                    .map_err(Error::Message)?;
+                let script = if effective_bundle == BundleMode::Raw {
+                    publish_plan
+                        .generate_component_script(&component_path)
+                        .map_err(Error::Message)?
+                } else {
+                    let bundler = bundler.ok_or_else(|| {
+                        Error::Message(format!(
+                            "site bundle mode `{}` requires a host component bundler",
+                            effective_bundle.as_str()
+                        ))
+                    })?;
+                    let entries: Vec<ComponentEntry> = bundled_entries.into_values().collect();
+                    let bundled = notist::progress::run_stage(
+                        "site.bundle",
+                        || format!("Bundle {} component(s) ({})", entries.len(), effective_bundle),
+                        || bundler.bundle(effective_bundle, &entries).map_err(Error::Message),
+                    )?;
+                    for input in &bundled.inputs {
+                        vault.resources().observe_external(input);
+                    }
+                    bundle_warnings.extend(bundled.warnings);
+                    bundled.code
+                };
                 publish_plan
                     .claim(
                         &component_path,
@@ -1384,7 +1484,7 @@ pub(crate) fn build<R: Resources + Send>(
                         "generated:_notist/components.js",
                     )
                     .map_err(Error::Message)?;
-                assets.generated(component_path, registrations.into_bytes())?;
+                assets.generated(component_path, script.into_bytes())?;
             }
 
             // Parallel link resolution and HTML splicing across all CPU cores.
@@ -1493,13 +1593,14 @@ pub(crate) fn build<R: Resources + Send>(
             });
             let engine = templates::load(vault.resources(), config)?;
             let dirs = directories(&pages, &source_dirs, &content);
-            let values = TemplateContext::new(config, &pages, &dirs, &data)?;
+            let values = TemplateContext::new(config, effective_bundle, &pages, &dirs, &data)?;
             let rendered = render_templates(
                 &engine,
                 config,
                 &pages,
                 &values,
                 &components,
+                effective_bundle != BundleMode::Iife,
                 &highlight_css,
                 executor,
             )?;
@@ -1511,11 +1612,42 @@ pub(crate) fn build<R: Resources + Send>(
                 files: assets.finish()?,
                 pages,
                 warnings,
+                bundle_warnings,
                 diagnostics,
                 data,
             })
         },
     )
+}
+
+/// Locate a local convention Web Component (`<dir>/<name>.js` or `<dir>/<name>/index.js`)
+/// without copying raw files (used when a host bundler will bundle it).
+fn locate_ssg_web_component<R: Resources>(
+    resources: &R,
+    vroot: &Path,
+    module_rel: &str,
+    module_fs_override: Option<&Path>,
+    name: &str,
+) -> Result<Option<(String, PathBuf, PathBuf)>, Error> {
+    let module_fs = module_fs_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| vroot.join(module_rel));
+    let Some(module_dir) = module_fs.parent() else {
+        return Ok(None);
+    };
+    let single_file = module_dir.join(format!("{name}.js"));
+    let dir_entry = module_dir.join(name).join("index.js");
+    let mod_rel_dir = Path::new(module_rel).parent().unwrap_or(Path::new(""));
+    let out_base = PathBuf::from("_notist/components").join(mod_rel_dir);
+    let (entry_fs, entry_out) = if resources.kind(&single_file)? == Some(ResourceKind::File) {
+        (single_file, out_base.join(format!("{name}.js")))
+    } else if resources.kind(&dir_entry)? == Some(ResourceKind::File) {
+        (dir_entry, out_base.join(name).join("index.js"))
+    } else {
+        return Ok(None);
+    };
+    let tag = notist_html::web_component_tag(module_rel, name);
+    Ok(Some((tag, entry_fs, entry_out)))
 }
 
 /// Resolve an SSG-only Web Component entry (`<dir>/<name>.js` or `<dir>/<name>/index.js`)
@@ -1924,8 +2056,14 @@ mod tests {
             ],
             content,
         );
-        let mut values =
-            TemplateContext::new(&SiteConfig::default(), &pages, &dirs, &BTreeMap::new()).unwrap();
+        let mut values = TemplateContext::new(
+            &SiteConfig::default(),
+            BundleMode::Raw,
+            &pages,
+            &dirs,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         values.context.insert_value("page", values.pages[0].clone());
         values
             .context
@@ -1967,6 +2105,7 @@ mod tests {
     fn template_context_accepts_an_empty_generated_site() {
         let values = TemplateContext::new(
             &SiteConfig::default(),
+            BundleMode::Raw,
             &[],
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -2000,7 +2139,9 @@ mod tests {
             .collect();
         let config = SiteConfig::default();
         let dirs = directories(&pages, &[content.into()], content);
-        let values = TemplateContext::new(&config, &pages, &dirs, &BTreeMap::new()).unwrap();
+        let values =
+            TemplateContext::new(&config, BundleMode::Raw, &pages, &dirs, &BTreeMap::new())
+                .unwrap();
         let mut engine = tera::Tera::default();
         engine.add_raw_template("page", "{{page.title}}|{{page.html | safe}}|{{directory.pages | length}}|{{site.pages | length}}").unwrap();
         let components = BTreeMap::new();
@@ -2011,6 +2152,7 @@ mod tests {
             &pages,
             &values,
             &components,
+            true,
             highlight,
             &serial_executor,
         )
@@ -2023,6 +2165,7 @@ mod tests {
                 &pages,
                 &values,
                 &components,
+                true,
                 highlight,
                 &parallel_executor,
             )
@@ -2060,6 +2203,7 @@ mod tests {
             &invalid,
             &values,
             &components,
+            true,
             highlight,
             &serial_executor,
         )
@@ -2071,6 +2215,7 @@ mod tests {
             &invalid,
             &values,
             &components,
+            true,
             highlight,
             &parallel_executor,
         )

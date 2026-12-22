@@ -107,7 +107,7 @@ fn assemble(
     target: &super::package::Package,
     executor: &Arc<notist::Executor>,
 ) -> Result<Build, (Error, BTreeSet<PathBuf>)> {
-    super::runner::assemble(target, true, executor)
+    super::runner::assemble(target, true, executor, None)
         .map(|b| Build {
             artifact: BuildOutput {
                 pages: b.artifact.pages.len(),
@@ -115,7 +115,7 @@ fn assemble(
                     .artifact
                     .pages
                     .iter()
-                    .find(|p| p.route.url == "/")
+                    .find(|p| p.route.url == "/" || p.route.output == Path::new("index.html"))
                     .or_else(|| b.artifact.pages.first())
                     .map(|p| p.route.url.clone()),
                 files: b.artifact.files,

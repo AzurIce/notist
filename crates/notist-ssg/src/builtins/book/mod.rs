@@ -219,8 +219,10 @@ impl SiteExtension for Book {
             validate(entries, pages)?;
         }
         let layout = match entries {
-            Some(entries) => layout::Layout::declared(entries, pages),
-            None => layout::Layout::new(&context.config.title, pages),
+            Some(entries) => {
+                layout::Layout::declared(entries, pages, context.config.directory_urls)
+            }
+            None => layout::Layout::new(&context.config.title, pages, context.config.directory_urls),
         };
         let mut metadata = BTreeMap::new();
         for page in pages {

@@ -90,7 +90,7 @@ impl Filter<&str, Result<String, tera::Error>> for Highlight {
 }
 
 pub(crate) fn load(resources: &impl Resources, config: &SiteConfig) -> Result<Tera, Error> {
-    let mut templates: BTreeMap<String, String> = BTreeMap::from([("page".into(), "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">{% if page.description %}<meta name=\"description\" content=\"{{page.description}}\">{% endif %}<title>{{page.title}} · {{site.title}}</title><link rel=\"stylesheet\" href=\"{{assets.highlight}}\"></head><body><main>{{page.html | safe}}</main>{% if assets.components %}<script type=\"module\" src=\"{{assets.components}}\"></script>{% endif %}</body></html>".into())]);
+    let mut templates: BTreeMap<String, String> = BTreeMap::from([("page".into(), "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">{% if page.description %}<meta name=\"description\" content=\"{{page.description}}\">{% endif %}<title>{{page.title}} · {{site.title}}</title><link rel=\"stylesheet\" href=\"{{assets.highlight}}\"></head><body><main>{{page.html | safe}}</main>{% if assets.components %}{% if assets.components_module %}<script type=\"module\" src=\"{{assets.components}}\"></script>{% else %}<script defer src=\"{{assets.components}}\"></script>{% endif %}{% endif %}</body></html>".into())]);
     let mut directories = vec![];
     if let Some(theme) = &config.theme {
         if crate::themes::is_builtin(theme) {

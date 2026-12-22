@@ -1,6 +1,8 @@
 //! Site assembly and diagnostic emission for one `Notist.toml` package.
 use super::{package::Package, publish::publish};
-use crate::{BuildOutput, Builder, Diagnostic, Error, SourceDiagnostic, Vault};
+use crate::{
+    BuildOutput, Builder, BundleMode, ComponentBundler, Diagnostic, Error, SourceDiagnostic, Vault,
+};
 use codespan_reporting::diagnostic::{Diagnostic as ReportDiagnostic, Label, Severity};
 use codespan_reporting::files::SimpleFile;
 use codespan_reporting::term::termcolor::{ColorChoice, StandardStream, WriteColor};
@@ -33,6 +35,7 @@ pub(super) fn assemble(
     target: &Package,
     preview: bool,
     executor: &Arc<notist::Executor>,
+    bundler: Option<&Arc<dyn ComponentBundler>>,
 ) -> Result<Build, (Error, BTreeSet<PathBuf>)> {
     let prepared = notist::progress::run_stage(
         "host.configuration",
@@ -43,6 +46,7 @@ pub(super) fn assemble(
     let mut options = prepared.options;
     if preview {
         options.base_url = "/".into();
+        options.bundle = BundleMode::Raw;
     }
     let mut vault = Vault::new(prepared.files);
     let mut builder = Builder::default()
@@ -50,6 +54,11 @@ pub(super) fn assemble(
         .with_resolved_replacements(prepared.resolved_replacements);
     if let Some(pkg_env) = prepared.packages {
         builder = builder.with_packages(pkg_env);
+    }
+    if !preview
+        && let Some(bundler) = bundler
+    {
+        builder = builder.with_component_bundler(bundler.clone());
     }
     let result = if preview {
         builder.serve(&mut vault, &options)
@@ -66,15 +75,26 @@ pub(super) fn assemble(
         .map_err(|e| (e, observed))
 }
 
-pub(super) fn check_package(target: &Package, executor: &Arc<notist::Executor>) -> ExitCode {
+fn emit_bundle_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+}
+
+pub(super) fn check_package(
+    target: &Package,
+    executor: &Arc<notist::Executor>,
+    bundler: Option<&Arc<dyn ComponentBundler>>,
+) -> ExitCode {
     let result = notist::progress::run_stage(
         "host.check",
         || format!("Check {}", target.name),
-        || assemble(target, false, executor).map_err(|(e, _)| e),
+        || assemble(target, false, executor, bundler).map_err(|(e, _)| e),
     );
     match result {
         Ok(result) => {
             emit_source_diagnostics(&result.artifact.warnings, Severity::Warning);
+            emit_bundle_warnings(&result.artifact.bundle_warnings);
             println!(
                 "checked {} pages ({})",
                 result.artifact.pages.len(),
@@ -93,12 +113,16 @@ pub(super) fn check_package(target: &Package, executor: &Arc<notist::Executor>) 
     }
 }
 
-pub(super) fn build_package(target: &Package, executor: &Arc<notist::Executor>) -> ExitCode {
+pub(super) fn build_package(
+    target: &Package,
+    executor: &Arc<notist::Executor>,
+    bundler: Option<&Arc<dyn ComponentBundler>>,
+) -> ExitCode {
     let result = notist::progress::run_stage(
         "host.build",
         || format!("Build {}", target.name),
         || {
-            let result = assemble(target, false, executor).map_err(|(e, _)| e)?;
+            let result = assemble(target, false, executor, bundler).map_err(|(e, _)| e)?;
             notist::progress::run_stage(
                 "host.publish",
                 || "Publish files".into(),
@@ -110,6 +134,7 @@ pub(super) fn build_package(target: &Package, executor: &Arc<notist::Executor>) 
     match result {
         Ok(result) => {
             emit_source_diagnostics(&result.artifact.warnings, Severity::Warning);
+            emit_bundle_warnings(&result.artifact.bundle_warnings);
             println!(
                 "{} pages → {}",
                 result.artifact.pages.len(),

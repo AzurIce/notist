@@ -863,3 +863,115 @@ fn bundle_mode_invokes_host_bundler_emits_expected_script_tags_and_serve_stays_r
     );
     assert!(no_comp_ok.is_ok());
 }
+
+#[test]
+fn numeric_json_values_render_identically_across_data_params_attrs_extensions_and_to_json() {
+    use notist_ssg::extensions::{SiteContext, SiteExtension, TemplateInput};
+
+    #[derive(Debug, Clone)]
+    struct GalleryData;
+
+    impl SiteExtension for GalleryData {
+        fn name(&self) -> &str {
+            "gallery-data"
+        }
+
+        fn before_template(
+            &mut self,
+            _context: &SiteContext<'_>,
+            input: &mut TemplateInput<'_>,
+        ) -> Result<(), notist_ssg::Error> {
+            input.data.insert(
+                "blog".into(),
+                serde_json::from_str(
+                    r#"{
+                        "categories": [
+                            {
+                                "count": 306,
+                                "images": [
+                                    {"exposure": -0.5, "height": 1080, "rating": 5, "title": "Sunset", "width": 1920}
+                                ],
+                                "name": "VRChat"
+                            }
+                        ]
+                    }"#,
+                )
+                .unwrap(),
+            );
+            Ok(())
+        }
+    }
+
+    let mut host = vault(&[
+        (
+            "content/index.md",
+            "@!{ rating: 5, width: 1920, delta: -7, ratio: 1.5, counts: (42, 99) }\n# Gallery",
+        ),
+        (
+            "data/gallery.json",
+            r#"{"closing":"</script>","height":1080,"neg":-3,"ratio":1.25,"width":1920}"#,
+        ),
+        (
+            "data/metrics.toml",
+            "total = 306\noffset = -12\nscale = 2.5\n",
+        ),
+        (
+            "templates/page.tera",
+            concat!(
+                "{% set img = site.data.blog.categories[0].images[0] %}",
+                "<img width=\"{{img.width}}\" height=\"{{img.height}}\" data-rating=\"{{img.rating}}\" data-exposure=\"{{img.exposure}}\">",
+                "|count={{site.data.blog.categories[0].count}}",
+                "|sum={{img.width + img.height}}",
+                "|cmp={% if img.width == 1920 and img.height > 0 and site.data.gallery.neg < 0 %}yes{% endif %}",
+                "|toml={{site.data.metrics.total}},{{site.data.metrics.offset}},{{site.data.metrics.scale}}",
+                "|param={{site.params.limit}},{{site.params.offset}},{{site.params.factor}}",
+                "|attr={{page.attrs.width}},{{page.attrs.delta}},{{page.attrs.ratio}},{{page.attrs.counts[0]}}",
+                "|json={{site.data.gallery | to_json}}",
+                "|ext={{site.data.blog.categories[0] | json_encode}}",
+                "|params_json={{site.params | to_json}}",
+                "|attrs_json={{page.attrs | to_json}}",
+            ),
+        ),
+    ]);
+
+    let mut config = SiteConfig::default();
+    config.params.insert("limit".into(), serde_json::json!(25));
+    config.params.insert("offset".into(), serde_json::json!(-5));
+    config
+        .params
+        .insert("factor".into(), serde_json::json!(0.75));
+
+    let site = Builder::default()
+        .with_extension(GalleryData)
+        .build(&mut host, &config)
+        .unwrap();
+    let output = html(&site, "index.html");
+    assert!(
+        !output.contains("$serde_json::private::Number"),
+        "output leaked serde_json arbitrary_precision wrapper: {output}"
+    );
+    assert!(
+        output.contains(r#"<img width="1920" height="1080" data-rating="5" data-exposure="-0.5">"#),
+        "{output}"
+    );
+    assert!(
+        output.contains("|count=306|sum=3000|cmp=yes|toml=306,-12,2.5|param=25,-5,0.75|attr=1920,-7,1.5,42|"),
+        "{output}"
+    );
+    assert!(
+        output.contains(r#"|json={"closing":"<\/script>","height":1080,"neg":-3,"ratio":1.25,"width":1920}"#),
+        "{output}"
+    );
+    assert!(
+        output.contains(r#"|ext={"count":306,"images":[{"exposure":-0.5,"height":1080,"rating":5,"title":"Sunset","width":1920}],"name":"VRChat"}"#),
+        "{output}"
+    );
+    assert!(
+        output.contains(r#"|params_json={"factor":0.75,"limit":25,"offset":-5}"#),
+        "{output}"
+    );
+    assert!(
+        output.contains(r#"|attrs_json={"counts":[42,99],"delta":-7,"rating":5,"ratio":1.5,"width":1920}"#),
+        "{output}"
+    );
+}

@@ -456,3 +456,46 @@ fn command_exit_and_extra_output_are_checked_before_build_success() {
         .unwrap_err();
     assert!(error.to_string().contains("cannot start command"));
 }
+
+#[test]
+fn command_before_template_numbers_render_natively_and_encode_as_json_numbers() {
+    let root = tempfile::tempdir().unwrap();
+    let config = setup(
+        root.path(),
+        r#"
+import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    response = dict(version=2, event=r['event'])
+    if r['event'] == 'before_template':
+        response['data'] = {
+            'gallery': {
+                'count': 306,
+                'photo': {'height': 1080, 'offset': -4, 'rating': 5, 'ratio': 1.75, 'width': 1920}
+            }
+        }
+    print(json.dumps(response, sort_keys=True), flush=True)
+"#,
+    );
+    fs::write(
+        root.path().join("templates/page.tera"),
+        concat!(
+            "{% set p = site.data.gallery.photo %}",
+            "w={{p.width}};h={{p.height}};r={{p.rating}};o={{p.offset}};f={{p.ratio}};c={{site.data.gallery.count}};",
+            "area={{p.width * p.height}};json={{site.data.gallery | to_json}}",
+        ),
+    )
+    .unwrap();
+    let site = Builder::default()
+        .build(&mut Vault::new(FsResources::new(root.path())), &config)
+        .unwrap();
+    let html = String::from_utf8(site.files[Path::new("index.html")].clone()).unwrap();
+    assert!(
+        !html.contains("$serde_json::private::Number"),
+        "command before_template leaked arbitrary_precision number wrapper: {html}"
+    );
+    assert_eq!(
+        html,
+        r#"w=1920;h=1080;r=5;o=-4;f=1.75;c=306;area=2073600;json={"count":306,"photo":{"height":1080,"offset":-4,"rating":5,"ratio":1.75,"width":1920}}"#
+    );
+}

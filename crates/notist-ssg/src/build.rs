@@ -63,9 +63,8 @@ impl TemplateContext {
 
         let pages: Vec<_> = pages
             .iter()
-            .map(Value::try_from_serializable)
-            .collect::<Result<_, _>>()
-            .map_err(|e| Error::Message(e.to_string()))?;
+            .map(templates::page_to_value)
+            .collect::<Result<_, _>>()?;
         let directories: BTreeMap<_, _> = directories
             .iter()
             .map(|(key, directory)| {
@@ -108,15 +107,8 @@ impl TemplateContext {
             ("bundle", Value::from(bundle_mode.as_str())),
             ("pages", Value::from(pages.clone())),
             ("directories", Value::from(directories.clone())),
-            (
-                "params",
-                Value::try_from_serializable(&config.params)
-                    .map_err(|e| Error::Message(e.to_string()))?,
-            ),
-            (
-                "data",
-                Value::try_from_serializable(data).map_err(|e| Error::Message(e.to_string()))?,
-            ),
+            ("params", templates::json_map_to_value(&config.params)?),
+            ("data", templates::json_map_to_value(data)?),
         ]));
         let mut context = tera::Context::new();
         context.insert_value("site", site);

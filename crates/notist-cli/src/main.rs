@@ -49,10 +49,6 @@ struct Cli {
     /// Show detailed, tree-shaped build progress on stderr
     #[arg(short, long, global = true)]
     verbose: bool,
-    /// Maximum build workers shared by all stages (default: available CPUs)
-    #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
-    #[arg(short = 'j', long, global = true, value_name = "N")]
-    jobs: Option<std::num::NonZeroUsize>,
     #[command(subcommand)]
     command: Command,
     /// Use this Notist.toml instead of automatic configuration discovery
@@ -64,16 +60,96 @@ struct Cli {
     /// Use cached packages and Notist.lock only, without invoking network git commands
     #[arg(long, global = true)]
     offline: bool,
-    /// Define a site template parameter, exposed as site.params.KEY
-    #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
-    #[arg(short = 'D', long = "define", global = true, value_name = "KEY=VALUE")]
-    defines: Vec<String>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build the current package's site
+    /// Build and preview static sites
     #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+    Ssg(SsgArgs),
+    /// Check a document or directory using the same static analyzer as `notist lsp`
+    Check {
+        /// File or directory to check (defaults to the current directory)
+        file: Option<PathBuf>,
+    },
+    /// Print the lossless CST
+    Cst { file: PathBuf },
+    /// Print the desugared core tree
+    Core { file: PathBuf },
+    /// Print the JSON analysis (tree + ast + core + diagnostics)
+    Json { file: PathBuf },
+    /// Select elements by id, tag, ctor, function or level, JSON out
+    Query { file: PathBuf, selector: String },
+    /// Present a document or export a standalone slide deck
+    #[cfg(not(target_arch = "wasm32"))]
+    #[command(subcommand, alias = "slides")]
+    Slide(slide::Command),
+    /// Build HTML and the used component resources
+    Html {
+        file: PathBuf,
+        #[arg(long, default_value = "target/notist-html")]
+        out_dir: PathBuf,
+        /// Bundle components as a classic IIFE script compatible with file:// (shorthand for --bundle iife)
+        #[arg(long)]
+        portable: bool,
+        /// Component bundle format (default: esm)
+        #[arg(long, value_enum)]
+        bundle: Option<HtmlBundleMode>,
+    },
+    /// Fetch git dependencies declared in Notist.toml and write/update Notist.lock
+    Fetch,
+    /// Update git dependencies in Notist.lock (optionally restricted to selected aliases)
+    Update {
+        /// Optional dependency aliases or package names to update (defaults to all)
+        packages: Vec<String>,
+    },
+    /// Run the language server over stdio
+    #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
+    Lsp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum HtmlBundleMode {
+    Esm,
+    Iife,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CliBundleMode {
+    Raw,
+    Esm,
+    Iife,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+impl From<CliBundleMode> for notist_ssg::BundleMode {
+    fn from(mode: CliBundleMode) -> Self {
+        match mode {
+            CliBundleMode::Raw => Self::Raw,
+            CliBundleMode::Esm => Self::Esm,
+            CliBundleMode::Iife => Self::Iife,
+        }
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+#[derive(Args)]
+struct SsgArgs {
+    /// Maximum build workers shared by all stages (default: available CPUs)
+    #[arg(short = 'j', long, global = true, value_name = "N")]
+    jobs: Option<std::num::NonZeroUsize>,
+    /// Define a site template parameter, exposed as site.params.KEY
+    #[arg(short = 'D', long = "define", global = true, value_name = "KEY=VALUE")]
+    defines: Vec<String>,
+    #[command(subcommand)]
+    command: SsgCommand,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
+#[derive(Subcommand)]
+enum SsgCommand {
+    /// Build the current package's site
     Build {
         /// Build every workspace package that declares a site
         #[arg(long)]
@@ -90,9 +166,20 @@ enum Command {
         /// Include pages annotated with `@!Page { draft: true }`
         #[arg(long)]
         drafts: bool,
+        /// Build a file://-ready offline site (base_url=relative, directory_urls=false, bundle=iife)
+        #[arg(long)]
+        portable: bool,
+        /// Override [site].base_url (HTTP(S) URL, root-relative path, or "relative")
+        #[arg(long, value_name = "URL|relative")]
+        base_url: Option<String>,
+        /// Override [site].directory_urls (true or false)
+        #[arg(long, value_name = "BOOL")]
+        directory_urls: Option<bool>,
+        /// Override [site].bundle (raw, esm, or iife)
+        #[arg(long, value_enum)]
+        bundle: Option<CliBundleMode>,
     },
     /// Preview the current package's site
-    #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
     Serve {
         /// Select a workspace package by name
         #[arg(short = 'p', long = "package")]
@@ -108,39 +195,6 @@ enum Command {
         #[arg(long)]
         drafts: bool,
     },
-    /// Check a document or directory using the same static analyzer as `notist lsp`
-    Check {
-        /// File or directory to check (defaults to the current directory)
-        file: Option<PathBuf>,
-    },
-    /// Print the lossless CST
-    Cst { file: PathBuf },
-    /// Print the desugared core tree
-    Core { file: PathBuf },
-    /// Print the JSON analysis (tree + ast + core + diagnostics)
-    Json { file: PathBuf },
-    /// Select elements by id, tag, ctor, function or level, JSON out
-    Query { file: PathBuf, selector: String },
-    /// Present a document or export a standalone slide deck
-    #[cfg(not(target_arch = "wasm32"))]
-    #[command(subcommand)]
-    Slide(slide::Command),
-    /// Build HTML and the used component resources
-    Html {
-        file: PathBuf,
-        #[arg(long, default_value = "target/notist-html")]
-        out_dir: PathBuf,
-    },
-    /// Fetch git dependencies declared in Notist.toml and write/update Notist.lock
-    Fetch,
-    /// Update git dependencies in Notist.lock (optionally restricted to selected aliases)
-    Update {
-        /// Optional dependency aliases or package names to update (defaults to all)
-        packages: Vec<String>,
-    },
-    /// Run the language server over stdio
-    #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
-    Lsp,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "ssg"))]
@@ -161,25 +215,44 @@ struct ListenOptions {
 mod jobs_tests {
     use super::*;
 
+    fn ssg_args(args: &[&str]) -> SsgArgs {
+        match Cli::try_parse_from(args).unwrap().command {
+            Command::Ssg(ssg) => ssg,
+            _ => panic!("expected `notist ssg` command"),
+        }
+    }
+
     #[test]
-    fn jobs_is_global_and_uses_one_positive_value() {
+    fn jobs_and_define_are_ssg_scoped_and_validated() {
         for args in [
-            vec!["notist", "-j", "3", "build"],
-            vec!["notist", "build", "--jobs", "3"],
-            vec!["notist", "serve", "-j3"],
-            vec!["notist", "-j3", "build", "--workspace"],
+            vec!["notist", "ssg", "-j", "3", "build"],
+            vec!["notist", "ssg", "build", "--jobs", "3"],
+            vec!["notist", "ssg", "serve", "-j3"],
+            vec!["notist", "ssg", "-j3", "build", "--workspace"],
         ] {
-            assert_eq!(Cli::try_parse_from(args).unwrap().jobs.unwrap().get(), 3);
+            assert_eq!(ssg_args(&args).jobs.unwrap().get(), 3);
         }
-        assert!(
-            Cli::try_parse_from(["notist", "build"])
-                .unwrap()
-                .jobs
-                .is_none()
-        );
+        assert!(ssg_args(&["notist", "ssg", "build"]).jobs.is_none());
         for value in ["0", "-1", "invalid"] {
-            assert!(Cli::try_parse_from(["notist", "build", "--jobs", value]).is_err());
+            assert!(Cli::try_parse_from(["notist", "ssg", "build", "--jobs", value]).is_err());
         }
+        assert_eq!(
+            ssg_args(&["notist", "ssg", "-D", "a=1", "--define", "b=2", "build"]).defines,
+            vec!["a=1".to_string(), "b=2".to_string()]
+        );
+        assert_eq!(
+            ssg_args(&["notist", "ssg", "build", "-D", "a=1", "--define", "b=2"]).defines,
+            vec!["a=1".to_string(), "b=2".to_string()]
+        );
+        assert_eq!(
+            ssg_args(&["notist", "ssg", "serve", "-D", "target=pages"]).defines,
+            vec!["target=pages".to_string()]
+        );
+        assert!(Cli::try_parse_from(["notist", "build"]).is_err());
+        assert!(Cli::try_parse_from(["notist", "serve"]).is_err());
+        assert!(Cli::try_parse_from(["notist", "-D", "a=1", "check"]).is_err());
+        assert!(Cli::try_parse_from(["notist", "slide", "build", "talk.md"]).is_ok());
+        assert!(Cli::try_parse_from(["notist", "slides", "build", "talk.md"]).is_ok());
     }
 
     #[test]
@@ -189,6 +262,78 @@ mod jobs_tests {
         assert_eq!(format_version("0.1.0", Some("   ")), "0.1.0");
         assert_eq!(format_version("0.1.0", Some("02bcb89")), "0.1.0 (02bcb89)");
     }
+
+    #[test]
+    fn ssg_build_portable_and_orthogonal_flags_parse() {
+        let parsed = ssg_args(&[
+            "notist",
+            "ssg",
+            "build",
+            "--portable",
+            "--base-url",
+            "/sub/",
+            "--directory-urls",
+            "true",
+            "--bundle",
+            "esm",
+        ]);
+        match parsed.command {
+            SsgCommand::Build {
+                portable,
+                base_url,
+                directory_urls,
+                bundle,
+                ..
+            } => {
+                assert!(portable);
+                assert_eq!(base_url.as_deref(), Some("/sub/"));
+                assert_eq!(directory_urls, Some(true));
+                assert_eq!(bundle, Some(CliBundleMode::Esm));
+            }
+            _ => panic!("expected build"),
+        }
+
+        let parsed = ssg_args(&["notist", "ssg", "build", "--directory-urls=false", "--bundle=iife"]);
+        match parsed.command {
+            SsgCommand::Build {
+                portable,
+                base_url,
+                directory_urls,
+                bundle,
+                ..
+            } => {
+                assert!(!portable);
+                assert!(base_url.is_none());
+                assert_eq!(directory_urls, Some(false));
+                assert_eq!(bundle, Some(CliBundleMode::Iife));
+            }
+            _ => panic!("expected build"),
+        }
+
+        assert!(Cli::try_parse_from(["notist", "ssg", "build", "--bundle", "invalid"]).is_err());
+
+        match Cli::try_parse_from(["notist", "html", "doc.md", "--portable"]).unwrap().command {
+            Command::Html {
+                portable, bundle, ..
+            } => {
+                assert!(portable);
+                assert!(bundle.is_none());
+            }
+            _ => panic!("expected html"),
+        }
+        match Cli::try_parse_from(["notist", "html", "doc.md", "--bundle", "iife"])
+            .unwrap()
+            .command
+        {
+            Command::Html {
+                portable, bundle, ..
+            } => {
+                assert!(!portable);
+                assert_eq!(bundle, Some(HtmlBundleMode::Iife));
+            }
+            _ => panic!("expected html"),
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -196,7 +341,13 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     progress::observe(cli.verbose, || {
         #[cfg(feature = "ssg")]
-        let is_serve = matches!(&cli.command, Command::Serve { .. });
+        let is_serve = matches!(
+            &cli.command,
+            Command::Ssg(SsgArgs {
+                command: SsgCommand::Serve { .. },
+                ..
+            })
+        );
         #[cfg(not(feature = "ssg"))]
         let is_serve = false;
         if cli.timings.is_empty() || is_serve {
@@ -245,75 +396,77 @@ fn definitions(values: &[String]) -> Result<std::collections::BTreeMap<String, S
 fn run(cli: Cli) -> ExitCode {
     let config = cli.config.as_deref();
     let evaluate = cli.eval;
-    #[cfg(feature = "ssg")]
-    let params = match definitions(&cli.defines) {
-        Ok(params) => params,
-        Err(error) => {
-            eprintln!("{error}");
-            return ExitCode::FAILURE;
-        }
-    };
     match cli.command {
         #[cfg(feature = "ssg")]
-        Command::Build {
-            out_dir,
-            workspace,
-            packages,
-            dry_run,
-            drafts,
-        } => {
-            if dry_run {
-                notist_ssg::host::check_with_site_options(
-                    config,
-                    workspace,
-                    &packages,
-                    cli.jobs,
-                    &params,
-                    cli.offline,
-                    drafts,
-                )
-            } else {
-                notist_ssg::host::build_with_site_options(
-                    config,
-                    out_dir.as_deref(),
-                    workspace,
-                    &packages,
-                    cli.jobs,
-                    &params,
-                    cli.offline,
-                    drafts,
-                )
-            }
-        }
-        #[cfg(feature = "ssg")]
-        Command::Serve {
-            package,
-            listen,
-            mounts,
-            no_clear_screen,
-            drafts,
-        } => {
-            let options = notist_ssg::host::ServeOptions {
-                listen: notist_ssg::host::ListenOptions {
-                    host: listen.host,
-                    port: listen.port,
-                    address: listen.address,
-                },
-                mounts,
-                no_clear_screen,
-                verbose: cli.verbose,
-                jobs: cli.jobs,
-                timings: !cli.timings.is_empty(),
-                offline: cli.offline,
-                drafts,
+        Command::Ssg(ssg) => {
+            let params = match definitions(&ssg.defines) {
+                Ok(params) => params,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
             };
-            notist_ssg::host::serve(
-                config,
-                package.as_deref(),
-                &options,
-                &params,
-                |verbose, f| progress::observe(verbose, f),
-            )
+            match ssg.command {
+                SsgCommand::Build {
+                    out_dir,
+                    workspace,
+                    packages,
+                    dry_run,
+                    drafts,
+                    portable,
+                    base_url,
+                    directory_urls,
+                    bundle,
+                } => {
+                    let options = notist_ssg::host::BuildOptions {
+                        output: out_dir,
+                        all: workspace,
+                        names: packages,
+                        jobs: ssg.jobs,
+                        params,
+                        dry_run,
+                        offline: cli.offline,
+                        overrides: notist_ssg::SiteOverrides {
+                            portable,
+                            base_url,
+                            directory_urls,
+                            bundle: bundle.map(Into::into),
+                            drafts,
+                        },
+                        bundler: Some(std::sync::Arc::new(components::SsgComponentBundler)),
+                    };
+                    notist_ssg::host::run_build(config, &options)
+                }
+                SsgCommand::Serve {
+                    package,
+                    listen,
+                    mounts,
+                    no_clear_screen,
+                    drafts,
+                } => {
+                    let options = notist_ssg::host::ServeOptions {
+                        listen: notist_ssg::host::ListenOptions {
+                            host: listen.host,
+                            port: listen.port,
+                            address: listen.address,
+                        },
+                        mounts,
+                        no_clear_screen,
+                        verbose: cli.verbose,
+                        jobs: ssg.jobs,
+                        timings: !cli.timings.is_empty(),
+                        offline: cli.offline,
+                        drafts,
+                    };
+                    notist_ssg::host::serve(
+                        config,
+                        package.as_deref(),
+                        &options,
+                        &params,
+                        |verbose, f| progress::observe(verbose, f),
+                    )
+                }
+            }
         }
         Command::Check { file } => {
             let target = file.as_deref().unwrap_or_else(|| Path::new("."));
@@ -330,7 +483,19 @@ fn run(cli: Cli) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Html { file, out_dir } => render_html_notc(&file, config, &out_dir, cli.offline),
+        Command::Html {
+            file,
+            out_dir,
+            portable,
+            bundle,
+        } => {
+            let mode = bundle.unwrap_or(if portable {
+                HtmlBundleMode::Iife
+            } else {
+                HtmlBundleMode::Esm
+            });
+            render_html_notc(&file, config, &out_dir, cli.offline, mode)
+        }
         Command::Fetch => cmd_fetch(config, cli.offline),
         Command::Update { packages } => cmd_update(config, &packages, cli.offline),
         #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
@@ -372,6 +537,7 @@ fn engine_for_file(
         eprintln!("{err}");
         ExitCode::FAILURE
     })?;
+    #[cfg_attr(not(feature = "ssg"), allow(unused_mut))]
     let mut engine = loaded.context.configure_engine(notist::Engine::fs());
     #[cfg(feature = "ssg")]
     {
@@ -1409,7 +1575,13 @@ impl notist_html::RenderHooks for HtmlCliHooks<'_> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline: bool) -> ExitCode {
+fn render_html_notc(
+    file: &Path,
+    config: Option<&Path>,
+    out_dir: &Path,
+    offline: bool,
+    bundle_mode: HtmlBundleMode,
+) -> ExitCode {
     let Ok((engine, mut loaded_cfg)) = engine_for_file(file, config, offline) else {
         return ExitCode::FAILURE;
     };
@@ -1609,9 +1781,7 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline:
         pkg_env.bind_vroot(vroot);
     }
     let mut web_components = std::collections::BTreeMap::new();
-    let mut js_bundler = if custom_nodes.is_empty() {
-        None
-    } else {
+    let mut js_bundler = if bundle_mode == HtmlBundleMode::Esm && !custom_nodes.is_empty() {
         match bundler::ModuleBundler::new() {
             Ok(b) => Some(b),
             Err(err) => {
@@ -1619,58 +1789,92 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline:
                 return ExitCode::FAILURE;
             }
         }
+    } else {
+        None
     };
+    let mut iife_entries: Vec<components::BundleEntry> = Vec::new();
     for (module_rel, name) in &custom_nodes {
-        let component = match components::build_with(
-            js_bundler.as_mut().expect("bundler initialized"),
-            &compiled,
-            loaded_cfg.packages.as_ref(),
-            module_rel,
-            name,
-        ) {
-            Ok(Some(component)) => component,
-            Ok(None) => continue,
-            Err(err) => {
-                eprintln!("{err:#}");
-                return ExitCode::FAILURE;
+        match bundle_mode {
+            HtmlBundleMode::Esm => {
+                let component = match components::build_with(
+                    js_bundler.as_mut().expect("bundler initialized"),
+                    &compiled,
+                    loaded_cfg.packages.as_ref(),
+                    module_rel,
+                    name,
+                ) {
+                    Ok(Some(component)) => component,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        eprintln!("{err:#}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let components::Component {
+                    tag,
+                    entry,
+                    output: entry_out,
+                    hash: _,
+                    inputs,
+                    code,
+                } = component;
+                input_paths.extend(inputs);
+                match publish_plan.claim(
+                    &entry_out,
+                    notist::PublishOwner::ComponentAsset {
+                        component: name.clone(),
+                        source: entry.display().to_string(),
+                    },
+                    format!("component:{}", entry.display()),
+                ) {
+                    Ok(true) => {
+                        planned_bytes.insert(entry_out.clone(), code.into_bytes());
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                if let Err(err) = publish_plan.register_component(
+                    module_rel.clone(),
+                    name.clone(),
+                    tag.clone(),
+                    entry_out,
+                ) {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+                web_components.insert((module_rel.clone(), name.clone()), tag);
             }
-        };
-        let components::Component {
-            tag,
-            entry,
-            output: entry_out,
-            hash: _,
-            inputs,
-            code,
-        } = component;
-        input_paths.extend(inputs);
-        match publish_plan.claim(
-            &entry_out,
-            notist::PublishOwner::ComponentAsset {
-                component: name.clone(),
-                source: entry.display().to_string(),
-            },
-            format!("component:{}", entry.display()),
-        ) {
-            Ok(true) => {
-                planned_bytes.insert(entry_out.clone(), code.into_bytes());
-            }
-            Ok(false) => {}
-            Err(err) => {
-                eprintln!("{err}");
-                return ExitCode::FAILURE;
+            HtmlBundleMode::Iife => {
+                let (entry, entry_out) = match components::resolve_entry(
+                    &compiled,
+                    loaded_cfg.packages.as_ref(),
+                    module_rel,
+                    name,
+                ) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        eprintln!("{err:#}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let tag = entry.tag.clone();
+                if let Err(err) = publish_plan.register_component(
+                    module_rel.clone(),
+                    name.clone(),
+                    tag.clone(),
+                    entry_out,
+                ) {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+                iife_entries.push(entry);
+                web_components.insert((module_rel.clone(), name.clone()), tag);
             }
         }
-        if let Err(err) = publish_plan.register_component(
-            module_rel.clone(),
-            name.clone(),
-            tag.clone(),
-            entry_out,
-        ) {
-            eprintln!("{err}");
-            return ExitCode::FAILURE;
-        }
-        web_components.insert((module_rel.clone(), name.clone()), tag);
     }
 
     // 3. Typed `ResourcePath` assets (`p"..."`) — fail with source-located error when missing/invalid!
@@ -1787,11 +1991,28 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline:
     let page_script_path = PathBuf::from("_notist/page.js");
     let has_components = !publish_plan.is_components_empty();
     if has_components {
-        let page_registrations = match publish_plan.generate_component_script(&page_script_path) {
-            Ok(js) => js,
-            Err(err) => {
-                eprintln!("{err}");
-                return ExitCode::FAILURE;
+        let page_registrations = match bundle_mode {
+            HtmlBundleMode::Esm => match publish_plan.generate_component_script(&page_script_path) {
+                Ok(js) => js,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            HtmlBundleMode::Iife => {
+                match components::bundle_components(components::BundleFormat::Iife, &iife_entries) {
+                    Ok(bundled) => {
+                        for warning in &bundled.warnings {
+                            eprintln!("warning: {warning}");
+                        }
+                        input_paths.extend(bundled.inputs);
+                        bundled.code
+                    }
+                    Err(err) => {
+                        eprintln!("{err:#}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
         };
         if let Err(err) = publish_plan.claim(
@@ -1829,6 +2050,8 @@ fn render_html_notc(file: &Path, config: Option<&Path>, out_dir: &Path, offline:
     notist_html::render_block_to(&sectioned, &mut hooks, &mut body);
     let script_tag = if !has_components {
         ""
+    } else if bundle_mode == HtmlBundleMode::Iife {
+        "\n<script defer src=\"./_notist/page.js\"></script>"
     } else {
         "\n<script type=\"module\" src=\"./_notist/page.js\"></script>"
     };

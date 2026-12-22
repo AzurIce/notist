@@ -246,7 +246,7 @@ Intro text.
     let address = format!("127.0.0.1:{port}");
     let child = Command::new(notist_bin())
         .current_dir(root)
-        .args(["serve", "--address", &address, "--no-clear-screen"])
+        .args(["ssg", "serve", "--address", &address, "--no-clear-screen"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -290,7 +290,7 @@ fn build_dry_run_validates_site_without_writing_output() {
 
     let ok = Command::new(notist_bin())
         .current_dir(root)
-        .args(["build", "--dry-run"])
+        .args(["ssg", "build", "--dry-run"])
         .output()
         .unwrap();
     assert!(
@@ -305,11 +305,11 @@ fn build_dry_run_validates_site_without_writing_output() {
         "dry-run build must not write site output"
     );
 
-    // Missing embedded image is a site-level error caught by `notist build --dry-run`.
+    // Missing embedded image is a site-level error caught by `notist ssg build --dry-run`.
     write(root, "content/index.md", "# Home\n\n![Missing](./gone.png)\n");
     let bad = Command::new(notist_bin())
         .current_dir(root)
-        .args(["build", "--dry-run"])
+        .args(["ssg", "build", "--dry-run"])
         .output()
         .unwrap();
     assert!(!bad.status.success());

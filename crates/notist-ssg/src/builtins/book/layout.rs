@@ -7,8 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn url(current: &Path, target: &Path) -> String {
-    if target.file_name().is_some_and(|s| s == "index.html") {
+fn url(current: &Path, target: &Path, directory_urls: bool) -> String {
+    if directory_urls && target.file_name().is_some_and(|s| s == "index.html") {
         relative_url(current, target.parent().unwrap(), true)
     } else {
         relative_url(current, target, false)
@@ -73,9 +73,10 @@ fn declared_node(entry: &Entry, pages: &BTreeMap<PathBuf, &Page>) -> Node {
 pub(crate) struct Layout {
     roots: Vec<Node>,
     order: Vec<PathBuf>,
+    directory_urls: bool,
 }
 impl Layout {
-    pub fn new(title: &str, pages: &[Page]) -> Self {
+    pub fn new(title: &str, pages: &[Page], directory_urls: bool) -> Self {
         let mut entry = structure::directory(Path::new(""), pages.iter().map(|page| &page.route));
         if entry.source.is_none() {
             entry.label = Some(title.into());
@@ -85,10 +86,10 @@ impl Layout {
             .map(|page| (page.route.source.clone(), page))
             .collect();
         let root = declared_node(&entry, &by_source);
-        Self::from_roots(vec![root])
+        Self::from_roots(vec![root], directory_urls)
     }
     /// Preserve the declared forest, including the root page's position and children.
-    pub fn declared(entries: &[Entry], pages: &[Page]) -> Self {
+    pub fn declared(entries: &[Entry], pages: &[Page], directory_urls: bool) -> Self {
         let by_source: BTreeMap<PathBuf, &Page> = pages
             .iter()
             .map(|page| (page.route.source.clone(), page))
@@ -98,9 +99,10 @@ impl Layout {
                 .iter()
                 .map(|entry| declared_node(entry, &by_source))
                 .collect(),
+            directory_urls,
         )
     }
-    fn from_roots(mut roots: Vec<Node>) -> Self {
+    fn from_roots(mut roots: Vec<Node>, directory_urls: bool) -> Self {
         fn identify(nodes: &mut [Node], next: &mut usize) {
             for node in nodes {
                 node.id = *next;
@@ -116,16 +118,18 @@ impl Layout {
         Self {
             roots,
             order: paths,
+            directory_urls,
         }
     }
     pub fn navigation(&self, current: &Path) -> Vec<Navigation> {
-        fn convert(node: &Node, current: &Path) -> (Navigation, bool) {
+        let directory_urls = self.directory_urls;
+        fn convert(node: &Node, current: &Path, directory_urls: bool) -> (Navigation, bool) {
             let mut contains_current = false;
             let children = node
                 .children
                 .iter()
                 .map(|child| {
-                    let (navigation, active) = convert(child, current);
+                    let (navigation, active) = convert(child, current, directory_urls);
                     contains_current |= active;
                     navigation
                 })
@@ -137,7 +141,10 @@ impl Layout {
                     kind: node.kind,
                     title: node.title.clone(),
                     attrs: node.attrs.clone(),
-                    url: node.output.as_ref().map(|path| url(current, path)),
+                    url: node
+                        .output
+                        .as_ref()
+                        .map(|path| url(current, path, directory_urls)),
                     current: node.output.as_deref() == Some(current),
                     expanded: !node.collapsed || contains_current,
                     children,
@@ -147,7 +154,7 @@ impl Layout {
         }
         self.roots
             .iter()
-            .map(|root| convert(root, current).0)
+            .map(|root| convert(root, current, directory_urls).0)
             .collect()
     }
     pub fn breadcrumbs(&self, current: &Path) -> Vec<Navigation> {
@@ -168,6 +175,7 @@ impl Layout {
         self.roots
             .iter()
             .any(|root| find(root, current, &mut trail));
+        let directory_urls = self.directory_urls;
         trail
             .into_iter()
             .map(|node| Navigation {
@@ -176,7 +184,10 @@ impl Layout {
                 kind: node.kind,
                 title: node.title.clone(),
                 attrs: node.attrs.clone(),
-                url: node.output.as_ref().map(|path| url(current, path)),
+                url: node
+                    .output
+                    .as_ref()
+                    .map(|path| url(current, path, directory_urls)),
                 current: node.output.as_deref() == Some(current),
                 expanded: true,
                 children: vec![],
@@ -187,6 +198,7 @@ impl Layout {
         let Some(index) = self.order.iter().position(|path| path == current) else {
             return (None, None);
         };
+        let directory_urls = self.directory_urls;
         let link = |path: &PathBuf| {
             let page = pages
                 .iter()
@@ -194,7 +206,7 @@ impl Layout {
                 .unwrap();
             PageLink {
                 title: page.title.clone(),
-                url: url(current, path),
+                url: url(current, path, directory_urls),
             }
         };
         (
@@ -203,9 +215,10 @@ impl Layout {
         )
     }
     pub fn home_url(&self, current: &Path) -> String {
+        let directory_urls = self.directory_urls;
         self.order.first().map_or_else(
-            || url(current, Path::new("index.html")),
-            |path| url(current, path),
+            || url(current, Path::new("index.html"), directory_urls),
+            |path| url(current, path, directory_urls),
         )
     }
     pub fn order(&self) -> &[PathBuf] {

@@ -34,7 +34,7 @@ fn build_reports_cover_core_site_and_publication_even_on_failure() {
     fixture(root);
     assert!(
         command(root)
-            .arg("build")
+            .args(["ssg", "build"])
             .output()
             .unwrap()
             .status
@@ -43,7 +43,7 @@ fn build_reports_cover_core_site_and_publication_even_on_failure() {
     let directory = root.join("target/notist-timings");
     assert!(!directory.exists());
     let result = command(root)
-        .args(["build", "--timings=html,json", "--verbose"])
+        .args(["ssg", "build", "--timings=html,json", "--verbose"])
         .output()
         .unwrap();
     assert!(
@@ -87,7 +87,7 @@ fn build_reports_cover_core_site_and_publication_even_on_failure() {
         "[package]\nname='timings'\n[site]\noutput='public'\ntemplate='missing-template'\n",
     );
     let result = command(root)
-        .args(["build", "--timings=json"])
+        .args(["ssg", "build", "--timings=json"])
         .output()
         .unwrap();
     assert!(!result.status.success());
@@ -125,7 +125,7 @@ fn jobs_and_timings_cover_every_page_with_valid_worker_parents() {
             );
         }
         let result = command(root)
-            .args(["build", "--jobs", jobs, "--timings=json"])
+            .args(["ssg", "build", "--jobs", jobs, "--timings=json"])
             .output()
             .unwrap();
         assert!(
@@ -179,7 +179,7 @@ impl Preview {
         let address = socket.local_addr().unwrap().to_string();
         drop(socket);
         let mut cmd = command(root);
-        cmd.args(["serve", "--address", &address, "--no-clear-screen", "-j2"]);
+        cmd.args(["ssg", "serve", "--address", &address, "--no-clear-screen", "-j2"]);
         if timings {
             cmd.arg("--timings");
         }

@@ -123,3 +123,34 @@ fn html_export_does_not_copy_symlink_or_directory_images() {
     assert!(!out.path().join("link.svg").exists());
     assert!(!out.path().join("dir.svg").exists());
 }
+
+#[test]
+fn html_portable_bundles_components_into_classic_iife_script() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("doc.md"),
+        "#import \"./ui.not\" as ui\n\n# Demo\n\n#ui.badge(\"ok\")\n",
+    )
+    .unwrap();
+    std::fs::write(root.path().join("ui.not"), "fn badge(label: String) -> Block;\n").unwrap();
+    std::fs::write(
+        root.path().join("badge.js"),
+        "export default class Badge extends HTMLElement {}\n",
+    )
+    .unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let res = Command::new(env!("CARGO_BIN_EXE_notist"))
+        .current_dir(root.path())
+        .args(["html", "doc.md", "--portable", "--out-dir"])
+        .arg(out.path())
+        .output()
+        .unwrap();
+    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    let html = std::fs::read_to_string(out.path().join("index.html")).unwrap();
+    assert!(html.contains("<script defer src=\"./_notist/page.js\"></script>"), "{html}");
+    assert!(!html.contains("type=\"module\""), "{html}");
+    let js = std::fs::read_to_string(out.path().join("_notist/page.js")).unwrap();
+    assert!(js.contains("customElements.define"), "{js}");
+    assert!(!js.contains("export default"), "{js}");
+    assert!(!out.path().join("_notist/components").exists());
+}

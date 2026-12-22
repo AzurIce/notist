@@ -74,6 +74,6 @@
     {% endif %}
     <footer class="book-footer"><span>{{site.title}}</span><a href="#page-content">Back to top</a></footer>
   </div>
-  {% if assets.components %}<script type="module" src="{{assets.components}}"></script>{% endif %}
+  {% if assets.components %}{% if assets.components_module %}<script type="module" src="{{assets.components}}"></script>{% else %}<script defer src="{{assets.components}}"></script>{% endif %}{% endif %}
 </body>
 </html>

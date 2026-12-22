@@ -72,7 +72,7 @@ for line in sys.stdin:
         "second-response.json",
         r##"{"version":2,"event":"before_compile","documents":{"index.md":"# Final\n\n[New](new/page.md)","new/page.md":"# New"}}"##,
     );
-    let result = command(root).args(["build"]).output().unwrap();
+    let result = command(root).args(["ssg", "build"]).output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -98,7 +98,7 @@ for line in sys.stdin:
         "second-response.json",
         r##"{"version":2,"event":"before_compile","errors":["missing manifest"]}"##,
     );
-    let result = command(root).args(["build"]).output().unwrap();
+    let result = command(root).args(["ssg", "build"]).output().unwrap();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("missing manifest"));
     assert_eq!(
@@ -112,7 +112,7 @@ for line in sys.stdin:
     );
     assert!(
         command(root)
-            .args(["build"])
+            .args(["ssg", "build"])
             .output()
             .unwrap()
             .status
@@ -157,7 +157,7 @@ for line in sys.stdin:
         .port();
     let address = format!("127.0.0.1:{port}");
     let mut child = command(&root)
-        .args(["serve", "--address", &address, "--no-clear-screen"])
+        .args(["ssg", "serve", "--address", &address, "--no-clear-screen"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -248,7 +248,7 @@ fn preview_watches_concrete_hidden_data_inputs() {
         .port();
     let address = format!("127.0.0.1:{port}");
     let mut child = command(root)
-        .args(["serve", "--address", &address, "--no-clear-screen"])
+        .args(["ssg", "serve", "--address", &address, "--no-clear-screen"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -292,7 +292,7 @@ fn site_publication_prunes_stale_files_and_keeps_last_success_on_failure() {
     write(root, "content/index.md", "# Home");
     write(root, "content/sub/page.md", "# Page");
     write(root, "static/extra.txt", "asset");
-    let result = command(root).args(["build"]).output().unwrap();
+    let result = command(root).args(["ssg", "build"]).output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -308,7 +308,7 @@ fn site_publication_prunes_stale_files_and_keeps_last_success_on_failure() {
     );
     assert!(
         !command(root)
-            .args(["build"])
+            .args(["ssg", "build"])
             .output()
             .unwrap()
             .status
@@ -322,7 +322,7 @@ fn site_publication_prunes_stale_files_and_keeps_last_success_on_failure() {
     std::fs::remove_file(root.join("content/sub/page.md")).unwrap();
     assert!(
         command(root)
-            .args(["build"])
+            .args(["ssg", "build"])
             .output()
             .unwrap()
             .status
@@ -332,7 +332,7 @@ fn site_publication_prunes_stale_files_and_keeps_last_success_on_failure() {
     write(root, "unowned/keep.txt", "keep");
     assert!(
         !command(root)
-            .args(["build", "--out-dir", "unowned"])
+            .args(["ssg", "build", "--out-dir", "unowned"])
             .output()
             .unwrap()
             .status
@@ -363,6 +363,7 @@ fn preview_serves_byte_ranges_and_dev_only_mounts() {
     let mount = format!("/game={}", mounted.display());
     let mut child = command(&root)
         .args([
+            "ssg",
             "serve",
             "--address",
             &address,
@@ -440,7 +441,7 @@ fn site_preview_uses_local_urls_watches_templates_and_retains_failed_build() {
         .port();
     let address = format!("127.0.0.1:{port}");
     let mut child = command(root)
-        .args(["serve", "--address", &address, "--no-clear-screen"])
+        .args(["ssg", "serve", "--address", &address, "--no-clear-screen"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -516,7 +517,7 @@ fn layout_applies_to_prerendered_and_deferred_pages() {
         "content/other.md",
         &format!("#import \"grid\" as g\n#import \"./widget.not\": card\n\n{grid}\n\n#card()"),
     );
-    let result = command(root).args(["--offline", "build"]).output().unwrap();
+    let result = command(root).args(["--offline", "ssg", "build"]).output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -529,4 +530,225 @@ fn layout_applies_to_prerendered_and_deferred_pages() {
             "{html}"
         );
     }
+}
+
+#[test]
+fn ssg_build_portable_orthogonal_overrides_and_bundle_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Notist.toml",
+        r#"[package]
+name = "demo"
+
+[site]
+title = "Demo"
+content = "docs"
+theme = "builtins.book"
+directory_urls = true
+copy_content_assets = false
+
+[site.extensions.builtins.book]
+select = true
+"#,
+    );
+    write(
+        root,
+        "docs/SUMMARY.md",
+        "# Summary\n\n- [Home](index.md)\n- [Guide](guide/README.md)\n- [Detail](guide/detail.md)\n",
+    );
+    write(
+        root,
+        "docs/index.md",
+        "#import \"../widgets/lib.not\" as w\n\n# Home\n\n[Detail](guide/detail.md#sec)\n\n#w.card(\"hello\")\n",
+    );
+    write(
+        root,
+        "docs/guide/README.md",
+        "# Guide\n\n[Home](../index.md)\n",
+    );
+    write(
+        root,
+        "docs/guide/detail.md",
+        "# Detail\n\n## Sec\n\n[Back](../index.md)\n",
+    );
+    write(
+        root,
+        "widgets/lib.not",
+        "fn card(label: String) -> Block;\n",
+    );
+    write(
+        root,
+        "widgets/card/helper.js",
+        "export const prefix = 'CARD:';\n",
+    );
+    write(root, "widgets/card/data.wasm", "\0asm\x01\0\0\0");
+    write(
+        root,
+        "widgets/card/index.js",
+        r#"import { prefix } from "./helper.js";
+const wasmUrl = new URL("./data.wasm", import.meta.url);
+export default class Card extends HTMLElement {
+  connectedCallback() {
+    this.textContent = prefix + this.getAttribute("notist-label") + ":" + wasmUrl.href;
+  }
+}
+"#,
+    );
+
+    // 1. Default build (raw + directory_urls=true from Notist.toml).
+    let raw = command(root)
+        .args(["ssg", "build", "--out-dir", "out-raw"])
+        .output()
+        .unwrap();
+    assert!(raw.status.success(), "{}", String::from_utf8_lossy(&raw.stderr));
+    assert!(root.join("out-raw/guide/detail/index.html").is_file());
+    assert!(root.join("out-raw/_notist/components/widgets/card/index.js").is_file());
+    let raw_home = std::fs::read_to_string(root.join("out-raw/index.html")).unwrap();
+    assert!(raw_home.contains("<script type=\"module\" src=\"_notist/components.js\"></script>"));
+
+    // 2. --portable preset (base_url=relative, directory_urls=false, bundle=iife).
+    let portable = command(root)
+        .args(["ssg", "build", "--portable", "--out-dir", "out-portable"])
+        .output()
+        .unwrap();
+    assert!(
+        portable.status.success(),
+        "{}",
+        String::from_utf8_lossy(&portable.stderr)
+    );
+    assert!(portable.stderr.is_empty(), "{}", String::from_utf8_lossy(&portable.stderr));
+    assert!(root.join("out-portable/index.html").is_file());
+    assert!(root.join("out-portable/guide/README.html").is_file());
+    assert!(root.join("out-portable/guide/detail.html").is_file());
+    assert!(!root.join("out-portable/guide/detail/index.html").exists());
+    assert!(!root.join("out-portable/_notist/components").exists());
+
+    let home_html = std::fs::read_to_string(root.join("out-portable/index.html")).unwrap();
+    assert!(home_html.contains("<script defer src=\"_notist/components.js\"></script>"), "{home_html}");
+    assert!(!home_html.contains("type=\"module\""), "{home_html}");
+    assert!(home_html.contains("href=\"guide/detail.html#sec\""), "{home_html}");
+    let detail_html = std::fs::read_to_string(root.join("out-portable/guide/detail.html")).unwrap();
+    assert!(detail_html.contains("rel=\"home\" href=\"../index.html\""), "{detail_html}");
+    assert!(detail_html.contains("href=\"../index.html\""), "{detail_html}");
+
+    let iife_js = std::fs::read_to_string(root.join("out-portable/_notist/components.js")).unwrap();
+    assert!(iife_js.contains("customElements.define"), "{iife_js}");
+    assert!(iife_js.contains("data:application/wasm;base64,"), "{iife_js}");
+    assert!(!iife_js.contains("import.meta"), "{iife_js}");
+    assert!(!iife_js.contains("export default"), "{iife_js}");
+
+    // 3. Explicit CLI override beats --portable (--portable --bundle esm).
+    let esm = command(root)
+        .args(["ssg", "build", "--portable", "--bundle", "esm", "--out-dir", "out-esm"])
+        .output()
+        .unwrap();
+    assert!(esm.status.success(), "{}", String::from_utf8_lossy(&esm.stderr));
+    let esm_home = std::fs::read_to_string(root.join("out-esm/index.html")).unwrap();
+    assert!(esm_home.contains("<script type=\"module\" src=\"_notist/components.js\"></script>"));
+    assert!(root.join("out-esm/guide/detail.html").is_file());
+    assert!(!root.join("out-esm/_notist/components").exists());
+
+    // 4. Explicit --directory-urls true beats --portable.
+    let dir_override = command(root)
+        .args([
+            "ssg",
+            "build",
+            "--portable",
+            "--directory-urls",
+            "true",
+            "--out-dir",
+            "out-dir",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dir_override.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dir_override.stderr)
+    );
+    assert!(root.join("out-dir/guide/detail/index.html").is_file());
+    let dir_home = std::fs::read_to_string(root.join("out-dir/index.html")).unwrap();
+    assert!(dir_home.contains("<script defer src=\"_notist/components.js\"></script>"));
+
+    // 5. External fetch() in bundle = "iife" emits a clear build warning instead of failing silently.
+    write(
+        root,
+        "widgets/card/index.js",
+        r#"export default class Card extends HTMLElement {
+  connectedCallback() { fetch("./remote.json"); }
+}
+"#,
+    );
+    let warned = command(root)
+        .args(["ssg", "build", "--portable", "--out-dir", "out-warn"])
+        .output()
+        .unwrap();
+    assert!(
+        warned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&warned.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&warned.stderr);
+    assert!(
+        stderr.contains("warning:") && stderr.contains("fetch(\"./remote.json\")"),
+        "expected iife external fetch warning, got: {stderr}"
+    );
+}
+
+#[test]
+fn ssg_serve_always_stays_raw_even_when_config_sets_bundle_iife() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "Notist.toml",
+        "[package]\nname='serve-raw'\n[site]\nbundle='iife'\noutput='public'\n",
+    );
+    write(
+        root,
+        "content/index.md",
+        "#import \"../widgets/lib.not\" as w\n#w.box()\n",
+    );
+    write(root, "widgets/lib.not", "fn box() -> Block;");
+    write(
+        root,
+        "widgets/box.js",
+        "export default class Box extends HTMLElement {}",
+    );
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let address = format!("127.0.0.1:{port}");
+    let mut child = command(root)
+        .args(["ssg", "serve", "--address", &address, "--no-clear-screen"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let result = std::panic::catch_unwind(|| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let body = loop {
+            if TcpStream::connect(&address).is_ok() {
+                let response = request(&address, "/");
+                if response.contains("_notist/components.js") {
+                    break response;
+                }
+            }
+            assert!(Instant::now() < deadline, "preview did not start");
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        assert!(
+            body.contains("<script type=\"module\" src=\"_notist/components.js\"></script>"),
+            "{body}"
+        );
+        let comp_js = request(&address, "/_notist/components.js");
+        assert!(comp_js.contains("import * as"), "{comp_js}");
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    result.unwrap();
 }

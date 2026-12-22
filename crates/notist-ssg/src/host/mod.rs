@@ -8,8 +8,8 @@ mod serve;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, process::ExitCode};
 
 pub use package::{
-    build, build_with_options, build_with_site_options, check, check_with_options,
-    check_with_site_options,
+    BuildOptions, build, build_with_options, build_with_site_options, check, check_with_options,
+    check_with_site_options, run_build,
 };
 
 /// Network listen options for the live-reload preview server.

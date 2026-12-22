@@ -1,6 +1,35 @@
 use crate::Error;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, fmt, path::PathBuf};
+
+/// How Web Component scripts are emitted into `_notist/components.js`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BundleMode {
+    /// Copy raw component files and emit a native ES module registration entry.
+    #[default]
+    Raw,
+    /// Bundle all used components into a self-contained ES module (`<script type="module">`).
+    Esm,
+    /// Bundle all used components into a classic IIFE script (`<script defer>`), compatible with `file://`.
+    Iife,
+}
+
+impl BundleMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Esm => "esm",
+            Self::Iife => "iife",
+        }
+    }
+}
+
+impl fmt::Display for BundleMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Paths are relative to the resource root. Content paths map directly to HTML.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +59,8 @@ pub struct SiteConfig {
     pub exclude: Vec<String>,
     /// Directory URLs map README and index sources to their parent directory.
     pub directory_urls: bool,
+    /// How Web Component scripts are emitted (`raw`, `esm`, or `iife`).
+    pub bundle: BundleMode,
     pub mounts: Vec<Mount>,
     /// Copy every non-document content file. Disable for mixed/private source trees.
     pub copy_content_assets: bool,
@@ -58,12 +89,50 @@ impl Default for SiteConfig {
             include: vec!["**".into()],
             exclude: Vec::new(),
             directory_urls: false,
+            bundle: BundleMode::Raw,
             mounts: Vec::new(),
             copy_content_assets: true,
             include_drafts: false,
             styles: Vec::new(),
             scripts: Vec::new(),
             params: BTreeMap::new(),
+        }
+    }
+}
+
+/// CLI-level site configuration overrides applied on top of `Notist.toml [site]`.
+///
+/// Precedence (highest to lowest):
+/// `explicit overrides > portable preset > Notist.toml [site] > SiteConfig defaults`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SiteOverrides {
+    pub portable: bool,
+    pub base_url: Option<String>,
+    pub directory_urls: Option<bool>,
+    pub bundle: Option<BundleMode>,
+    pub drafts: bool,
+}
+
+impl SiteOverrides {
+    /// Apply overrides to a `SiteConfig` following strict linear precedence:
+    /// `explicit CLI overrides > --portable preset > Notist.toml [site] > defaults`.
+    pub fn apply(&self, config: &mut SiteConfig) {
+        if self.portable {
+            config.base_url = SiteConfig::RELATIVE_BASE_URL.into();
+            config.directory_urls = false;
+            config.bundle = BundleMode::Iife;
+        }
+        if let Some(base_url) = &self.base_url {
+            config.base_url = base_url.clone();
+        }
+        if let Some(directory_urls) = self.directory_urls {
+            config.directory_urls = directory_urls;
+        }
+        if let Some(bundle) = self.bundle {
+            config.bundle = bundle;
+        }
+        if self.drafts {
+            config.include_drafts = true;
         }
     }
 }
@@ -153,5 +222,78 @@ impl SiteConfig {
     pub const RELATIVE_BASE_URL: &'static str = "relative";
     pub(crate) fn uses_relative_urls(&self) -> bool {
         self.base_url == Self::RELATIVE_BASE_URL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_mode_parses_from_toml_and_defaults_to_raw() {
+        let default: SiteConfig = toml::from_str("").unwrap();
+        assert_eq!(default.bundle, BundleMode::Raw);
+        assert_eq!(default.base_url, "/");
+        assert!(!default.directory_urls);
+
+        for (raw, expected) in [
+            ("bundle = 'raw'", BundleMode::Raw),
+            ("bundle = 'esm'", BundleMode::Esm),
+            ("bundle = 'iife'", BundleMode::Iife),
+        ] {
+            let cfg: SiteConfig = toml::from_str(raw).unwrap();
+            assert_eq!(cfg.bundle, expected, "{raw}");
+            cfg.validate().unwrap();
+        }
+        assert!(toml::from_str::<SiteConfig>("bundle = 'umd'").is_err());
+    }
+
+    #[test]
+    fn site_overrides_enforce_strict_linear_precedence() {
+        let base_toml = r#"
+base_url = "/docs/"
+directory_urls = true
+bundle = "raw"
+"#;
+
+        // 1. --portable overrides Notist.toml [site].
+        let mut cfg: SiteConfig = toml::from_str(base_toml).unwrap();
+        SiteOverrides {
+            portable: true,
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.base_url, "relative");
+        assert!(!cfg.directory_urls);
+        assert_eq!(cfg.bundle, BundleMode::Iife);
+
+        // 2. Explicit CLI flags override --portable.
+        let mut cfg: SiteConfig = toml::from_str(base_toml).unwrap();
+        SiteOverrides {
+            portable: true,
+            base_url: Some("/custom/".into()),
+            directory_urls: Some(true),
+            bundle: Some(BundleMode::Esm),
+            drafts: true,
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.base_url, "/custom/");
+        assert!(cfg.directory_urls);
+        assert_eq!(cfg.bundle, BundleMode::Esm);
+        assert!(cfg.include_drafts);
+
+        // 3. Explicit CLI flags without --portable override Notist.toml [site] selectively.
+        let mut cfg: SiteConfig = toml::from_str(base_toml).unwrap();
+        SiteOverrides {
+            portable: false,
+            base_url: None,
+            directory_urls: Some(false),
+            bundle: Some(BundleMode::Iife),
+            drafts: false,
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.base_url, "/docs/");
+        assert!(!cfg.directory_urls);
+        assert_eq!(cfg.bundle, BundleMode::Iife);
     }
 }

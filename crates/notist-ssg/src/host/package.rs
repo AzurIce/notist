@@ -1,7 +1,7 @@
 //! Package identity, workspace membership and isolated publication directories
 //! loaded from `Notist.toml`.
 use super::{publish::Files, runner};
-use crate::{ResolvedReplacement, SiteConfig};
+use crate::{ComponentBundler, ResolvedReplacement, SiteConfig, SiteOverrides};
 use notist::manifest::{
     ManifestCache, WorkspaceDiscovery, discover_workspace_with_cache, expand_workspace_members,
     locate_manifest, read_manifest,
@@ -26,7 +26,7 @@ pub(super) struct Package {
     output_override: Option<PathBuf>,
     params: BTreeMap<String, String>,
     offline: bool,
-    drafts: bool,
+    overrides: SiteOverrides,
 }
 
 pub(super) struct Prepared {
@@ -69,7 +69,7 @@ fn discover(
             output_override: None,
             params: BTreeMap::new(),
             offline,
-            drafts: false,
+            overrides: SiteOverrides::default(),
         });
     }
 
@@ -150,7 +150,7 @@ impl Package {
             .iter()
             .position(|p| name.map_or(p.manifest == current, |name| p.name == name))
             .ok_or(
-                "package not found or workspace root has no package site; use -p <package> for serve",
+                "package not found or workspace root has no package site; use -p <package> for ssg serve",
             )?;
         if scope.packages[index].output.is_none() {
             return Err(format!(
@@ -165,7 +165,7 @@ impl Package {
             scope.validate()?;
         }
         scope.packages[index].params = params.clone();
-        scope.packages[index].drafts = drafts;
+        scope.packages[index].overrides.drafts = drafts;
         Ok(scope.packages.remove(index))
     }
 
@@ -222,9 +222,7 @@ impl Package {
         let mut options: SiteConfig = toml::Value::Table(site)
             .try_into()
             .map_err(|e: toml::de::Error| format!("{}: {e}", self.manifest.display()))?;
-        if self.drafts {
-            options.include_drafts = true;
-        }
+        self.overrides.apply(&mut options);
         options.params.extend(
             self.params
                 .iter()
@@ -304,6 +302,36 @@ impl Package {
     }
 }
 
+/// Options for building or checking one or more package sites from `Notist.toml`.
+#[derive(Clone, Default)]
+pub struct BuildOptions {
+    pub output: Option<PathBuf>,
+    pub all: bool,
+    pub names: Vec<String>,
+    pub jobs: Option<std::num::NonZeroUsize>,
+    pub params: BTreeMap<String, String>,
+    pub dry_run: bool,
+    pub offline: bool,
+    pub overrides: SiteOverrides,
+    pub bundler: Option<Arc<dyn ComponentBundler>>,
+}
+
+/// Build or dry-run check one or more package sites with full CLI options and optional component bundler.
+pub fn run_build(config: Option<&Path>, options: &BuildOptions) -> ExitCode {
+    run_site(
+        config,
+        options.output.as_deref(),
+        options.all,
+        &options.names,
+        options.jobs,
+        &options.params,
+        options.dry_run,
+        options.offline,
+        &options.overrides,
+        options.bundler.as_ref(),
+    )
+}
+
 /// Build one or more package sites configured via `Notist.toml`.
 pub fn build(
     config: Option<&Path>,
@@ -313,7 +341,18 @@ pub fn build(
     jobs: Option<std::num::NonZeroUsize>,
     params: &BTreeMap<String, String>,
 ) -> ExitCode {
-    run_site(config, output, all, names, jobs, params, false, false, false)
+    run_site(
+        config,
+        output,
+        all,
+        names,
+        jobs,
+        params,
+        false,
+        false,
+        &SiteOverrides::default(),
+        None,
+    )
 }
 
 /// Build one or more package sites configured via `Notist.toml`, with offline control.
@@ -326,7 +365,18 @@ pub fn build_with_options(
     params: &BTreeMap<String, String>,
     offline: bool,
 ) -> ExitCode {
-    run_site(config, output, all, names, jobs, params, false, offline, false)
+    run_site(
+        config,
+        output,
+        all,
+        names,
+        jobs,
+        params,
+        false,
+        offline,
+        &SiteOverrides::default(),
+        None,
+    )
 }
 
 /// Build one or more package sites configured via `Notist.toml`, with offline and draft control.
@@ -341,7 +391,21 @@ pub fn build_with_site_options(
     offline: bool,
     drafts: bool,
 ) -> ExitCode {
-    run_site(config, output, all, names, jobs, params, false, offline, drafts)
+    run_site(
+        config,
+        output,
+        all,
+        names,
+        jobs,
+        params,
+        false,
+        offline,
+        &SiteOverrides {
+            drafts,
+            ..SiteOverrides::default()
+        },
+        None,
+    )
 }
 
 /// Dry-run check one or more package sites configured via `Notist.toml`.
@@ -352,7 +416,18 @@ pub fn check(
     jobs: Option<std::num::NonZeroUsize>,
     params: &BTreeMap<String, String>,
 ) -> ExitCode {
-    run_site(config, None, all, names, jobs, params, true, false, false)
+    run_site(
+        config,
+        None,
+        all,
+        names,
+        jobs,
+        params,
+        true,
+        false,
+        &SiteOverrides::default(),
+        None,
+    )
 }
 
 /// Dry-run check one or more package sites configured via `Notist.toml`, with offline control.
@@ -364,7 +439,18 @@ pub fn check_with_options(
     params: &BTreeMap<String, String>,
     offline: bool,
 ) -> ExitCode {
-    run_site(config, None, all, names, jobs, params, true, offline, false)
+    run_site(
+        config,
+        None,
+        all,
+        names,
+        jobs,
+        params,
+        true,
+        offline,
+        &SiteOverrides::default(),
+        None,
+    )
 }
 
 /// Dry-run check one or more package sites configured via `Notist.toml`, with offline and draft control.
@@ -378,7 +464,21 @@ pub fn check_with_site_options(
     offline: bool,
     drafts: bool,
 ) -> ExitCode {
-    run_site(config, None, all, names, jobs, params, true, offline, drafts)
+    run_site(
+        config,
+        None,
+        all,
+        names,
+        jobs,
+        params,
+        true,
+        offline,
+        &SiteOverrides {
+            drafts,
+            ..SiteOverrides::default()
+        },
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -391,7 +491,8 @@ fn run_site(
     params: &BTreeMap<String, String>,
     dry_run: bool,
     offline: bool,
-    drafts: bool,
+    overrides: &SiteOverrides,
+    bundler: Option<&Arc<dyn ComponentBundler>>,
 ) -> ExitCode {
     let result = (|| {
         let current = locate(config)?;
@@ -444,15 +545,15 @@ fn run_site(
         }
         for &index in &indices {
             scope.packages[index].params = params.clone();
-            scope.packages[index].drafts = drafts;
+            scope.packages[index].overrides = overrides.clone();
             scope.packages[index].prepare()?;
         }
         let executor = runner::executor(jobs)?;
         for index in indices {
             let result = if dry_run {
-                runner::check_package(&scope.packages[index], &executor)
+                runner::check_package(&scope.packages[index], &executor, bundler)
             } else {
-                runner::build_package(&scope.packages[index], &executor)
+                runner::build_package(&scope.packages[index], &executor, bundler)
             };
             if result != ExitCode::SUCCESS {
                 return Ok(result);
@@ -521,7 +622,7 @@ fn msg() -> Inline { text(read_text(p"/data.txt")) }
         let (scope, _) = discover(&root.join("Notist.toml"), true, &mut cache).unwrap();
         assert_eq!(scope.packages.len(), 1);
         let executor = runner::executor(None).unwrap();
-        let built = runner::assemble(&scope.packages[0], false, &executor).unwrap();
+        let built = runner::assemble(&scope.packages[0], false, &executor, None).unwrap();
         assert!(!built.artifact.pages.is_empty());
 
         let observed: Vec<PathBuf> = built

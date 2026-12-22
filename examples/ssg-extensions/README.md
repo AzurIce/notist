@@ -3,8 +3,8 @@
 From the Notist repository root, run:
 
 ```sh
-cargo run -p notist-cli -- build -p ssg-extensions
-cargo run -p notist-cli -- serve -p ssg-extensions
+cargo run -p notist-cli -- ssg build -p ssg-extensions
+cargo run -p notist-cli -- ssg serve -p ssg-extensions
 ```
 
 Requires Python 3.11+. The command reads `project/Cargo.toml` and its example

@@ -1,5 +1,5 @@
 //! Unified immutable [`ProjectContext`] snapshot shared across `notist check`,
-//! `notist html`, `notist-ssg build`, and `notist lsp`.
+//! `notist html`, `notist ssg build`, and `notist lsp`.
 //!
 //! Guarantees that all four entry points agree 100% on:
 //! - Canonical project identity ([`ProjectKey`]) and logical root (`R1`: nearest

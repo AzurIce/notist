@@ -29,7 +29,7 @@ impl Preview {
         drop(listener);
         let child = Command::new(env!("CARGO_BIN_EXE_notist"))
             .current_dir(root)
-            .args(["serve", "--address", &address, "--no-clear-screen"])
+            .args(["ssg", "serve", "--address", &address, "--no-clear-screen"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

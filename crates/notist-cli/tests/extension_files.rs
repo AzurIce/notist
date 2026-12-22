@@ -4,7 +4,7 @@ use std::{fs, path::Path, process::Command};
 fn build(root: &Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_notist"))
         .current_dir(root)
-        .arg("build")
+        .args(["ssg", "build"])
         .output()
         .unwrap()
 }

@@ -649,3 +649,217 @@ fn wikilinks_resolve_extensionless_shortest_unique_suffix_and_headings_in_ssg() 
         "raw wikilink target must not leak into href: {rendered}"
     );
 }
+
+#[test]
+fn portable_book_mode_emits_only_relative_file_urls_without_root_or_directory_slashes() {
+    let mut input = vault(&[
+        (
+            "content/SUMMARY.md",
+            "# Summary\n\n- [Home](index.md)\n- [Core](core/layout.md)\n- [Slides](slides/README.md)\n- [Deep](a/b/page.md)\n",
+        ),
+        (
+            "content/index.md",
+            "# Home\n\n[Layout](core/layout.md#grid) · [Slides](slides/README.md) · [Deep](a/b/page.md)",
+        ),
+        (
+            "content/core/layout.md",
+            "# Layout\n\n## Grid\n\n[Home](../index.md) · [Slides](../slides/README.md)",
+        ),
+        (
+            "content/slides/README.md",
+            "# Slides\n\n![Pic](pic.png)\n\n[Back](../index.md)",
+        ),
+        ("content/slides/pic.png", "png-bytes"),
+        (
+            "content/a/b/page.md",
+            "# Deep\n\n[Home](../../index.md) · [Layout](../../core/layout.md#grid)",
+        ),
+    ]);
+    let mut config = SiteConfig {
+        theme: Some("builtins.book".into()),
+        base_url: SiteConfig::RELATIVE_BASE_URL.into(),
+        directory_urls: false,
+        copy_content_assets: false,
+        ..SiteConfig::default()
+    };
+    config.extensions.builtins.book = Some(notist_ssg::builtins::book::BookConfig {
+        select: true,
+        ..Default::default()
+    });
+    let site = Builder::default().build(&mut input, &config).unwrap();
+    assert!(site.warnings.is_empty(), "{:?}", site.warnings);
+
+    let expected_pages = [
+        "index.html",
+        "core/layout.html",
+        "slides/README.html",
+        "a/b/page.html",
+    ];
+    for page_path in expected_pages {
+        assert!(
+            site.files.contains_key(Path::new(page_path)),
+            "missing flat page `{page_path}`"
+        );
+        let output = html(&site, page_path);
+        let page_dir = Path::new(page_path).parent().unwrap_or(Path::new(""));
+        for attr in ["href=\"", "src=\""] {
+            for rest in output.split(attr).skip(1) {
+                let target = rest.split('"').next().unwrap();
+                if target.starts_with('#')
+                    || target.starts_with("http://")
+                    || target.starts_with("https://")
+                {
+                    continue;
+                }
+                assert!(
+                    !target.starts_with('/'),
+                    "{page_path}: leaked root-relative URL `{target}`"
+                );
+                let without_frag = target.split(['?', '#']).next().unwrap();
+                assert!(
+                    !without_frag.ends_with('/'),
+                    "{page_path}: leaked directory trailing-slash URL `{target}`"
+                );
+                let resolved = notist::resources::normalize(&page_dir.join(without_frag));
+                assert!(
+                    site.files.contains_key(&resolved),
+                    "{page_path}: target `{target}` resolved to missing file `{}`",
+                    resolved.display()
+                );
+            }
+        }
+    }
+    // Check explicit cross-level links.
+    let layout = html(&site, "core/layout.html");
+    assert!(layout.contains("rel=\"home\" href=\"../index.html\""), "{layout}");
+    assert!(layout.contains("class=\"book-brand\" href=\"../index.html\""), "{layout}");
+    assert!(layout.contains("href=\"../slides/README.html\""), "{layout}");
+    let deep = html(&site, "a/b/page.html");
+    assert!(deep.contains("href=\"../../index.html\""), "{deep}");
+    assert!(deep.contains("href=\"../../core/layout.html#grid\""), "{deep}");
+}
+
+#[test]
+fn bundle_mode_invokes_host_bundler_emits_expected_script_tags_and_serve_stays_raw() {
+    use notist_ssg::{BundleMode, BundledComponents, ComponentBundler, ComponentEntry};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Default)]
+    struct MockBundler {
+        calls: Mutex<Vec<(BundleMode, Vec<String>)>>,
+    }
+    impl ComponentBundler for MockBundler {
+        fn bundle(
+            &self,
+            mode: BundleMode,
+            entries: &[ComponentEntry],
+        ) -> Result<BundledComponents, String> {
+            let tags: Vec<String> = entries.iter().map(|e| e.tag.clone()).collect();
+            self.calls.lock().unwrap().push((mode, tags.clone()));
+            Ok(BundledComponents {
+                code: format!("/* bundled:{mode}:{} */", tags.join(",")),
+                warnings: if mode == BundleMode::Iife {
+                    vec!["mock-iife-warning".into()]
+                } else {
+                    Vec::new()
+                },
+                inputs: Vec::new(),
+            })
+        }
+    }
+
+    let files = [
+        (
+            "content/index.md",
+            "#import \"../module/lib.not\" as panel\n#panel.panel[\nContent\n]",
+        ),
+        ("module/lib.not", "fn panel[children: Block] -> Block;"),
+        (
+            "module/panel/index.js",
+            "export default class extends HTMLElement {}",
+        ),
+    ];
+
+    // 1. Raw mode copies raw files and never invokes the bundler.
+    let mock = Arc::new(MockBundler::default());
+    let raw_site = Builder::default()
+        .with_component_bundler(mock.clone())
+        .build(
+            &mut vault(&files),
+            &SiteConfig {
+                bundle: BundleMode::Raw,
+                ..SiteConfig::default()
+            },
+        )
+        .unwrap();
+    assert!(mock.calls.lock().unwrap().is_empty());
+    assert!(html(&raw_site, "index.html").contains("<script type=\"module\" src=\"_notist/components.js\"></script>"));
+    assert!(raw_site.files.keys().any(|p| p.ends_with("panel/index.js")));
+
+    // 2. ESM bundle mode invokes bundler, omits raw files, keeps type="module".
+    let esm_site = Builder::default()
+        .with_component_bundler(mock.clone())
+        .build(
+            &mut vault(&files),
+            &SiteConfig {
+                bundle: BundleMode::Esm,
+                ..SiteConfig::default()
+            },
+        )
+        .unwrap();
+    assert!(html(&esm_site, "index.html").contains("<script type=\"module\" src=\"_notist/components.js\"></script>"));
+    assert!(html(&esm_site, "_notist/components.js").starts_with("/* bundled:esm:"));
+    assert!(!esm_site.files.keys().any(|p| p.ends_with("panel/index.js")));
+
+    // 3. IIFE bundle mode invokes bundler, omits raw files, emits <script defer> without type="module".
+    let iife_site = Builder::default()
+        .with_component_bundler(mock.clone())
+        .build(
+            &mut vault(&files),
+            &SiteConfig {
+                bundle: BundleMode::Iife,
+                ..SiteConfig::default()
+            },
+        )
+        .unwrap();
+    let iife_html = html(&iife_site, "index.html");
+    assert!(iife_html.contains("<script defer src=\"_notist/components.js\"></script>"), "{iife_html}");
+    assert!(!iife_html.contains("type=\"module\""), "{iife_html}");
+    assert!(html(&iife_site, "_notist/components.js").starts_with("/* bundled:iife:"));
+    assert!(!iife_site.files.keys().any(|p| p.ends_with("panel/index.js")));
+    assert_eq!(iife_site.bundle_warnings, vec!["mock-iife-warning"]);
+
+    // 4. serve() ALWAYS stays raw even when config.bundle = Iife.
+    let call_count_before = mock.calls.lock().unwrap().len();
+    let served = Builder::default()
+        .with_component_bundler(mock.clone())
+        .serve(
+            &mut vault(&files),
+            &SiteConfig {
+                bundle: BundleMode::Iife,
+                ..SiteConfig::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(mock.calls.lock().unwrap().len(), call_count_before);
+    assert!(html(&served, "index.html").contains("<script type=\"module\" src=\"_notist/components.js\"></script>"));
+    assert!(served.files.keys().any(|p| p.ends_with("panel/index.js")));
+
+    // 5. Bundle mode without a host bundler errors when components exist, succeeds when none exist.
+    let missing_bundler = Builder::default().build(
+        &mut vault(&files),
+        &SiteConfig {
+            bundle: BundleMode::Iife,
+            ..SiteConfig::default()
+        },
+    );
+    assert!(missing_bundler.unwrap_err().to_string().contains("bundler"));
+    let no_comp_ok = Builder::default().build(
+        &mut vault(&[("content/index.md", "# Plain")]),
+        &SiteConfig {
+            bundle: BundleMode::Iife,
+            ..SiteConfig::default()
+        },
+    );
+    assert!(no_comp_ok.is_ok());
+}

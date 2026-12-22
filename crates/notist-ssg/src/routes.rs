@@ -44,7 +44,7 @@ impl Route {
         } else {
             path.with_extension("html")
         };
-        let public = if output.file_name().is_some_and(|s| s == "index.html") {
+        let public = if directory_urls && output.file_name().is_some_and(|s| s == "index.html") {
             let directory = encode_path(output.parent().unwrap());
             if directory.is_empty() {
                 "/".into()

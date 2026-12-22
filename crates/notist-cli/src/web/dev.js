@@ -255,3 +255,12 @@ if (sourcePanelEl) {
     await postEditorCursor(Number(row.dataset.line) - 1);
   });
 }
+
+const debugButton = document.createElement("button");
+debugButton.type = "button";
+debugButton.className = "toolbar-btn";
+debugButton.id = "open-debug";
+debugButton.textContent = "调试";
+debugButton.title = "在新标签页查看 AST 和 IR";
+debugButton.onclick = () => window.open("/debug#" + (current + 1), "_blank", "noopener");
+$("#view-mode").after(debugButton);

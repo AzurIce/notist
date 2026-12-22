@@ -55,7 +55,13 @@ pub fn run(command: Command, config: Option<&Path>) -> Result<()> {
                     && file.canonicalize()?.extension().is_none_or(|e| e != "html"),
                 "expected separate .html output"
             );
-            let (result, _) = build_deck(&file, config, None, None, false, embed_source);
+            let (result, _) = build_deck(
+                &file,
+                config,
+                None,
+                None,
+                BuildMode::Offline { embed_source },
+            );
             let deck = result?;
             ensure!(!deck.empty, "empty document");
             let html = render_html(&deck, false)?;
@@ -142,6 +148,7 @@ struct SlideData {
 
 #[derive(Clone)]
 struct Deck {
+    debug: Option<Arc<DebugDocument>>,
     source: Option<Arc<str>>,
     include_source: bool,
     source_header: Option<SourceBlock>,
@@ -753,26 +760,79 @@ fn block_piece_first_offset(piece: &notist_core::BlockPiece) -> usize {
         .map_or(span.start, |attr| attr.span.start.min(span.start)) as usize
 }
 
+fn rendered_pages(items: &[notist::Block]) -> impl Iterator<Item = &[notist::Block]> {
+    items
+        .split(|item| matches!(item.node().kind, BlockKind::Divider))
+        .filter(|page| !page.is_empty())
+}
+
+struct DebugDocument {
+    module: notist_core::Module,
+    program: notist_core::CheckedProgram,
+    doc: notist::Block,
+    // Multiple rendered pages may come from one expression.
+    segments: Vec<std::ops::Range<usize>>,
+}
+
+impl DebugDocument {
+    fn trees(&self, index: usize) -> Result<serde_json::Value> {
+        use notist_core::Decl;
+        let (attrs, pieces) =
+            document_parts(&self.module).ok_or_else(|| anyhow!("无法定位文档入口"))?;
+        let segment = self
+            .segments
+            .get(index)
+            .ok_or_else(|| anyhow!("无法定位源码段"))?;
+        let blocks = &pieces[segment.clone()];
+        let (lowered_attrs, lowered) = self
+            .program
+            .document_parts(segment.clone())
+            .ok_or_else(|| anyhow!("无法定位求值前的文档块"))?;
+        let declarations: Vec<_> = self
+            .module
+            .declarations
+            .iter()
+            .filter(|d| !matches!(d, Decl::Function(f) if f.name == notist_core::DOC_ENTRY))
+            .collect();
+        let body = self.doc.doc_body();
+        let page = rendered_pages(
+            body.ungrouped_children()
+                .unwrap_or(std::slice::from_ref(body)),
+        )
+        .nth(index)
+        .ok_or_else(|| anyhow!("无法定位求值后的页面"))?;
+        let shared: Vec<_> = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s == segment).then_some(i + 1))
+            .collect();
+        Ok(serde_json::json!({
+            "shared": shared,
+            "ast": {"blocks": blocks, "attrs": attrs, "declarations": declarations},
+            "lowered": {"blocks": lowered, "attrs": lowered_attrs},
+            "evaluated": {"blocks": page, "attrs": self.doc.doc_attrs()},
+        }))
+    }
+}
+
 struct AstDivider {
+    index: usize,
     span: notist::Span,
     cut_start: usize,
     cut_end: usize,
 }
 
-fn extract_entry_sources(
-    entry: &Path,
-    src: &str,
-    items: &[notist::Block],
-) -> (Option<SourceBlock>, Vec<Option<SourceBlock>>) {
-    let lang = source_language_for(entry);
-    let line_index = notist::LineIndex::new(src);
-    let entry_name = entry
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("doc.md");
-    let parsed = notist_core::parse_file(entry_name, src);
+struct EntrySources {
+    header: Option<SourceBlock>,
+    pages: Vec<Option<SourceBlock>>,
+    segments: Vec<std::ops::Range<usize>>,
+}
 
-    let doc_fn = parsed.program.root.declarations.iter().find_map(|decl| {
+fn document_parts(
+    module: &notist_core::Module,
+) -> Option<(&[notist_core::AttrExpr], &[notist_core::BlockPiece])> {
+    module.declarations.iter().find_map(|decl| {
         if let notist_core::Decl::Function(func) = decl
             && func.name == notist_core::DOC_ENTRY
             && let Some(body) = &func.body
@@ -783,16 +843,26 @@ fn extract_entry_sources(
         } else {
             None
         }
-    });
+    })
+}
 
-    let Some((doc_attrs, pieces)) = doc_fn else {
+fn extract_entry_sources(
+    entry: &Path,
+    src: &str,
+    items: &[notist::Block],
+    module: &notist_core::Module,
+) -> EntrySources {
+    let lang = source_language_for(entry);
+    let line_index = notist::LineIndex::new(src);
+    let Some((doc_attrs, pieces)) = document_parts(module) else {
         // Non-Markdown entry (e.g. a `.not` module): expose the entry source as a whole.
         let whole = build_source_block(src, &line_index, 0, src.len(), lang);
-        let page_count = items
-            .split(|item| matches!(item.node().kind, BlockKind::Divider))
-            .filter(|page| !page.is_empty())
-            .count();
-        return (None, vec![whole; page_count]);
+        let page_count = rendered_pages(items).count();
+        return EntrySources {
+            header: None,
+            pages: vec![whole; page_count],
+            segments: vec![],
+        };
     };
 
     let first_body_start = pieces
@@ -802,7 +872,7 @@ fn extract_entry_sources(
     let first_body_line_start = line_start_offset(src, first_body_start);
 
     let mut preamble_end = 0usize;
-    for decl in &parsed.program.root.declarations {
+    for decl in &module.declarations {
         if let notist_core::Decl::Import(imp) = decl
             && (imp.span.start as usize) < first_body_start
         {
@@ -825,7 +895,7 @@ fn extract_entry_sources(
     };
 
     let mut ast_divs = Vec::new();
-    for piece in pieces {
+    for (index, piece) in pieces.iter().enumerate() {
         if let notist_core::BlockPiece::Divider { attrs, span } = piece {
             let raw_start = attrs
                 .first()
@@ -834,6 +904,7 @@ fn extract_entry_sources(
             let cut_start = line_start_offset(src, raw_start);
             let cut_end = line_end_after_eol(src, span.start as usize);
             ast_divs.push(AstDivider {
+                index,
                 span: *span,
                 cut_start,
                 cut_end,
@@ -843,42 +914,47 @@ fn extract_entry_sources(
 
     let mut raw_segments = Vec::with_capacity(ast_divs.len() + 1);
     let mut seg_start = preamble_end;
+    let mut piece_start = 0;
     for div in &ast_divs {
         let seg_end = div.cut_start.max(seg_start);
-        raw_segments.push((seg_start, seg_end));
+        raw_segments.push((seg_start, seg_end, piece_start..div.index));
+        piece_start = div.index + 1;
         seg_start = div.cut_end.max(seg_end);
     }
-    raw_segments.push((seg_start, src.len()));
+    raw_segments.push((seg_start, src.len(), piece_start..pieces.len()));
 
     let mut slide_sources = Vec::new();
+    let mut segments = Vec::new();
     let mut seg_idx = 0usize;
-    let mut page_has_items = false;
-    let mut page_seg_idx = 0usize;
-
+    // A generated Divider ends the rendered page but only an entry-level
+    // Divider advances the source segment. Nested dividers never reach here.
+    let mut at_page_start = true;
     for item in items {
         if matches!(item.node().kind, BlockKind::Divider) {
-            if page_has_items {
-                let (s, e) = raw_segments[page_seg_idx];
-                slide_sources.push(build_source_block(src, &line_index, s, e, lang));
-                page_has_items = false;
-            }
+            at_page_start = true;
             if let Some(rel) = ast_divs[seg_idx..]
                 .iter()
                 .position(|div| item.node().span == div.span)
             {
                 seg_idx += rel + 1;
             }
-        } else if !page_has_items {
-            page_has_items = true;
-            page_seg_idx = seg_idx;
+        } else if at_page_start {
+            let (s, e, range) = &raw_segments[seg_idx];
+            segments.push(range.clone());
+            slide_sources.push(build_source_block(src, &line_index, *s, *e, lang));
+            at_page_start = false;
         }
     }
-    if page_has_items {
-        let (s, e) = raw_segments[page_seg_idx];
-        slide_sources.push(build_source_block(src, &line_index, s, e, lang));
+    EntrySources {
+        header: source_header,
+        pages: slide_sources,
+        segments,
     }
+}
 
-    (source_header, slide_sources)
+enum BuildMode {
+    Dev { sync_source: bool },
+    Offline { embed_source: bool },
 }
 
 fn build_deck(
@@ -886,8 +962,7 @@ fn build_deck(
     config: Option<&Path>,
     bundler: Option<&mut ModuleBundler>,
     resource_cache: Option<&mut ResourceCache>,
-    sync_source: bool,
-    include_source: bool,
+    mode: BuildMode,
 ) -> (Result<Deck>, BTreeSet<PathBuf>) {
     let started = Instant::now();
     let observed: ObservedSet = Arc::default();
@@ -916,8 +991,7 @@ fn build_deck(
         observed.clone(),
         bundler,
         resource_cache,
-        sync_source,
-        include_source,
+        mode,
         started,
     );
     let paths = observed.lock().unwrap().clone();
@@ -930,8 +1004,7 @@ fn build_deck_inner(
     observed: ObservedSet,
     mut bundler: Option<&mut ModuleBundler>,
     resource_cache: Option<&mut ResourceCache>,
-    sync_source: bool,
-    include_source: bool,
+    mode: BuildMode,
     started: Instant,
 ) -> Result<Deck> {
     let entry = entry
@@ -1037,9 +1110,17 @@ fn build_deck_inner(
         record_path(&observed, &loaded.path);
     }
 
-    let doc = compiled
-        .eval_entry_doc()
+    let (sync_source, include_source) = match mode {
+        BuildMode::Dev { sync_source } => (sync_source, true),
+        BuildMode::Offline { embed_source } => (false, embed_source),
+    };
+    let entry_name = compiled
+        .entry()
+        .ok_or_else(|| anyhow!("missing document entry"))?;
+    let prepared = compiled
+        .prepare(entry_name, notist_core::DOC_ENTRY)
         .map_err(|err| anyhow!("{err:?}"))?;
+    let doc: notist::Block = prepared.call(()).map_err(|err| anyhow!("{err:?}"))?;
 
     if let Some(env) = &mut packages {
         env.bind_vroot(compiled.vroot());
@@ -1168,15 +1249,23 @@ fn build_deck_inner(
     let items = body
         .ungrouped_children()
         .unwrap_or(std::slice::from_ref(body));
-    let (source_header, mut slide_sources) = if include_source {
-        if let Some(raw_src) = entry_source.as_deref() {
-            extract_entry_sources(&entry, raw_src, items)
-        } else {
-            (None, Vec::new())
+    let mut debug = None;
+    let mut source_header = None;
+    let mut slide_sources = Vec::new();
+    if include_source && let Some(src) = entry_source.as_deref() {
+        let module = notist_core::parse_file(entry_name, src).program.root;
+        let sources = extract_entry_sources(&entry, src, items, &module);
+        source_header = sources.header;
+        slide_sources = sources.pages;
+        if matches!(mode, BuildMode::Dev { .. }) {
+            debug = Some(Arc::new(DebugDocument {
+                module,
+                program: prepared.into_program(),
+                doc: doc.clone(),
+                segments: sources.segments,
+            }));
         }
-    } else {
-        (None, Vec::new())
-    };
+    }
     let mut slide_source_iter = slide_sources.drain(..);
     let note_type = slides_entry
         .as_deref()
@@ -1195,8 +1284,8 @@ fn build_deck_inner(
     let mut pending_slides = Vec::new();
     let mut transition_entries: Vec<ModuleEntry> = Vec::new();
 
-    for page in items.split(|item| matches!(item.node().kind, BlockKind::Divider)) {
-        let Some(first) = page.first() else { continue };
+    for page in rendered_pages(items) {
+        let first = &page[0];
         let mut visible_items = Vec::with_capacity(page.len());
         let mut note_items = Vec::new();
         for item in page {
@@ -1395,6 +1484,7 @@ fn build_deck_inner(
     let build_ms = started.elapsed().as_millis() as u64;
     if slides.is_empty() {
         return Ok(Deck {
+            debug,
             source,
             include_source,
             source_header: None,
@@ -1449,6 +1539,7 @@ fn build_deck_inner(
     let title = extract_deck_title(&entry, &slides);
 
     Ok(Deck {
+        debug,
         source,
         include_source,
         source_header,
@@ -1694,8 +1785,9 @@ impl DevEngine {
             self.config.as_deref(),
             Some(&mut caches.bundler),
             Some(&mut caches.resources),
-            self.editor_session.is_some(),
-            true,
+            BuildMode::Dev {
+                sync_source: self.editor_session.is_some(),
+            },
         );
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
@@ -2095,6 +2187,61 @@ fn run_dev(file: PathBuf, config: Option<PathBuf>, port: u16) -> Result<()> {
                     let _ = request.respond(response);
                 }
                 None => respond_text(request, 404, "text/plain", String::new()),
+            }
+            continue;
+        }
+
+        if path == "/debug" {
+            respond_text(
+                request,
+                200,
+                "text/html",
+                include_str!("web/debug.html").into(),
+            );
+            continue;
+        }
+        if let Some(number) = path.strip_prefix("/_notist/debug/") {
+            let Ok(page) = number.parse::<usize>() else {
+                respond_text(request, 404, "application/json", "{}".into());
+                continue;
+            };
+            dev.ensure_fresh();
+            let state = dev.state.lock().unwrap();
+            let status = state.status_event.clone();
+            if let Some(deck) = &state.last_good
+                && status.status == "ready"
+                && !deck.empty
+            {
+                let count = deck.slides.len();
+                let page = page.clamp(1, count);
+                let raw = |block: &SourceBlock| {
+                    serde_json::json!({
+                        "raw": block.raw, "startLine": block.start_line, "endLine": block.end_line
+                    })
+                };
+                let source = deck.slides[page - 1].source.as_ref().map(raw);
+                let header = deck.source_header.as_ref().map(raw);
+                let debug = deck.debug.clone();
+                drop(state);
+                let result = debug
+                    .ok_or_else(|| anyhow!("缺少入口源码"))
+                    .and_then(|d| d.trees(page - 1));
+                let (code, payload) = match result {
+                    Ok(trees) => (200, serde_json::json!({
+                        "status": status, "page": page, "count": count,
+                        "source": source, "header": header, "trees": trees,
+                    })),
+                    Err(e) => (500, serde_json::json!({"error": e.to_string()})),
+                };
+                respond_text(request, code, "application/json", payload.to_string());
+            } else {
+                drop(state);
+                respond_text(
+                    request,
+                    if status.error.is_some() { 422 } else { 200 },
+                    "application/json",
+                    serde_json::json!({"status":status}).to_string(),
+                );
             }
             continue;
         }

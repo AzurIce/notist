@@ -1357,4 +1357,23 @@ fn dev_server_exposes_and_hot_updates_slide_source() {
     assert!(deck2["slides"][0]["source"]["raw"].as_str().unwrap().contains("comment v2"));
     assert_eq!(deck2["slides"].as_array().unwrap().len(), 3);
     assert!(deck2["slides"][2]["source"]["raw"].as_str().unwrap().contains("## Slide Three"));
+
+    assert!(deck2.get("trees").is_none());
+    assert_eq!(http_get(addr, "/_notist/debug/talk.md").0, 404);
+    // Compare the view with the complete, independently lowered document.
+    let src = "# Start\n\n---\n\n---\n\n> ---\n\n#[\n  ## A\n\n  ---\n\n  ## B\n]\n";
+    fs::write(root.join("talk.md"), src).unwrap();
+    let compiled = notist::Engine::new().compile_sources(&[("talk.md", src)]).unwrap();
+    let program = compiled.project().lower_entry("talk.md", notist_core::DOC_ENTRY).unwrap();
+    let (_, all) = program.document_parts(0..5).unwrap();
+    let expected = serde_json::to_value(all).unwrap();
+    let (status, body) = http_get(addr, "/_notist/debug/3");
+    assert_eq!(status, 200);
+    let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["count"], 3);
+    assert_eq!(page["source"]["startLine"], 7);
+    assert_eq!(page["trees"]["shared"], serde_json::json!([2, 3]));
+    assert_eq!(page["trees"]["lowered"]["blocks"].as_array().unwrap(), &expected.as_array().unwrap()[3..]);
+    assert_eq!(page["trees"]["evaluated"]["blocks"].as_array().unwrap().len(), 1);
+    assert!(page["trees"]["ast"]["blocks"][0]["Quote"]["body"][0]["Divider"].is_object());
 }

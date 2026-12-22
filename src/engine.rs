@@ -1345,6 +1345,11 @@ pub struct PreparedFn {
 }
 
 impl PreparedFn {
+    /// Retain the lowered program without retaining the execution host.
+    pub fn into_program(self) -> CheckedProgram {
+        self.program
+    }
+
     pub fn call<T: FromValue>(&self, args: impl IntoArgs) -> Result<T, EvalError> {
         let host: &dyn DataHost = match &self.data_host {
             Some(h) => h.as_ref(),

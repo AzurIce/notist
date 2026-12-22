@@ -45,17 +45,20 @@ impl Span {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Program {
     /// The only module when compiling a standalone single-file program.
     pub root: Module,
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Module {
     pub declarations: Vec<Decl>,
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum Decl {
     Constant(Constant),
     Import(Import),
@@ -65,6 +68,7 @@ pub enum Decl {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Constant {
     pub name: String,
     pub name_span: Span,
@@ -74,6 +78,7 @@ pub struct Constant {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct StructDecl {
     pub name: String,
     pub name_span: Span,
@@ -82,6 +87,7 @@ pub struct StructDecl {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum StructKind {
     Unit,
     Tuple(Vec<TupleField>),
@@ -89,6 +95,7 @@ pub enum StructKind {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct TupleField {
     pub ty: Type,
     pub default: Option<Expr>,
@@ -96,6 +103,7 @@ pub struct TupleField {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct NamedField {
     pub name: String,
     pub name_span: Span,
@@ -105,6 +113,7 @@ pub struct NamedField {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Import {
     pub path: String,
     pub path_span: Span,
@@ -113,6 +122,7 @@ pub struct Import {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum ImportKind {
     /// `import "./math.not";` — alias derived from file stem.
     Default,
@@ -125,6 +135,7 @@ pub enum ImportKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ImportMember {
     pub name: String,
     pub name_span: Span,
@@ -133,6 +144,7 @@ pub struct ImportMember {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum Type {
     Unit,
     Bool,
@@ -154,6 +166,7 @@ pub enum Type {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct TypeParam {
     pub name: String,
     pub default: Option<Type>,
@@ -161,6 +174,7 @@ pub struct TypeParam {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct WhereExpr {
     pub kind: WhereExprKind,
     pub span: Span,
@@ -173,6 +187,7 @@ impl WhereExpr {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum WhereExprKind {
     Bool(bool),
     TypeEq(Type, Type),
@@ -183,6 +198,7 @@ pub enum WhereExprKind {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Param {
     pub name: String,
     pub ty: Type,
@@ -194,6 +210,7 @@ pub struct Param {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Function {
     pub name: String,
     pub name_span: Span,
@@ -211,6 +228,7 @@ pub struct Function {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Method {
     pub receiver_type: Type,
     pub name: String,
@@ -224,12 +242,14 @@ pub struct Method {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum UnaryOp {
     Not,
     Neg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum BinaryOp {
     Or,
     And,
@@ -247,6 +267,7 @@ pub enum BinaryOp {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct TypeMatchArm {
     pub pattern: TypePattern,
     pub body: Expr,
@@ -254,12 +275,14 @@ pub struct TypeMatchArm {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum TypePattern {
     Type(Type),
     Wildcard,
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
@@ -274,6 +297,7 @@ impl Expr {
 /// A single `@...` or `@!...` annotation expression (`@Wide`, `@Tag("rust")`,
 /// `@Agent { human: true }`, `@Data { k: v }`, `@{ k: v }`).
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct AttrExpr {
     pub expr: Expr,
     pub span: Span,
@@ -283,6 +307,7 @@ pub struct AttrExpr {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct StructLiteralField {
     pub name: String,
     pub name_span: Span,
@@ -310,6 +335,7 @@ pub enum LinkKind {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum InlinePiece {
     /// Unattached inline attribute annotation waiting for the unified
     /// AST-level attribute attachment pass.
@@ -343,6 +369,7 @@ pub enum InlinePiece {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum BlockPiece {
     /// Unattached block-level attribute annotation waiting for the
     /// unified AST-level attribute attachment pass.
@@ -403,6 +430,7 @@ pub enum BlockPiece {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum ExprKind {
     Unit,
     /// Typst-style `()`: empty `List<T>` when `List<T>` is expected, or `Unit` otherwise.

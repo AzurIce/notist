@@ -40,6 +40,7 @@ pub(crate) struct InstanceKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub(crate) struct FunctionId(pub(crate) usize);
 
 #[derive(Debug)]
@@ -52,6 +53,23 @@ pub struct CheckedProgram {
 }
 
 impl CheckedProgram {
+    /// Inspect the document entry before evaluation. Each top-level block piece
+    /// lowers to one expression, including dividers and empty fragments.
+    #[cfg(feature = "serde")]
+    pub fn document_parts(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<(impl serde::Serialize + '_, impl serde::Serialize + '_)> {
+        let id = self.function_names.get(crate::DOC_ENTRY)?;
+        let CheckedExpr::Document(body, attrs, _) = &self.functions[id.0].body else {
+            return None;
+        };
+        let CheckedExpr::BlockFragment(items, _, _) = body.as_ref() else {
+            return None;
+        };
+        Some((attrs, items.get(range)?))
+    }
+
     /// Number of lowered functions/methods present in this executable program.
     pub fn function_count(&self) -> usize {
         self.functions.len()
@@ -78,6 +96,7 @@ pub(crate) struct CheckedFunction {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub(crate) enum CheckedExpr {
     Unit,
     Bool(bool),

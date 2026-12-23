@@ -82,6 +82,7 @@ impl Lsp {
                 "editorDecor": true,
                 "evalWidgets": true,
                 "renderDocument": true,
+                "inspectDocument": true,
                 "readPackageAsset": true,
                 "readVirtualDocument": true
             })
@@ -3434,4 +3435,353 @@ fn annotations_reach_widget_and_document_previews() {
             "{method}: {response}"
         );
     }
+}
+
+#[test]
+fn inspect_document_layer2_overlay_and_layer3_transient_isolation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(
+        root.join("ui.not"),
+        "fn badge(label: String) -> Inline;\nfn wrap(label: String) -> Inline { badge(label) }\n",
+    )
+    .unwrap();
+    let doc_path = root.join("note.md");
+    std::fs::write(&doc_path, "# Disk Title\n\nDisk body.\n").unwrap();
+    let uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized(root);
+
+    // Layer 1 (disk snapshot before didOpen): default `stages` returns `evaluated` only.
+    let disk_resp = server.request(2, "notist/inspectDocument", json!({ "uri": uri }));
+    let disk = &disk_resp["result"];
+    assert!(disk["version"].is_null(), "disk inspect version: {disk}");
+    assert!(
+        disk["projectRoot"].as_str().is_some_and(|p| !p.is_empty()),
+        "expected non-empty projectRoot: {disk}"
+    );
+    assert!(disk["stages"].get("ast").is_none());
+    assert!(disk["stages"].get("lowered").is_none());
+    assert!(disk["stages"]["evaluated"]["blocks"].is_array());
+    assert!(disk["stages"]["evaluated"].to_string().contains("Disk Title"));
+    assert_eq!(disk["diagnostics"], json!([]));
+    assert_eq!(disk["truncated"], json!(false));
+
+    // Layer 2: open and edit in memory without saving to disk.
+    server.open(&uri, 1, "# Open V1\n");
+    server.change(
+        &uri,
+        2,
+        "#import \"./ui.not\" as ui\n\n# Unsaved Overlay\n\nHello #ui.wrap(\"live\")!\n",
+    );
+
+    let overlay_resp = server.request(
+        3,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "stages": ["ast", "lowered", "evaluated"]
+        }),
+    );
+    let overlay = &overlay_resp["result"];
+    assert_eq!(overlay["version"], json!(2));
+    assert_eq!(overlay["diagnostics"], json!([]));
+    assert_eq!(overlay["truncated"], json!(false));
+    assert!(
+        overlay["stages"]["ast"]["blocks"]
+            .to_string()
+            .contains("Unsaved Overlay"),
+        "ast should reflect Layer 2 overlay: {overlay}"
+    );
+    assert!(
+        overlay["stages"]["ast"]["declarations"]
+            .as_array()
+            .is_some_and(|d| d.len() == 1),
+        "ast declarations should include import: {overlay}"
+    );
+    assert!(
+        overlay["stages"]["lowered"]["blocks"]
+            .as_array()
+            .is_some_and(|b| b.len() == 2),
+        "lowered blocks should match top-level blocks: {overlay}"
+    );
+    assert!(
+        overlay["stages"]["lowered"]["symbols"]
+            .as_object()
+            .is_some_and(|syms| syms.values().any(|v| v == "ui::wrap")),
+        "lowered symbols should resolve ui::wrap: {overlay}"
+    );
+    assert!(
+        overlay["stages"]["evaluated"]["blocks"]
+            .to_string()
+            .contains("\"ctor\":\"badge\"")
+            && overlay["stages"]["evaluated"]["blocks"]
+                .to_string()
+                .contains("\"label\":\"live\""),
+        "evaluated should contain badge custom node: {overlay}"
+    );
+
+    // Layer 3: transient `text` overrides Layer 2 without mutating session state.
+    let transient_resp = server.request(
+        4,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "text": "#import \"./ui.not\" as ui\n\n# Transient Preview\n\nBody #ui.wrap(\"ephemeral\")\n",
+            "stages": ["ast", "lowered", "evaluated"]
+        }),
+    );
+    let transient = &transient_resp["result"];
+    assert!(
+        transient["version"].is_null(),
+        "differing transient text must report null version: {transient}"
+    );
+    assert_eq!(transient["diagnostics"], json!([]));
+    assert!(
+        transient["stages"]["ast"]["blocks"]
+            .to_string()
+            .contains("Transient Preview")
+            && transient["stages"]["evaluated"]["blocks"]
+                .to_string()
+                .contains("\"label\":\"ephemeral\""),
+        "transient inspect should use Layer 3 text: {transient}"
+    );
+
+    // Verify Layer 3 did NOT pollute the session: inspecting without `text` still sees Layer 2.
+    let after_resp = server.request(
+        5,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "stages": ["ast", "evaluated"]
+        }),
+    );
+    let after = &after_resp["result"];
+    assert_eq!(after["version"], json!(2));
+    let after_str = after["stages"].to_string();
+    assert!(
+        after_str.contains("Unsaved Overlay") && !after_str.contains("Transient Preview"),
+        "Layer 3 transient text must not pollute session: {after}"
+    );
+}
+
+#[test]
+fn inspect_document_line_range_selector_and_max_nodes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let doc_path = root.join("long.md");
+    let uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let mut server = Lsp::initialized(root);
+
+    let source = concat!(
+        "# First Heading\n",                                        // L1
+        "\n",                                                       // L2
+        "@{ id: \"intro\", tags: \"alpha, beta\" }\n",              // L3
+        "Intro **bold**.\n",                                        // L4
+        "\n",                                                       // L5
+        "## Second Heading\n",                                      // L6
+        "\n",                                                       // L7
+        "Second paragraph text.\n",                                 // L8
+        "\n",                                                       // L9
+        "Third paragraph text.\n",                                  // L10
+        "\n",                                                       // L11
+        "Fourth paragraph text.\n",                                 // L12
+    );
+    server.open(&uri, 1, source);
+
+    // 1. `lineRange` trims ast, lowered, and evaluated to overlapping top-level blocks only (L3..L6).
+    let ranged_resp = server.request(
+        2,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "stages": ["ast", "lowered", "evaluated"],
+            "lineRange": { "startLine": 3, "endLine": 6 }
+        }),
+    );
+    let ranged = &ranged_resp["result"];
+    assert_eq!(ranged["diagnostics"], json!([]));
+    assert_eq!(ranged["truncated"], json!(false));
+    assert_eq!(ranged["stages"]["ast"]["blocks"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        ranged["stages"]["lowered"]["blocks"].as_array().unwrap().len(),
+        2
+    );
+    let eval_blocks = ranged["stages"]["evaluated"]["blocks"].as_array().unwrap();
+    assert_eq!(eval_blocks.len(), 2, "expected L3-L4 para and L6 heading: {ranged}");
+    let eval_str = ranged["stages"]["evaluated"].to_string();
+    assert!(eval_str.contains("Intro") && eval_str.contains("Second Heading"));
+    assert!(!eval_str.contains("First Heading") && !eval_str.contains("Third paragraph"));
+
+    // 2. `selector` filters evaluated stage via `notist::query`.
+    let by_id = server.request(
+        3,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "stages": ["evaluated"],
+            "selector": "id:intro"
+        }),
+    );
+    let id_matches = by_id["result"]["stages"]["evaluated"]["matches"]
+        .as_array()
+        .unwrap();
+    assert_eq!(id_matches.len(), 1, "id:intro matches: {by_id}");
+    assert_eq!(id_matches[0]["ctor"], json!("paragraph"));
+
+    let by_tag = server.request(
+        4,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "stages": ["evaluated"],
+            "selector": "tag:beta"
+        }),
+    );
+    let tag_matches = by_tag["result"]["stages"]["evaluated"]["matches"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tag_matches.len(), 1, "tag:beta matches: {by_tag}");
+    assert_eq!(tag_matches[0]["ctor"], json!("paragraph"));
+
+    let by_strong = server.request(
+        5,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "stages": ["evaluated"],
+            "selector": "ctor:strong",
+            "lineRange": { "startLine": 1, "endLine": 5 }
+        }),
+    );
+    let strong_matches = by_strong["result"]["stages"]["evaluated"]["matches"]
+        .as_array()
+        .unwrap();
+    assert_eq!(strong_matches.len(), 1, "ctor:strong matches: {by_strong}");
+    assert_eq!(strong_matches[0]["ctor"], json!("strong"));
+    assert_eq!(strong_matches[0]["level"], json!("inline"));
+
+    // 3. `maxNodes` truncates and sets `truncated: true`.
+    let capped_resp = server.request(
+        6,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "stages": ["ast", "lowered", "evaluated"],
+            "maxNodes": 3
+        }),
+    );
+    let capped = &capped_resp["result"];
+    assert_eq!(capped["truncated"], json!(true), "expected truncation: {capped}");
+    assert!(
+        capped["stages"]["evaluated"]["blocks"]
+            .as_array()
+            .unwrap()
+            .len()
+            < 6,
+        "evaluated blocks should be truncated: {capped}"
+    );
+    assert!(
+        capped["stages"]["ast"]["blocks"].as_array().unwrap().len() < 6,
+        "ast blocks should be truncated: {capped}"
+    );
+
+    // 4. Invalid params return JSON-RPC errors cleanly.
+    let bad_range = server.request(
+        7,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "lineRange": { "startLine": 0, "endLine": 5 }
+        }),
+    );
+    assert!(bad_range.get("error").is_some(), "expected error for startLine 0: {bad_range}");
+
+    let bad_selector = server.request(
+        8,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "selector": "not-a-valid-selector"
+        }),
+    );
+    assert!(
+        bad_selector.get("error").is_some(),
+        "expected error for invalid selector: {bad_selector}"
+    );
+}
+
+#[test]
+fn inspect_document_syntax_and_type_errors_return_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let doc_path = root.join("broken.md");
+    let uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let mut server = Lsp::initialized(root);
+
+    // 1. Syntax error: returns parse diagnostics and recovered AST without panicking.
+    let syntax_resp = server.request(
+        2,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "text": "# Heading\n\n#(1 + )\n",
+            "stages": ["ast", "lowered", "evaluated"]
+        }),
+    );
+    let syntax = &syntax_resp["result"];
+    let syntax_diags = syntax["diagnostics"].as_array().unwrap();
+    assert!(!syntax_diags.is_empty(), "expected parse diagnostics: {syntax}");
+    assert!(
+        syntax_diags.iter().any(|d| d["source"] == "notc:parse"),
+        "expected notc:parse diagnostic: {syntax}"
+    );
+    assert!(
+        syntax["stages"].get("ast").is_some(),
+        "recovered ast should still be present: {syntax}"
+    );
+    assert!(syntax["stages"].get("lowered").is_none());
+    assert!(syntax["stages"].get("evaluated").is_none());
+
+    // 2. Type error: returns type diagnostics and AST, omits lowered/evaluated without panicking.
+    let type_resp = server.request(
+        3,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "text": "# Heading\n\n#(1 + \"oops\")\n",
+            "stages": ["ast", "lowered", "evaluated"]
+        }),
+    );
+    let typed = &type_resp["result"];
+    let type_diags = typed["diagnostics"].as_array().unwrap();
+    assert!(!type_diags.is_empty(), "expected type diagnostics: {typed}");
+    assert!(
+        type_diags.iter().any(|d| d["source"] == "notc:type"),
+        "expected notc:type diagnostic: {typed}"
+    );
+    assert!(typed["stages"].get("ast").is_some());
+    assert!(typed["stages"].get("lowered").is_none());
+    assert!(typed["stages"].get("evaluated").is_none());
+
+    // 3. Runtime eval error: returns eval diagnostics while still providing ast & lowered!
+    let eval_resp = server.request(
+        4,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "text": "# Heading\n\n#(if 1 / 0 == 0 { para(text(\"a\")) } else { para(text(\"b\")) })\n",
+            "stages": ["ast", "lowered", "evaluated"]
+        }),
+    );
+    let eval = &eval_resp["result"];
+    let eval_diags = eval["diagnostics"].as_array().unwrap();
+    assert!(!eval_diags.is_empty(), "expected eval diagnostics: {eval}");
+    assert!(
+        eval_diags.iter().any(|d| d["source"] == "notc:eval"),
+        "expected notc:eval diagnostic: {eval}"
+    );
+    assert!(eval["stages"].get("ast").is_some());
+    assert!(eval["stages"].get("lowered").is_some());
+    assert!(eval["stages"].get("evaluated").is_none());
 }

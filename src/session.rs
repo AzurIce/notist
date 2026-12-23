@@ -18,12 +18,13 @@ use std::sync::{Arc, Mutex};
 
 use comemo::{Track, Tracked, memoize, track};
 use notist_core::{
-    Block, CheckedProject, CoreDiagnostic, DOCUMENT_FRONTEND_EXTENSIONS, Data, DataHost, Decl,
-    DiagnosticPhase, DocumentError, EditorDocument, EvalLimits, Import, LineIndex, LinkKind,
-    ModuleOrigin, PackageId, PackageImportContext, ParseResult, ProjectDiagnosticKind,
-    ReplacementErrorKind, ReplacementSpec, ResourcePath, ResourceRoot, Span, TypeError,
-    Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue, WikiLinkResolution,
-    check_project_with_context, format_replacement_error, has_document_extension, heading_slug,
+    Block, CheckedDocument, CheckedProject, CoreDiagnostic, DOCUMENT_FRONTEND_EXTENSIONS, Data,
+    DataHost, Decl, DiagnosticPhase, DocumentError, EditorDocument, EvalLimits, ExecutionError,
+    Import, LineIndex, LinkKind, Module, ModuleOrigin, PackageId, PackageImportContext,
+    ParseResult, ProjectDiagnosticKind, ReplacementErrorKind, ReplacementSpec, ResourcePath,
+    ResourceRoot, Span, TypeError, Utf16OffsetMap, Utf16Range, WidgetSlotKind, WidgetValue,
+    WikiLinkResolution, check_project_with_context, format_replacement_error,
+    has_document_extension, heading_slug,
     ide::{
         CompletionCandidate, CompletionKind, DefinitionTarget, DocumentSummary, DocumentSymbol,
         HoverInfo, LinkWarning, SemanticToken, SharedIdeModules, SignatureHelpInfo,
@@ -239,6 +240,67 @@ pub struct EvaluatedDocument {
     pub observed_workspace_reads: Vec<String>,
     /// Package data `(PackageId, rel_path)` files observed during evaluation (`D6`).
     pub observed_package_reads: Vec<(PackageId, String)>,
+}
+
+/// Stage selection flags for [`WorkspaceSession::inspect_document_with_loader`]
+/// and [`WorkspaceSession::inspect_transient_document_with_loader`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InspectOptions {
+    pub include_lowered: bool,
+    pub include_evaluated: bool,
+}
+
+/// Phase that produced an [`InspectDiagnostic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectDiagnosticPhase {
+    Parse,
+    Type,
+    Replacement,
+    Eval,
+}
+
+impl InspectDiagnosticPhase {
+    /// Diagnostic source string reported by `notist lsp`.
+    pub fn lsp_source(self) -> &'static str {
+        match self {
+            Self::Parse => "notc:parse",
+            Self::Type => "notc:type",
+            Self::Replacement => "notist:replacement",
+            Self::Eval => "notc:eval",
+        }
+    }
+}
+
+/// Structured diagnostic emitted during multi-stage document inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectDiagnostic {
+    pub module: String,
+    pub span: Span,
+    pub severity: DiagnosticSeverity,
+    pub phase: InspectDiagnosticPhase,
+    pub message: String,
+}
+
+/// Multi-stage inspection snapshot for a single document (AST, lowered IR,
+/// evaluated Content IR, and structured diagnostics), reusing
+/// [`WorkspaceSession`]'s incremental `comemo` shared-project cache.
+pub struct InspectedDocument {
+    pub source: Arc<str>,
+    pub module: Module,
+    pub checked_project: Option<Arc<CheckedProject>>,
+    pub checked_document: Option<CheckedDocument>,
+    pub evaluated: Option<Block>,
+    pub diagnostics: Vec<InspectDiagnostic>,
+    pub missing_imports: Vec<String>,
+    pub missing_data: Vec<String>,
+    pub observed_workspace_reads: Vec<String>,
+    pub observed_package_reads: Vec<(PackageId, String)>,
+}
+
+#[derive(Default)]
+struct LoadedDataSnapshot {
+    workspace: BTreeMap<String, Arc<str>>,
+    packages: BTreeMap<(PackageId, String), Arc<str>>,
 }
 
 /// A cross-workspace reference or Markdown backlink location.
@@ -2608,6 +2670,219 @@ impl WorkspaceSession {
         let norm = normalize_virtual_path(doc_path);
         let (evaluated, _, _) = self.eval_source_with_loader(&norm, transient_text, loader);
         evaluated
+    }
+
+    /// Inspect `path` across requested compilation stages (AST, lowered IR,
+    /// evaluated Content IR) with on-demand tracked `DataHost` loading.
+    ///
+    /// Returns `None` if `path` is not present in the session.
+    pub fn inspect_document_with_loader(
+        &mut self,
+        path: &str,
+        options: InspectOptions,
+        loader: &(dyn Fn(&ResourcePath) -> Result<Option<String>, String> + Sync),
+    ) -> Option<InspectedDocument> {
+        let norm = normalize_virtual_path(path);
+        let source = self.world.files.get(&norm)?.text.clone();
+        let (inspected, loaded) = self.inspect_source_with_loader(&norm, source, options, loader);
+        for (rel, text) in loaded.workspace {
+            self.set_file(&rel, text);
+        }
+        for ((pkg, rel), text) in loaded.packages {
+            self.set_package_data(&pkg, &rel, text);
+        }
+        Some(inspected)
+    }
+
+    /// Inspect transient source `transient_text` at logical `doc_path` against
+    /// an isolated read-only snapshot WITHOUT mutating `self` (`L3`).
+    pub fn inspect_transient_document_with_loader(
+        &self,
+        doc_path: &str,
+        transient_text: impl Into<Arc<str>>,
+        options: InspectOptions,
+        loader: &(dyn Fn(&ResourcePath) -> Result<Option<String>, String> + Sync),
+    ) -> InspectedDocument {
+        let norm = normalize_virtual_path(doc_path);
+        let (inspected, _) =
+            self.inspect_source_with_loader(&norm, transient_text.into(), options, loader);
+        inspected
+    }
+
+    fn inspect_source_with_loader(
+        &self,
+        norm: &str,
+        source: Arc<str>,
+        options: InspectOptions,
+        loader: &(dyn Fn(&ResourcePath) -> Result<Option<String>, String> + Sync),
+    ) -> (InspectedDocument, LoadedDataSnapshot) {
+        let parsed = parse_source_file(norm, &source);
+        let mut diagnostics: Vec<InspectDiagnostic> = parsed
+            .diagnostics
+            .into_iter()
+            .map(|d| InspectDiagnostic {
+                module: norm.to_owned(),
+                span: d.span,
+                severity: DiagnosticSeverity::Error,
+                phase: InspectDiagnosticPhase::Parse,
+                message: d.message,
+            })
+            .collect();
+        let module = parsed.program.root;
+
+        let needs_check = options.include_lowered || options.include_evaluated;
+        if !needs_check || norm.ends_with(".not") || !diagnostics.is_empty() {
+            return (
+                InspectedDocument {
+                    source,
+                    module,
+                    checked_project: None,
+                    checked_document: None,
+                    evaluated: None,
+                    diagnostics,
+                    missing_imports: Vec::new(),
+                    missing_data: Vec::new(),
+                    observed_workspace_reads: Vec::new(),
+                    observed_package_reads: Vec::new(),
+                },
+                LoadedDataSnapshot::default(),
+            );
+        }
+
+        let imports: Vec<Import> = module
+            .declarations
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Import(imp) => Some(imp.clone()),
+                _ => None,
+            })
+            .collect();
+        let tracked = self.world.track();
+        let (present, missing_imports) =
+            collect_not_closure_from_imports_with_missing(tracked, norm, &imports);
+        let shared = memo_shared_project(tracked, Arc::from(present));
+
+        if !shared.replacement_errors.is_empty() {
+            for err in shared.replacement_errors.iter() {
+                diagnostics.push(InspectDiagnostic {
+                    module: norm.to_owned(),
+                    span: Span::DUMMY,
+                    severity: DiagnosticSeverity::Error,
+                    phase: InspectDiagnosticPhase::Replacement,
+                    message: err.clone(),
+                });
+            }
+            return (
+                InspectedDocument {
+                    source,
+                    module,
+                    checked_project: None,
+                    checked_document: None,
+                    evaluated: None,
+                    diagnostics,
+                    missing_imports,
+                    missing_data: Vec::new(),
+                    observed_workspace_reads: Vec::new(),
+                    observed_package_reads: Vec::new(),
+                },
+                LoadedDataSnapshot::default(),
+            );
+        }
+
+        let checked = match shared.project.check_standalone_document(norm, &module) {
+            Ok(doc) => doc,
+            Err(diags) => {
+                for d in diags {
+                    let phase = match d.phase() {
+                        DiagnosticPhase::Parse => InspectDiagnosticPhase::Parse,
+                        DiagnosticPhase::Type => InspectDiagnosticPhase::Type,
+                    };
+                    diagnostics.push(InspectDiagnostic {
+                        module: d.module.clone(),
+                        span: d.span(),
+                        severity: DiagnosticSeverity::Error,
+                        phase,
+                        message: d.message(),
+                    });
+                }
+                return (
+                    InspectedDocument {
+                        source,
+                        module,
+                        checked_project: None,
+                        checked_document: None,
+                        evaluated: None,
+                        diagnostics,
+                        missing_imports,
+                        missing_data: Vec::new(),
+                        observed_workspace_reads: Vec::new(),
+                        observed_package_reads: Vec::new(),
+                    },
+                    LoadedDataSnapshot::default(),
+                );
+            }
+        };
+
+        if !options.include_evaluated {
+            return (
+                InspectedDocument {
+                    source,
+                    module,
+                    checked_project: Some(Arc::clone(&shared.project)),
+                    checked_document: Some(checked),
+                    evaluated: None,
+                    diagnostics,
+                    missing_imports,
+                    missing_data: Vec::new(),
+                    observed_workspace_reads: Vec::new(),
+                    observed_package_reads: Vec::new(),
+                },
+                LoadedDataSnapshot::default(),
+            );
+        }
+
+        let pkg_ctx = &self.world.package_context.ctx;
+        let host = OnDemandDataHost::new(&self.world, pkg_ctx, loader);
+        let evaluated = match shared.project.eval_checked_document_with_limits(
+            &checked,
+            &host,
+            self.widget_limits,
+        ) {
+            Ok(block) => Some(block),
+            Err(err) => {
+                let span = match &err {
+                    ExecutionError::InvalidPath { span, .. } => *span,
+                    _ => Span::DUMMY,
+                };
+                diagnostics.push(InspectDiagnostic {
+                    module: norm.to_owned(),
+                    span,
+                    severity: DiagnosticSeverity::Error,
+                    phase: InspectDiagnosticPhase::Eval,
+                    message: err.to_string(),
+                });
+                None
+            }
+        };
+        let collected = host.into_collected();
+        (
+            InspectedDocument {
+                source,
+                module,
+                checked_project: Some(Arc::clone(&shared.project)),
+                checked_document: Some(checked),
+                evaluated,
+                diagnostics,
+                missing_imports,
+                missing_data: collected.missing_data.into_iter().collect(),
+                observed_workspace_reads: collected.observed_ws.into_iter().collect(),
+                observed_package_reads: collected.observed_pkg.into_iter().collect(),
+            },
+            LoadedDataSnapshot {
+                workspace: collected.loaded_ws,
+                packages: collected.loaded_pkg,
+            },
+        )
     }
 
     fn seed_observed_package_data(

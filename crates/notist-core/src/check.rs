@@ -53,7 +53,7 @@ pub struct CheckedProgram {
     pub(crate) package_context: Option<Arc<PackageImportContext>>,
 }
 
-fn short_module_name(path: &str) -> Option<&str> {
+pub(crate) fn short_module_name(path: &str) -> Option<&str> {
     if path.is_empty() || path.starts_with('<') {
         return None;
     }

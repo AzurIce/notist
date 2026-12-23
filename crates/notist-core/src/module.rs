@@ -118,6 +118,33 @@ impl CheckedDocument {
     pub fn extra_function_count(&self) -> usize {
         self.extra_functions.len()
     }
+
+    /// Inspect the document entry before evaluation, returning `(attrs, blocks)`.
+    /// Each top-level AST [`BlockPiece`] lowers to one entry in `blocks` at the
+    /// same index, and each document-level AST [`AttrExpr`] lowers to one entry
+    /// in `attrs` at the same index.
+    #[cfg(feature = "serde")]
+    pub fn document_parts(
+        &self,
+        attr_indices: Option<&[usize]>,
+        block_indices: Option<&[usize]>,
+    ) -> Option<(impl serde::Serialize + '_, impl serde::Serialize + '_)> {
+        let CheckedExpr::Document(body, attrs, _) = &self.entry_body else {
+            return None;
+        };
+        let CheckedExpr::BlockFragment(items, _, _) = body.as_ref() else {
+            return None;
+        };
+        let selected_attrs: Vec<&CheckedExpr> = match attr_indices {
+            Some(idxs) => idxs.iter().filter_map(|&i| attrs.get(i)).collect(),
+            None => attrs.iter().collect(),
+        };
+        let selected_blocks: Vec<&CheckedExpr> = match block_indices {
+            Some(idxs) => idxs.iter().filter_map(|&i| items.get(i)).collect(),
+            None => items.iter().collect(),
+        };
+        Some((selected_attrs, selected_blocks))
+    }
 }
 
 /// Specification for rebinding calls from `(from_module, from_name)` to
@@ -757,6 +784,32 @@ impl CheckedProject {
             entry_body: lowered.entry_body,
             extra_functions: lowered.extra_functions,
         })
+    }
+
+    /// Readable symbol names indexed by `FunctionId` across both shared
+    /// pre-lowered functions and `doc`'s document-local extra functions.
+    pub fn function_symbols_for(&self, doc: &CheckedDocument) -> Vec<String> {
+        let module_paths = &self.inner.module_paths;
+        let doc_mod_idx = module_paths.len();
+        let format_fn = |f: &CheckedFunction| {
+            let raw_mod = if f.module == ModuleId::NOTIST {
+                Some("notist")
+            } else if f.module.0 == doc_mod_idx {
+                Some(doc.doc_path.as_str())
+            } else {
+                module_paths.get(f.module.0).map(String::as_str)
+            };
+            match raw_mod.and_then(crate::check::short_module_name) {
+                Some(m) => format!("{m}::{}", f.name),
+                None => f.name.clone(),
+            }
+        };
+        self.shared_lowered
+            .functions
+            .iter()
+            .chain(doc.extra_functions.iter())
+            .map(format_fn)
+            .collect()
     }
 
     /// Evaluate a previously checked standalone document against this project's

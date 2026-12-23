@@ -52,6 +52,7 @@ pub use notist_core::ide::{
 };
 pub use session::{
     CodeActionSuggestion, DiagnosticSeverity, DocumentWidgets, EvaluatedDocument, EvaluatedWidget,
+    InspectDiagnostic, InspectDiagnosticPhase, InspectOptions, InspectedDocument,
     PrepareRenameInfo, ReferenceLocation, TextReplacement, WorkspaceDiagnostic,
     WorkspaceDiagnosticKind, WorkspaceSession, WorkspaceSymbolItem, is_inside_path_literal,
     is_inside_path_or_link_completion,

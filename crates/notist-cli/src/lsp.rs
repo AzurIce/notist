@@ -6,12 +6,13 @@ use std::sync::Arc;
 use notist::{
     Attrs, Block, BlockKind, CustomNode, CustomValue, DOCUMENT_FRONTEND_EXTENSIONS, Data,
     DiagnosticSeverity as CoreSeverity, DiscoverOptions, EditorDocument, FileTree, Inline,
-    InlineKind, LineIndex, LinkKind, MAX_READ_BYTES, PackageId, ProjectContext, ProjectKey,
-    PublishOwner, PublishPlan, ResourcePath, ResourceRoot, RootedDir, Span, Utf16OffsetMap,
-    Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue, WikiLinkResolution, WorkspaceSession,
-    discover_workspace_sources, encode_url_path, heading_slug, is_document_extension,
-    is_inside_path_or_link_completion, is_workspace_source_path, package_slug, percent_decode_path,
-    relative_posix_path, resolve_document_anchor, resolve_wikilink_target, split_wikilink_raw,
+    InlineKind, InspectDiagnostic, InspectOptions, LineIndex, LinkKind, MAX_READ_BYTES, PackageId,
+    ProjectContext, ProjectKey, PublishOwner, PublishPlan, ResourcePath, ResourceRoot, RootedDir,
+    Span, Utf16OffsetMap, Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue,
+    WikiLinkResolution, WorkspaceSession, discover_workspace_sources, encode_url_path,
+    heading_slug, is_document_extension, is_inside_path_or_link_completion,
+    is_workspace_source_path, package_slug, percent_decode_path, relative_posix_path,
+    resolve_document_anchor, resolve_wikilink_target, split_wikilink_raw,
 };
 use notist::manifest::ManifestCache;
 use notist::packages::{
@@ -64,6 +65,7 @@ pub async fn serve(config_path: Option<PathBuf>) {
             .custom_method("notist/editorDecor", Backend::editor_decor)
             .custom_method("notist/evalWidgets", Backend::eval_widgets)
             .custom_method("notist/renderDocument", Backend::render_document)
+            .custom_method("notist/inspectDocument", Backend::inspect_document)
             .custom_method("notist/readPackageAsset", Backend::read_package_asset)
             .custom_method("notist/readVirtualDocument", Backend::read_virtual_document)
             .finish();
@@ -1488,6 +1490,66 @@ struct ReadVirtualDocumentResponse {
     read_only: bool,
 }
 
+const DEFAULT_INSPECT_MAX_NODES: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum InspectStage {
+    Ast,
+    Lowered,
+    Evaluated,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectLineRange {
+    #[serde(default)]
+    start_line: Option<u32>,
+    #[serde(default)]
+    end_line: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectDocumentParams {
+    uri: Url,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    stages: Option<Vec<InspectStage>>,
+    #[serde(default)]
+    line_range: Option<InspectLineRange>,
+    #[serde(default)]
+    selector: Option<String>,
+    #[serde(default)]
+    max_nodes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectStages {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ast: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lowered: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evaluated: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectDocumentResponse {
+    version: Option<i32>,
+    project_root: String,
+    stages: InspectStages,
+    diagnostics: Vec<Diagnostic>,
+    truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    missing_imports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    missing_data: Vec<String>,
+}
+
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
@@ -1579,6 +1641,7 @@ impl LanguageServer for Backend {
                         "editorDecor": true,
                         "evalWidgets": true,
                         "renderDocument": true,
+                        "inspectDocument": true,
                         "readPackageAsset": true,
                         "readVirtualDocument": true,
                     }
@@ -2987,6 +3050,377 @@ impl Backend {
         }))
     }
 
+    /// Custom LSP request `notist/inspectDocument` (on-demand AST, lowered IR,
+    /// and evaluated Content IR inspection with Layer 2/3 precedence, `lineRange`
+    /// trimming, `notist::query` selector filtering, and `maxNodes` capping).
+    async fn inspect_document(
+        &self,
+        params: InspectDocumentParams,
+    ) -> Result<Option<InspectDocumentResponse>> {
+        let line_bounds = match params.line_range {
+            Some(range) => {
+                if range.start_line == Some(0) || range.end_line == Some(0) {
+                    return Err(RpcError::invalid_params(
+                        "lineRange uses 1-based inclusive line numbers (must be >= 1)",
+                    ));
+                }
+                let start = range.start_line.unwrap_or(1);
+                let end = range.end_line.unwrap_or(u32::MAX);
+                if start > end {
+                    return Err(RpcError::invalid_params(format!(
+                        "invalid lineRange: startLine ({start}) > endLine ({end})"
+                    )));
+                }
+                if range.start_line.is_none() && range.end_line.is_none() {
+                    None
+                } else {
+                    Some((start, end))
+                }
+            }
+            None => None,
+        };
+
+        let selector = match params.selector {
+            Some(ref s) => {
+                validate_inspect_selector(s).map_err(RpcError::invalid_params)?;
+                Some(s.as_str())
+            }
+            None => None,
+        };
+
+        let stages = params.stages.unwrap_or_else(|| vec![InspectStage::Evaluated]);
+        let want_ast = stages.contains(&InspectStage::Ast);
+        let want_lowered = stages.contains(&InspectStage::Lowered);
+        let want_evaluated = stages.contains(&InspectStage::Evaluated);
+        let max_nodes = params.max_nodes.unwrap_or(DEFAULT_INSPECT_MAX_NODES);
+
+        self.watched_sync.wait_for_pending().await;
+
+        let open_docs = self.documents.lock().await.clone();
+        let open_doc = open_docs.get(&params.uri).cloned();
+
+        // Layer 3 (`L3`): transient `text` MUST NEVER mutate the shared project
+        // session and MUST NOT falsely claim `open_version` when differing from
+        // the open buffer.
+        let (response_version, is_transient) = match (&params.text, &open_doc) {
+            (None, Some(doc)) => (Some(doc.version), false),
+            (None, None) => (None, false),
+            (Some(inline), Some(doc)) if doc.source.as_ref() == inline.as_str() => {
+                (Some(doc.version), false)
+            }
+            (Some(_), _) => (None, true),
+        };
+
+        let opts = InspectOptions {
+            include_lowered: want_lowered,
+            include_evaluated: want_evaluated,
+        };
+
+        let (vroot, inspected, lsp_diagnostics, line_index) = {
+            let mut state = self.state.lock().await;
+            let fs_path = params.uri.to_file_path().ok();
+            let (key, _) = state.ensure_project_for_uri(&params.uri, &open_docs);
+            let Some(project) = state.projects.get_mut(&key) else {
+                return Ok(None);
+            };
+            let rel = if is_transient {
+                if let Some(existing) = project.uri_to_rel.get(&params.uri) {
+                    existing.clone()
+                } else {
+                    match fs_path.as_deref() {
+                        Some(p) => path_to_rel_under_vroot(&project.vroot, p),
+                        None => normalize_rel(params.uri.path().trim_start_matches('/')),
+                    }
+                }
+            } else {
+                let Some(r) = project.register_uri(&params.uri, fs_path.as_deref()) else {
+                    return Ok(None);
+                };
+                r
+            };
+            if rel.is_empty() {
+                return Ok(None);
+            }
+
+            project.refresh_tracked_data();
+
+            let (inspected, line_index) = if let Some(inline_text) = params.text {
+                let inline_arc: Arc<str> = Arc::from(inline_text);
+                if !rel.ends_with(".not") {
+                    load_transient_disk_not_deps(project, &rel, &inline_arc, &open_docs);
+                }
+                let loader = project.make_on_demand_loader();
+                let inspected = project.session.inspect_transient_document_with_loader(
+                    &rel,
+                    Arc::clone(&inline_arc),
+                    opts,
+                    &loader,
+                );
+                let line_index = Arc::new(LineIndex::new(&inline_arc));
+                (inspected, line_index)
+            } else {
+                if !project.session.has_file(&rel) {
+                    if let Some(open) = &open_doc {
+                        project.session.set_file(&rel, Arc::clone(&open.source));
+                        project.load_reachable_disk_deps(&rel, &open_docs);
+                    } else {
+                        let Some(path) = fs_path.as_deref() else {
+                            return Ok(None);
+                        };
+                        let Ok(disk_text) = std::fs::read_to_string(path) else {
+                            return Ok(None);
+                        };
+                        let disk_arc: Arc<str> = Arc::from(disk_text);
+                        project
+                            .disk_sources
+                            .insert(rel.clone(), Arc::clone(&disk_arc));
+                        project.session.set_file(&rel, disk_arc);
+                        project.load_reachable_disk_deps(&rel, &open_docs);
+                    }
+                }
+                let loader = project.make_on_demand_loader();
+                let Some(inspected) = project
+                    .session
+                    .inspect_document_with_loader(&rel, opts, &loader)
+                else {
+                    return Ok(None);
+                };
+                project.track_observed_reads(
+                    &inspected.observed_workspace_reads,
+                    &inspected.observed_package_reads,
+                );
+                let line_index = project
+                    .session
+                    .line_index(&rel)
+                    .unwrap_or_else(|| Arc::new(LineIndex::new(&inspected.source)));
+                (inspected, line_index)
+            };
+
+            let lsp_diagnostics =
+                inspect_diagnostics_to_lsp(project, &rel, &inspected.source, &line_index, &inspected.diagnostics);
+
+            (project.vroot.clone(), inspected, lsp_diagnostics, line_index)
+        };
+
+        let source = inspected.source.as_ref();
+        let doc_parts = extract_ast_document_parts(&inspected.module);
+
+        // Compute top-level index filters once when `lineRange` is provided so
+        // `ast` and `lowered` stay 1-to-1 aligned.
+        let selected_attr_indices: Option<Vec<usize>> = match (doc_parts, line_bounds) {
+            (Some((attrs, _)), Some((start_line, end_line))) => Some(
+                attrs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| {
+                        span_overlaps_line_range(source, &line_index, a.span, start_line, end_line)
+                    })
+                    .map(|(i, _)| i)
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let selected_block_indices: Option<Vec<usize>> = match (doc_parts, line_bounds) {
+            (Some((_, pieces)), Some((start_line, end_line))) => Some(
+                pieces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        span_overlaps_line_range(
+                            source,
+                            &line_index,
+                            block_piece_span(p),
+                            start_line,
+                            end_line,
+                        )
+                    })
+                    .map(|(i, _)| i)
+                    .collect(),
+            ),
+            _ => None,
+        };
+
+        let mut truncated = false;
+        let mut stage_out = InspectStages::default();
+
+        if want_ast {
+            let mut budget = max_nodes;
+            let ast_json = if let Some((attrs, pieces)) = doc_parts {
+                let mut decl_vals: Vec<serde_json::Value> = inspected
+                    .module
+                    .declarations
+                    .iter()
+                    .filter(|d| !matches!(d, notist_core::Decl::Function(f) if f.name == notist_core::DOC_ENTRY))
+                    .filter(|d| match line_bounds {
+                        Some((s, e)) => {
+                            span_overlaps_line_range(source, &line_index, decl_span(d), s, e)
+                        }
+                        None => true,
+                    })
+                    .filter_map(|d| serde_json::to_value(d).ok())
+                    .collect();
+                let mut attr_vals: Vec<serde_json::Value> = match &selected_attr_indices {
+                    Some(idxs) => idxs
+                        .iter()
+                        .filter_map(|&i| attrs.get(i))
+                        .filter_map(|a| serde_json::to_value(a).ok())
+                        .collect(),
+                    None => attrs
+                        .iter()
+                        .filter_map(|a| serde_json::to_value(a).ok())
+                        .collect(),
+                };
+                let mut block_vals: Vec<serde_json::Value> = match &selected_block_indices {
+                    Some(idxs) => idxs
+                        .iter()
+                        .filter_map(|&i| pieces.get(i))
+                        .filter_map(|p| serde_json::to_value(p).ok())
+                        .collect(),
+                    None => pieces
+                        .iter()
+                        .filter_map(|p| serde_json::to_value(p).ok())
+                        .collect(),
+                };
+                trim_ir_list(&mut decl_vals, &mut budget, &mut truncated);
+                trim_ir_list(&mut attr_vals, &mut budget, &mut truncated);
+                trim_ir_list(&mut block_vals, &mut budget, &mut truncated);
+                serde_json::json!({
+                    "attrs": attr_vals,
+                    "declarations": decl_vals,
+                    "blocks": block_vals,
+                })
+            } else {
+                let mut decl_vals: Vec<serde_json::Value> = inspected
+                    .module
+                    .declarations
+                    .iter()
+                    .filter(|d| match line_bounds {
+                        Some((s, e)) => {
+                            span_overlaps_line_range(source, &line_index, decl_span(d), s, e)
+                        }
+                        None => true,
+                    })
+                    .filter_map(|d| serde_json::to_value(d).ok())
+                    .collect();
+                trim_ir_list(&mut decl_vals, &mut budget, &mut truncated);
+                serde_json::json!({
+                    "declarations": decl_vals,
+                })
+            };
+            stage_out.ast = Some(ast_json);
+        }
+
+        if want_lowered
+            && let (Some(project), Some(checked_doc)) =
+                (&inspected.checked_project, &inspected.checked_document)
+            && let Some((lowered_attrs, lowered_blocks)) = checked_doc.document_parts(
+                selected_attr_indices.as_deref(),
+                selected_block_indices.as_deref(),
+            )
+        {
+            let mut budget = max_nodes;
+            let mut attr_vals = serde_json::to_value(&lowered_attrs)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let mut block_vals = serde_json::to_value(&lowered_blocks)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            trim_ir_list(&mut attr_vals, &mut budget, &mut truncated);
+            trim_ir_list(&mut block_vals, &mut budget, &mut truncated);
+
+            let mut referenced_ids = BTreeSet::new();
+            for v in &attr_vals {
+                collect_function_ids(v, &mut referenced_ids);
+            }
+            for v in &block_vals {
+                collect_function_ids(v, &mut referenced_ids);
+            }
+            let all_symbols = project.function_symbols_for(checked_doc);
+            let mut symbols = BTreeMap::new();
+            for id in referenced_ids {
+                if let Some(name) = all_symbols.get(id) {
+                    symbols.insert(id.to_string(), name.clone());
+                }
+            }
+            stage_out.lowered = Some(serde_json::json!({
+                "attrs": attr_vals,
+                "blocks": block_vals,
+                "symbols": symbols,
+            }));
+        }
+
+        if want_evaluated && let Some(doc) = &inspected.evaluated {
+            let mut budget = max_nodes;
+            let body = doc.doc_body();
+            let top_blocks: &[Block] = body
+                .ungrouped_children()
+                .unwrap_or(std::slice::from_ref(body));
+
+            let evaluated_json = if let Some(sel) = selector {
+                let mut matches = if let Some((start_line, end_line)) = line_bounds {
+                    let mut acc = Vec::new();
+                    for blk in top_blocks {
+                        if span_overlaps_line_range(
+                            source,
+                            &line_index,
+                            blk.node().span,
+                            start_line,
+                            end_line,
+                        ) {
+                            acc.extend(notist::query::select_values(blk, sel, source));
+                        }
+                    }
+                    acc
+                } else {
+                    notist::query::select_values(doc, sel, source)
+                };
+                trim_evaluated_list(&mut matches, &mut budget, &mut truncated);
+                serde_json::json!({
+                    "selector": sel,
+                    "matches": matches,
+                })
+            } else {
+                let mut blocks: Vec<serde_json::Value> = top_blocks
+                    .iter()
+                    .filter(|blk| match line_bounds {
+                        Some((start_line, end_line)) => span_overlaps_line_range(
+                            source,
+                            &line_index,
+                            blk.node().span,
+                            start_line,
+                            end_line,
+                        ),
+                        None => true,
+                    })
+                    .map(|blk| notist::query::serialize_block(blk, source))
+                    .collect();
+                trim_evaluated_list(&mut blocks, &mut budget, &mut truncated);
+                let empty_attrs = Attrs::empty();
+                let doc_attrs = doc.doc_attrs().unwrap_or(&empty_attrs);
+                let mut obj = serde_json::Map::new();
+                obj.insert("attrs".into(), notist::query::attrs_json(doc_attrs));
+                if let Some(annotations) = notist::query::typed_annotations_json(doc_attrs) {
+                    obj.insert("annotations".into(), annotations);
+                }
+                obj.insert("blocks".into(), serde_json::Value::Array(blocks));
+                serde_json::Value::Object(obj)
+            };
+            stage_out.evaluated = Some(evaluated_json);
+        }
+
+        Ok(Some(InspectDocumentResponse {
+            version: response_version,
+            project_root: vroot.to_string_lossy().into_owned(),
+            stages: stage_out,
+            diagnostics: lsp_diagnostics,
+            truncated,
+            missing_imports: inspected.missing_imports,
+            missing_data: inspected.missing_data,
+        }))
+    }
+
     /// Restricted read-only LSP request `notist/readPackageAsset` (`L4`).
     ///
     /// Serves raw bytes (base64 + MIME type) STRICTLY for package assets in the
@@ -3492,6 +3926,428 @@ impl Backend {
         }
 
         Some(all_updates)
+    }
+}
+
+fn validate_inspect_selector(selector: &str) -> std::result::Result<(), String> {
+    let Some((kind, needle)) = selector.split_once(':') else {
+        return Err(format!(
+            "invalid selector `{selector}`: expected `<id|tag|ctor|function|level>:<value>`"
+        ));
+    };
+    if !matches!(kind, "id" | "tag" | "ctor" | "function" | "level") || needle.is_empty() {
+        return Err(format!(
+            "invalid selector `{selector}`: expected `<id|tag|ctor|function|level>:<value>`"
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_diagnostics_to_lsp(
+    project: &ProjectLspState,
+    rel: &str,
+    source: &str,
+    line_index: &LineIndex,
+    diagnostics: &[InspectDiagnostic],
+) -> Vec<Diagnostic> {
+    let mut out = Vec::with_capacity(diagnostics.len());
+    for diag in diagnostics {
+        let severity = match diag.severity {
+            CoreSeverity::Error => DiagnosticSeverity::ERROR,
+            CoreSeverity::Warning => DiagnosticSeverity::WARNING,
+        };
+        let source_label = Some(diag.phase.lsp_source().to_owned());
+        if diag.module == rel {
+            out.push(Diagnostic {
+                range: to_lsp_range(line_index, source, diag.span),
+                severity: Some(severity),
+                source: source_label,
+                message: diag.message.clone(),
+                ..Default::default()
+            });
+        } else {
+            let related = project.files.get(&diag.module).and_then(|target_uri| {
+                let target_src = project.session.get_file(&diag.module)?;
+                let target_lines = project
+                    .session
+                    .line_index(&diag.module)
+                    .unwrap_or_else(|| Arc::new(LineIndex::new(&target_src)));
+                Some(vec![DiagnosticRelatedInformation {
+                    location: Location {
+                        uri: target_uri.clone(),
+                        range: to_lsp_range(&target_lines, &target_src, diag.span),
+                    },
+                    message: diag.message.clone(),
+                }])
+            });
+            out.push(Diagnostic {
+                range: Range::default(),
+                severity: Some(severity),
+                source: source_label,
+                message: format!("in `{}`: {}", diag.module, diag.message),
+                related_information: related,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+fn extract_ast_document_parts(
+    module: &notist_core::Module,
+) -> Option<(&[notist_core::AttrExpr], &[notist_core::BlockPiece])> {
+    module.declarations.iter().find_map(|decl| {
+        if let notist_core::Decl::Function(func) = decl
+            && func.name == notist_core::DOC_ENTRY
+            && let Some(body) = &func.body
+            && let notist_core::ExprKind::Document { attrs, body } = &body.kind
+            && let notist_core::ExprKind::BlockLiteral(pieces) = &body.kind
+        {
+            Some((attrs.as_slice(), pieces.as_slice()))
+        } else {
+            None
+        }
+    })
+}
+
+fn decl_span(decl: &notist_core::Decl) -> Span {
+    match decl {
+        notist_core::Decl::Constant(c) => c.span,
+        notist_core::Decl::Import(i) => i.span,
+        notist_core::Decl::Struct(s) => s.span,
+        notist_core::Decl::Function(f) => f.span,
+        notist_core::Decl::Method(m) => m.span,
+    }
+}
+
+fn merge_non_empty_span(a: Span, b: Span) -> Span {
+    if a.is_empty() {
+        b
+    } else if b.is_empty() {
+        a
+    } else {
+        a.merge(b)
+    }
+}
+
+fn block_piece_span(piece: &notist_core::BlockPiece) -> Span {
+    let (attrs, span) = match piece {
+        notist_core::BlockPiece::Attr { attrs, span } => (attrs.as_slice(), *span),
+        notist_core::BlockPiece::Paragraph { attrs, span, .. }
+        | notist_core::BlockPiece::Heading { attrs, span, .. }
+        | notist_core::BlockPiece::CodeBlock { attrs, span, .. }
+        | notist_core::BlockPiece::List { attrs, span, .. }
+        | notist_core::BlockPiece::Quote { attrs, span, .. }
+        | notist_core::BlockPiece::Divider { attrs, span }
+        | notist_core::BlockPiece::Table { attrs, span, .. }
+        | notist_core::BlockPiece::Math { attrs, span, .. }
+        | notist_core::BlockPiece::Expr { attrs, span, .. } => (attrs.as_slice(), *span),
+    };
+    attrs
+        .iter()
+        .fold(span, |acc, attr| merge_non_empty_span(acc, attr.span))
+}
+
+/// Check whether `span` overlaps the 1-based inclusive line interval `[start_line, end_line]`.
+fn span_overlaps_line_range(
+    src: &str,
+    lines: &LineIndex,
+    span: Span,
+    start_line: u32,
+    end_line: u32,
+) -> bool {
+    let first_line = lines.position(src, span.start as usize).line + 1;
+    let last_line = if span.end <= span.start {
+        first_line
+    } else {
+        let mut end_offset = (span.end as usize).min(src.len());
+        while end_offset > span.start as usize
+            && matches!(src.as_bytes().get(end_offset - 1), Some(b'\n' | b'\r'))
+        {
+            end_offset -= 1;
+        }
+        let last_byte = if end_offset > span.start as usize {
+            end_offset - 1
+        } else {
+            span.start as usize
+        };
+        lines.position(src, last_byte).line + 1
+    };
+    first_line <= end_line && last_line >= start_line
+}
+
+fn is_evaluated_content_node(val: &serde_json::Value) -> bool {
+    val.as_object()
+        .is_some_and(|m| m.contains_key("ctor") && m.contains_key("level"))
+}
+
+fn trim_evaluated_list(
+    items: &mut Vec<serde_json::Value>,
+    budget: &mut usize,
+    truncated: &mut bool,
+) {
+    let mut kept = Vec::with_capacity(items.len());
+    for mut item in items.drain(..) {
+        if trim_evaluated_node(&mut item, budget, truncated) {
+            kept.push(item);
+        }
+    }
+    *items = kept;
+}
+
+fn trim_evaluated_node(
+    val: &mut serde_json::Value,
+    budget: &mut usize,
+    truncated: &mut bool,
+) -> bool {
+    if !is_evaluated_content_node(val) {
+        return true;
+    }
+    if *budget == 0 {
+        *truncated = true;
+        return false;
+    }
+    *budget -= 1;
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(serde_json::Value::Array(children)) = obj.get_mut("children") {
+            trim_evaluated_list(children, budget, truncated);
+        }
+        if let Some(heading) = obj.get_mut("heading")
+            && !trim_evaluated_node(heading, budget, truncated)
+        {
+            obj.remove("heading");
+        }
+        if let Some(serde_json::Value::Array(headers)) = obj.get_mut("headers") {
+            trim_evaluated_list(headers, budget, truncated);
+        }
+        if let Some(serde_json::Value::Array(rows)) = obj.get_mut("rows") {
+            let mut kept_rows = Vec::with_capacity(rows.len());
+            for mut row in rows.drain(..) {
+                if *budget == 0 {
+                    *truncated = true;
+                    continue;
+                }
+                if let serde_json::Value::Array(ref mut cells) = row {
+                    trim_evaluated_list(cells, budget, truncated);
+                }
+                kept_rows.push(row);
+            }
+            *rows = kept_rows;
+        }
+        if let Some(slot) = obj.get_mut("default_slot")
+            && !trim_evaluated_custom_value(slot, budget, truncated)
+        {
+            obj.remove("default_slot");
+        }
+        if let Some(serde_json::Value::Object(props)) = obj.get_mut("props") {
+            let mut dropped_keys = Vec::new();
+            for (k, v) in props.iter_mut() {
+                if !trim_evaluated_custom_value(v, budget, truncated) {
+                    dropped_keys.push(k.clone());
+                }
+            }
+            for k in dropped_keys {
+                props.remove(&k);
+            }
+        }
+    }
+    true
+}
+
+fn trim_evaluated_custom_value(
+    val: &mut serde_json::Value,
+    budget: &mut usize,
+    truncated: &mut bool,
+) -> bool {
+    if is_evaluated_content_node(val) {
+        return trim_evaluated_node(val, budget, truncated);
+    }
+    if let serde_json::Value::Array(items) = val {
+        let mut kept = Vec::with_capacity(items.len());
+        for mut item in items.drain(..) {
+            if trim_evaluated_custom_value(&mut item, budget, truncated) {
+                kept.push(item);
+            }
+        }
+        *items = kept;
+    }
+    true
+}
+
+fn is_span_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    map.len() == 2
+        && map.get("start").is_some_and(serde_json::Value::is_u64)
+        && map.get("end").is_some_and(serde_json::Value::is_u64)
+}
+
+fn is_empty_attrs_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    map.len() == 1
+        && map
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(Vec::is_empty)
+}
+
+fn trim_ir_list(
+    items: &mut Vec<serde_json::Value>,
+    budget: &mut usize,
+    truncated: &mut bool,
+) {
+    let mut kept = Vec::with_capacity(items.len());
+    for mut item in items.drain(..) {
+        match &mut item {
+            serde_json::Value::Array(sub) => {
+                if *budget == 0 {
+                    *truncated = true;
+                    continue;
+                }
+                if sub.first().is_some_and(serde_json::Value::is_string) {
+                    // Key-value tuple entry (e.g. `DataDict`, `StructNamed`, `CustomNode.props`).
+                    *budget -= 1;
+                    for elem in sub.iter_mut().skip(1) {
+                        trim_ir_required_child(elem, budget, truncated);
+                    }
+                } else {
+                    trim_ir_list(sub, budget, truncated);
+                }
+                kept.push(item);
+            }
+            _ => {
+                if trim_ir_node(&mut item, budget, truncated) {
+                    kept.push(item);
+                }
+            }
+        }
+    }
+    *items = kept;
+}
+
+fn trim_ir_required_child(
+    val: &mut serde_json::Value,
+    budget: &mut usize,
+    truncated: &mut bool,
+) {
+    if !trim_ir_node(val, budget, truncated) {
+        *val = serde_json::json!({ "$truncated": true });
+    }
+}
+
+fn trim_ir_enum_inner(
+    key: &str,
+    inner: &mut serde_json::Value,
+    budget: &mut usize,
+    truncated: &mut bool,
+) {
+    match inner {
+        serde_json::Value::Object(fields) => {
+            trim_ir_struct_fields(fields, budget, truncated);
+        }
+        serde_json::Value::Array(elems) => {
+            if matches!(
+                key,
+                "List"
+                    | "DataDict"
+                    | "ListLiteral"
+                    | "InlineLiteral"
+                    | "BlockLiteral"
+                    | "Members"
+            ) {
+                trim_ir_list(elems, budget, truncated);
+            } else {
+                for elem in elems.iter_mut() {
+                    if let serde_json::Value::Array(sub) = elem {
+                        trim_ir_list(sub, budget, truncated);
+                    } else {
+                        trim_ir_required_child(elem, budget, truncated);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn trim_ir_struct_fields(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    budget: &mut usize,
+    truncated: &mut bool,
+) {
+    for (k, v) in map.iter_mut() {
+        if k == "span" || k.ends_with("_span") {
+            continue;
+        }
+        if k == "kind"
+            && let serde_json::Value::Object(kind_map) = v
+            && kind_map.len() == 1
+            && let Some((variant, inner)) = kind_map.iter_mut().next()
+        {
+            let variant_name = variant.clone();
+            trim_ir_enum_inner(&variant_name, inner, budget, truncated);
+            continue;
+        }
+        match v {
+            serde_json::Value::Array(items) => trim_ir_list(items, budget, truncated),
+            serde_json::Value::Object(_) => trim_ir_required_child(v, budget, truncated),
+            _ => {}
+        }
+    }
+}
+
+fn trim_ir_node(
+    val: &mut serde_json::Value,
+    budget: &mut usize,
+    truncated: &mut bool,
+) -> bool {
+    match val {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => true,
+        serde_json::Value::Array(items) => {
+            trim_ir_list(items, budget, truncated);
+            true
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() || is_span_object(map) || is_empty_attrs_object(map) {
+                return true;
+            }
+            if *budget == 0 {
+                *truncated = true;
+                return false;
+            }
+            *budget -= 1;
+            if map.len() == 1
+                && let Some((key, inner)) = map.iter_mut().next()
+            {
+                let key_name = key.clone();
+                trim_ir_enum_inner(&key_name, inner, budget, truncated);
+            } else {
+                trim_ir_struct_fields(map, budget, truncated);
+            }
+            true
+        }
+    }
+}
+
+fn collect_function_ids(val: &serde_json::Value, ids: &mut BTreeSet<usize>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if map.len() == 1
+                && let Some(id) = map.get("Function").and_then(serde_json::Value::as_u64)
+            {
+                ids.insert(id as usize);
+                return;
+            }
+            for v in map.values() {
+                collect_function_ids(v, ids);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_function_ids(item, ids);
+            }
+        }
+        _ => {}
     }
 }
 

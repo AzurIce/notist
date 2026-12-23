@@ -63,7 +63,7 @@ fn data_json(v: &Data) -> Value {
     }
 }
 
-fn attrs_json(attrs: &notist_core::Attrs) -> Value {
+pub fn attrs_json(attrs: &notist_core::Attrs) -> Value {
     let mut map = Map::new();
     for (k, v) in attrs.dict_entries() {
         map.insert(k.to_string(), data_json(&v));
@@ -71,7 +71,7 @@ fn attrs_json(attrs: &notist_core::Attrs) -> Value {
     Value::Object(map)
 }
 
-fn typed_annotations_json(attrs: &notist_core::Attrs) -> Option<Value> {
+pub fn typed_annotations_json(attrs: &notist_core::Attrs) -> Option<Value> {
     let items: Vec<Value> = attrs
         .items()
         .iter()
@@ -485,13 +485,19 @@ fn collect_custom_value_matches(
 }
 
 /// Select descendants of `block` using an `id:` / `tag:` / `ctor:` / `function:` / `level:`
-/// selector and render matches as a JSON array.
-pub fn select_json(block: &Block, selector: &str, source: &str) -> Result<String, serde_json::Error> {
+/// selector and return serialized JSON values.
+pub fn select_values(block: &Block, selector: &str, source: &str) -> Vec<Value> {
     let mut matches = Vec::new();
     if let Some((kind, needle)) = selector.split_once(':') {
         collect_block_matches(block, kind, needle, source, &mut matches);
     }
-    serde_json::to_string(&matches)
+    matches
+}
+
+/// Select descendants of `block` using an `id:` / `tag:` / `ctor:` / `function:` / `level:`
+/// selector and render matches as a JSON array.
+pub fn select_json(block: &Block, selector: &str, source: &str) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&select_values(block, selector, source))
 }
 
 #[cfg(test)]

@@ -10,7 +10,10 @@ use notist_core::{
     StructFields, TableAlign, heading_slug,
 };
 
-use crate::{Annotations, RenderNode, code_language, escape_attribute, escape_text, is_safe_url};
+use crate::{
+    Annotations, RenderNode, code_language, escape_attribute, escape_text, is_safe_url,
+    is_video_url,
+};
 
 /// Customization hooks for host-specific HTML rendering (SSG routing, deferred link slots,
 /// Web Component tag resolution, editor math/asset handling, etc.).
@@ -110,14 +113,18 @@ pub trait RenderHooks {
     /// Render an `Image` inline node with a `String` target.
     fn render_image(&mut self, target: &str, alt: &str, attrs: &HtmlAttrBuilder, out: &mut String) {
         if is_safe_url(target) {
-            let _ = write!(
-                out,
-                "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"",
-                escape_attribute(target),
-                escape_attribute(alt)
-            );
-            attrs.write_to(out);
-            out.push('>');
+            if is_video_url(target) {
+                write_video_tag(target, alt, attrs, out);
+            } else {
+                let _ = write!(
+                    out,
+                    "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"",
+                    escape_attribute(target),
+                    escape_attribute(alt)
+                );
+                attrs.write_to(out);
+                out.push('>');
+            }
         }
     }
 
@@ -134,14 +141,18 @@ pub trait RenderHooks {
         Self: Sized,
     {
         if let Some(url) = resolve_safe_path(target, self) {
-            let _ = write!(
-                out,
-                "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"",
-                escape_attribute(&url),
-                escape_attribute(alt)
-            );
-            attrs.write_to(out);
-            out.push('>');
+            if is_video_url(target.rel()) || is_video_url(&url) {
+                write_video_tag(&url, alt, attrs, out);
+            } else {
+                let _ = write!(
+                    out,
+                    "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"",
+                    escape_attribute(&url),
+                    escape_attribute(alt)
+                );
+                attrs.write_to(out);
+                out.push('>');
+            }
         }
     }
 
@@ -194,6 +205,22 @@ pub trait RenderHooks {
             None
         }
     }
+}
+
+/// Write a native HTML `<video>` element with standard playback attributes,
+/// optional escaped `aria-label` (when `alt` is non-empty and not overridden by
+/// `attrs`), and any additional projected `attrs`.
+pub fn write_video_tag(src: &str, alt: &str, attrs: &HtmlAttrBuilder, out: &mut String) {
+    let _ = write!(
+        out,
+        "<video controls preload=\"metadata\" playsinline src=\"{}\"",
+        escape_attribute(src)
+    );
+    if !alt.is_empty() && !attrs.has_attr("aria-label") {
+        let _ = write!(out, " aria-label=\"{}\"", escape_attribute(alt));
+    }
+    attrs.write_to(out);
+    out.push_str("></video>");
 }
 
 /// Default no-op hooks for standalone `Block` / `Inline` HTML rendering.
@@ -1051,6 +1078,19 @@ impl HtmlAttrBuilder {
             && self.classes.is_empty()
             && self.extra.is_empty()
             && self.style.is_empty()
+    }
+
+    /// Whether an attribute with `name` (matched ASCII case-insensitively) is already set.
+    pub fn has_attr(&self, name: &str) -> bool {
+        if name.eq_ignore_ascii_case("id") {
+            self.id.is_some()
+        } else if name.eq_ignore_ascii_case("class") {
+            !self.classes.is_empty()
+        } else if name.eq_ignore_ascii_case("style") {
+            !self.style.is_empty()
+        } else {
+            self.extra.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+        }
     }
 
     /// Append the merged attributes, including leading spaces, inside an opening tag.

@@ -955,6 +955,9 @@ fn serve_url(file: &Path, revision: u64) -> String {
     )
 }
 fn mime(path: &Path) -> &'static str {
+    if let Some(mime) = path.to_str().and_then(notist_html::video_mime_type) {
+        return mime;
+    }
     match path
         .extension()
         .and_then(|value| value.to_str())
@@ -973,8 +976,6 @@ fn mime(path: &Path) -> &'static str {
         "webp" => "image/webp",
         "ico" => "image/x-icon",
         "pdf" => "application/pdf",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
         "ogg" => "audio/ogg",

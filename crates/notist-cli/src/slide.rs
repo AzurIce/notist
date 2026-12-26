@@ -380,6 +380,9 @@ fn data_url(mime: &str, bytes: &[u8]) -> String {
 
 impl Renderer<'_> {
     fn asset(rel: &str, bytes: Vec<u8>) -> String {
+        if let Some(mime) = html::video_mime_type(rel) {
+            return data_url(mime, &bytes);
+        }
         let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
         let mime = match ext.as_str() {
             "jpg" | "jpeg" => "image/jpeg",
@@ -387,7 +390,6 @@ impl Renderer<'_> {
             "svg" => "image/svg+xml",
             "webp" => "image/webp",
             "gif" => "image/gif",
-            "mp4" => "video/mp4",
             "pdf" => "application/pdf",
             "json" => "application/json",
             _ => "application/octet-stream",
@@ -466,7 +468,8 @@ impl Renderer<'_> {
     }
 
     fn image(&mut self, target: &str) -> Result<String> {
-        let path = self.doc_dir.join(target);
+        let clean_target = target.split(['?', '#']).next().unwrap_or(target);
+        let path = self.doc_dir.join(clean_target);
         let rel = notist::resources::normalize(&path);
         let rel_str = rel.to_str().ok_or_else(|| anyhow!("invalid image path"))?;
         let fs_path = notist::resources::normalize(&self.vroot.join(rel_str));
@@ -528,12 +531,16 @@ impl RenderHooks for Renderer<'_> {
     ) {
         match self.image(target) {
             Ok(src) => {
-                out.push_str(&format!(
-                    "<img src=\"{src}\" alt=\"{}\"",
-                    html::escape_attribute(alt)
-                ));
-                attrs.write_to(out);
-                out.push('>');
+                if html::is_video_url(target) {
+                    html::write_video_tag(&src, alt, attrs, out);
+                } else {
+                    out.push_str(&format!(
+                        "<img src=\"{src}\" alt=\"{}\"",
+                        html::escape_attribute(alt)
+                    ));
+                    attrs.write_to(out);
+                    out.push('>');
+                }
             }
             Err(e) => self.error = Some(format!("{target}: {e}")),
         }

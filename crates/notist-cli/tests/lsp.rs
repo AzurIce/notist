@@ -3785,3 +3785,90 @@ fn inspect_document_syntax_and_type_errors_return_diagnostics() {
     assert!(eval["stages"].get("lowered").is_some());
     assert!(eval["stages"].get("evaluated").is_none());
 }
+
+#[test]
+fn lsp_eval_widgets_and_render_document_render_video_embeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("docs/video")).unwrap();
+    std::fs::create_dir_all(root.join("docs/images")).unwrap();
+    std::fs::write(root.join("docs/video/demo.mp4"), b"fake-mp4").unwrap();
+    std::fs::write(root.join("docs/video/clip.WEBM"), b"fake-webm").unwrap();
+    std::fs::write(root.join("docs/images/pic.png"), b"fake-png").unwrap();
+
+    let doc_path = root.join("docs/note.md");
+    let doc_src = "\
+# Media
+
+![](video/demo.mp4)
+
+![Demo \"A\" & B](video/clip.WEBM?v=1#t=2)
+
+![Remote](https://example.com/reel.mp4#t=3)
+
+![Pic](images/pic.png)
+";
+    std::fs::write(&doc_path, doc_src).unwrap();
+
+    let mut server = Lsp::initialized(root);
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(diags["params"]["diagnostics"], json!([]));
+
+    let eval_resp = server.request(
+        10,
+        "notist/evalWidgets",
+        json!({
+            "uri": doc_uri,
+            "render": {
+                "assetBaseUrl": "celestite-file://workspace/"
+            }
+        }),
+    );
+    let widgets = eval_resp["result"]["widgets"].as_array().unwrap();
+    assert_eq!(widgets.len(), 4, "widgets: {widgets:?}");
+
+    let w0 = widgets[0]["html"].as_str().unwrap();
+    assert_eq!(
+        w0,
+        r#"<video controls preload="metadata" playsinline src="celestite-file://workspace/docs/video/demo.mp4" data-notist-src="video/demo.mp4" data-notist-asset="docs/video/demo.mp4"></video>"#
+    );
+    assert!(!w0.contains("loading="));
+    assert!(!w0.contains("decoding="));
+    assert!(!w0.contains("aria-label="));
+
+    let w1 = widgets[1]["html"].as_str().unwrap();
+    assert_eq!(
+        w1,
+        r#"<video controls preload="metadata" playsinline src="celestite-file://workspace/docs/video/clip.WEBM" data-notist-src="video/clip.WEBM?v=1#t=2" data-notist-asset="docs/video/clip.WEBM" aria-label="Demo &quot;A&quot; &amp; B"></video>"#
+    );
+
+    let w2 = widgets[2]["html"].as_str().unwrap();
+    assert_eq!(
+        w2,
+        r#"<video controls preload="metadata" playsinline src="https://example.com/reel.mp4#t=3" data-notist-src="https://example.com/reel.mp4#t=3" aria-label="Remote"></video>"#
+    );
+    assert!(!w2.contains("data-notist-asset="));
+
+    let w3 = widgets[3]["html"].as_str().unwrap();
+    assert_eq!(
+        w3,
+        r#"<img src="celestite-file://workspace/docs/images/pic.png" alt="Pic" data-notist-src="images/pic.png" data-notist-asset="docs/images/pic.png" loading="lazy" decoding="async">"#
+    );
+
+    let render_resp = server.request(
+        11,
+        "notist/renderDocument",
+        json!({
+            "uri": doc_uri,
+            "render": {
+                "assetBaseUrl": "celestite-file://workspace/"
+            }
+        }),
+    );
+    let html = render_resp["result"]["html"].as_str().unwrap();
+    assert!(html.contains(w0), "renderDocument missing w0: {html}");
+    assert!(html.contains(w1), "renderDocument missing w1: {html}");
+    assert!(html.contains(w2), "renderDocument missing w2: {html}");
+    assert!(html.contains(w3), "renderDocument missing w3: {html}");
+}

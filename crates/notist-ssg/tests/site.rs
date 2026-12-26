@@ -975,3 +975,78 @@ fn numeric_json_values_render_identically_across_data_params_attrs_extensions_an
         "{output}"
     );
 }
+
+#[test]
+fn copies_local_videos_and_renders_native_video_elements_in_prerendered_and_deferred_pages() {
+    for copy_content_assets in [true, false] {
+        let mut host = vault(&[
+            (
+                "content/index.md",
+                "# Home\n\n![](video/demo.mp4)\n\n![Demo & \"Clip\"](video/CLIP.MP4?v=1#t=2)\n\n![Pic](images/pic.png)\n",
+            ),
+            (
+                "content/deferred.md",
+                "# Deferred\n\n![](video/demo.mp4)\n\n#para(image(p\"./video/demo.mp4\", \"Typed Video\"))\n",
+            ),
+            ("content/video/demo.mp4", "mp4-demo-bytes"),
+            ("content/video/CLIP.MP4", "mp4-clip-bytes"),
+            ("content/images/pic.png", "png-bytes"),
+        ]);
+        let config = SiteConfig {
+            copy_content_assets,
+            ..SiteConfig::default()
+        };
+        let site = Builder::default().build(&mut host, &config).unwrap();
+        assert!(site.warnings.is_empty(), "{:?}", site.warnings);
+
+        // Referenced local video files are collected and copied into the build output.
+        assert_eq!(
+            site.files.get(Path::new("video/demo.mp4")).map(Vec::as_slice),
+            Some(b"mp4-demo-bytes".as_slice()),
+            "copy_content_assets={copy_content_assets}"
+        );
+        assert_eq!(
+            site.files.get(Path::new("video/CLIP.MP4")).map(Vec::as_slice),
+            Some(b"mp4-clip-bytes".as_slice()),
+            "copy_content_assets={copy_content_assets}"
+        );
+
+        let index = html(&site, "index.html");
+        assert!(
+            index.contains(
+                r#"<video controls preload="metadata" playsinline src="video/demo.mp4"></video>"#
+            ),
+            "copy_content_assets={copy_content_assets}: {index}"
+        );
+        assert!(
+            index.contains(
+                r#"<video controls preload="metadata" playsinline src="video/CLIP.MP4?v=1#t=2" aria-label="Demo &amp; &quot;Clip&quot;"></video>"#
+            ),
+            "copy_content_assets={copy_content_assets}: {index}"
+        );
+        assert!(
+            index.contains(
+                r#"<img src="images/pic.png" alt="Pic" loading="lazy" decoding="async">"#
+            ),
+            "copy_content_assets={copy_content_assets}: {index}"
+        );
+
+        let deferred = html(&site, "deferred.html");
+        assert!(
+            deferred.contains(
+                r#"<video controls preload="metadata" playsinline src="video/demo.mp4"></video>"#
+            ),
+            "copy_content_assets={copy_content_assets}: {deferred}"
+        );
+        assert!(
+            deferred.contains(
+                r#"<video controls preload="metadata" playsinline src="video/demo.mp4" aria-label="Typed Video"></video>"#
+            ),
+            "copy_content_assets={copy_content_assets}: {deferred}"
+        );
+    }
+
+    // Missing local video reference fails the build just like missing images.
+    let mut missing = vault(&[("content/index.md", "![](video/missing.mp4)")]);
+    assert!(Builder::default().build(&mut missing, &SiteConfig::default()).is_err());
+}

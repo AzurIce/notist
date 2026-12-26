@@ -196,13 +196,26 @@ impl PreparedPage {
                                 .and_then(|u| u.as_deref())
                                 .unwrap_or(fallback.as_ref());
                             if notist_html::is_safe_url(url) {
-                                let _ = write!(
-                                    out,
-                                    "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"{}>",
-                                    notist_html::escape_attribute(url),
-                                    alt,
-                                    attrs
-                                );
+                                if notist_html::is_video_url(url) {
+                                    let _ = write!(
+                                        out,
+                                        "<video controls preload=\"metadata\" playsinline src=\"{}\"",
+                                        notist_html::escape_attribute(url),
+                                    );
+                                    if !alt.is_empty() && !attrs.contains(" aria-label=") {
+                                        let _ = write!(out, " aria-label=\"{alt}\"");
+                                    }
+                                    out.push_str(attrs);
+                                    out.push_str("></video>");
+                                } else {
+                                    let _ = write!(
+                                        out,
+                                        "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"{}>",
+                                        notist_html::escape_attribute(url),
+                                        alt,
+                                        attrs
+                                    );
+                                }
                             }
                         }
                     }
@@ -341,14 +354,18 @@ impl notist_html::RenderHooks for RenderCtx<'_> {
                     .and_then(|u| u.as_deref())
                     .unwrap_or(target);
                 if notist_html::is_safe_url(url) {
-                    let _ = write!(
-                        out,
-                        "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"",
-                        notist_html::escape_attribute(url),
-                        notist_html::escape_attribute(alt)
-                    );
-                    attrs.write_to(out);
-                    out.push('>');
+                    if notist_html::is_video_url(url) {
+                        notist_html::write_video_tag(url, alt, attrs, out);
+                    } else {
+                        let _ = write!(
+                            out,
+                            "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\"",
+                            notist_html::escape_attribute(url),
+                            notist_html::escape_attribute(alt)
+                        );
+                        attrs.write_to(out);
+                        out.push('>');
+                    }
                 }
             }
             RenderTarget::Plan { slots } => {

@@ -1387,3 +1387,40 @@ fn dev_server_exposes_and_hot_updates_slide_source() {
     assert!(debug_html.contains("debug-panel"));
     assert!(!debug_html.contains("#2e58b4"));
 }
+
+#[test]
+fn slide_build_embeds_local_videos_as_video_data_urls_and_keeps_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("demo.mp4"), b"mp4-bytes").unwrap();
+    fs::write(root.join("clip.webm"), b"webm-bytes").unwrap();
+    fs::write(root.join("pic.png"), b"png-bytes").unwrap();
+    fs::write(
+        root.join("talk.md"),
+        "# Media Slide\n\n![Demo](demo.mp4)\n\n![](clip.webm?v=1#t=2)\n\n![Pic](pic.png)\n",
+    )
+    .unwrap();
+
+    success(run(root, &["slide", "build", "talk.md", "deck.html"]));
+    let html = fs::read_to_string(root.join("deck.html")).unwrap();
+    let expected_mp4 = format!("data:video/mp4;base64,{}", STANDARD.encode(b"mp4-bytes"));
+    let expected_webm = format!("data:video/webm;base64,{}", STANDARD.encode(b"webm-bytes"));
+    let expected_png = format!("data:image/png;base64,{}", STANDARD.encode(b"png-bytes"));
+
+    assert!(
+        html.contains(&format!(
+            r#"<video controls preload="metadata" playsinline src="{expected_mp4}" aria-label="Demo"></video>"#
+        )),
+        "expected mp4 video element in slide deck"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"<video controls preload="metadata" playsinline src="{expected_webm}"></video>"#
+        )),
+        "expected webm video element in slide deck"
+    );
+    assert!(
+        html.contains(&format!(r#"<img src="{expected_png}" alt="Pic">"#)),
+        "expected png image element in slide deck"
+    );
+}

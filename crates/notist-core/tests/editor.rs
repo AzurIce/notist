@@ -182,3 +182,65 @@ fn tab_indented_and_nested_blocks_keep_exact_markers() {
         );
     }
 }
+
+#[test]
+fn image_widget_slots_handle_video_embeds_cleanly() {
+    let src = "Before ![](video/demo.mp4) and ![Demo Clip](media/CLIP.WEBM?v=1#t=2) after.\n";
+    let editor_doc = parse_markdown_editor_decor(src);
+    let image_slots: Vec<_> = editor_doc
+        .widget_slots
+        .iter()
+        .filter(|slot| slot.kind == WidgetSlotKind::Image)
+        .collect();
+    assert_eq!(image_slots.len(), 2, "slots: {:?}", editor_doc.widget_slots);
+
+    let first_snippet = &src[image_slots[0].span.start as usize..image_slots[0].span.end as usize];
+    let second_snippet = &src[image_slots[1].span.start as usize..image_slots[1].span.end as usize];
+    assert_eq!(first_snippet, "![](video/demo.mp4)");
+    assert_eq!(second_snippet, "![Demo Clip](media/CLIP.WEBM?v=1#t=2)");
+
+    let project = check_project(&[]).expect("empty project checks");
+    let first_val = project
+        .eval_widget_snippet(
+            "doc.md",
+            &[],
+            first_snippet,
+            WidgetSlotKind::Image,
+            &NoDataHost,
+            EvalLimits::default(),
+        )
+        .expect("eval empty-alt video widget");
+    let WidgetValue::Inline(first_inline) = first_val else {
+        panic!("expected inline widget");
+    };
+    assert!(
+        matches!(
+            &first_inline.node().kind,
+            InlineKind::Image { target, alt }
+                if target.as_ref() == "video/demo.mp4" && alt.is_empty()
+        ),
+        "unexpected first inline: {first_inline:?}"
+    );
+
+    let second_val = project
+        .eval_widget_snippet(
+            "doc.md",
+            &[],
+            second_snippet,
+            WidgetSlotKind::Image,
+            &NoDataHost,
+            EvalLimits::default(),
+        )
+        .expect("eval labeled video widget");
+    let WidgetValue::Inline(second_inline) = second_val else {
+        panic!("expected inline widget");
+    };
+    assert!(
+        matches!(
+            &second_inline.node().kind,
+            InlineKind::Image { target, alt }
+                if target.as_ref() == "media/CLIP.WEBM?v=1#t=2" && alt.as_ref() == "Demo Clip"
+        ),
+        "unexpected second inline: {second_inline:?}"
+    );
+}

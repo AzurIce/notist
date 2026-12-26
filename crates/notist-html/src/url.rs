@@ -25,9 +25,39 @@ pub fn is_safe_url(url: &str) -> bool {
     }
 }
 
+/// Return the MIME type for a supported native HTML `<video>` URL or path
+/// (`.mp4`, `.m4v`, `.webm`, `.ogv`, `.mov`, `.mkv`), stripping any `?query`
+/// or `#fragment` suffix and matching the extension ASCII case-insensitively.
+pub fn video_mime_type(url: &str) -> Option<&'static str> {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let filename = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let (stem, ext) = filename.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    if ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("m4v") {
+        Some("video/mp4")
+    } else if ext.eq_ignore_ascii_case("webm") {
+        Some("video/webm")
+    } else if ext.eq_ignore_ascii_case("ogv") {
+        Some("video/ogg")
+    } else if ext.eq_ignore_ascii_case("mov") {
+        Some("video/quicktime")
+    } else if ext.eq_ignore_ascii_case("mkv") {
+        Some("video/x-matroska")
+    } else {
+        None
+    }
+}
+
+/// Whether a URL or path refers to a native HTML `<video>` file by extension.
+pub fn is_video_url(url: &str) -> bool {
+    video_mime_type(url).is_some()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_safe_url;
+    use super::{is_safe_url, is_video_url, video_mime_type};
 
     fn normalized_is_safe_url(url: &str) -> bool {
         let normalized: String = url
@@ -117,6 +147,39 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn video_url_detection_and_mime_types() {
+        for (url, expected_mime) in [
+            ("demo.mp4", Some("video/mp4")),
+            ("video/demo.MP4", Some("video/mp4")),
+            ("video/demo.mp4?v=1#t=2", Some("video/mp4")),
+            ("clip.m4v", Some("video/mp4")),
+            ("https://example.com/a/b.WeBm?raw=1#t=10,20", Some("video/webm")),
+            ("media/sample.ogv#t=0.5", Some("video/ogg")),
+            ("nested\\clip.MOV?download=0", Some("video/quicktime")),
+            ("archive/talk.mkv", Some("video/x-matroska")),
+            ("my.demo.mp4", Some("video/mp4")),
+            // Non-video images and edge cases
+            ("photo.png", None),
+            ("photo.jpg", None),
+            ("photo.jpeg", None),
+            ("anim.gif", None),
+            ("icon.svg", None),
+            ("pic.webp", None),
+            ("pic.avif", None),
+            ("https://example.com/media/123", None),
+            ("https://example.com/media?file=demo.mp4", None),
+            ("https://example.com/photo.png#demo.mp4", None),
+            ("https://example.com/dir.mp4/photo.png", None),
+            ("https://example.com/clip.mp4/", None),
+            (".mp4", None),
+            ("", None),
+        ] {
+            assert_eq!(video_mime_type(url), expected_mime, "{url:?}");
+            assert_eq!(is_video_url(url), expected_mime.is_some(), "{url:?}");
         }
     }
 }

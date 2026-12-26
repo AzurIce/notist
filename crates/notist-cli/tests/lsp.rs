@@ -3872,3 +3872,348 @@ fn lsp_eval_widgets_and_render_document_render_video_embeds() {
     assert!(html.contains(w2), "renderDocument missing w2: {html}");
     assert!(html.contains(w3), "renderDocument missing w3: {html}");
 }
+
+#[test]
+fn workspace_member_prefixes_local_components_and_assets_under_workspace_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+
+    // Workspace root with two members (`book`, `website`) + local path dep member.
+    std::fs::write(
+        ws.join("Notist.toml"),
+        "[workspace]\nmembers = [\"book\", \"website\", \"book/_components/item_tree\"]\n",
+    )
+    .unwrap();
+
+    // Member 1: `book`
+    let book = ws.join("book");
+    std::fs::create_dir_all(book.join("understand/assets")).unwrap();
+    std::fs::create_dir_all(book.join("shared")).unwrap();
+    std::fs::create_dir_all(book.join("_components/ranim/example")).unwrap();
+    std::fs::create_dir_all(book.join("_components/item_tree/components/item_tree")).unwrap();
+
+    std::fs::write(
+        book.join("Notist.toml"),
+        r#"[package]
+name = "ranim-book"
+
+[dependencies]
+item_tree = { path = "_components/item_tree" }
+"#,
+    )
+    .unwrap();
+
+    // Local relative component (directory entry + helper file) + one missing JS component.
+    std::fs::write(
+        book.join("_components/ranim/lib.not"),
+        r#"fn example(name: String, data: Path) -> Block;
+fn missing(name: String) -> Block;
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        book.join("_components/ranim/example/index.js"),
+        "import { label } from './helper.js';\nexport default class extends HTMLElement { connectedCallback() { this.textContent = label; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        book.join("_components/ranim/example/helper.js"),
+        "export const label = 'v1';\n",
+    )
+    .unwrap();
+
+    // Path dependency package component (`item_tree`).
+    std::fs::write(
+        book.join("_components/item_tree/Notist.toml"),
+        "[package]\nname = \"item_tree\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        book.join("_components/item_tree/lib.not"),
+        "fn item_tree(title: String) -> Block;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        book.join("_components/item_tree/components/item_tree/index.js"),
+        "export default class extends HTMLElement {}\n",
+    )
+    .unwrap();
+
+    // Local media & Path assets inside `book/`.
+    std::fs::write(book.join("understand/assets/diagram.png"), b"fake-png").unwrap();
+    std::fs::write(book.join("understand/assets/clip.mp4"), b"fake-mp4").unwrap();
+    std::fs::write(book.join("shared/data.json"), br#"{"ok":true}"#).unwrap();
+
+    // Member 2: `website`
+    let website = ws.join("website");
+    std::fs::create_dir_all(&website).unwrap();
+    std::fs::write(
+        website.join("Notist.toml"),
+        "[package]\nname = \"ranim-website\"\n",
+    )
+    .unwrap();
+    std::fs::write(website.join("index.md"), "# Website\n").unwrap();
+
+    let doc_path = book.join("understand/demo.md");
+    let doc_src = r#"#import "../_components/ranim/lib.not" as ranim
+#import "item_tree" as tree
+
+# Demo
+
+#ranim.example("scene-a", p"../shared/data.json")
+
+#ranim.missing("scene-b")
+
+#tree.item_tree("root")
+
+![Diagram](assets/diagram.png)
+
+![Clip](assets/clip.mp4)
+
+#image(p"./assets/diagram.png", "Typed") #link(p"../shared/data.json", text("Data"))
+"#;
+    std::fs::write(&doc_path, doc_src).unwrap();
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+
+    // 1. Start LSP from workspace root (`ws`): local components & assets must carry `book/` prefix,
+    //    while `_notist/pkgs/...` package components stay unchanged.
+    {
+        let mut server = Lsp::initialized(ws);
+        let diags = server.open(&doc_uri, 1, doc_src);
+        assert_eq!(diags["params"]["diagnostics"], json!([]));
+
+        let render_req = json!({
+            "uri": doc_uri,
+            "render": { "assetBaseUrl": "celestite-file://workspace/" }
+        });
+        let eval_resp = server.request(10, "notist/evalWidgets", render_req.clone());
+        let render_resp = server.request(11, "notist/renderDocument", render_req);
+
+        for (label, resp) in [("evalWidgets", &eval_resp), ("renderDocument", &render_resp)] {
+            let comps = resp["result"]["components"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label}: missing components: {resp}"));
+
+            // Local relative component: `entryPath` and `scriptCandidates` carry `book/` prefix.
+            let example = comps
+                .iter()
+                .find(|c| c["name"] == "example")
+                .unwrap_or_else(|| panic!("{label}: missing example component: {comps:?}"));
+            let entry_path = example["entryPath"].as_str().unwrap();
+            assert_eq!(entry_path, "book/_components/ranim/example/index.js", "{label}");
+            assert!(
+                ws.join(entry_path).is_file(),
+                "{label}: resolved entryPath must exist under workspace root: {entry_path}"
+            );
+            assert_eq!(
+                example["scriptCandidates"],
+                json!([
+                    "book/_components/ranim/example.js",
+                    "book/_components/ranim/example/index.js"
+                ]),
+                "{label}"
+            );
+            let hash = example["assetHash"].as_str().expect("expected assetHash");
+            assert_eq!(hash.len(), 16, "{label}: expected 16-char hex assetHash: {hash}");
+
+            // Missing local component: `entryPath` is null, `scriptCandidates` still carry `book/` prefix.
+            let missing = comps
+                .iter()
+                .find(|c| c["name"] == "missing")
+                .unwrap_or_else(|| panic!("{label}: missing `missing` component: {comps:?}"));
+            assert!(missing["entryPath"].is_null(), "{label}: {missing}");
+            assert_eq!(
+                missing["scriptCandidates"],
+                json!([
+                    "book/_components/ranim/missing.js",
+                    "book/_components/ranim/missing/index.js"
+                ]),
+                "{label}"
+            );
+
+            // Package dependency component: keeps `_notist/pkgs/<slug>/...` untouched.
+            let tree = comps
+                .iter()
+                .find(|c| c["name"] == "item_tree")
+                .unwrap_or_else(|| panic!("{label}: missing item_tree component: {comps:?}"));
+            let tree_entry = tree["entryPath"].as_str().unwrap();
+            assert!(
+                tree_entry.starts_with("_notist/pkgs/")
+                    && tree_entry.ends_with("/components/item_tree/index.js"),
+                "{label}: unexpected package entryPath: {tree_entry}"
+            );
+        }
+
+        // Verify `assetHash` matches between evalWidgets and renderDocument, and updates on helper edit.
+        let initial_hash = eval_resp["result"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "example")
+            .unwrap()["assetHash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let render_hash = render_resp["result"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "example")
+            .unwrap()["assetHash"]
+            .as_str()
+            .unwrap();
+        assert_eq!(initial_hash, render_hash);
+
+        // Verify rendered HTML in both `renderDocument` and `evalWidgets` has `book/` prefix for
+        // markdown image, markdown video, `ImagePath`, and component `Path` prop.
+        let html = render_resp["result"]["html"].as_str().unwrap();
+        assert!(
+            html.contains(
+                r#"src="celestite-file://workspace/book/understand/assets/diagram.png""#
+            ),
+            "renderDocument image missing book/ prefix: {html}"
+        );
+        assert!(
+            html.contains(r#"data-notist-asset="book/understand/assets/diagram.png""#),
+            "renderDocument image data-notist-asset missing book/ prefix: {html}"
+        );
+        assert!(
+            html.contains(
+                r#"src="celestite-file://workspace/book/understand/assets/clip.mp4""#
+            ),
+            "renderDocument video missing book/ prefix: {html}"
+        );
+        assert!(
+            html.contains(r#"data-notist-asset="book/understand/assets/clip.mp4""#),
+            "renderDocument video data-notist-asset missing book/ prefix: {html}"
+        );
+        assert!(
+            html.contains(r#"notist-data="celestite-file://workspace/book/shared/data.json""#),
+            "renderDocument Path prop missing book/ prefix: {html}"
+        );
+        assert!(
+            html.contains(
+                r#"<img src="celestite-file://workspace/book/understand/assets/diagram.png" alt="Typed""#
+            ),
+            "renderDocument ImagePath missing book/ prefix: {html}"
+        );
+        assert!(
+            html.contains(
+                r#"href="celestite-file://workspace/book/shared/data.json""#
+            ),
+            "renderDocument LinkPath missing book/ prefix: {html}"
+        );
+
+        let widgets_html: String = eval_resp["result"]["widgets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["html"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            widgets_html.contains(
+                r#"src="celestite-file://workspace/book/understand/assets/diagram.png""#
+            ),
+            "evalWidgets image missing book/ prefix: {widgets_html}"
+        );
+        assert!(
+            widgets_html.contains(
+                r#"src="celestite-file://workspace/book/understand/assets/clip.mp4""#
+            ),
+            "evalWidgets video missing book/ prefix: {widgets_html}"
+        );
+        assert!(
+            widgets_html
+                .contains(r#"notist-data="celestite-file://workspace/book/shared/data.json""#),
+            "evalWidgets Path prop missing book/ prefix: {widgets_html}"
+        );
+
+        // Verify package asset still reads cleanly via `notist/readPackageAsset`.
+        let tree_entry = render_resp["result"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "item_tree")
+            .unwrap()["entryPath"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pkg_asset = server.request(
+            12,
+            "notist/readPackageAsset",
+            json!({ "uri": doc_uri, "assetPath": tree_entry }),
+        );
+        assert_eq!(pkg_asset["result"]["encoding"], json!("base64"));
+
+        // Verify editing a helper inside the local component dir updates `assetHash`.
+        std::fs::write(
+            book.join("_components/ranim/example/helper.js"),
+            "export const label = 'v2';\n",
+        )
+        .unwrap();
+        let updated = server.request(
+            13,
+            "notist/renderDocument",
+            json!({
+                "uri": doc_uri,
+                "render": { "assetBaseUrl": "celestite-file://workspace/" }
+            }),
+        );
+        let updated_hash = updated["result"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "example")
+            .unwrap()["assetHash"]
+            .as_str()
+            .unwrap();
+        assert_ne!(
+            updated_hash, initial_hash,
+            "editing local component helper in workspace member must change assetHash"
+        );
+    }
+
+    // 2. Start LSP directly at `book/` (single-package root where `vroot == workspace_root`):
+    //    local components and assets must NOT gain any extra prefix, and package components stay identical.
+    {
+        let mut server = Lsp::initialized(&book);
+        let diags = server.open(&doc_uri, 1, doc_src);
+        assert_eq!(diags["params"]["diagnostics"], json!([]));
+
+        let render_resp = server.request(
+            20,
+            "notist/renderDocument",
+            json!({
+                "uri": doc_uri,
+                "render": { "assetBaseUrl": "celestite-file://workspace/" }
+            }),
+        );
+        let comps = render_resp["result"]["components"].as_array().unwrap();
+        let example = comps.iter().find(|c| c["name"] == "example").unwrap();
+        assert_eq!(example["entryPath"], "_components/ranim/example/index.js");
+        assert_eq!(
+            example["scriptCandidates"],
+            json!([
+                "_components/ranim/example.js",
+                "_components/ranim/example/index.js"
+            ])
+        );
+        let tree = comps.iter().find(|c| c["name"] == "item_tree").unwrap();
+        let tree_entry = tree["entryPath"].as_str().unwrap();
+        assert!(
+            tree_entry.starts_with("_notist/pkgs/")
+                && tree_entry.ends_with("/components/item_tree/index.js")
+        );
+
+        let html = render_resp["result"]["html"].as_str().unwrap();
+        assert!(
+            html.contains(r#"src="celestite-file://workspace/understand/assets/diagram.png""#),
+            "single-package image should not have book/ prefix: {html}"
+        );
+        assert!(
+            html.contains(r#"notist-data="celestite-file://workspace/shared/data.json""#),
+            "single-package Path prop should not have book/ prefix: {html}"
+        );
+    }
+}

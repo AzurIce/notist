@@ -2642,8 +2642,17 @@ impl Backend {
         let open_docs = self.documents.lock().await.clone();
         let version = open_docs.get(&params.uri).map(|doc| doc.version);
 
-        let (project_key, rel, vroot, package_env, workspace_files, doc_widgets) = {
+        let (
+            project_key,
+            rel,
+            vroot,
+            vroot_prefix,
+            package_env,
+            workspace_files,
+            doc_widgets,
+        ) = {
             let mut state = self.state.lock().await;
+            let workspace_root = state.workspace_root.clone();
             let (key, _) = state.ensure_project_for_uri(&params.uri, &open_docs);
             let Some(project) = state.projects.get_mut(&key) else {
                 return Ok(None);
@@ -2661,9 +2670,18 @@ impl Backend {
                 &evaluated.observed_package_reads,
             );
             let vroot = project.vroot.clone();
+            let vroot_prefix = vroot_prefix_under_workspace(workspace_root.as_deref(), &vroot);
             let package_env = project.package_env().cloned();
             let workspace_files = project.session.workspace_files();
-            (key, rel, vroot, package_env, workspace_files, evaluated)
+            (
+                key,
+                rel,
+                vroot,
+                vroot_prefix,
+                package_env,
+                workspace_files,
+                evaluated,
+            )
         };
 
         let mut custom_nodes: BTreeSet<(String, String)> = BTreeSet::new();
@@ -2689,6 +2707,7 @@ impl Backend {
             custom_nodes,
             &resource_paths,
             &vroot,
+            vroot_prefix.as_deref(),
             package_env.as_deref(),
         );
         {
@@ -2707,6 +2726,7 @@ impl Backend {
                     .and_then(|e| e.dependency_entry("layout")),
             ),
             doc_path: rel,
+            vroot_prefix,
             workspace_files,
             wikilink_hrefs: HashMap::new(),
             tags: planned.tags,
@@ -2794,8 +2814,19 @@ impl Backend {
             (Some(_), _) => (None, true),
         };
 
-        let (project_key, rel, vroot, package_env, evaluated, source_text, line_index, utf16_map) = {
+        let (
+            project_key,
+            rel,
+            vroot,
+            vroot_prefix,
+            package_env,
+            evaluated,
+            source_text,
+            line_index,
+            utf16_map,
+        ) = {
             let mut state = self.state.lock().await;
+            let workspace_root = state.workspace_root.clone();
             let fs_path = params.uri.to_file_path().ok();
             let (key, _) = state.ensure_project_for_uri(&params.uri, &open_docs);
             let Some(project) = state.projects.get_mut(&key) else {
@@ -2822,6 +2853,8 @@ impl Backend {
             }
 
             project.refresh_tracked_data();
+            let vroot_prefix =
+                vroot_prefix_under_workspace(workspace_root.as_deref(), &project.vroot);
 
             if let Some(inline_text) = params.text {
                 // Isolated transient evaluation (`L3`): never mutates `project.session`!
@@ -2843,6 +2876,7 @@ impl Backend {
                     key,
                     rel,
                     project.vroot.clone(),
+                    vroot_prefix,
                     project.package_env().cloned(),
                     evaluated,
                     Some(inline_arc),
@@ -2884,6 +2918,7 @@ impl Backend {
                     key,
                     rel,
                     project.vroot.clone(),
+                    vroot_prefix,
                     project.package_env().cloned(),
                     evaluated,
                     source_text,
@@ -2953,6 +2988,7 @@ impl Backend {
             custom_nodes,
             &resource_paths,
             &vroot,
+            vroot_prefix.as_deref(),
             package_env.as_deref(),
         );
         let mut package_assets: Vec<String> = planned.authorized_assets.keys().cloned().collect();
@@ -3023,6 +3059,7 @@ impl Backend {
                     .and_then(|e| e.dependency_entry("layout")),
             ),
             doc_path: rel,
+            vroot_prefix,
             workspace_files,
             wikilink_hrefs,
             tags: planned.tags,
@@ -5022,6 +5059,7 @@ fn plan_preview_assets(
     custom_nodes: BTreeSet<(String, String)>,
     resource_paths: &[ResourcePath],
     vroot: &Path,
+    vroot_prefix: Option<&str>,
     package_env: Option<&ResolvedPackageEnv>,
 ) -> PlannedPreviewAssets {
     let mut publish_plan = PublishPlan::new();
@@ -5099,8 +5137,8 @@ fn plan_preview_assets(
             });
         } else {
             let tag = web_component_tag(&module_path, &name);
-            let script_candidates = web_component_script_candidates(&module_path, &name);
-            let entry_path = script_candidates
+            let vroot_candidates = web_component_script_candidates(&module_path, &name);
+            let vroot_entry_path = vroot_candidates
                 .iter()
                 .find(|cand| {
                     is_safe_rel_path(cand)
@@ -5109,15 +5147,22 @@ fn plan_preview_assets(
                             .is_some_and(|dir| dir.exists_regular_file(cand))
                 })
                 .cloned();
-            let asset_hash = entry_path.as_deref().and_then(|entry| {
+            let asset_hash = vroot_entry_path.as_deref().and_then(|entry| {
                 compute_local_component_asset_hash(vroot, rooted_vroot.as_ref(), entry)
             });
             // Align fallback with HTML/SSG (`L4`): ONLY register a custom element tag
             // when a real JS module entry exists! Otherwise `notist-html` emits the
             // unified semantic fallback (`<div class="notist-component-fallback">`).
-            if entry_path.is_some() {
+            if vroot_entry_path.is_some() {
                 tags.insert((module_path.clone(), name.clone()), tag.clone());
             }
+            let entry_path = vroot_entry_path
+                .as_deref()
+                .map(|entry| prefix_workspace_rel(vroot_prefix, entry));
+            let script_candidates = vroot_candidates
+                .iter()
+                .map(|cand| prefix_workspace_rel(vroot_prefix, cand))
+                .collect();
             components.push(RequiredComponent {
                 tag,
                 module_path,
@@ -5404,6 +5449,42 @@ fn path_to_rel_under_vroot(vroot: &Path, path: &Path) -> String {
     notist::engine::to_virtual_path(vroot, path)
 }
 
+/// Compute the POSIX relative prefix from the LSP `workspace_root` to a
+/// project's logical root `vroot` (e.g. `"book"` when LSP opened `/repo`
+/// and the document belongs to member `/repo/book`).
+///
+/// Returns `None` when `workspace_root` is unset, equals `vroot` (single-package
+/// or standalone root), or `vroot` is outside `workspace_root`.
+fn vroot_prefix_under_workspace(workspace_root: Option<&Path>, vroot: &Path) -> Option<String> {
+    let ws_root = workspace_root?;
+    let rel = if let Ok(r) = vroot.strip_prefix(ws_root) {
+        r.to_path_buf()
+    } else {
+        let canon_ws = canonical_or_norm(ws_root);
+        let canon_vroot = canonical_or_norm(vroot);
+        canon_vroot.strip_prefix(&canon_ws).ok()?.to_path_buf()
+    };
+    let norm = normalize_rel(&rel.to_string_lossy());
+    (!norm.is_empty()).then_some(norm)
+}
+
+/// Prefix a `vroot`-relative POSIX path with `vroot_prefix` (if any) so that
+/// workspace-local component entries and media asset paths are relative to the
+/// LSP `workspace_root`.
+fn prefix_workspace_rel(vroot_prefix: Option<&str>, vroot_rel: &str) -> String {
+    let clean = normalize_rel(vroot_rel);
+    match vroot_prefix {
+        Some(prefix) if !prefix.is_empty() => {
+            if clean.is_empty() {
+                prefix.to_owned()
+            } else {
+                format!("{prefix}/{clean}")
+            }
+        }
+        _ => clean,
+    }
+}
+
 fn path_within_root(root: &Path, path: &Path) -> bool {
     if path.starts_with(root) {
         return true;
@@ -5466,6 +5547,7 @@ impl LspSourceMap {
 struct LspRenderHooks {
     annotations: notist_html::Annotations,
     doc_path: String,
+    vroot_prefix: Option<String>,
     workspace_files: Vec<String>,
     wikilink_hrefs: HashMap<String, String>,
     tags: BTreeMap<(String, String), String>,
@@ -5498,9 +5580,15 @@ impl RenderHooks for LspRenderHooks {
         match path.root() {
             ResourceRoot::Workspace => {
                 if path.is_root() {
-                    return Some(format!("{}/", base.trim_end_matches('/')));
+                    return match self.vroot_prefix.as_deref() {
+                        Some(prefix) if !prefix.is_empty() => {
+                            Some(format!("{}/", join_asset_base_url(base, prefix)))
+                        }
+                        _ => Some(format!("{}/", base.trim_end_matches('/'))),
+                    };
                 }
-                Some(join_asset_base_url(base, path.rel()))
+                let ws_rel = prefix_workspace_rel(self.vroot_prefix.as_deref(), path.rel());
+                Some(join_asset_base_url(base, &ws_rel))
             }
             ResourceRoot::Package(_) => {
                 if path.is_root() {
@@ -5634,7 +5722,11 @@ impl RenderHooks for LspRenderHooks {
         let local_rel = if is_external_url(target) {
             None
         } else {
-            Some(resolve_relative_asset(&self.doc_path, target))
+            let vroot_rel = resolve_relative_asset(&self.doc_path, target);
+            Some(prefix_workspace_rel(
+                self.vroot_prefix.as_deref(),
+                &vroot_rel,
+            ))
         };
         let resolved_src = match (&local_rel, &self.asset_base_url) {
             (Some(rel), Some(base)) => join_asset_base_url(base, rel),
@@ -6175,5 +6267,40 @@ mod tests {
         assert!(!is_safe_asset_base_url("file:///etc/passwd"));
         assert!(!is_safe_asset_base_url("custom-unknown://foo/bar"));
         assert!(!is_safe_asset_base_url("//evil.example/root"));
+    }
+
+    #[test]
+    fn vroot_prefix_under_workspace_handles_member_root_and_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let book = ws.join("book");
+        let nested = book.join("_components/item_tree");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+
+        assert_eq!(vroot_prefix_under_workspace(None, &book), None);
+        assert_eq!(vroot_prefix_under_workspace(Some(ws), ws), None);
+        assert_eq!(
+            vroot_prefix_under_workspace(Some(ws), &book),
+            Some("book".to_owned())
+        );
+        assert_eq!(
+            vroot_prefix_under_workspace(Some(ws), &nested),
+            Some("book/_components/item_tree".to_owned())
+        );
+        assert_eq!(
+            vroot_prefix_under_workspace(Some(ws), outside.path()),
+            None
+        );
+
+        assert_eq!(
+            prefix_workspace_rel(Some("book"), "_components/ranim/example/index.js"),
+            "book/_components/ranim/example/index.js"
+        );
+        assert_eq!(
+            prefix_workspace_rel(None, "_components/ranim/example/index.js"),
+            "_components/ranim/example/index.js"
+        );
+        assert_eq!(prefix_workspace_rel(Some("book"), ""), "book");
     }
 }

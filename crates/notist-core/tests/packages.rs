@@ -599,3 +599,60 @@ Body.
     assert!(combined_attrs.has_typed(&human_id));
     assert!(combined_attrs.has_typed(&note_id));
 }
+
+#[test]
+fn builtin_notist_view_is_mounted_by_default_and_coexists_with_ssg() {
+    let mut ctx = PackageImportContext::default();
+    let mut ssg_tree = MemoryFileTree::new();
+    ssg_tree.insert(
+        "ssg/lib.not",
+        "struct Page { title: String = \"\", description: String = \"\", template: String = \"\", draft: Bool = false }\n",
+    );
+    ctx.mount_notist_tree(&ssg_tree);
+
+    let doc = r#"
+#import "notist/view": View
+#import "notist/ssg": Page
+@!Page { title: "Timeline Note" }
+@!View { title: "Timeline", entry: p"./dist/timeline.js" }
+@!View { id: "slides", title: "Slides", entry: p"/views/slides.js" }
+
+# Body
+"#;
+    let project = check_project_with_context(&[("docs/demo.md", doc)], Arc::new(ctx))
+        .expect("notist/view + notist/ssg check cleanly");
+    let block = project.eval_document("docs/demo.md").expect("evals cleanly");
+    let doc_attrs = block.doc_attrs().expect("expected doc attrs");
+
+    let view_id = notist_core::view_type_id();
+    assert_eq!(view_id, TypeId::new("notist/view/lib.not", "View"));
+    assert!(doc_attrs.has_typed(&TypeId::new("notist/ssg/lib.not", "Page")));
+
+    let views = doc_attrs.typed(&view_id);
+    assert_eq!(views.len(), 2);
+    assert_eq!(views[0].field("id"), Some(&Data::String(Arc::from(""))));
+    assert_eq!(
+        views[0].field("title"),
+        Some(&Data::String(Arc::from("Timeline")))
+    );
+    assert_eq!(
+        views[0].field("entry"),
+        Some(&Data::Path(
+            notist_core::ResourcePath::from_canonical("docs/dist/timeline.js").unwrap()
+        ))
+    );
+    assert_eq!(
+        views[1].field("id"),
+        Some(&Data::String(Arc::from("slides")))
+    );
+    assert_eq!(
+        views[1].field("title"),
+        Some(&Data::String(Arc::from("Slides")))
+    );
+    assert_eq!(
+        views[1].field("entry"),
+        Some(&Data::Path(
+            notist_core::ResourcePath::from_canonical("views/slides.js").unwrap()
+        ))
+    );
+}

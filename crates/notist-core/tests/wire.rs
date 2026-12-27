@@ -480,3 +480,40 @@ fn rejects_invalid_paths_and_malformed_type_ids() {
         Err(WireError::InvalidTypeId { .. })
     ));
 }
+
+#[test]
+fn notist_view_evaluates_to_lossless_wire_struct_with_resource_path() {
+    let doc = r#"
+#import "notist/view": View
+@!View { title: "Timeline", entry: p"./dist/timeline.js" }
+
+# Events
+"#;
+    let project = notist_core::check_project(&[("notes/demo.md", doc)]).expect("checks");
+    let block = project.eval_document("notes/demo.md").expect("evals");
+    let (json, decoded) = round_trip_block(&block);
+    assert_eq!(decoded, block);
+
+    let view_wire = &json["attrs"][0];
+    assert_eq!(view_wire["type"], "struct");
+    assert_eq!(view_wire["module"], "notist/view/lib.not");
+    assert_eq!(view_wire["name"], "View");
+    assert_eq!(view_wire["structKind"], "named");
+
+    let fields = view_wire["fields"].as_array().unwrap();
+    assert_eq!(fields[0][0], "id");
+    assert_eq!(fields[0][1], serde_json::json!({ "type": "string", "value": "" }));
+    assert_eq!(fields[1][0], "title");
+    assert_eq!(
+        fields[1][1],
+        serde_json::json!({ "type": "string", "value": "Timeline" })
+    );
+    assert_eq!(fields[2][0], "entry");
+    assert_eq!(
+        fields[2][1],
+        serde_json::json!({
+            "type": "path",
+            "value": { "root": "workspace", "rel": "notes/dist/timeline.js" }
+        })
+    );
+}

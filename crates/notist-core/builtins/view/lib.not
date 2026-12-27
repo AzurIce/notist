@@ -1,0 +1,6 @@
+// Built-in document-level view registration annotation (`notist/view`).
+struct View {
+    id: String = "",
+    title: String,
+    entry: Path,
+}

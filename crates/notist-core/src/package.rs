@@ -286,9 +286,23 @@ pub const EXP_AGENTS_REL_PATH: &str = "exp/agents.not";
 /// Embedded `.not` source for `notist/exp/agents` (`notist/exp/agents.not`).
 pub const EXP_AGENTS_SOURCE: &str = include_str!("../builtins/exp/agents.not");
 
+/// Relative path of `notist/view` inside the built-in `"notist"` package.
+pub const VIEW_LIB_REL_PATH: &str = "view/lib.not";
+
+/// Embedded `.not` source for `notist/view` (`notist/view/lib.not`).
+pub const VIEW_LIB_SOURCE: &str = include_str!("../builtins/view/lib.not");
+
 /// Core built-in virtual `.not` modules mounted by default under `"notist"`.
-pub fn core_notist_modules() -> [(&'static str, &'static str); 1] {
-    [(EXP_AGENTS_REL_PATH, EXP_AGENTS_SOURCE)]
+pub fn core_notist_modules() -> [(&'static str, &'static str); 2] {
+    [
+        (EXP_AGENTS_REL_PATH, EXP_AGENTS_SOURCE),
+        (VIEW_LIB_REL_PATH, VIEW_LIB_SOURCE),
+    ]
+}
+
+/// Canonical `TypeId` for `notist/view`'s `View` struct (`notist/view/lib.not::View`).
+pub fn view_type_id() -> crate::TypeId {
+    crate::TypeId::new("notist/view/lib.not", "View")
 }
 
 /// Canonical `TypeId` for `notist/exp/agents`'s `Human` struct (`notist/exp/agents.not::Human`).

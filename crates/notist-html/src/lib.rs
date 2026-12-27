@@ -12,10 +12,11 @@ mod url;
 
 pub use escape::{escape_attribute, escape_text};
 pub use render::{
-    DefaultRenderHooks, DocumentHeading, HtmlAttrBuilder, RenderHooks, VisibleAnchors,
-    collect_custom_nodes, collect_document_headings, collect_resource_paths,
-    collect_resource_paths_with_spans, collect_visible_anchors, collect_visible_explicit_ids,
-    is_allowed_html_attr_name, render_block, render_block_to, render_document,
+    CodeBlockInfo, DefaultRenderHooks, DocumentHeading, HtmlAttrBuilder, HtmlAttrPatch,
+    RenderHooks, VisibleAnchors, collect_code_blocks, collect_custom_nodes,
+    collect_document_headings, collect_resource_paths, collect_resource_paths_with_spans,
+    collect_visible_anchors, collect_visible_explicit_ids, is_allowed_html_attr_name,
+    is_safe_css_declaration, render_block, render_block_to, render_document,
     render_document_with_components, render_inline, render_inline_to, write_audio_tag,
     write_video_tag,
 };

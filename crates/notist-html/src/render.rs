@@ -516,6 +516,140 @@ pub fn collect_resource_paths(block: &Block) -> BTreeSet<ResourcePath> {
         .collect()
 }
 
+/// A fenced code block collected in exact [`render_block_to`] traversal order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeBlockInfo {
+    pub index: usize,
+    pub lang: String,
+    pub raw_lang: String,
+    pub text: String,
+    pub span: Span,
+}
+
+/// Collect all fenced code blocks in `block` in the exact pre-order traversal
+/// performed by [`render_block_to`].
+pub fn collect_code_blocks(block: &Block) -> Vec<CodeBlockInfo> {
+    fn walk_custom_value(val: &CustomValue, out: &mut Vec<CodeBlockInfo>) {
+        match val {
+            CustomValue::Inline(i) => walk_inline(i, out),
+            CustomValue::Block(b) => walk_block(b, out),
+            CustomValue::DataList(items) | CustomValue::ContentList(items) => {
+                for item in items.iter() {
+                    walk_custom_value(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_custom(custom: &CustomNode, out: &mut Vec<CodeBlockInfo>) {
+        for (_, val) in custom.props.iter() {
+            walk_custom_value(val, out);
+        }
+        if let Some(slot) = &custom.default_slot {
+            walk_custom_value(slot, out);
+        }
+    }
+
+    fn walk_inline(inline: &Inline, out: &mut Vec<CodeBlockInfo>) {
+        match &inline.node().kind {
+            InlineKind::Fragment(children) => {
+                for child in children.iter() {
+                    walk_inline(child, out);
+                }
+            }
+            InlineKind::Strong(inner)
+            | InlineKind::Emph(inner)
+            | InlineKind::Strike(inner)
+            | InlineKind::Underline(inner)
+            | InlineKind::Link { label: inner, .. }
+            | InlineKind::WikiLink { label: inner, .. }
+            | InlineKind::LinkPath { label: inner, .. } => walk_inline(inner, out),
+            InlineKind::Custom(custom) => walk_custom(custom, out),
+            InlineKind::Text(_)
+            | InlineKind::Raw(_)
+            | InlineKind::Math(_)
+            | InlineKind::Image { .. }
+            | InlineKind::ImagePath { .. } => {}
+        }
+    }
+
+    fn walk_block(block: &Block, out: &mut Vec<CodeBlockInfo>) {
+        let node = block.node();
+        match &node.kind {
+            BlockKind::Document(body)
+            | BlockKind::Callout { body, .. }
+            | BlockKind::Quote(body)
+            | BlockKind::Div(body)
+            | BlockKind::SectionBox(body) => walk_block(body, out),
+            BlockKind::Fragment(children) => {
+                for child in children.iter() {
+                    walk_block(child, out);
+                }
+            }
+            BlockKind::Section { heading, body } => {
+                if let BlockKind::Heading { title, .. } = &heading.node().kind {
+                    walk_inline(title, out);
+                } else {
+                    walk_block(heading, out);
+                }
+                walk_block(body, out);
+            }
+            BlockKind::Heading { title, .. } | BlockKind::Paragraph(title) => {
+                walk_inline(title, out);
+            }
+            BlockKind::List { items, .. } => {
+                for item in items.iter() {
+                    match &item.node().kind {
+                        BlockKind::ListItem(inner) => {
+                            if let BlockKind::Paragraph(inline) = &inner.node().kind {
+                                walk_inline(inline, out);
+                            } else {
+                                walk_block(inner, out);
+                            }
+                        }
+                        BlockKind::Paragraph(inline) => walk_inline(inline, out),
+                        _ => walk_block(item, out),
+                    }
+                }
+            }
+            BlockKind::ListItem(inner) => {
+                if let BlockKind::Paragraph(inline) = &inner.node().kind {
+                    walk_inline(inline, out);
+                } else {
+                    walk_block(inner, out);
+                }
+            }
+            BlockKind::Table { headers, rows, .. } => {
+                for cell in headers.iter() {
+                    walk_inline(cell, out);
+                }
+                for row in rows.iter() {
+                    for cell in row.iter() {
+                        walk_inline(cell, out);
+                    }
+                }
+            }
+            BlockKind::CodeBlock { lang, text } => {
+                let index = out.len();
+                out.push(CodeBlockInfo {
+                    index,
+                    lang: code_language(lang).unwrap_or("").to_owned(),
+                    raw_lang: lang.to_string(),
+                    text: text.to_string(),
+                    span: node.span,
+                });
+            }
+            BlockKind::Custom(custom) => walk_custom(custom, out),
+            BlockKind::Math(_) | BlockKind::Divider => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    walk_block(block, &mut out);
+    out
+}
+
 /// A heading collected from an evaluated document block in pre-order with its
 /// resolved HTML `id`, plain text, and source [`Span`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -986,6 +1120,86 @@ pub fn is_allowed_html_attr_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Structured HTML attribute patch returned by external/JS annotation handlers.
+///
+/// Every field is validated when applied through [`HtmlAttrBuilder::apply_patch`]:
+/// event handler attributes (`on*`), non-allowlisted attributes, host-reserved
+/// `data-notist*` attributes, and dangerous CSS values (`url(`, `expression(`,
+/// `javascript:`, `vbscript:`, `@import`, etc.) are rejected.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HtmlAttrPatch {
+    pub id: Option<String>,
+    pub classes: Vec<String>,
+    pub data: BTreeMap<String, String>,
+    pub aria: BTreeMap<String, String>,
+    pub css_vars: BTreeMap<String, String>,
+    pub style: BTreeMap<String, String>,
+    pub attrs: BTreeMap<String, String>,
+}
+
+/// Validate a CSS property name and value for safe inline style patching.
+///
+/// Rejects `url(`, `expression(`, `javascript:`, `vbscript:`, `@import`,
+/// `-moz-binding`, `behavior`, control characters, and declaration/rule
+/// delimiters (`;`, `{`, `}`, `<`, `>`, `"`, `'`, `\`, `/*`).
+pub fn is_safe_css_declaration(property: &str, value: &str) -> bool {
+    let prop = property.trim();
+    if prop.is_empty() {
+        return false;
+    }
+    let valid_prop = if let Some(var_name) = prop.strip_prefix("--") {
+        !var_name.is_empty()
+            && var_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    } else {
+        prop.bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'-')
+            && !prop.starts_with('-')
+            && !prop.ends_with('-')
+    };
+    if !valid_prop {
+        return false;
+    }
+
+    let val = value.trim();
+    if val.is_empty() {
+        return false;
+    }
+    if val.chars().any(|c| {
+        c.is_control()
+            || matches!(c, ';' | '{' | '}' | '<' | '>' | '"' | '\'' | '\\')
+    }) {
+        return false;
+    }
+    if val.contains("/*") || val.contains("*/") {
+        return false;
+    }
+    // Strip ASCII whitespace before checking forbidden schemes/functions so
+    // obfuscations like `j a v a s c r i p t :` or `u r l (` cannot slip past.
+    let compact: String = val
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    for forbidden in [
+        "url(",
+        "image-set(",
+        "expression(",
+        "javascript:",
+        "vbscript:",
+        "data:",
+        "@import",
+        "-moz-binding",
+        "behavior:",
+    ] {
+        if compact.contains(forbidden) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Unified HTML opening-tag attribute builder that validates attribute names,
 /// merges multiple `class` values into a single `class="..."` attribute, and
 /// deduplicates attribute names case-insensitively.
@@ -1003,7 +1217,7 @@ impl HtmlAttrBuilder {
         Self::default()
     }
 
-    fn set_id(&mut self, id: String) {
+    pub fn set_id(&mut self, id: String) {
         self.id = Some(id);
     }
 
@@ -1058,6 +1272,63 @@ impl HtmlAttrBuilder {
         }
         self.style.insert(format!("--{suffix}"), value.to_owned());
         true
+    }
+
+    /// Add an escaped `aria-*` attribute, rejecting invalid suffixes.
+    pub fn aria(&mut self, suffix: &str, value: &str) -> bool {
+        let name = format!("aria-{suffix}");
+        if !is_allowed_html_attr_name(&name) {
+            return false;
+        }
+        self.set_attr(&name, Some(value.to_owned()));
+        true
+    }
+
+    /// Add an inline CSS declaration after validating property name and value
+    /// against unsafe CSS functions and URL schemes.
+    pub fn safe_style(&mut self, property: &str, value: &str) -> bool {
+        if !is_safe_css_declaration(property, value) {
+            return false;
+        }
+        self.style
+            .insert(property.trim().to_owned(), value.trim().to_owned());
+        true
+    }
+
+    /// Apply a structured [`HtmlAttrPatch`] safely, rejecting `on*` event
+    /// attributes, non-allowlisted attribute names, host-reserved `data-notist*`
+    /// attributes, and dangerous CSS values/URLs.
+    pub fn apply_patch(&mut self, patch: &HtmlAttrPatch) {
+        if let Some(id) = &patch.id {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                self.set_id(trimmed.to_owned());
+            }
+        }
+        for class in &patch.classes {
+            self.push_class(class);
+        }
+        for (suffix, value) in &patch.data {
+            self.data(suffix, value);
+        }
+        for (suffix, value) in &patch.aria {
+            self.aria(suffix, value);
+        }
+        for (suffix, value) in &patch.css_vars {
+            self.css_var(suffix, value);
+        }
+        for (prop, value) in &patch.style {
+            self.safe_style(prop, value);
+        }
+        for (name, value) in &patch.attrs {
+            let lower = name.trim().to_ascii_lowercase();
+            // Reject `on*` event handlers, `style`, `href`, `src`, and anything
+            // outside the `id` / `class` / `aria-*` / `data-*` allowlist.
+            if lower.starts_with("on") || !is_allowed_html_attr_name(&lower) {
+                continue;
+            }
+            self.set_attr(&lower, Some(value.clone()));
+        }
     }
 
     fn project(node: RenderNode<'_>, hooks: &impl RenderHooks) -> Self {

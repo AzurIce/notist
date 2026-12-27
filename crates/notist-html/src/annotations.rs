@@ -9,17 +9,32 @@ pub enum RenderNode<'a> {
     Inline(&'a Inline),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type Handler = Box<dyn Fn(RenderNode<'_>, &Data, &mut HtmlAttrBuilder) + Send + Sync>;
+
+#[cfg(target_arch = "wasm32")]
+type Handler = Box<dyn Fn(RenderNode<'_>, &Data, &mut HtmlAttrBuilder)>;
 
 #[derive(Default)]
 pub struct Annotations(BTreeMap<TypeId, Vec<Handler>>);
 
 impl Annotations {
     /// Run all handlers for this exact type in registration order, once per occurrence.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn register(
         &mut self,
         id: TypeId,
         handler: impl Fn(RenderNode<'_>, &Data, &mut HtmlAttrBuilder) + Send + Sync + 'static,
+    ) {
+        self.0.entry(id).or_default().push(Box::new(handler));
+    }
+
+    /// Run all handlers for this exact type in registration order, once per occurrence.
+    #[cfg(target_arch = "wasm32")]
+    pub fn register(
+        &mut self,
+        id: TypeId,
+        handler: impl Fn(RenderNode<'_>, &Data, &mut HtmlAttrBuilder) + 'static,
     ) {
         self.0.entry(id).or_default().push(Box::new(handler));
     }

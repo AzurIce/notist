@@ -1183,6 +1183,19 @@ impl ResolvedPackageEnv {
         entries.all(|entry| entry == first).then_some(first)
     }
 
+    /// Direct dependency alias -> canonical entry module path mapping for the root package.
+    pub fn dependency_entries(&self) -> BTreeMap<String, String> {
+        self.import_context
+            .package_deps
+            .get(&self.root_pkg_id)
+            .map(|deps| {
+                deps.iter()
+                    .map(|(alias, (id, entry))| (alias.clone(), id.module_path(entry)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Ensure `import_context.module_packages` knows the virtual module key of the
     /// root package's entry file relative to `vroot` (e.g. when `vroot` is the
     /// workspace root above the package directory).

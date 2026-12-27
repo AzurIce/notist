@@ -3786,6 +3786,311 @@ fn inspect_document_syntax_and_type_errors_return_diagnostics() {
     assert!(eval["stages"].get("evaluated").is_none());
 }
 
+fn decode_base64_for_test(input: &str) -> Vec<u8> {
+    fn val(b: u8) -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("invalid base64 byte: {b}"),
+        }
+    }
+    let bytes = input.as_bytes();
+    assert_eq!(bytes.len() % 4, 0, "base64 length must be multiple of 4");
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0]);
+        let b = val(chunk[1]);
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]);
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]);
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn inspect_document_package_assets_dependencies_and_unlimited_max_nodes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    // Path dependency package with a distinct package name vs root dependency alias.
+    let pkg_dir = root.join("demo_pkg");
+    std::fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+    std::fs::write(
+        pkg_dir.join("Notist.toml"),
+        "[package]\nname = \"demo_pkg\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("lib.not"),
+        concat!(
+            "let ENTRY = p\"./dist/demo.js\";\n",
+            "let EXTRA = p\"./dist/extra.json\";\n",
+            "let ICON = p\"./dist/icon.svg\";\n",
+            "\n",
+            "struct DocMeta {\n",
+            "    entry: Path,\n",
+            "    extras: List<Path>,\n",
+            "}\n",
+            "\n",
+            "struct BlockMeta {\n",
+            "    icon: Path,\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let demo_js_v1 = "export const version = 1;\n";
+    let extra_json = "{\"ok\":true}\n";
+    let icon_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n";
+    std::fs::write(pkg_dir.join("dist/demo.js"), demo_js_v1).unwrap();
+    std::fs::write(pkg_dir.join("dist/extra.json"), extra_json).unwrap();
+    std::fs::write(pkg_dir.join("dist/icon.svg"), icon_svg).unwrap();
+    std::fs::write(pkg_dir.join("dist/secret.js"), "export const secret = true;\n").unwrap();
+
+    std::fs::write(
+        root.join("Notist.toml"),
+        concat!(
+            "[package]\n",
+            "name = \"app\"\n",
+            "\n",
+            "[dependencies]\n",
+            "demo = { path = \"./demo_pkg\" }\n",
+        ),
+    )
+    .unwrap();
+
+    // Build a document with > 200 blocks so default maxNodes=200 truncates while maxNodes=0 does not.
+    let mut doc_src = String::from(concat!(
+        "#import \"demo\" as demo\n",
+        "\n",
+        "@!demo.DocMeta {\n",
+        "    entry: demo.ENTRY,\n",
+        "    extras: (demo.EXTRA,),\n",
+        "}\n",
+        "\n",
+        "@demo.BlockMeta { icon: demo.ICON }\n",
+        "Lead paragraph.\n",
+    ));
+    for i in 1..210 {
+        doc_src.push_str(&format!("\nParagraph {i}.\n"));
+    }
+
+    let doc_path = root.join("note.md");
+    std::fs::write(&doc_path, &doc_src).unwrap();
+    let uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized(root);
+
+    // 1. Default `inspectDocument` (no `renderDocument` called beforehand):
+    //    returns `dependencies`, `packageAssets`, authorizes assets for `readPackageAsset`,
+    //    and truncates > 200 blocks under default `maxNodes = 200`.
+    let resp = server.request(2, "notist/inspectDocument", json!({ "uri": uri }));
+    assert!(resp["error"].is_null(), "inspectDocument failed: {resp}");
+    let res = &resp["result"];
+    assert_eq!(res["diagnostics"], json!([]));
+    assert_eq!(
+        res["truncated"],
+        json!(true),
+        "default maxNodes=200 should truncate 210 blocks: {res}"
+    );
+
+    // Verify `dependencies` maps alias `"demo"` -> canonical entry module path matching `$type`.
+    let deps = res["dependencies"]
+        .as_object()
+        .expect("expected non-empty dependencies map");
+    let demo_entry = deps
+        .get("demo")
+        .and_then(|v| v.as_str())
+        .expect("expected `demo` alias in dependencies");
+    assert!(
+        demo_entry.ends_with("#lib.not"),
+        "expected canonical entry module path for path dep, got: {demo_entry}"
+    );
+
+    let annotations = res["stages"]["evaluated"]["annotations"]
+        .as_array()
+        .expect("expected evaluated doc annotations");
+    assert_eq!(annotations.len(), 1);
+    assert_eq!(
+        annotations[0]["$type"],
+        json!(format!("{demo_entry}::DocMeta")),
+        "dependencies entry must match canonical $type module prefix"
+    );
+
+    let entry_path_json = &annotations[0]["fields"]["entry"];
+    let expected_pkg_id = entry_path_json["package"]
+        .as_str()
+        .expect("expected package field on Data::Path");
+    assert_eq!(entry_path_json["path"], json!("dist/demo.js"));
+
+    // Verify `packageAssets` contains all 3 referenced assets and excludes `dist/secret.js`.
+    let pkg_assets = res["packageAssets"]
+        .as_array()
+        .expect("expected non-empty packageAssets");
+    assert_eq!(
+        pkg_assets.len(),
+        3,
+        "expected exactly 3 referenced packageAssets (demo.js, extra.json, icon.svg): {pkg_assets:?}"
+    );
+    assert!(
+        !pkg_assets.iter().any(|a| a["relPath"] == "dist/secret.js"),
+        "unreferenced secret.js must not appear in packageAssets: {pkg_assets:?}"
+    );
+
+    let demo_asset = pkg_assets
+        .iter()
+        .find(|a| a["relPath"] == "dist/demo.js")
+        .expect("expected dist/demo.js in packageAssets");
+    assert_eq!(demo_asset["packageId"], json!(expected_pkg_id));
+    let demo_asset_path = demo_asset["assetPath"]
+        .as_str()
+        .expect("expected assetPath string")
+        .to_owned();
+    assert!(
+        demo_asset_path.starts_with("_notist/pkgs/") && demo_asset_path.ends_with("/dist/demo.js"),
+        "unexpected assetPath: {demo_asset_path}"
+    );
+    let demo_hash_v1 = demo_asset["assetHash"]
+        .as_str()
+        .expect("expected assetHash string")
+        .to_owned();
+    assert_eq!(demo_hash_v1.len(), 16, "expected 16-hex fnv1a64 hash: {demo_hash_v1}");
+
+    let icon_asset_path = pkg_assets
+        .iter()
+        .find(|a| a["relPath"] == "dist/icon.svg")
+        .expect("expected dist/icon.svg from block attrs in packageAssets")["assetPath"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Immediately call `notist/readPackageAsset` WITHOUT calling `notist/renderDocument`!
+    let read_js = server.request(
+        3,
+        "notist/readPackageAsset",
+        json!({ "uri": uri, "assetPath": demo_asset_path }),
+    );
+    assert!(
+        read_js["error"].is_null(),
+        "readPackageAsset should succeed directly after inspectDocument: {read_js}"
+    );
+    assert_eq!(
+        read_js["result"]["mimeType"],
+        json!("text/javascript; charset=utf-8")
+    );
+    assert_eq!(read_js["result"]["encoding"], json!("base64"));
+    assert_eq!(
+        String::from_utf8(decode_base64_for_test(
+            read_js["result"]["content"].as_str().unwrap()
+        ))
+        .unwrap(),
+        demo_js_v1
+    );
+
+    let read_svg = server.request(
+        4,
+        "notist/readPackageAsset",
+        json!({ "uri": uri, "assetPath": icon_asset_path }),
+    );
+    assert!(read_svg["error"].is_null(), "svg read failed: {read_svg}");
+    assert_eq!(read_svg["result"]["mimeType"], json!("image/svg+xml"));
+
+    // Unreferenced sibling asset in the same package MUST still be rejected.
+    let pkg_prefix = demo_asset_path.strip_suffix("/dist/demo.js").unwrap();
+    let read_secret = server.request(
+        5,
+        "notist/readPackageAsset",
+        json!({ "uri": uri, "assetPath": format!("{pkg_prefix}/dist/secret.js") }),
+    );
+    assert!(
+        !read_secret["error"].is_null(),
+        "unreferenced package asset must be rejected: {read_secret}"
+    );
+
+    // 3. Edit `dist/demo.js` on disk and inspect with `maxNodes: 0` (unlimited):
+    //    `truncated` MUST be `false`, all 210 blocks returned, and `assetHash` updated.
+    let demo_js_v2 = "export const version = 2;\n";
+    std::fs::write(pkg_dir.join("dist/demo.js"), demo_js_v2).unwrap();
+
+    let unlimited_resp = server.request(
+        6,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "stages": ["ast", "lowered", "evaluated"],
+            "maxNodes": 0
+        }),
+    );
+    assert!(
+        unlimited_resp["error"].is_null(),
+        "unlimited inspectDocument failed: {unlimited_resp}"
+    );
+    let unlimited = &unlimited_resp["result"];
+    assert_eq!(
+        unlimited["truncated"],
+        json!(false),
+        "maxNodes: 0 must disable truncation"
+    );
+    assert_eq!(
+        unlimited["stages"]["evaluated"]["blocks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        210,
+        "maxNodes: 0 must return all 210 evaluated blocks"
+    );
+    assert_eq!(
+        unlimited["stages"]["ast"]["blocks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        210,
+        "maxNodes: 0 must return all 210 AST blocks"
+    );
+    assert_eq!(
+        unlimited["stages"]["lowered"]["blocks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        210,
+        "maxNodes: 0 must return all 210 lowered blocks"
+    );
+
+    let demo_hash_v2 = unlimited["packageAssets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["relPath"] == "dist/demo.js")
+        .unwrap()["assetHash"]
+        .as_str()
+        .unwrap();
+    assert_ne!(
+        demo_hash_v2, demo_hash_v1,
+        "editing package asset on disk must update assetHash"
+    );
+
+    let read_js_v2 = server.request(
+        7,
+        "notist/readPackageAsset",
+        json!({ "uri": uri, "assetPath": demo_asset_path }),
+    );
+    assert_eq!(
+        String::from_utf8(decode_base64_for_test(
+            read_js_v2["result"]["content"].as_str().unwrap()
+        ))
+        .unwrap(),
+        demo_js_v2
+    );
+}
+
 #[test]
 fn lsp_eval_widgets_and_render_document_render_video_embeds() {
     let dir = tempfile::tempdir().unwrap();

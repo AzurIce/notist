@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use notist::{
-    Attrs, Block, BlockKind, CustomNode, CustomValue, DOCUMENT_FRONTEND_EXTENSIONS, Data,
+    Attrs, Block, BlockKind, CustomNode, CustomValue, DOCUMENT_FRONTEND_EXTENSIONS,
     DiagnosticSeverity as CoreSeverity, DiscoverOptions, EditorDocument, FileTree, Inline,
     InlineKind, InspectDiagnostic, InspectOptions, LineIndex, LinkKind, MAX_READ_BYTES, PackageId,
     ProjectContext, ProjectKey, PublishOwner, PublishPlan, ResourcePath, ResourceRoot, RootedDir,
@@ -25,8 +25,8 @@ use notist_core::ide::{
 };
 use notist_html::{
     DefaultRenderHooks, RenderHooks, collect_custom_nodes, collect_document_headings,
-    escape_attribute, escape_text, is_safe_url, render_block_to, render_inline_to,
-    web_component_script_candidates, web_component_tag,
+    collect_resource_paths, escape_attribute, escape_text, is_safe_url, render_block_to,
+    render_inline_to, web_component_script_candidates, web_component_tag,
 };
 use serde::{Deserialize, Serialize};
 use tower_lsp::jsonrpc::{Error as RpcError, Result};
@@ -1538,6 +1538,16 @@ struct InspectStages {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct InspectPackageAsset {
+    package_id: String,
+    rel_path: String,
+    asset_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct InspectDocumentResponse {
     version: Option<i32>,
     project_root: String,
@@ -1548,6 +1558,10 @@ struct InspectDocumentResponse {
     missing_imports: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     missing_data: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dependencies: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    package_assets: Vec<InspectPackageAsset>,
 }
 
 #[tower_lsp::async_trait]
@@ -2691,13 +2705,13 @@ impl Backend {
                 match val {
                     WidgetValue::Block(b) => {
                         custom_nodes.extend(collect_custom_nodes(b));
-                        collect_block_resource_paths(b, &mut resource_paths);
+                        resource_paths.extend(collect_resource_paths(b));
                     }
                     WidgetValue::Inline(i) => {
                         let tmp =
                             Block::new(BlockKind::Paragraph(i.clone()), Attrs::empty(), Span::DUMMY);
                         custom_nodes.extend(collect_custom_nodes(&tmp));
-                        collect_block_resource_paths(&tmp, &mut resource_paths);
+                        resource_paths.extend(collect_resource_paths(&tmp));
                     }
                 }
             }
@@ -2981,8 +2995,8 @@ impl Backend {
             .collect();
 
         let custom_nodes = collect_custom_nodes(&sectioned);
-        let mut resource_paths = Vec::new();
-        collect_block_resource_paths(&sectioned, &mut resource_paths);
+        let resource_paths: Vec<ResourcePath> =
+            collect_resource_paths(&sectioned).into_iter().collect();
 
         let planned = plan_preview_assets(
             custom_nodes,
@@ -3129,7 +3143,11 @@ impl Backend {
         let want_ast = stages.contains(&InspectStage::Ast);
         let want_lowered = stages.contains(&InspectStage::Lowered);
         let want_evaluated = stages.contains(&InspectStage::Evaluated);
-        let max_nodes = params.max_nodes.unwrap_or(DEFAULT_INSPECT_MAX_NODES);
+        let max_nodes = match params.max_nodes {
+            Some(0) => None,
+            Some(limit) => Some(limit),
+            None => Some(DEFAULT_INSPECT_MAX_NODES),
+        };
 
         self.watched_sync.wait_for_pending().await;
 
@@ -3153,7 +3171,7 @@ impl Backend {
             include_evaluated: want_evaluated,
         };
 
-        let (vroot, inspected, lsp_diagnostics, line_index) = {
+        let (project_key, vroot, package_env, inspected, lsp_diagnostics, line_index) = {
             let mut state = self.state.lock().await;
             let fs_path = params.uri.to_file_path().ok();
             let (key, _) = state.ensure_project_for_uri(&params.uri, &open_docs);
@@ -3236,8 +3254,20 @@ impl Backend {
             let lsp_diagnostics =
                 inspect_diagnostics_to_lsp(project, &rel, &inspected.source, &line_index, &inspected.diagnostics);
 
-            (project.vroot.clone(), inspected, lsp_diagnostics, line_index)
+            (
+                key,
+                project.vroot.clone(),
+                project.package_env().cloned(),
+                inspected,
+                lsp_diagnostics,
+                line_index,
+            )
         };
+
+        let dependencies = package_env
+            .as_deref()
+            .map(ResolvedPackageEnv::dependency_entries)
+            .unwrap_or_default();
 
         let source = inspected.source.as_ref();
         let doc_parts = extract_ast_document_parts(&inspected.module);
@@ -3281,7 +3311,6 @@ impl Backend {
         let mut stage_out = InspectStages::default();
 
         if want_ast {
-            let mut budget = max_nodes;
             let ast_json = if let Some((attrs, pieces)) = doc_parts {
                 let mut decl_vals: Vec<serde_json::Value> = inspected
                     .module
@@ -3318,9 +3347,11 @@ impl Backend {
                         .filter_map(|p| serde_json::to_value(p).ok())
                         .collect(),
                 };
-                trim_ir_list(&mut decl_vals, &mut budget, &mut truncated);
-                trim_ir_list(&mut attr_vals, &mut budget, &mut truncated);
-                trim_ir_list(&mut block_vals, &mut budget, &mut truncated);
+                if let Some(mut budget) = max_nodes {
+                    trim_ir_list(&mut decl_vals, &mut budget, &mut truncated);
+                    trim_ir_list(&mut attr_vals, &mut budget, &mut truncated);
+                    trim_ir_list(&mut block_vals, &mut budget, &mut truncated);
+                }
                 serde_json::json!({
                     "attrs": attr_vals,
                     "declarations": decl_vals,
@@ -3339,7 +3370,9 @@ impl Backend {
                     })
                     .filter_map(|d| serde_json::to_value(d).ok())
                     .collect();
-                trim_ir_list(&mut decl_vals, &mut budget, &mut truncated);
+                if let Some(mut budget) = max_nodes {
+                    trim_ir_list(&mut decl_vals, &mut budget, &mut truncated);
+                }
                 serde_json::json!({
                     "declarations": decl_vals,
                 })
@@ -3355,7 +3388,6 @@ impl Backend {
                 selected_block_indices.as_deref(),
             )
         {
-            let mut budget = max_nodes;
             let mut attr_vals = serde_json::to_value(&lowered_attrs)
                 .ok()
                 .and_then(|v| v.as_array().cloned())
@@ -3364,8 +3396,10 @@ impl Backend {
                 .ok()
                 .and_then(|v| v.as_array().cloned())
                 .unwrap_or_default();
-            trim_ir_list(&mut attr_vals, &mut budget, &mut truncated);
-            trim_ir_list(&mut block_vals, &mut budget, &mut truncated);
+            if let Some(mut budget) = max_nodes {
+                trim_ir_list(&mut attr_vals, &mut budget, &mut truncated);
+                trim_ir_list(&mut block_vals, &mut budget, &mut truncated);
+            }
 
             let mut referenced_ids = BTreeSet::new();
             for v in &attr_vals {
@@ -3388,8 +3422,47 @@ impl Backend {
             }));
         }
 
+        let mut package_assets = Vec::new();
+
         if want_evaluated && let Some(doc) = &inspected.evaluated {
-            let mut budget = max_nodes;
+            let custom_nodes = collect_custom_nodes(doc);
+            let resource_paths: Vec<ResourcePath> =
+                collect_resource_paths(doc).into_iter().collect();
+            let planned = plan_preview_assets(
+                custom_nodes,
+                &resource_paths,
+                &vroot,
+                None,
+                package_env.as_deref(),
+            );
+            package_assets = planned
+                .verified_pkg_mounts
+                .iter()
+                .filter_map(|(res_path, asset_path)| {
+                    let ResourceRoot::Package(pkg_id) = res_path.root() else {
+                        return None;
+                    };
+                    let asset_hash = planned
+                        .authorized_assets
+                        .get(asset_path)
+                        .and_then(|asset| compute_package_asset_hash(&asset.rel, asset.files.as_ref()));
+                    Some(InspectPackageAsset {
+                        package_id: pkg_id.as_str().to_owned(),
+                        rel_path: res_path.rel().to_owned(),
+                        asset_path: asset_path.clone(),
+                        asset_hash,
+                    })
+                })
+                .collect();
+            {
+                let mut state = self.state.lock().await;
+                if let Some(project) = state.projects.get_mut(&project_key) {
+                    project
+                        .doc_authorized_assets
+                        .insert(params.uri.clone(), planned.authorized_assets);
+                }
+            }
+
             let body = doc.doc_body();
             let top_blocks: &[Block] = body
                 .ungrouped_children()
@@ -3413,7 +3486,9 @@ impl Backend {
                 } else {
                     notist::query::select_values(doc, sel, source)
                 };
-                trim_evaluated_list(&mut matches, &mut budget, &mut truncated);
+                if let Some(mut budget) = max_nodes {
+                    trim_evaluated_list(&mut matches, &mut budget, &mut truncated);
+                }
                 serde_json::json!({
                     "selector": sel,
                     "matches": matches,
@@ -3433,7 +3508,9 @@ impl Backend {
                     })
                     .map(|blk| notist::query::serialize_block(blk, source))
                     .collect();
-                trim_evaluated_list(&mut blocks, &mut budget, &mut truncated);
+                if let Some(mut budget) = max_nodes {
+                    trim_evaluated_list(&mut blocks, &mut budget, &mut truncated);
+                }
                 let empty_attrs = Attrs::empty();
                 let doc_attrs = doc.doc_attrs().unwrap_or(&empty_attrs);
                 let mut obj = serde_json::Map::new();
@@ -3455,6 +3532,8 @@ impl Backend {
             truncated,
             missing_imports: inspected.missing_imports,
             missing_data: inspected.missing_data,
+            dependencies,
+            package_assets,
         }))
     }
 
@@ -4991,6 +5070,13 @@ fn component_owns_asset_for_hash(
     true
 }
 
+fn compute_package_asset_hash(rel: &str, files: &dyn FileTree) -> Option<String> {
+    let bytes = files.read(rel).ok()?;
+    let mut hasher = Fnv1a64::new();
+    hasher.update_file(rel, &bytes);
+    Some(hasher.finish_hex())
+}
+
 fn compute_package_component_asset_hash(
     comps: &PackageComponents,
     comp: &ResolvedPackageComponent,
@@ -5235,122 +5321,6 @@ fn plan_preview_assets(
         verified_pkg_mounts,
         authorized_assets,
         missing_assets,
-    }
-}
-
-fn collect_block_resource_paths(block: &Block, out: &mut Vec<ResourcePath>) {
-    fn walk_data(data: &Data, out: &mut Vec<ResourcePath>) {
-        match data {
-            Data::Path(p) => out.push(p.clone()),
-            Data::List(items) => {
-                for item in items.iter() {
-                    walk_data(item, out);
-                }
-            }
-            Data::Dict(entries) => {
-                for (_, v) in entries.iter() {
-                    walk_data(v, out);
-                }
-            }
-            Data::Struct(_, fields) => match fields {
-                notist::StructFields::Unit => {}
-                notist::StructFields::Tuple(items) => {
-                    for item in items.iter() {
-                        walk_data(item, out);
-                    }
-                }
-                notist::StructFields::Named(entries) => {
-                    for (_, v) in entries.iter() {
-                        walk_data(v, out);
-                    }
-                }
-            },
-            _ => {}
-        }
-    }
-    fn walk_cv(v: &CustomValue, out: &mut Vec<ResourcePath>) {
-        match v {
-            CustomValue::Path(p) => out.push(p.clone()),
-            CustomValue::Data(d) => walk_data(d, out),
-            CustomValue::Inline(inl) => walk_inline(inl, out),
-            CustomValue::Block(blk) => collect_block_resource_paths(blk, out),
-            CustomValue::DataList(items) | CustomValue::ContentList(items) => {
-                for item in items.iter() {
-                    walk_cv(item, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    fn walk_inline(inline: &Inline, out: &mut Vec<ResourcePath>) {
-        match &inline.node().kind {
-            InlineKind::LinkPath { target, label } => {
-                out.push(target.clone());
-                walk_inline(label, out);
-            }
-            InlineKind::ImagePath { target, .. } => {
-                out.push(target.clone());
-            }
-            InlineKind::Fragment(items) => {
-                for item in items.iter() {
-                    walk_inline(item, out);
-                }
-            }
-            InlineKind::Strong(inner)
-            | InlineKind::Emph(inner)
-            | InlineKind::Strike(inner)
-            | InlineKind::Underline(inner)
-            | InlineKind::Link { label: inner, .. }
-            | InlineKind::WikiLink { label: inner, .. } => walk_inline(inner, out),
-            InlineKind::Custom(custom) => {
-                for (_, v) in custom.props.iter() {
-                    walk_cv(v, out);
-                }
-                if let Some(slot) = &custom.default_slot {
-                    walk_cv(slot, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    match &block.node().kind {
-        BlockKind::Fragment(items) | BlockKind::List { items, .. } => {
-            for item in items.iter() {
-                collect_block_resource_paths(item, out);
-            }
-        }
-        BlockKind::Paragraph(inl) | BlockKind::Heading { title: inl, .. } => {
-            walk_inline(inl, out);
-        }
-        BlockKind::Document(body)
-        | BlockKind::Callout { body, .. }
-        | BlockKind::Quote(body)
-        | BlockKind::Div(body)
-        | BlockKind::SectionBox(body) => collect_block_resource_paths(body, out),
-        BlockKind::Section { heading, body } => {
-            collect_block_resource_paths(heading, out);
-            collect_block_resource_paths(body, out);
-        }
-        BlockKind::Table { headers, rows, .. } => {
-            for cell in headers.iter() {
-                walk_inline(cell, out);
-            }
-            for row in rows.iter() {
-                for cell in row.iter() {
-                    walk_inline(cell, out);
-                }
-            }
-        }
-        BlockKind::Custom(custom) => {
-            for (_, v) in custom.props.iter() {
-                walk_cv(v, out);
-            }
-            if let Some(slot) = &custom.default_slot {
-                walk_cv(slot, out);
-            }
-        }
-        _ => {}
     }
 }
 

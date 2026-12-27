@@ -6,7 +6,7 @@ use std::{
 };
 
 use notist_core::{
-    Block, BlockKind, CustomNode, CustomValue, Data, Inline, InlineKind, ResourcePath, Span,
+    Attrs, Block, BlockKind, CustomNode, CustomValue, Data, Inline, InlineKind, ResourcePath, Span,
     StructFields, TableAlign, heading_slug,
 };
 
@@ -373,6 +373,12 @@ pub fn collect_resource_paths_with_spans(block: &Block) -> Vec<(ResourcePath, Sp
         }
     }
 
+    fn walk_attrs(attrs: &Attrs, span: Span, out: &mut Vec<(ResourcePath, Span)>) {
+        for item in attrs.items() {
+            walk_data(item, span, out);
+        }
+    }
+
     fn walk_custom_value(val: &CustomValue, span: Span, out: &mut Vec<(ResourcePath, Span)>) {
         match val {
             CustomValue::Path(p) => {
@@ -391,8 +397,10 @@ pub fn collect_resource_paths_with_spans(block: &Block) -> Vec<(ResourcePath, Sp
     }
 
     fn walk_inline(inline: &Inline, out: &mut Vec<(ResourcePath, Span)>) {
-        let span = inline.node().span;
-        match &inline.node().kind {
+        let node = inline.node();
+        let span = node.span;
+        walk_attrs(&node.attrs, span, out);
+        match &node.kind {
             InlineKind::Fragment(children) => {
                 for child in children.iter() {
                     walk_inline(child, out);
@@ -427,8 +435,10 @@ pub fn collect_resource_paths_with_spans(block: &Block) -> Vec<(ResourcePath, Sp
     }
 
     fn walk_block(block: &Block, out: &mut Vec<(ResourcePath, Span)>) {
-        let span = block.node().span;
-        match &block.node().kind {
+        let node = block.node();
+        let span = node.span;
+        walk_attrs(&node.attrs, span, out);
+        match &node.kind {
             BlockKind::Fragment(children) | BlockKind::List { items: children, .. } => {
                 for child in children.iter() {
                     walk_block(child, out);
@@ -474,8 +484,9 @@ pub fn collect_resource_paths_with_spans(block: &Block) -> Vec<(ResourcePath, Sp
 }
 
 /// Collect all distinct [`ResourcePath`] values referenced anywhere in `block`
-/// (including `ImagePath`, `LinkPath`, `CustomValue::Path`, and `Data::Path`
-/// inside `CustomNode` props and slots).
+/// (including `doc_attrs`, `Block`/`Inline` `Attrs` with nested `Data::Struct` /
+/// `Data::List` / `Data::Dict`, `ImagePath`, `LinkPath`, `CustomValue::Path`,
+/// and `Data::Path` inside `CustomNode` props and slots).
 pub fn collect_resource_paths(block: &Block) -> BTreeSet<ResourcePath> {
     collect_resource_paths_with_spans(block)
         .into_iter()

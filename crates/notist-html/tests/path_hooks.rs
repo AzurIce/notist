@@ -201,3 +201,69 @@ fn image_and_link_path_resolve_via_hooks_and_never_leak_without_host() {
     assert!(!html.contains("Evil"), "{html}");
     assert!(html.contains("BadLink"), "{html}");
 }
+
+#[test]
+fn collect_resource_paths_walks_doc_attrs_block_attrs_inline_attrs_and_structs() {
+    let lib = r#"
+struct Inner {
+    data_path: Path,
+}
+
+struct DocMeta {
+    entry: Path,
+    nested: List<Path>,
+    inner: Inner,
+}
+
+struct BlockTag {
+    asset: Path,
+}
+
+struct InlineTag {
+    badge: Path,
+}
+
+fn widget(src: Path) -> Block;
+"#;
+    let doc = r#"
+#import "./lib.not" as lib
+
+@!lib.DocMeta {
+    entry: p"./dist/doc.js",
+    nested: (p"./dist/nested.css",),
+    inner: lib.Inner { data_path: p"./dist/data.json" },
+}
+@!{ doc_dict: p"./dist/doc_dict.txt" }
+
+@lib.BlockTag { asset: p"./dist/block.svg" }
+@{ blk_dict: p"./dist/blk_dict.png" }
+Hello @lib.InlineTag { badge: p"./dist/inline.svg" }@{ inl_dict: p"./dist/inl_dict.png" }**world**!
+
+#lib.widget(p"./dist/widget.wasm")
+"#;
+
+    let project = check_project(&[("lib.not", lib), ("note.md", doc)]).expect("checks");
+    let block = project.eval_document("note.md").expect("evals");
+
+    let collected: Vec<String> = notist_html::collect_resource_paths(&block)
+        .into_iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+
+    for expected in [
+        "dist/doc.js",
+        "dist/nested.css",
+        "dist/data.json",
+        "dist/doc_dict.txt",
+        "dist/block.svg",
+        "dist/blk_dict.png",
+        "dist/inline.svg",
+        "dist/inl_dict.png",
+        "dist/widget.wasm",
+    ] {
+        assert!(
+            collected.iter().any(|p| p == expected),
+            "expected `{expected}` in collected resource paths, got: {collected:?}"
+        );
+    }
+}

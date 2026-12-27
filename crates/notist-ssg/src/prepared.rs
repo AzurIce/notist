@@ -207,6 +207,17 @@ impl PreparedPage {
                                     }
                                     out.push_str(attrs);
                                     out.push_str("></video>");
+                                } else if notist_html::is_audio_url(url) {
+                                    let _ = write!(
+                                        out,
+                                        "<audio controls preload=\"metadata\" src=\"{}\"",
+                                        notist_html::escape_attribute(url),
+                                    );
+                                    if !alt.is_empty() && !attrs.contains(" aria-label=") {
+                                        let _ = write!(out, " aria-label=\"{alt}\"");
+                                    }
+                                    out.push_str(attrs);
+                                    out.push_str("></audio>");
                                 } else {
                                     let _ = write!(
                                         out,
@@ -356,6 +367,8 @@ impl notist_html::RenderHooks for RenderCtx<'_> {
                 if notist_html::is_safe_url(url) {
                     if notist_html::is_video_url(url) {
                         notist_html::write_video_tag(url, alt, attrs, out);
+                    } else if notist_html::is_audio_url(url) {
+                        notist_html::write_audio_tag(url, alt, attrs, out);
                     } else {
                         let _ = write!(
                             out,

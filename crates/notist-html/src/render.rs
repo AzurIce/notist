@@ -11,8 +11,8 @@ use notist_core::{
 };
 
 use crate::{
-    Annotations, RenderNode, code_language, escape_attribute, escape_text, is_safe_url,
-    is_video_url,
+    Annotations, RenderNode, code_language, escape_attribute, escape_text, is_audio_url,
+    is_safe_url, is_video_url,
 };
 
 /// Customization hooks for host-specific HTML rendering (SSG routing, deferred link slots,
@@ -115,6 +115,8 @@ pub trait RenderHooks {
         if is_safe_url(target) {
             if is_video_url(target) {
                 write_video_tag(target, alt, attrs, out);
+            } else if is_audio_url(target) {
+                write_audio_tag(target, alt, attrs, out);
             } else {
                 let _ = write!(
                     out,
@@ -143,6 +145,8 @@ pub trait RenderHooks {
         if let Some(url) = resolve_safe_path(target, self) {
             if is_video_url(target.rel()) || is_video_url(&url) {
                 write_video_tag(&url, alt, attrs, out);
+            } else if is_audio_url(target.rel()) || is_audio_url(&url) {
+                write_audio_tag(&url, alt, attrs, out);
             } else {
                 let _ = write!(
                     out,
@@ -221,6 +225,22 @@ pub fn write_video_tag(src: &str, alt: &str, attrs: &HtmlAttrBuilder, out: &mut 
     }
     attrs.write_to(out);
     out.push_str("></video>");
+}
+
+/// Write a native HTML `<audio>` element with standard playback attributes,
+/// optional escaped `aria-label` (when `alt` is non-empty and not overridden by
+/// `attrs`), and any additional projected `attrs`.
+pub fn write_audio_tag(src: &str, alt: &str, attrs: &HtmlAttrBuilder, out: &mut String) {
+    let _ = write!(
+        out,
+        "<audio controls preload=\"metadata\" src=\"{}\"",
+        escape_attribute(src)
+    );
+    if !alt.is_empty() && !attrs.has_attr("aria-label") {
+        let _ = write!(out, " aria-label=\"{}\"", escape_attribute(alt));
+    }
+    attrs.write_to(out);
+    out.push_str("></audio>");
 }
 
 /// Default no-op hooks for standalone `Block` / `Inline` HTML rendering.

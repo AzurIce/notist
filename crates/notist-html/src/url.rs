@@ -25,16 +25,21 @@ pub fn is_safe_url(url: &str) -> bool {
     }
 }
 
-/// Return the MIME type for a supported native HTML `<video>` URL or path
-/// (`.mp4`, `.m4v`, `.webm`, `.ogv`, `.mov`, `.mkv`), stripping any `?query`
-/// or `#fragment` suffix and matching the extension ASCII case-insensitively.
-pub fn video_mime_type(url: &str) -> Option<&'static str> {
+fn url_extension(url: &str) -> Option<&str> {
     let path = url.split(['?', '#']).next().unwrap_or("");
     let filename = path.rsplit(['/', '\\']).next().unwrap_or("");
     let (stem, ext) = filename.rsplit_once('.')?;
     if stem.is_empty() {
         return None;
     }
+    Some(ext)
+}
+
+/// Return the MIME type for a supported native HTML `<video>` URL or path
+/// (`.mp4`, `.m4v`, `.webm`, `.ogv`, `.mov`, `.mkv`), stripping any `?query`
+/// or `#fragment` suffix and matching the extension ASCII case-insensitively.
+pub fn video_mime_type(url: &str) -> Option<&'static str> {
+    let ext = url_extension(url)?;
     if ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("m4v") {
         Some("video/mp4")
     } else if ext.eq_ignore_ascii_case("webm") {
@@ -55,9 +60,41 @@ pub fn is_video_url(url: &str) -> bool {
     video_mime_type(url).is_some()
 }
 
+/// Return the MIME type for a supported native HTML `<audio>` URL or path
+/// (`.wav`, `.mp3`, `.flac`, `.ogg`, `.oga`, `.opus`, `.m4a`, `.aac`, `.weba`),
+/// stripping any `?query` or `#fragment` suffix and matching the extension
+/// ASCII case-insensitively.
+pub fn audio_mime_type(url: &str) -> Option<&'static str> {
+    let ext = url_extension(url)?;
+    if ext.eq_ignore_ascii_case("wav") {
+        Some("audio/wav")
+    } else if ext.eq_ignore_ascii_case("mp3") {
+        Some("audio/mpeg")
+    } else if ext.eq_ignore_ascii_case("flac") {
+        Some("audio/flac")
+    } else if ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga") {
+        Some("audio/ogg")
+    } else if ext.eq_ignore_ascii_case("opus") {
+        Some("audio/opus")
+    } else if ext.eq_ignore_ascii_case("m4a") {
+        Some("audio/mp4")
+    } else if ext.eq_ignore_ascii_case("aac") {
+        Some("audio/aac")
+    } else if ext.eq_ignore_ascii_case("weba") {
+        Some("audio/webm")
+    } else {
+        None
+    }
+}
+
+/// Whether a URL or path refers to a native HTML `<audio>` file by extension.
+pub fn is_audio_url(url: &str) -> bool {
+    audio_mime_type(url).is_some()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_safe_url, is_video_url, video_mime_type};
+    use super::{audio_mime_type, is_audio_url, is_safe_url, is_video_url, video_mime_type};
 
     fn normalized_is_safe_url(url: &str) -> bool {
         let normalized: String = url
@@ -180,6 +217,52 @@ mod tests {
         ] {
             assert_eq!(video_mime_type(url), expected_mime, "{url:?}");
             assert_eq!(is_video_url(url), expected_mime.is_some(), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn audio_url_detection_and_mime_types() {
+        for (url, expected_mime) in [
+            ("voice.wav", Some("audio/wav")),
+            ("audio/voice.WAV?v=1#t=2", Some("audio/wav")),
+            ("track.mp3", Some("audio/mpeg")),
+            ("audio/TRACK.Mp3?v=1#t=2", Some("audio/mpeg")),
+            ("lossless/song.flac", Some("audio/flac")),
+            ("lossless/SONG.FLAC#t=10", Some("audio/flac")),
+            ("media/sample.ogg", Some("audio/ogg")),
+            ("media/sample.OGA?raw=1#t=0.5", Some("audio/ogg")),
+            ("https://example.com/a/b.OpUs?raw=1#t=10,20", Some("audio/opus")),
+            ("nested\\clip.M4A?download=0", Some("audio/mp4")),
+            ("audio/stream.aac", Some("audio/aac")),
+            ("audio/voice.WEBA#t=1", Some("audio/webm")),
+            ("my.track.flac", Some("audio/flac")),
+            // Non-audio images, videos, and edge cases
+            ("photo.png", None),
+            ("photo.jpg", None),
+            ("photo.jpeg", None),
+            ("anim.gif", None),
+            ("icon.svg", None),
+            ("pic.webp", None),
+            ("pic.avif", None),
+            ("demo.mp4", None),
+            ("clip.m4v", None),
+            ("clip.webm", None),
+            ("sample.ogv", None),
+            ("clip.mov", None),
+            ("talk.mkv", None),
+            ("https://example.com/media/123", None),
+            ("https://example.com/media?file=track.mp3", None),
+            ("https://example.com/photo.png#track.mp3", None),
+            ("https://example.com/dir.mp3/photo.png", None),
+            ("https://example.com/track.mp3/", None),
+            (".mp3", None),
+            ("", None),
+        ] {
+            assert_eq!(audio_mime_type(url), expected_mime, "{url:?}");
+            assert_eq!(is_audio_url(url), expected_mime.is_some(), "{url:?}");
+            if expected_mime.is_some() {
+                assert!(!is_video_url(url), "audio URL must not match video: {url:?}");
+            }
         }
     }
 }

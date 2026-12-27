@@ -955,7 +955,9 @@ fn serve_url(file: &Path, revision: u64) -> String {
     )
 }
 fn mime(path: &Path) -> &'static str {
-    if let Some(mime) = path.to_str().and_then(notist_html::video_mime_type) {
+    if let Some(mime) = path.to_str().and_then(|s| {
+        notist_html::video_mime_type(s).or_else(|| notist_html::audio_mime_type(s))
+    }) {
         return mime;
     }
     match path
@@ -976,10 +978,6 @@ fn mime(path: &Path) -> &'static str {
         "webp" => "image/webp",
         "ico" => "image/x-icon",
         "pdf" => "application/pdf",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "ogg" => "audio/ogg",
-        "flac" => "audio/flac",
         "txt" => "text/plain; charset=utf-8",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
@@ -1019,5 +1017,32 @@ fn events(request: Request, state: State) {
             }
         }
         thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod mime_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_audio_and_video_mime_types_case_insensitively() {
+        for (path, expected) in [
+            ("audio/voice.wav", "audio/wav"),
+            ("audio/VOICE.WAV", "audio/wav"),
+            ("audio/track.mp3", "audio/mpeg"),
+            ("audio/TRACK.MP3", "audio/mpeg"),
+            ("audio/song.flac", "audio/flac"),
+            ("audio/note.ogg", "audio/ogg"),
+            ("audio/note.OGA", "audio/ogg"),
+            ("audio/talk.opus", "audio/opus"),
+            ("audio/podcast.M4A", "audio/mp4"),
+            ("audio/stream.aac", "audio/aac"),
+            ("audio/clip.WEBA", "audio/webm"),
+            ("video/demo.mp4", "video/mp4"),
+            ("images/pic.png", "image/png"),
+            ("data/blob.bin", "application/octet-stream"),
+        ] {
+            assert_eq!(mime(Path::new(path)), expected, "{path}");
+        }
     }
 }

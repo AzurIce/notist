@@ -380,7 +380,7 @@ fn data_url(mime: &str, bytes: &[u8]) -> String {
 
 impl Renderer<'_> {
     fn asset(rel: &str, bytes: Vec<u8>) -> String {
-        if let Some(mime) = html::video_mime_type(rel) {
+        if let Some(mime) = html::video_mime_type(rel).or_else(|| html::audio_mime_type(rel)) {
             return data_url(mime, &bytes);
         }
         let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
@@ -533,6 +533,8 @@ impl RenderHooks for Renderer<'_> {
             Ok(src) => {
                 if html::is_video_url(target) {
                     html::write_video_tag(&src, alt, attrs, out);
+                } else if html::is_audio_url(target) {
+                    html::write_audio_tag(&src, alt, attrs, out);
                 } else {
                     out.push_str(&format!(
                         "<img src=\"{src}\" alt=\"{}\"",

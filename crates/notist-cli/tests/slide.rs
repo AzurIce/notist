@@ -1426,3 +1426,64 @@ fn slide_build_embeds_local_videos_as_video_data_urls_and_keeps_images() {
         "expected png image element in slide deck"
     );
 }
+
+#[test]
+fn slide_build_embeds_local_audio_as_audio_data_urls_and_keeps_videos_and_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("voice.wav"), b"wav-bytes").unwrap();
+    fs::write(root.join("TRACK.MP3"), b"mp3-bytes").unwrap();
+    fs::write(root.join("talk.opus"), b"opus-bytes").unwrap();
+    fs::write(root.join("clip.m4a"), b"m4a-bytes").unwrap();
+    fs::write(root.join("demo.mp4"), b"mp4-bytes").unwrap();
+    fs::write(root.join("pic.png"), b"png-bytes").unwrap();
+    fs::write(
+        root.join("talk.md"),
+        "# Audio Slide\n\n![Voice](voice.wav)\n\n![](TRACK.MP3?v=1#t=2)\n\n![Talk](talk.opus#t=1)\n\n![](clip.m4a)\n\n![Demo](demo.mp4)\n\n![Pic](pic.png)\n",
+    )
+    .unwrap();
+
+    success(run(root, &["slide", "build", "talk.md", "deck.html"]));
+    let html = fs::read_to_string(root.join("deck.html")).unwrap();
+    let expected_wav = format!("data:audio/wav;base64,{}", STANDARD.encode(b"wav-bytes"));
+    let expected_mp3 = format!("data:audio/mpeg;base64,{}", STANDARD.encode(b"mp3-bytes"));
+    let expected_opus = format!("data:audio/opus;base64,{}", STANDARD.encode(b"opus-bytes"));
+    let expected_m4a = format!("data:audio/mp4;base64,{}", STANDARD.encode(b"m4a-bytes"));
+    let expected_mp4 = format!("data:video/mp4;base64,{}", STANDARD.encode(b"mp4-bytes"));
+    let expected_png = format!("data:image/png;base64,{}", STANDARD.encode(b"png-bytes"));
+
+    assert!(
+        html.contains(&format!(
+            r#"<audio controls preload="metadata" src="{expected_wav}" aria-label="Voice"></audio>"#
+        )),
+        "expected wav audio element in slide deck"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"<audio controls preload="metadata" src="{expected_mp3}"></audio>"#
+        )),
+        "expected mp3 audio element in slide deck"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"<audio controls preload="metadata" src="{expected_opus}" aria-label="Talk"></audio>"#
+        )),
+        "expected opus audio element in slide deck"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"<audio controls preload="metadata" src="{expected_m4a}"></audio>"#
+        )),
+        "expected m4a audio element in slide deck"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"<video controls preload="metadata" playsinline src="{expected_mp4}" aria-label="Demo"></video>"#
+        )),
+        "expected mp4 video element in slide deck"
+    );
+    assert!(
+        html.contains(&format!(r#"<img src="{expected_png}" alt="Pic">"#)),
+        "expected png image element in slide deck"
+    );
+}

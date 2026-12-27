@@ -1050,3 +1050,85 @@ fn copies_local_videos_and_renders_native_video_elements_in_prerendered_and_defe
     let mut missing = vault(&[("content/index.md", "![](video/missing.mp4)")]);
     assert!(Builder::default().build(&mut missing, &SiteConfig::default()).is_err());
 }
+
+#[test]
+fn copies_local_audio_and_renders_native_audio_elements_in_prerendered_and_deferred_pages() {
+    for copy_content_assets in [true, false] {
+        let mut host = vault(&[
+            (
+                "content/index.md",
+                "# Home\n\n![](audio/voice.wav)\n\n![Track & \"Mix\"](audio/CLIP.MP3?v=1#t=2)\n\n![Video](video/demo.mp4)\n\n![Pic](images/pic.png)\n",
+            ),
+            (
+                "content/deferred.md",
+                "# Deferred\n\n![](audio/voice.wav)\n\n#para(image(p\"./audio/voice.wav\", \"Typed Audio\"))\n",
+            ),
+            ("content/audio/voice.wav", "wav-voice-bytes"),
+            ("content/audio/CLIP.MP3", "mp3-clip-bytes"),
+            ("content/video/demo.mp4", "mp4-demo-bytes"),
+            ("content/images/pic.png", "png-bytes"),
+        ]);
+        let config = SiteConfig {
+            copy_content_assets,
+            ..SiteConfig::default()
+        };
+        let site = Builder::default().build(&mut host, &config).unwrap();
+        assert!(site.warnings.is_empty(), "{:?}", site.warnings);
+
+        // Referenced local audio files are collected and copied into the build output.
+        assert_eq!(
+            site.files.get(Path::new("audio/voice.wav")).map(Vec::as_slice),
+            Some(b"wav-voice-bytes".as_slice()),
+            "copy_content_assets={copy_content_assets}"
+        );
+        assert_eq!(
+            site.files.get(Path::new("audio/CLIP.MP3")).map(Vec::as_slice),
+            Some(b"mp3-clip-bytes".as_slice()),
+            "copy_content_assets={copy_content_assets}"
+        );
+
+        let index = html(&site, "index.html");
+        assert!(
+            index.contains(
+                r#"<audio controls preload="metadata" src="audio/voice.wav"></audio>"#
+            ),
+            "copy_content_assets={copy_content_assets}: {index}"
+        );
+        assert!(
+            index.contains(
+                r#"<audio controls preload="metadata" src="audio/CLIP.MP3?v=1#t=2" aria-label="Track &amp; &quot;Mix&quot;"></audio>"#
+            ),
+            "copy_content_assets={copy_content_assets}: {index}"
+        );
+        assert!(
+            index.contains(
+                r#"<video controls preload="metadata" playsinline src="video/demo.mp4" aria-label="Video"></video>"#
+            ),
+            "copy_content_assets={copy_content_assets}: {index}"
+        );
+        assert!(
+            index.contains(
+                r#"<img src="images/pic.png" alt="Pic" loading="lazy" decoding="async">"#
+            ),
+            "copy_content_assets={copy_content_assets}: {index}"
+        );
+
+        let deferred = html(&site, "deferred.html");
+        assert!(
+            deferred.contains(
+                r#"<audio controls preload="metadata" src="audio/voice.wav"></audio>"#
+            ),
+            "copy_content_assets={copy_content_assets}: {deferred}"
+        );
+        assert!(
+            deferred.contains(
+                r#"<audio controls preload="metadata" src="audio/voice.wav" aria-label="Typed Audio"></audio>"#
+            ),
+            "copy_content_assets={copy_content_assets}: {deferred}"
+        );
+    }
+
+    // Missing local audio reference fails the build just like missing images.
+    let mut missing = vault(&[("content/index.md", "![](audio/missing.wav)")]);
+    assert!(Builder::default().build(&mut missing, &SiteConfig::default()).is_err());
+}

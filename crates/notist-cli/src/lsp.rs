@@ -5727,6 +5727,23 @@ impl RenderHooks for LspRenderHooks {
             out.push_str("></video>");
             return;
         }
+        if notist_html::is_audio_url(target) {
+            let _ = write!(
+                out,
+                "<audio controls preload=\"metadata\" src=\"{}\" data-notist-src=\"{}\"",
+                escape_attribute(&resolved_src),
+                escape_attribute(target)
+            );
+            if let Some(rel) = &local_rel {
+                let _ = write!(out, " data-notist-asset=\"{}\"", escape_attribute(rel));
+            }
+            if !alt.is_empty() && !attrs.has_attr("aria-label") {
+                let _ = write!(out, " aria-label=\"{}\"", escape_attribute(alt));
+            }
+            attrs.write_to(out);
+            out.push_str("></audio>");
+            return;
+        }
         let _ = write!(
             out,
             "<img src=\"{}\" alt=\"{}\" data-notist-src=\"{}\"",
@@ -5907,7 +5924,9 @@ fn is_safe_asset_base_url(base: &str) -> bool {
 }
 
 fn mime_type_for_path(rel: &str) -> &'static str {
-    if let Some(mime) = notist_html::video_mime_type(rel) {
+    if let Some(mime) = notist_html::video_mime_type(rel)
+        .or_else(|| notist_html::audio_mime_type(rel))
+    {
         return mime;
     }
     let ext = Path::new(rel)

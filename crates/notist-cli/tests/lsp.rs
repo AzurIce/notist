@@ -4576,3 +4576,199 @@ fn inspect_document_line_range_includes_leading_list_item_attr_line() {
     assert_eq!(list_children[1]["ctor"], "list_item");
     assert_eq!(list_children[1]["annotations"][0]["$type"], "tl.not::Time");
 }
+
+#[test]
+fn lsp_eval_widgets_and_render_document_render_audio_embeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("docs/audio")).unwrap();
+    std::fs::create_dir_all(root.join("docs/video")).unwrap();
+    std::fs::create_dir_all(root.join("docs/images")).unwrap();
+    std::fs::write(root.join("docs/audio/voice.wav"), b"fake-wav").unwrap();
+    std::fs::write(root.join("docs/audio/CLIP.MP3"), b"fake-mp3").unwrap();
+    std::fs::write(root.join("docs/video/demo.mp4"), b"fake-mp4").unwrap();
+    std::fs::write(root.join("docs/images/pic.png"), b"fake-png").unwrap();
+
+    let doc_path = root.join("docs/note.md");
+    let doc_src = "\
+# Media
+
+![](audio/voice.wav)
+
+![Track \"A\" & B](audio/CLIP.MP3?v=1#t=2)
+
+![Remote](https://example.com/podcast.opus#t=3)
+
+![Video](video/demo.mp4)
+
+![Pic](images/pic.png)
+";
+    std::fs::write(&doc_path, doc_src).unwrap();
+
+    let mut server = Lsp::initialized(root);
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(diags["params"]["diagnostics"], json!([]));
+
+    let eval_resp = server.request(
+        10,
+        "notist/evalWidgets",
+        json!({
+            "uri": doc_uri,
+            "render": {
+                "assetBaseUrl": "celestite-file://workspace/"
+            }
+        }),
+    );
+    let widgets = eval_resp["result"]["widgets"].as_array().unwrap();
+    assert_eq!(widgets.len(), 5, "widgets: {widgets:?}");
+
+    let w0 = widgets[0]["html"].as_str().unwrap();
+    assert_eq!(
+        w0,
+        r#"<audio controls preload="metadata" src="celestite-file://workspace/docs/audio/voice.wav" data-notist-src="audio/voice.wav" data-notist-asset="docs/audio/voice.wav"></audio>"#
+    );
+    assert!(!w0.contains("loading="));
+    assert!(!w0.contains("decoding="));
+    assert!(!w0.contains("playsinline"));
+    assert!(!w0.contains("aria-label="));
+
+    let w1 = widgets[1]["html"].as_str().unwrap();
+    assert_eq!(
+        w1,
+        r#"<audio controls preload="metadata" src="celestite-file://workspace/docs/audio/CLIP.MP3" data-notist-src="audio/CLIP.MP3?v=1#t=2" data-notist-asset="docs/audio/CLIP.MP3" aria-label="Track &quot;A&quot; &amp; B"></audio>"#
+    );
+    assert!(!w1.contains("loading="));
+    assert!(!w1.contains("decoding="));
+
+    let w2 = widgets[2]["html"].as_str().unwrap();
+    assert_eq!(
+        w2,
+        r#"<audio controls preload="metadata" src="https://example.com/podcast.opus#t=3" data-notist-src="https://example.com/podcast.opus#t=3" aria-label="Remote"></audio>"#
+    );
+    assert!(!w2.contains("data-notist-asset="));
+
+    let w3 = widgets[3]["html"].as_str().unwrap();
+    assert_eq!(
+        w3,
+        r#"<video controls preload="metadata" playsinline src="celestite-file://workspace/docs/video/demo.mp4" data-notist-src="video/demo.mp4" data-notist-asset="docs/video/demo.mp4" aria-label="Video"></video>"#
+    );
+
+    let w4 = widgets[4]["html"].as_str().unwrap();
+    assert_eq!(
+        w4,
+        r#"<img src="celestite-file://workspace/docs/images/pic.png" alt="Pic" data-notist-src="images/pic.png" data-notist-asset="docs/images/pic.png" loading="lazy" decoding="async">"#
+    );
+
+    let render_resp = server.request(
+        11,
+        "notist/renderDocument",
+        json!({
+            "uri": doc_uri,
+            "render": {
+                "assetBaseUrl": "celestite-file://workspace/"
+            }
+        }),
+    );
+    let html = render_resp["result"]["html"].as_str().unwrap();
+    assert!(html.contains(w0), "renderDocument missing w0: {html}");
+    assert!(html.contains(w1), "renderDocument missing w1: {html}");
+    assert!(html.contains(w2), "renderDocument missing w2: {html}");
+    assert!(html.contains(w3), "renderDocument missing w3: {html}");
+    assert!(html.contains(w4), "renderDocument missing w4: {html}");
+}
+
+#[test]
+fn lsp_workspace_member_audio_embed_keeps_prefix_and_package_audio_mime() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+
+    std::fs::write(
+        ws.join("Notist.toml"),
+        "[workspace]\nmembers = [\"book\", \"book/_pkgs/audio_pkg\"]\n",
+    )
+    .unwrap();
+
+    let book = ws.join("book");
+    std::fs::create_dir_all(book.join("notes/audio")).unwrap();
+    std::fs::create_dir_all(book.join("_pkgs/audio_pkg/assets")).unwrap();
+
+    std::fs::write(
+        book.join("Notist.toml"),
+        "[package]\nname = \"book\"\n\n[dependencies]\naudio_pkg = { path = \"_pkgs/audio_pkg\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        book.join("_pkgs/audio_pkg/Notist.toml"),
+        "[package]\nname = \"audio_pkg\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        book.join("_pkgs/audio_pkg/lib.not"),
+        "fn sample() -> Inline { image(p\"./assets/jingle.opus\", \"Jingle\") }\n",
+    )
+    .unwrap();
+    std::fs::write(book.join("_pkgs/audio_pkg/assets/jingle.opus"), b"opus-bytes").unwrap();
+    std::fs::write(book.join("notes/audio/VOICE.WAV"), b"wav-bytes").unwrap();
+
+    let doc_path = book.join("notes/demo.md");
+    let doc_src = "\
+#import \"audio_pkg\" as ap
+
+# Audio
+
+![Voice](audio/VOICE.WAV?v=1#t=2)
+
+#para(ap.sample())
+";
+    std::fs::write(&doc_path, doc_src).unwrap();
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized(ws);
+    let diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(diags["params"]["diagnostics"], json!([]));
+
+    let req = json!({
+        "uri": doc_uri,
+        "render": { "assetBaseUrl": "celestite-file://workspace/" }
+    });
+    let eval_resp = server.request(10, "notist/evalWidgets", req.clone());
+    let render_resp = server.request(11, "notist/renderDocument", req);
+
+    let expected_local = r#"<audio controls preload="metadata" src="celestite-file://workspace/book/notes/audio/VOICE.WAV" data-notist-src="audio/VOICE.WAV?v=1#t=2" data-notist-asset="book/notes/audio/VOICE.WAV" aria-label="Voice"></audio>"#;
+    let widgets_html: String = eval_resp["result"]["widgets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["html"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        widgets_html.contains(expected_local),
+        "evalWidgets missing prefixed audio: {widgets_html}"
+    );
+    let html = render_resp["result"]["html"].as_str().unwrap();
+    assert!(
+        html.contains(expected_local),
+        "renderDocument missing prefixed audio: {html}"
+    );
+    assert!(
+        html.contains(r#"<audio controls preload="metadata" src="celestite-file://workspace/_notist/pkgs/"#)
+            && html.contains(r#"/assets/jingle.opus" aria-label="Jingle"></audio>"#),
+        "renderDocument missing package ImagePath audio: {html}"
+    );
+
+    // Extract the package asset path and verify `notist/readPackageAsset` reports `audio/opus`.
+    let pkg_prefix = "celestite-file://workspace/";
+    let pkg_start = html.find("_notist/pkgs/").unwrap();
+    let pkg_end = html[pkg_start..].find('"').unwrap() + pkg_start;
+    let pkg_asset_path = &html[pkg_start..pkg_end];
+    assert!(!pkg_asset_path.starts_with(pkg_prefix));
+    let asset_resp = server.request(
+        12,
+        "notist/readPackageAsset",
+        json!({ "uri": doc_uri, "assetPath": pkg_asset_path }),
+    );
+    assert_eq!(asset_resp["result"]["mimeType"], json!("audio/opus"));
+    assert_eq!(asset_resp["result"]["encoding"], json!("base64"));
+}

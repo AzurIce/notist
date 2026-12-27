@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use notist::{
-    Attrs, Block, BlockKind, CustomNode, CustomValue, DOCUMENT_FRONTEND_EXTENSIONS,
+    Attrs, Block, BlockKind, CustomValue, DOCUMENT_FRONTEND_EXTENSIONS,
     DiagnosticSeverity as CoreSeverity, DiscoverOptions, EditorDocument, EvaluatedDocument,
     FileTree, Inline,
     InlineKind, InspectDiagnostic, InspectOptions, LineIndex, LinkKind, MAX_READ_BYTES, PackageId,
@@ -25,9 +24,8 @@ use notist_core::ide::{
     resolve_local_link_target,
 };
 use notist_html::{
-    DefaultRenderHooks, RenderHooks, collect_custom_nodes, collect_document_headings,
-    collect_resource_paths, escape_attribute, escape_text, is_safe_url, render_block_to,
-    render_inline_to, web_component_script_candidates, web_component_tag,
+    collect_custom_nodes, collect_document_headings, collect_resource_paths,
+    web_component_script_candidates, web_component_tag,
 };
 use serde::{Deserialize, Serialize};
 use tower_lsp::jsonrpc::{Error as RpcError, Result};
@@ -66,7 +64,6 @@ pub async fn serve(config_path: Option<PathBuf>) {
             .custom_method("notist/editorDecor", Backend::editor_decor)
             .custom_method("notist/evalWidgets", Backend::eval_widgets)
             .custom_method("notist/evaluateDocument", Backend::evaluate_document)
-            .custom_method("notist/renderDocument", Backend::render_document)
             .custom_method("notist/inspectDocument", Backend::inspect_document)
             .custom_method("notist/readPackageAsset", Backend::read_package_asset)
             .custom_method("notist/readVirtualDocument", Backend::read_virtual_document)
@@ -86,7 +83,7 @@ struct Backend {
     /// tracked data files, authorized preview asset allowlists, and diffed diagnostics.
     state: Arc<tokio::sync::Mutex<LspState>>,
     /// Synchronization barrier ensuring watched-file disk updates commit into
-    /// `state` before subsequent `evalWidgets` / `renderDocument` requests run.
+    /// `state` before subsequent `evalWidgets` / `evaluateDocument` requests run.
     watched_sync: Arc<WatchedSyncBarrier>,
 }
 
@@ -1365,39 +1362,10 @@ struct EditorDecorResponse {
     document: EditorDocument<Utf16Range>,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum EvalWidgetsFormat {
-    #[default]
-    Html,
-    Ir,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EvalWidgetsParams {
     uri: Url,
-    #[serde(default)]
-    format: EvalWidgetsFormat,
-    #[serde(default)]
-    render: WidgetRenderOptions,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WidgetRenderOptions {
-    #[serde(default)]
-    asset_base_url: Option<String>,
-    #[serde(default)]
-    math_mode: MathRenderMode,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum MathRenderMode {
-    #[default]
-    Raw,
-    Html,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1415,7 +1383,6 @@ struct PreviewWidgetItem {
     is_block: bool,
     from: u32,
     to: u32,
-    html: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ir: Option<WidgetIrPayload>,
     error: Option<String>,
@@ -1459,12 +1426,10 @@ struct RequiredComponent {
 #[serde(rename_all = "camelCase")]
 struct EvalWidgetsResponse {
     version: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ir_version: Option<u32>,
+    ir_version: u32,
     widgets: Vec<PreviewWidgetItem>,
     components: Vec<RequiredComponent>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    manifest: Option<RenderManifest>,
+    manifest: RenderManifest,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1486,45 +1451,6 @@ struct EvaluateDocumentResponse {
     error: Option<String>,
     missing_imports: Vec<String>,
     missing_data: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RenderDocumentParams {
-    uri: Url,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    render: WidgetRenderOptions,
-    #[serde(default)]
-    source_map: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RenderedHeading {
-    level: u8,
-    id: String,
-    text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    line: Option<u32>,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RenderDocumentResponse {
-    version: Option<i32>,
-    html: Option<String>,
-    title: Option<String>,
-    headings: Vec<RenderedHeading>,
-    components: Vec<RequiredComponent>,
-    error: Option<String>,
-    missing_imports: Vec<String>,
-    missing_data: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    missing_assets: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    package_assets: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1724,7 +1650,6 @@ impl LanguageServer for Backend {
                         "evalWidgets": true,
                         "evalWidgetsIr": true,
                         "evaluateDocument": true,
-                        "renderDocument": true,
                         "inspectDocument": true,
                         "readPackageAsset": true,
                         "readVirtualDocument": true,
@@ -2194,7 +2119,7 @@ impl LanguageServer for Backend {
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
         // Register synchronously BEFORE any `.await` so subsequent `evalWidgets` /
-        // `renderDocument` requests wait for this sync to commit into `LspState`.
+        // `evaluateDocument` requests wait for this sync to commit into `LspState`.
         let sync_guard = self.watched_sync.begin();
         let _serial = self.watched_sync.lock_sync().await;
 
@@ -2712,13 +2637,12 @@ impl Backend {
         }))
     }
 
-    /// Shared evaluation core for `notist/evaluateDocument` and `notist/renderDocument`
-    /// with Layer 1/2/3 precedence and tracked data refresh.
+    /// Shared evaluation core for `notist/evaluateDocument` with Layer 1/2/3
+    /// precedence and tracked data refresh.
     async fn evaluate_document_core(
         &self,
         uri: &Url,
         text: Option<String>,
-        need_source_map: bool,
     ) -> Option<EvaluatedDocCore> {
         self.watched_sync.wait_for_pending().await;
 
@@ -2770,12 +2694,6 @@ impl Backend {
             let evaluated = project
                 .session
                 .eval_transient_document_with_loader(&rel, &inline_arc, &loader);
-            let line_index = Some(Arc::new(LineIndex::new(&inline_arc)));
-            let utf16_map = if need_source_map {
-                Some(Arc::new(Utf16OffsetMap::new(&inline_arc)))
-            } else {
-                None
-            };
             Some(EvaluatedDocCore {
                 response_version,
                 project_key: key,
@@ -2784,9 +2702,6 @@ impl Backend {
                 vroot_prefix,
                 package_env: project.package_env().cloned(),
                 evaluated,
-                source_text: Some(inline_arc),
-                line_index,
-                utf16_map,
             })
         } else {
             if !project.session.has_file(&rel) {
@@ -2805,13 +2720,6 @@ impl Backend {
                 &evaluated.observed_workspace_reads,
                 &evaluated.observed_package_reads,
             );
-            let source_text = project.session.get_file(&rel);
-            let line_index = project.session.line_index(&rel);
-            let utf16_map = if need_source_map {
-                project.session.utf16_map(&rel)
-            } else {
-                None
-            };
             Some(EvaluatedDocCore {
                 response_version,
                 project_key: key,
@@ -2820,9 +2728,6 @@ impl Backend {
                 vroot_prefix,
                 package_env: project.package_env().cloned(),
                 evaluated,
-                source_text,
-                line_index,
-                utf16_map,
             })
         }
     }
@@ -2842,7 +2747,7 @@ impl Backend {
         custom_nodes: BTreeSet<(String, String)>,
         resource_paths: &[ResourcePath],
         wikilink_targets: Vec<String>,
-    ) -> BuiltRenderManifest {
+    ) -> RenderManifest {
         let planned = plan_preview_assets(
             custom_nodes,
             resource_paths,
@@ -2874,14 +2779,14 @@ impl Backend {
             })
             .collect();
 
-        let (workspace_files, wikilink_hrefs_map) = {
+        let wikilink_hrefs = {
             let mut state = self.state.lock().await;
             if let Some(project) = state.projects.get_mut(project_key) {
                 project
                     .doc_authorized_assets
                     .insert(uri.clone(), planned.authorized_assets);
                 let ws_files = project.session.workspace_files();
-                let mut resolved_map = HashMap::new();
+                let mut resolved_map = BTreeMap::new();
                 for raw in wikilink_targets {
                     if resolved_map.contains_key(&raw) {
                         continue;
@@ -2909,22 +2814,18 @@ impl Backend {
                         resolved_map.insert(raw, href);
                     }
                 }
-                (ws_files, resolved_map)
+                resolved_map
             } else {
-                (Vec::new(), HashMap::new())
+                BTreeMap::new()
             }
         };
 
-        let wikilink_hrefs: BTreeMap<String, String> = wikilink_hrefs_map
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
         let dependencies = package_env
             .map(ResolvedPackageEnv::dependency_entries)
             .unwrap_or_default();
         let layout_module_key = package_env.and_then(|e| e.dependency_entry("layout"));
 
-        let manifest = RenderManifest {
+        RenderManifest {
             components: planned.components,
             component_tags,
             package_assets,
@@ -2934,26 +2835,15 @@ impl Backend {
             dependencies,
             layout_module_key,
             missing_assets: planned.missing_assets,
-        };
-
-        BuiltRenderManifest {
-            manifest,
-            tags: planned.tags,
-            verified_pkg_mounts: planned.verified_pkg_mounts,
-            workspace_files,
-            wikilink_hrefs_map,
         }
     }
 
-    /// Custom LSP request `notist/evalWidgets` (Lane 1 warm path).
+    /// Custom LSP request `notist/evalWidgets` (Lane 1 warm path returning lossless
+    /// wire IR payloads per widget slot plus a merged [`RenderManifest`]).
     async fn eval_widgets(
         &self,
         params: EvalWidgetsParams,
     ) -> Result<Option<EvalWidgetsResponse>> {
-        // Validate `assetBaseUrl` once at request entry (`D4.5`).
-        let asset_base_url = validate_asset_base_url_opt(params.render.asset_base_url)
-            .map_err(RpcError::invalid_params)?;
-
         self.watched_sync.wait_for_pending().await;
 
         let open_docs = self.documents.lock().await.clone();
@@ -2993,24 +2883,20 @@ impl Backend {
                     WidgetValue::Block(b) => {
                         custom_nodes.extend(collect_custom_nodes(b));
                         resource_paths.extend(collect_resource_paths(b));
-                        if params.format == EvalWidgetsFormat::Ir {
-                            collect_block_wikilink_targets(b, &mut wikilink_targets);
-                        }
+                        collect_block_wikilink_targets(b, &mut wikilink_targets);
                     }
                     WidgetValue::Inline(i) => {
                         let tmp =
                             Block::new(BlockKind::Paragraph(i.clone()), Attrs::empty(), Span::DUMMY);
                         custom_nodes.extend(collect_custom_nodes(&tmp));
                         resource_paths.extend(collect_resource_paths(&tmp));
-                        if params.format == EvalWidgetsFormat::Ir {
-                            collect_block_wikilink_targets(&tmp, &mut wikilink_targets);
-                        }
+                        collect_block_wikilink_targets(&tmp, &mut wikilink_targets);
                     }
                 }
             }
         }
 
-        let built = self
+        let manifest = self
             .build_render_manifest(
                 &params.uri,
                 &project_key,
@@ -3024,105 +2910,32 @@ impl Backend {
             )
             .await;
 
-        if params.format == EvalWidgetsFormat::Ir {
-            let mut widgets = Vec::with_capacity(doc_widgets.widgets.len());
-            for w in doc_widgets.widgets {
-                match w.value {
-                    Ok(WidgetValue::Block(block)) => {
-                        widgets.push(PreviewWidgetItem {
-                            slot_id: w.slot_id,
-                            kind: w.kind,
-                            is_block: w.is_block,
-                            from: w.range.from,
-                            to: w.range.to,
-                            html: None,
-                            ir: Some(WidgetIrPayload::Block {
-                                value: block.to_wire(),
-                            }),
-                            error: None,
-                        });
-                    }
-                    Ok(WidgetValue::Inline(inline)) => {
-                        widgets.push(PreviewWidgetItem {
-                            slot_id: w.slot_id,
-                            kind: w.kind,
-                            is_block: w.is_block,
-                            from: w.range.from,
-                            to: w.range.to,
-                            html: None,
-                            ir: Some(WidgetIrPayload::Inline {
-                                value: inline.to_wire(),
-                            }),
-                            error: None,
-                        });
-                    }
-                    Err(error) => {
-                        widgets.push(PreviewWidgetItem {
-                            slot_id: w.slot_id,
-                            kind: w.kind,
-                            is_block: w.is_block,
-                            from: w.range.from,
-                            to: w.range.to,
-                            html: None,
-                            ir: None,
-                            error: Some(error),
-                        });
-                    }
-                }
-            }
-            let components = built.manifest.components.clone();
-            return Ok(Some(EvalWidgetsResponse {
-                version,
-                ir_version: Some(notist::wire::WIRE_IR_VERSION),
-                widgets,
-                components,
-                manifest: Some(built.manifest),
-            }));
-        }
-
-        let mut hooks = LspRenderHooks {
-            annotations: notist_html::Annotations::layout(built.manifest.layout_module_key),
-            doc_path: rel,
-            vroot_prefix: built.manifest.vroot_prefix,
-            workspace_files: built.workspace_files,
-            wikilink_hrefs: HashMap::new(),
-            tags: built.tags,
-            verified_pkg_mounts: built.verified_pkg_mounts,
-            asset_base_url,
-            math_mode: params.render.math_mode,
-            heading_ids: Vec::new(),
-            heading_cursor: 0,
-            source_map: None,
-        };
-
         let mut widgets = Vec::with_capacity(doc_widgets.widgets.len());
         for w in doc_widgets.widgets {
             match w.value {
                 Ok(WidgetValue::Block(block)) => {
-                    let mut html = String::new();
-                    render_block_to(&block, &mut hooks, &mut html);
                     widgets.push(PreviewWidgetItem {
                         slot_id: w.slot_id,
                         kind: w.kind,
                         is_block: w.is_block,
                         from: w.range.from,
                         to: w.range.to,
-                        html: Some(html),
-                        ir: None,
+                        ir: Some(WidgetIrPayload::Block {
+                            value: block.to_wire(),
+                        }),
                         error: None,
                     });
                 }
                 Ok(WidgetValue::Inline(inline)) => {
-                    let mut html = String::new();
-                    render_inline_to(&inline, &mut hooks, &mut html);
                     widgets.push(PreviewWidgetItem {
                         slot_id: w.slot_id,
                         kind: w.kind,
                         is_block: w.is_block,
                         from: w.range.from,
                         to: w.range.to,
-                        html: Some(html),
-                        ir: None,
+                        ir: Some(WidgetIrPayload::Inline {
+                            value: inline.to_wire(),
+                        }),
                         error: None,
                     });
                 }
@@ -3133,20 +2946,19 @@ impl Backend {
                         is_block: w.is_block,
                         from: w.range.from,
                         to: w.range.to,
-                        html: None,
                         ir: None,
                         error: Some(error),
                     });
                 }
             }
         }
-
+        let components = manifest.components.clone();
         Ok(Some(EvalWidgetsResponse {
             version,
-            ir_version: None,
+            ir_version: notist::wire::WIRE_IR_VERSION,
             widgets,
-            components: built.manifest.components,
-            manifest: None,
+            components,
+            manifest,
         }))
     }
 
@@ -3157,7 +2969,7 @@ impl Backend {
         params: EvaluateDocumentParams,
     ) -> Result<Option<EvaluateDocumentResponse>> {
         let Some(core) = self
-            .evaluate_document_core(&params.uri, params.text, false)
+            .evaluate_document_core(&params.uri, params.text)
             .await
         else {
             return Ok(None);
@@ -3213,7 +3025,7 @@ impl Backend {
         let mut wikilink_targets = Vec::new();
         collect_block_wikilink_targets(&block, &mut wikilink_targets);
 
-        let built = self
+        let manifest = self
             .build_render_manifest(
                 &params.uri,
                 &core.project_key,
@@ -3232,143 +3044,10 @@ impl Backend {
             ir_version: notist::wire::WIRE_IR_VERSION,
             ir: Some(block.to_wire()),
             title,
-            manifest: built.manifest,
+            manifest,
             error: None,
             missing_imports,
             missing_data,
-        }))
-    }
-
-    /// Custom LSP request `notist/renderDocument` (full-document preview rendering).
-    async fn render_document(
-        &self,
-        params: RenderDocumentParams,
-    ) -> Result<Option<RenderDocumentResponse>> {
-        // Validate `assetBaseUrl` once at request entry (`D4.5`).
-        let asset_base_url = validate_asset_base_url_opt(params.render.asset_base_url)
-            .map_err(RpcError::invalid_params)?;
-
-        let Some(core) = self
-            .evaluate_document_core(&params.uri, params.text, params.source_map)
-            .await
-        else {
-            return Ok(None);
-        };
-
-        let missing_imports = core.evaluated.missing_imports;
-        let missing_data = core.evaluated.missing_data;
-        let block = match core.evaluated.value {
-            Ok(block) => block,
-            Err(error) => {
-                return Ok(Some(RenderDocumentResponse {
-                    version: core.response_version,
-                    html: None,
-                    title: None,
-                    headings: Vec::new(),
-                    components: Vec::new(),
-                    error: Some(error),
-                    missing_imports,
-                    missing_data,
-                    missing_assets: Vec::new(),
-                    package_assets: Vec::new(),
-                }));
-            }
-        };
-
-        let sectioned = block.sectionize();
-        let doc_headings = collect_document_headings(&sectioned);
-
-        // Preview title (`D5`): match SSG's pure typed `@!Page.title` -> first heading
-        // precedence (ignoring legacy anonymous `@!{ title }`).
-        #[cfg(feature = "ssg")]
-        let explicit_title = notist_ssg::extract_page_metadata(&sectioned).title;
-        #[cfg(not(feature = "ssg"))]
-        let explicit_title: Option<String> = None;
-
-        let title = explicit_title.or_else(|| doc_headings.first().map(|h| h.text.clone()));
-
-        let heading_ids: Vec<String> = doc_headings.iter().map(|h| h.id.clone()).collect();
-        let headings: Vec<RenderedHeading> = doc_headings
-            .into_iter()
-            .map(|h| {
-                let line = if !h.span.is_empty()
-                    && let (Some(src), Some(idx)) =
-                        (core.source_text.as_deref(), core.line_index.as_deref())
-                {
-                    Some(idx.position(src, h.span.start as usize).line)
-                } else {
-                    None
-                };
-                RenderedHeading {
-                    level: h.level,
-                    id: h.id,
-                    text: h.text,
-                    line,
-                }
-            })
-            .collect();
-
-        let custom_nodes = collect_custom_nodes(&sectioned);
-        let resource_paths: Vec<ResourcePath> =
-            collect_resource_paths(&sectioned).into_iter().collect();
-        let mut wikilink_targets = Vec::new();
-        collect_block_wikilink_targets(&sectioned, &mut wikilink_targets);
-
-        let built = self
-            .build_render_manifest(
-                &params.uri,
-                &core.project_key,
-                &core.rel,
-                &core.vroot,
-                core.vroot_prefix,
-                core.package_env.as_deref(),
-                custom_nodes,
-                &resource_paths,
-                wikilink_targets,
-            )
-            .await;
-
-        let source_map = if params.source_map
-            && let (Some(source), Some(line_index), Some(utf16_map)) =
-                (core.source_text, core.line_index, core.utf16_map)
-        {
-            Some(LspSourceMap {
-                source,
-                line_index,
-                utf16_map,
-            })
-        } else {
-            None
-        };
-
-        let mut hooks = LspRenderHooks {
-            annotations: notist_html::Annotations::layout(built.manifest.layout_module_key),
-            doc_path: core.rel,
-            vroot_prefix: built.manifest.vroot_prefix,
-            workspace_files: built.workspace_files,
-            wikilink_hrefs: built.wikilink_hrefs_map,
-            tags: built.tags,
-            verified_pkg_mounts: built.verified_pkg_mounts,
-            asset_base_url,
-            math_mode: params.render.math_mode,
-            heading_ids,
-            heading_cursor: 0,
-            source_map,
-        };
-        let mut html = String::new();
-        render_block_to(&sectioned, &mut hooks, &mut html);
-
-        Ok(Some(RenderDocumentResponse {
-            version: core.response_version,
-            html: Some(html),
-            title,
-            headings,
-            components: built.manifest.components,
-            error: None,
-            missing_imports,
-            missing_data,
-            missing_assets: built.manifest.missing_assets,
-            package_assets: built.manifest.package_assets,
         }))
     }
 
@@ -4745,7 +4424,7 @@ fn collect_function_ids(val: &serde_json::Value, ids: &mut BTreeSet<usize>) {
     }
 }
 
-/// Load any missing on-disk `.not` files imported by a transient `renderDocument`
+/// Load any missing on-disk `.not` files imported by a transient `evaluateDocument`
 /// payload into Layer 1 without mutating the target document itself (`L3`).
 fn load_transient_disk_not_deps(
     project: &mut ProjectLspState,
@@ -5416,17 +5095,6 @@ struct EvaluatedDocCore {
     vroot_prefix: Option<String>,
     package_env: Option<Arc<ResolvedPackageEnv>>,
     evaluated: EvaluatedDocument,
-    source_text: Option<Arc<str>>,
-    line_index: Option<Arc<LineIndex>>,
-    utf16_map: Option<Arc<Utf16OffsetMap>>,
-}
-
-struct BuiltRenderManifest {
-    manifest: RenderManifest,
-    tags: BTreeMap<(String, String), String>,
-    verified_pkg_mounts: BTreeMap<ResourcePath, String>,
-    workspace_files: Vec<String>,
-    wikilink_hrefs_map: HashMap<String, String>,
 }
 
 struct PlannedPreviewAssets {
@@ -5788,332 +5456,6 @@ fn is_safe_rel_path(rel: &str) -> bool {
         })
 }
 
-struct LspSourceMap {
-    source: Arc<str>,
-    line_index: Arc<LineIndex>,
-    utf16_map: Arc<Utf16OffsetMap>,
-}
-
-impl LspSourceMap {
-    fn write_attrs(&self, span: Span, out: &mut String) {
-        if span.is_empty() {
-            return;
-        }
-        let start_line = self
-            .line_index
-            .position(&self.source, span.start as usize)
-            .line;
-        let end_byte = span.end.saturating_sub(1).max(span.start) as usize;
-        let end_line = self.line_index.position(&self.source, end_byte).line;
-        let utf16_start = self.utf16_map.byte_to_utf16(span.start);
-        let utf16_end = self.utf16_map.byte_to_utf16(span.end);
-        let _ = write!(
-            out,
-            " data-notist-line=\"{start_line}\" data-notist-line-end=\"{end_line}\" data-notist-start=\"{utf16_start}\" data-notist-end=\"{utf16_end}\""
-        );
-    }
-}
-
-struct LspRenderHooks {
-    annotations: notist_html::Annotations,
-    doc_path: String,
-    vroot_prefix: Option<String>,
-    workspace_files: Vec<String>,
-    wikilink_hrefs: HashMap<String, String>,
-    tags: BTreeMap<(String, String), String>,
-    verified_pkg_mounts: BTreeMap<ResourcePath, String>,
-    asset_base_url: Option<String>,
-    math_mode: MathRenderMode,
-    heading_ids: Vec<String>,
-    heading_cursor: usize,
-    source_map: Option<LspSourceMap>,
-}
-
-impl RenderHooks for LspRenderHooks {
-    fn annotations(&self) -> Option<&notist_html::Annotations> {
-        Some(&self.annotations)
-    }
-    fn next_heading_id(&mut self) -> Option<&str> {
-        let id = self.heading_ids.get(self.heading_cursor).map(String::as_str);
-        self.heading_cursor += 1;
-        id
-    }
-
-    fn web_component_tag(&self, custom: &CustomNode) -> Option<&str> {
-        self.tags
-            .get(&(custom.module.to_string(), custom.name.to_string()))
-            .map(String::as_str)
-    }
-
-    fn resolve_path(&mut self, path: &ResourcePath) -> Option<String> {
-        let base = self.asset_base_url.as_deref()?;
-        match path.root() {
-            ResourceRoot::Workspace => {
-                if path.is_root() {
-                    return match self.vroot_prefix.as_deref() {
-                        Some(prefix) if !prefix.is_empty() => {
-                            Some(format!("{}/", join_asset_base_url(base, prefix)))
-                        }
-                        _ => Some(format!("{}/", base.trim_end_matches('/'))),
-                    };
-                }
-                let ws_rel = prefix_workspace_rel(self.vroot_prefix.as_deref(), path.rel());
-                Some(join_asset_base_url(base, &ws_rel))
-            }
-            ResourceRoot::Package(_) => {
-                if path.is_root() {
-                    return None;
-                }
-                // Only emit URLs for verified, `PublishPlan`-authorized package assets (`L4`).
-                let mount_rel = self.verified_pkg_mounts.get(path)?;
-                Some(join_asset_base_url(base, mount_rel))
-            }
-        }
-    }
-
-    fn is_safe_resolved_url(&self, url: &str) -> bool {
-        if is_safe_url(url) {
-            return true;
-        }
-        if let Some(base) = self.asset_base_url.as_deref() {
-            let trimmed = base.trim_end_matches('/');
-            return url == trimmed
-                || url
-                    .strip_prefix(trimmed)
-                    .is_some_and(|rest| rest.starts_with('/'));
-        }
-        false
-    }
-
-    fn write_block_span_attrs(&self, span: Span, out: &mut String) {
-        if let Some(map) = &self.source_map {
-            map.write_attrs(span, out);
-        }
-    }
-
-    fn render_link(
-        &mut self,
-        target: &str,
-        label: &Inline,
-        attrs: &notist_html::HtmlAttrBuilder,
-        out: &mut String,
-    ) where
-        Self: Sized,
-    {
-        if is_safe_url(target) {
-            let _ = write!(
-                out,
-                "<a href=\"{0}\" data-notist-href=\"{0}\"",
-                escape_attribute(target)
-            );
-            let mut attrs = attrs.clone();
-            attrs.push_class("notist-link");
-            attrs.write_to(out);
-            out.push('>');
-            render_inline_to(label, self, out);
-            out.push_str("</a>");
-        } else {
-            render_inline_to(label, self, out);
-        }
-    }
-
-    fn render_wikilink(
-        &mut self,
-        target: &str,
-        label: &Inline,
-        attrs: &notist_html::HtmlAttrBuilder,
-        out: &mut String,
-    ) where
-        Self: Sized,
-    {
-        let resolved = self.wikilink_hrefs.get(target).cloned().or_else(|| {
-            match resolve_wikilink_target(&self.doc_path, target, &self.workspace_files) {
-                WikiLinkResolution::Resolved {
-                    target: resolved_rel,
-                    anchor,
-                } => {
-                    let mut href = if resolved_rel == self.doc_path && anchor.is_some() {
-                        String::new()
-                    } else {
-                        relative_posix_path(&self.doc_path, &resolved_rel)
-                    };
-                    if let Some(a) = anchor {
-                        href.push('#');
-                        href.push_str(&heading_slug(&a));
-                    }
-                    Some(href)
-                }
-                _ => None,
-            }
-        });
-        let effective = resolved.as_deref().unwrap_or(target);
-        self.render_link(effective, label, attrs, out);
-    }
-
-    fn render_link_path(
-        &mut self,
-        target: &ResourcePath,
-        label: &Inline,
-        attrs: &notist_html::HtmlAttrBuilder,
-        out: &mut String,
-    ) where
-        Self: Sized,
-    {
-        if let Some(url) = self
-            .resolve_path(target)
-            .filter(|u| self.is_safe_resolved_url(u))
-        {
-            let _ = write!(
-                out,
-                "<a href=\"{0}\" data-notist-href=\"{0}\"",
-                escape_attribute(&url)
-            );
-            let mut attrs = attrs.clone();
-            attrs.push_class("notist-link");
-            attrs.write_to(out);
-            out.push('>');
-            render_inline_to(label, self, out);
-            out.push_str("</a>");
-        } else {
-            render_inline_to(label, self, out);
-        }
-    }
-
-    fn render_image(
-        &mut self,
-        target: &str,
-        alt: &str,
-        attrs: &notist_html::HtmlAttrBuilder,
-        out: &mut String,
-    ) {
-        if !is_safe_url(target) {
-            return;
-        }
-        let local_rel = if is_external_url(target) {
-            None
-        } else {
-            let vroot_rel = resolve_relative_asset(&self.doc_path, target);
-            Some(prefix_workspace_rel(
-                self.vroot_prefix.as_deref(),
-                &vroot_rel,
-            ))
-        };
-        let resolved_src = match (&local_rel, &self.asset_base_url) {
-            (Some(rel), Some(base)) => join_asset_base_url(base, rel),
-            _ => target.to_owned(),
-        };
-        if notist_html::is_video_url(target) {
-            let _ = write!(
-                out,
-                "<video controls preload=\"metadata\" playsinline src=\"{}\" data-notist-src=\"{}\"",
-                escape_attribute(&resolved_src),
-                escape_attribute(target)
-            );
-            if let Some(rel) = &local_rel {
-                let _ = write!(out, " data-notist-asset=\"{}\"", escape_attribute(rel));
-            }
-            if !alt.is_empty() && !attrs.has_attr("aria-label") {
-                let _ = write!(out, " aria-label=\"{}\"", escape_attribute(alt));
-            }
-            attrs.write_to(out);
-            out.push_str("></video>");
-            return;
-        }
-        if notist_html::is_audio_url(target) {
-            let _ = write!(
-                out,
-                "<audio controls preload=\"metadata\" src=\"{}\" data-notist-src=\"{}\"",
-                escape_attribute(&resolved_src),
-                escape_attribute(target)
-            );
-            if let Some(rel) = &local_rel {
-                let _ = write!(out, " data-notist-asset=\"{}\"", escape_attribute(rel));
-            }
-            if !alt.is_empty() && !attrs.has_attr("aria-label") {
-                let _ = write!(out, " aria-label=\"{}\"", escape_attribute(alt));
-            }
-            attrs.write_to(out);
-            out.push_str("></audio>");
-            return;
-        }
-        let _ = write!(
-            out,
-            "<img src=\"{}\" alt=\"{}\" data-notist-src=\"{}\"",
-            escape_attribute(&resolved_src),
-            escape_attribute(alt),
-            escape_attribute(target)
-        );
-        if let Some(rel) = &local_rel {
-            let _ = write!(out, " data-notist-asset=\"{}\"", escape_attribute(rel));
-        }
-        out.push_str(" loading=\"lazy\" decoding=\"async\"");
-        attrs.write_to(out);
-        out.push('>');
-    }
-
-    fn render_math(
-        &mut self,
-        expr: &str,
-        is_block: bool,
-        attrs: &notist_html::HtmlAttrBuilder,
-        out: &mut String,
-    ) {
-        self.render_math_inner(expr, is_block, attrs, Span::DUMMY, out);
-    }
-
-    fn render_block_math(
-        &mut self,
-        expr: &str,
-        attrs: &notist_html::HtmlAttrBuilder,
-        span: Span,
-        out: &mut String,
-    ) {
-        self.render_math_inner(expr, true, attrs, span, out);
-    }
-}
-
-impl LspRenderHooks {
-    fn render_math_inner(
-        &mut self,
-        expr: &str,
-        is_block: bool,
-        attrs: &notist_html::HtmlAttrBuilder,
-        span: Span,
-        out: &mut String,
-    ) {
-        match self.math_mode {
-            MathRenderMode::Raw => {
-                let tag = if is_block { "div" } else { "span" };
-                let _ = write!(out, "<{tag}");
-                let mut attrs = attrs.clone();
-                attrs.push_class("notist-math");
-                attrs.data("math-block", if is_block { "true" } else { "false" });
-                attrs.write_to(out);
-                if is_block {
-                    self.write_block_span_attrs(span, out);
-                }
-                out.push('>');
-                out.push_str(&escape_text(expr));
-                let _ = write!(out, "</{tag}>");
-            }
-            MathRenderMode::Html => {
-                if is_block && self.source_map.is_some() && !span.is_empty() {
-                    out.push_str("<div");
-                    let mut attrs = attrs.clone();
-                    attrs.push_class("notist-math");
-                    attrs.write_to(out);
-                    self.write_block_span_attrs(span, out);
-                    out.push('>');
-                    out.push_str(&escape_text(expr));
-                    out.push_str("</div>");
-                } else {
-                    DefaultRenderHooks.render_math(expr, is_block, attrs, out);
-                }
-            }
-        }
-    }
-}
-
 fn normalize_rel(path: &str) -> String {
     let owned = path.replace('\\', "/");
     let mut parts: Vec<&str> = Vec::new();
@@ -6127,92 +5469,6 @@ fn normalize_rel(path: &str) -> String {
         }
     }
     parts.join("/")
-}
-
-fn is_external_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("data:")
-        || lower.contains("://")
-}
-
-fn resolve_relative_asset(doc_path: &str, rel_target: &str) -> String {
-    let clean_target = rel_target.split(['?', '#']).next().unwrap_or(rel_target);
-    if let Some(stripped) = clean_target.strip_prefix('/') {
-        return normalize_rel(stripped);
-    }
-    let norm_doc = normalize_rel(doc_path);
-    let base_dir = norm_doc.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    if base_dir.is_empty() {
-        normalize_rel(clean_target)
-    } else {
-        normalize_rel(&format!("{base_dir}/{clean_target}"))
-    }
-}
-
-/// Unified URL joining and segment percent-encoding across BOTH `Path` and
-/// legacy image/link branches (`D4.5`).
-fn join_asset_base_url(base: &str, rel_path: &str) -> String {
-    let encoded = encode_url_path(rel_path);
-    let trimmed = base.trim_end_matches('/');
-    format!("{trimmed}/{encoded}")
-}
-
-/// Validate `assetBaseUrl` once at request entry against an explicit safe
-/// scheme allowlist (`D4.5`), rejecting `javascript:`, `data:`, `vbscript:`,
-/// `file:`, arbitrary unknown schemes, control chars, and whitespace.
-fn validate_asset_base_url_opt(
-    base: Option<String>,
-) -> std::result::Result<Option<String>, String> {
-    match base {
-        None => Ok(None),
-        Some(raw) => {
-            if is_safe_asset_base_url(&raw) {
-                Ok(Some(raw))
-            } else {
-                Err(format!(
-                    "unsafe or unsupported assetBaseUrl `{raw}` (allowed schemes: http, https, celestite-file, celestite, vscode-webview-resource, vscode-resource, tauri, asset, notist-asset, or root-relative `/...`)"
-                ))
-            }
-        }
-    }
-}
-
-fn is_safe_asset_base_url(base: &str) -> bool {
-    if base.is_empty()
-        || base.chars().any(|c| c.is_control() || c.is_whitespace())
-        || base.contains(['?', '#'])
-    {
-        return false;
-    }
-    // Root-relative path (`/assets` or `/`), rejecting protocol-relative `//...`
-    // and parent traversals `..`.
-    if let Some(rest) = base.strip_prefix('/') {
-        if rest.starts_with('/') {
-            return false;
-        }
-        return !rest.split('/').any(|seg| seg == ".." || seg.contains(':'));
-    }
-    let Some((scheme, rest)) = base.split_once("://") else {
-        return false;
-    };
-    if rest.is_empty() {
-        return false;
-    }
-    const ALLOWED_SCHEMES: &[&str] = &[
-        "http",
-        "https",
-        "celestite-file",
-        "celestite",
-        "vscode-webview-resource",
-        "vscode-resource",
-        "tauri",
-        "asset",
-        "notist-asset",
-    ];
-    let lower = scheme.to_ascii_lowercase();
-    ALLOWED_SCHEMES.contains(&lower.as_str())
 }
 
 fn mime_type_for_path(rel: &str) -> &'static str {
@@ -6540,22 +5796,6 @@ mod tests {
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_encode(&[0x00, 0x61, 0x73, 0x6d]), "AGFzbQ==");
-    }
-
-    #[test]
-    fn asset_base_url_allowlist_rejects_unsafe_and_unknown_schemes() {
-        assert!(is_safe_asset_base_url("https://webview.local/root"));
-        assert!(is_safe_asset_base_url("http://127.0.0.1:8080/preview"));
-        assert!(is_safe_asset_base_url("celestite-file://workspace/"));
-        assert!(is_safe_asset_base_url("vscode-webview-resource://authority/root"));
-        assert!(is_safe_asset_base_url("/preview"));
-        assert!(!is_safe_asset_base_url("javascript:alert(1)"));
-        assert!(!is_safe_asset_base_url("javascript://evil/"));
-        assert!(!is_safe_asset_base_url("data:text/html,hi"));
-        assert!(!is_safe_asset_base_url("vbscript://foo"));
-        assert!(!is_safe_asset_base_url("file:///etc/passwd"));
-        assert!(!is_safe_asset_base_url("custom-unknown://foo/bar"));
-        assert!(!is_safe_asset_base_url("//evil.example/root"));
     }
 
     #[test]

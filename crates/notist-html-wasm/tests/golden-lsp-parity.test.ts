@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -169,7 +169,7 @@ function findHeaderEnd(buf: Uint8Array): number {
   return -1;
 }
 
-describe("Golden parity: LSP renderDocument vs evaluateDocument + @notist/html-wasm", () => {
+describe("Golden parity: LSP evaluateDocument + @notist/html-wasm vs native Rust notist-html", () => {
   let tmpDir: string;
   let docPath: string;
   let docUri: string;
@@ -292,7 +292,7 @@ describe("Golden parity: LSP renderDocument vs evaluateDocument + @notist/html-w
       "居中且带自定义注解的段落。",
       "",
       "@Columns { gap: \"16px\" }",
-      "[",
+      "#[",
       "@Column { width: \"2fr\" }",
       "左栏正文",
       "",
@@ -330,21 +330,28 @@ describe("Golden parity: LSP renderDocument vs evaluateDocument + @notist/html-w
     if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  test("byte-for-byte HTML, headings, title, components, and L4 readPackageAsset parity", async () => {
+  test("evaluateDocument, evalWidgets, L4 readPackageAsset, sourceMap, custom annotations, and renderDocument sunset", async () => {
     const assetBaseUrl = "celestite-file:///vault";
 
-    // Session A: call ONLY `notist/evaluateDocument` to verify L4 readPackageAsset works without renderDocument.
     const evalClient = new BunLspClient(tmpDir);
     try {
       const init = await evalClient.initialize(tmpDir);
       const notistCaps = (init.result as { capabilities: { experimental: { notist: Record<string, unknown> } } })
         .capabilities.experimental.notist;
       expect(notistCaps.evaluateDocument).toBe(true);
+      expect(notistCaps.evalWidgets).toBe(true);
       expect(notistCaps.evalWidgetsIr).toBe(true);
+      expect(notistCaps.renderDocument).toBeUndefined();
 
       evalClient.notify("textDocument/didOpen", {
         textDocument: { uri: docUri, languageId: "markdown", version: 1, text: docSource },
       });
+
+      // Verify removed `notist/renderDocument` returns JSON-RPC Method Not Found (-32601).
+      const removedResp = await evalClient.request("notist/renderDocument", {
+        uri: docUri,
+      });
+      expect(removedResp.error?.code).toBe(-32601);
 
       const evalResp = await evalClient.request("notist/evaluateDocument", {
         uri: docUri,
@@ -360,6 +367,7 @@ describe("Golden parity: LSP renderDocument vs evaluateDocument + @notist/html-w
       expect(evalResult.error).toBeNull();
       expect(evalResult.irVersion).toBe(1);
       expect(evalResult.version).toBe(1);
+      expect(evalResult.title).toBe("Golden Parity Doc");
 
       // Verify @!View survived losslessly in wire IR
       const viewAnns = readAnnotations(evalResult.ir, "notist/view/lib.not::View");
@@ -384,21 +392,18 @@ describe("Golden parity: LSP renderDocument vs evaluateDocument + @notist/html-w
       });
       expect(assetDenied.error).toBeDefined();
 
-      // Now call `notist/renderDocument` and compare byte-for-byte against `@notist/html-wasm`
-      const renderResp = await evalClient.request("notist/renderDocument", {
-        uri: docUri,
-        sourceMap: true,
-        render: { assetBaseUrl, mathMode: "raw" },
-      });
-      const lspRender = renderResp.result as {
-        html: string;
-        title: string | null;
-        headings: Array<{ level: number; id: string; text: string; line?: number }>;
-        components: unknown[];
-        packageAssets: string[];
-        error: string | null;
-      };
-      expect(lspRender.error).toBeNull();
+      // Verify manifest components & packageAssets
+      const compNames = (evalResult.manifest.components ?? []).map((c) => c.name);
+      expect(compNames).toContain("card");
+      expect(compNames).toContain("ghost");
+      expect(compNames).toContain("badge");
+      const cardComp = evalResult.manifest.components!.find((c) => c.name === "card")!;
+      expect(cardComp.entryPath).toBe("components/card.js");
+      const ghostComp = evalResult.manifest.components!.find((c) => c.name === "ghost")!;
+      expect(ghostComp.entryPath).toBeNull();
+      const badgeComp = evalResult.manifest.components!.find((c) => c.name === "badge")!;
+      expect(badgeComp.entryPath).toContain("/badge.js");
+      expect(evalResult.manifest.packageAssets ?? []).toContain(iconMount!.mountRel);
 
       const wasmRender = renderDocument(evalResult.ir, {
         preset: "preview",
@@ -411,19 +416,37 @@ describe("Golden parity: LSP renderDocument vs evaluateDocument + @notist/html-w
         collectCodeBlocks: true,
       });
 
-      // Exact byte-for-byte HTML parity!
-      expect(wasmRender.html).toBe(lspRender.html);
-
-      // Exact headings parity (level, id, text, line)
+      // Exact headings (with dedup & 0-based sourceMap line numbers)
       const wasmHeadingsComparable = wasmRender.headings.map(
         ({ level, id, text, line }) => ({ level, id, text, line }),
       );
-      expect(wasmHeadingsComparable).toEqual(lspRender.headings);
+      expect(wasmHeadingsComparable).toEqual([
+        { level: 1, id: "章节", text: "章节 🚀", line: 10 },
+        { level: 2, id: "章节-2", text: "章节 🚀", line: 14 },
+      ]);
 
-      // Exact title, components, and packageAssets parity
-      expect(evalResult.title).toBe(lspRender.title);
-      expect(evalResult.manifest.components).toEqual(lspRender.components);
-      expect(evalResult.manifest.packageAssets).toEqual(lspRender.packageAssets);
+      // Verify full-syntax preview HTML output
+      expect(wasmRender.html).toContain('data-notist-line="10"');
+      expect(wasmRender.html).toContain("data-notist-start=");
+      expect(wasmRender.html).toContain("data-notist-end=");
+      expect(wasmRender.html).toContain('href="../notes/target.md#deep-anchor"');
+      expect(wasmRender.html).toContain('href="#章节"');
+      expect(wasmRender.html).toContain(`${assetBaseUrl}/${iconMount!.mountRel}`);
+      expect(wasmRender.html).toContain("notist-center");
+      expect(wasmRender.html).toContain("notist-columns");
+      expect(wasmRender.html).toContain(
+        "grid-template-columns:minmax(0,2fr) minmax(0,1fr)",
+      );
+      expect(wasmRender.html).toContain(`src="${assetBaseUrl}/docs/img.png"`);
+      expect(wasmRender.html).toContain(`<video controls preload="metadata" playsinline src="${assetBaseUrl}/docs/clip.mp4"`);
+      expect(wasmRender.html).toContain(`<audio controls preload="metadata" src="${assetBaseUrl}/docs/voice.mp3"`);
+      expect(wasmRender.html).toContain(`<${cardComp.tag} `);
+      expect(wasmRender.html).toContain('class="notist-component notist-ghost"');
+      expect(wasmRender.html).toContain(`<${badgeComp.tag} `);
+      expect(wasmRender.html).toContain("text-align:left");
+      expect(wasmRender.html).toContain("text-align:center");
+      expect(wasmRender.html).toContain("text-align:right");
+      expect(wasmRender.html).toContain('data-math-block="true"');
 
       // Code blocks collected accurately + custom prehighlight works cleanly
       expect(wasmRender.codeBlocks).toHaveLength(1);
@@ -463,46 +486,29 @@ describe("Golden parity: LSP renderDocument vs evaluateDocument + @notist/html-w
       expect(withMatch.html).toContain('data-match="hero"');
       expect(withMatch.html).toContain("notist-center");
 
-      // Verify `evalWidgets(format: "ir")` + WASM matches `evalWidgets(format: "html")` per slot!
-      const widgetsIrResp = await evalClient.request("notist/evalWidgets", {
-        uri: docUri,
-        format: "ir",
-      });
-      const widgetsHtmlResp = await evalClient.request("notist/evalWidgets", {
-        uri: docUri,
-        format: "html",
-        render: { assetBaseUrl, mathMode: "raw" },
-      });
-
-      const widgetsIr = widgetsIrResp.result as {
-        widgets: Array<{
-          slotId: number;
-          from: number;
-          to: number;
-          ir?: { level: "block"; value: BlockWire } | { level: "inline"; value: InlineWire };
-          error: string | null;
-        }>;
-        manifest: RenderManifest;
-      };
-      const widgetsHtml = widgetsHtmlResp.result as {
-        widgets: Array<{
-          slotId: number;
-          from: number;
-          to: number;
-          html: string | null;
-          error: string | null;
-        }>;
-      };
-
-      expect(widgetsIr.widgets.length).toBe(widgetsHtml.widgets.length);
-      for (let i = 0; i < widgetsIr.widgets.length; i++) {
-        const irSlot = widgetsIr.widgets[i];
-        const htmlSlot = widgetsHtml.widgets[i];
-        expect(irSlot.slotId).toBe(htmlSlot.slotId);
-        expect(irSlot.from).toBe(htmlSlot.from);
-        expect(irSlot.to).toBe(htmlSlot.to);
-        expect(irSlot.error).toBe(htmlSlot.error);
-        if (irSlot.ir) {
+      // Verify `notist/evalWidgets` always returns per-slot wire IR + merged manifest
+      // (both without `format` and when legacy clients pass `format: "ir"`).
+      for (const params of [{ uri: docUri }, { uri: docUri, format: "ir" }]) {
+        const widgetsIrResp = await evalClient.request("notist/evalWidgets", params);
+        const widgetsIr = widgetsIrResp.result as {
+          irVersion: number;
+          widgets: Array<{
+            slotId: number;
+            from: number;
+            to: number;
+            html?: unknown;
+            ir?: { level: "block"; value: BlockWire } | { level: "inline"; value: InlineWire };
+            error: string | null;
+          }>;
+          manifest: RenderManifest;
+        };
+        expect(widgetsIr.irVersion).toBe(1);
+        expect(widgetsIr.widgets.length).toBeGreaterThan(0);
+        const renderedSlots: string[] = [];
+        for (const slot of widgetsIr.widgets) {
+          expect(slot.html).toBeUndefined();
+          expect(slot.error).toBeNull();
+          expect(slot.ir).toBeDefined();
           const opts = {
             preset: "preview" as const,
             docPath: "docs/full.md",
@@ -510,13 +516,79 @@ describe("Golden parity: LSP renderDocument vs evaluateDocument + @notist/html-w
             manifest: widgetsIr.manifest,
             mathMode: "raw" as const,
           };
-          const rendered =
-            irSlot.ir.level === "block"
-              ? renderBlock(irSlot.ir.value, opts)
-              : renderInline(irSlot.ir.value, opts);
-          expect(rendered).toBe(htmlSlot.html!);
+          renderedSlots.push(
+            slot.ir!.level === "block"
+              ? renderBlock(slot.ir!.value, opts)
+              : renderInline(slot.ir!.value, opts),
+          );
         }
+        const joined = renderedSlots.join("\n");
+        expect(joined).toContain(`<${cardComp.tag} `);
+        expect(joined).toContain('class="notist-component notist-ghost"');
+        expect(joined).toContain(`<${badgeComp.tag} `);
+        expect(joined).toContain(`<video controls preload="metadata" playsinline src="${assetBaseUrl}/docs/clip.mp4"`);
+        expect(joined).toContain(`<audio controls preload="metadata" src="${assetBaseUrl}/docs/voice.mp3"`);
+        expect(joined).toContain('data-math-block="true"');
       }
+    } finally {
+      await evalClient.close();
+    }
+  });
+
+  test("byte-for-byte HTML parity against native Rust `notist html` (`notist-html`)", async () => {
+    const outDir = join(tmpDir, "native-html-out");
+    const htmlProc = Bun.spawnSync(
+      [notistBin, "html", "--offline", docPath, "--out-dir", outDir],
+      { cwd: tmpDir, stderr: "pipe", stdout: "pipe" },
+    );
+    expect(htmlProc.exitCode).toBe(0);
+    const nativeIndexHtml = readFileSync(join(outDir, "index.html"), "utf8");
+    const mainMatch = /<main>([\s\S]*)<\/main>/.exec(nativeIndexHtml);
+    expect(mainMatch).not.toBeNull();
+    const nativeMainHtml = mainMatch![1];
+
+    const evalClient = new BunLspClient(tmpDir);
+    try {
+      await evalClient.initialize(tmpDir);
+      evalClient.notify("textDocument/didOpen", {
+        textDocument: { uri: docUri, languageId: "markdown", version: 1, text: docSource },
+      });
+      const evalResp = await evalClient.request("notist/evaluateDocument", {
+        uri: docUri,
+      });
+      const evalResult = evalResp.result as {
+        ir: BlockWire;
+        manifest: RenderManifest;
+        error: string | null;
+      };
+      expect(evalResult.error).toBeNull();
+
+      // Match `notist html`'s exact `resolve_path` behavior (relative URLs without `assetBaseUrl`)
+      // and omit LSP `wikilinkHrefs` (since `notist html` uses `DefaultRenderHooks::render_wikilink`).
+      const mountMap = new Map<string, string>();
+      for (const m of evalResult.manifest.verifiedPackageMounts ?? []) {
+        mountMap.set(`${m.packageId}::${m.rel}`, m.mountRel);
+      }
+      const standardManifest: RenderManifest = {
+        ...evalResult.manifest,
+        wikilinkHrefs: {},
+      };
+      const wasmStandard = renderDocument(evalResult.ir, {
+        preset: "standard",
+        docPath: "docs/full.md",
+        manifest: standardManifest,
+        mathMode: "html",
+        hooks: {
+          resolvePath: (resPath) => {
+            if (resPath.root === "workspace") {
+              return resPath.rel;
+            }
+            return mountMap.get(`${resPath.package}::${resPath.rel}`) ?? null;
+          },
+        },
+      });
+
+      expect(wasmStandard.html).toBe(nativeMainHtml);
     } finally {
       await evalClient.close();
     }

@@ -1632,6 +1632,7 @@ dependencies = [
  "notist",
  "notist-core",
  "notist-html",
+ "notist-html-wasm",
  "notist-ssg",
  "oxc",
  "percent-encoding",

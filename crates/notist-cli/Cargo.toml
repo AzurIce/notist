@@ -38,5 +38,6 @@ tower-lsp = { version = "0.20", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "io-std", "sync", "time"] }
 
 [dev-dependencies]
+notist-html-wasm = { path = "../notist-html-wasm" }
 tempfile = "3"
 url = "2"

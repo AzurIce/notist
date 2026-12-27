@@ -163,6 +163,22 @@ impl Drop for Lsp {
     }
 }
 
+fn render_eval_doc(resp: &Value, doc_path: &str, asset_base_url: Option<&str>) -> String {
+    let ir_json = serde_json::to_string(&resp["result"]["ir"]).expect("serialize ir");
+    let mut opts = json!({
+        "preset": "preview",
+        "docPath": doc_path,
+        "manifest": resp["result"]["manifest"],
+    });
+    if let Some(base) = asset_base_url {
+        opts["assetBaseUrl"] = json!(base);
+    }
+    let out = notist_html_wasm::render_document_core(&ir_json, &opts.to_string())
+        .expect("render_document_core");
+    let val: Value = serde_json::from_str(&out).expect("parse render output");
+    val["html"].as_str().unwrap().to_string()
+}
+
 fn read_message(reader: &mut BufReader<std::process::ChildStdout>) -> Option<Value> {
     let mut content_length = None;
     loop {
@@ -349,31 +365,28 @@ members = ["a", "b", "liba", "libb"]
     let diag_a = lsp.open(&a_uri, 1, a_md);
     assert_eq!(diag_a["params"]["diagnostics"], json!([]));
 
-    let r1 = lsp.request(10, "notist/renderDocument", json!({ "uri": a_uri }));
+    let r1 = lsp.request(10, "notist/evaluateDocument", json!({ "uri": a_uri }));
+    let h1 = render_eval_doc(&r1, "ws_a/a.md", None);
     assert!(
-        r1["result"]["html"].as_str().unwrap().contains("I&#39;m a")
-            || r1["result"]["html"].as_str().unwrap().contains("I'm a"),
-        "expected A render to contain I'm a, got: {}",
-        r1["result"]
+        h1.contains("I&#39;m a") || h1.contains("I'm a"),
+        "expected A render to contain I'm a, got: {h1}"
     );
 
     let diag_b = lsp.open(&b_uri, 1, b_md);
     assert_eq!(diag_b["params"]["diagnostics"], json!([]));
 
-    let r2 = lsp.request(11, "notist/renderDocument", json!({ "uri": b_uri }));
+    let r2 = lsp.request(11, "notist/evaluateDocument", json!({ "uri": b_uri }));
+    let h2 = render_eval_doc(&r2, "ws_b/b.md", None);
     assert!(
-        r2["result"]["html"].as_str().unwrap().contains("I&#39;m b")
-            || r2["result"]["html"].as_str().unwrap().contains("I'm b"),
-        "expected B render to contain I'm b, got: {}",
-        r2["result"]
+        h2.contains("I&#39;m b") || h2.contains("I'm b"),
+        "expected B render to contain I'm b, got: {h2}"
     );
 
-    let r3 = lsp.request(12, "notist/renderDocument", json!({ "uri": a_uri }));
+    let r3 = lsp.request(12, "notist/evaluateDocument", json!({ "uri": a_uri }));
+    let h3 = render_eval_doc(&r3, "ws_a/a.md", None);
     assert!(
-        r3["result"]["html"].as_str().unwrap().contains("I&#39;m a")
-            || r3["result"]["html"].as_str().unwrap().contains("I'm a"),
-        "expected second A render to still contain I'm a, got: {}",
-        r3["result"]
+        h3.contains("I&#39;m a") || h3.contains("I'm a"),
+        "expected second A render to still contain I'm a, got: {h3}"
     );
 
     lsp.shutdown();
@@ -451,8 +464,8 @@ fn l2_path_dep_overlay_survives_unrelated_open_and_did_close_restores_disk() {
     let other_uri = file_uri(&other_path);
 
     lsp.open(&index_uri, 1, index_md);
-    let r_disk = lsp.request(10, "notist/renderDocument", json!({ "uri": index_uri }));
-    assert!(r_disk["result"]["html"].as_str().unwrap().contains("DISK_VALUE"));
+    let r_disk = lsp.request(10, "notist/evaluateDocument", json!({ "uri": index_uri }));
+    assert!(render_eval_doc(&r_disk, "index.md", None).contains("DISK_VALUE"));
 
     // Open & edit `pkg/lib.not` in memory WITHOUT saving to disk.
     lsp.open(&pkg_uri, 1, disk_lib);
@@ -462,38 +475,29 @@ fn l2_path_dep_overlay_survives_unrelated_open_and_did_close_restores_disk() {
         r#"fn banner() -> Inline { text("OVERLAY_VALUE") }"#,
     );
 
-    let r_overlay1 = lsp.request(11, "notist/renderDocument", json!({ "uri": index_uri }));
+    let r_overlay1 = lsp.request(11, "notist/evaluateDocument", json!({ "uri": index_uri }));
+    let h_overlay1 = render_eval_doc(&r_overlay1, "index.md", None);
     assert!(
-        r_overlay1["result"]["html"]
-            .as_str()
-            .unwrap()
-            .contains("OVERLAY_VALUE"),
-        "overlay should take effect immediately: {}",
-        r_overlay1["result"]
+        h_overlay1.contains("OVERLAY_VALUE"),
+        "overlay should take effect immediately: {h_overlay1}"
     );
 
     // Open an unrelated document; must NOT clobber the active overlay!
     lsp.open(&other_uri, 1, other_md);
-    let r_overlay2 = lsp.request(12, "notist/renderDocument", json!({ "uri": index_uri }));
+    let r_overlay2 = lsp.request(12, "notist/evaluateDocument", json!({ "uri": index_uri }));
+    let h_overlay2 = render_eval_doc(&r_overlay2, "index.md", None);
     assert!(
-        r_overlay2["result"]["html"]
-            .as_str()
-            .unwrap()
-            .contains("OVERLAY_VALUE"),
-        "overlay must survive unrelated didOpen: {}",
-        r_overlay2["result"]
+        h_overlay2.contains("OVERLAY_VALUE"),
+        "overlay must survive unrelated didOpen: {h_overlay2}"
     );
 
     // Close `pkg/lib.not`; must restore Layer 1 disk snapshot!
     lsp.close(&pkg_uri);
-    let r_restored = lsp.request(13, "notist/renderDocument", json!({ "uri": index_uri }));
+    let r_restored = lsp.request(13, "notist/evaluateDocument", json!({ "uri": index_uri }));
+    let h_restored = render_eval_doc(&r_restored, "index.md", None);
     assert!(
-        r_restored["result"]["html"]
-            .as_str()
-            .unwrap()
-            .contains("DISK_VALUE"),
-        "didClose must restore disk snapshot: {}",
-        r_restored["result"]
+        h_restored.contains("DISK_VALUE"),
+        "didClose must restore disk snapshot: {h_restored}"
     );
 
     lsp.shutdown();
@@ -736,55 +740,40 @@ fn l3_transient_render_does_not_pollute_session_and_d5_typed_page_title() {
     let diag = lsp.open(&doc_uri, 7, open_text);
     assert_eq!(diag["params"]["diagnostics"], json!([]));
 
-    // Normal render returns open version (7) and SSG-aligned typed `@!Page.title`.
-    let r_open = lsp.request(30, "notist/renderDocument", json!({ "uri": doc_uri }));
+    // Normal evaluate returns open version (7) and SSG-aligned typed `@!Page.title`.
+    let r_open = lsp.request(30, "notist/evaluateDocument", json!({ "uri": doc_uri }));
     assert_eq!(r_open["result"]["version"], json!(7));
     assert_eq!(r_open["result"]["title"], json!("Typed Meta Title"));
-    assert!(
-        r_open["result"]["html"]
-            .as_str()
-            .unwrap()
-            .contains("Real open buffer body.")
-    );
+    assert!(render_eval_doc(&r_open, "article.md", None).contains("Real open buffer body."));
 
-    // Transient render with custom `text`: MUST return version: null and NOT mutate session.
+    // Transient evaluate with custom `text`: MUST return version: null and NOT mutate session.
     let r_transient = lsp.request(
         31,
-        "notist/renderDocument",
+        "notist/evaluateDocument",
         json!({ "uri": doc_uri, "text": "# Temporary Heading\n\nTransient body.\n" }),
     );
     assert!(
         r_transient["result"]["version"].is_null(),
-        "transient render with differing text must not claim open version: {}",
+        "transient evaluate with differing text must not claim open version: {}",
         r_transient["result"]
     );
     assert_eq!(r_transient["result"]["title"], json!("Temporary Heading"));
-    assert!(
-        r_transient["result"]["html"]
-            .as_str()
-            .unwrap()
-            .contains("Transient body.")
-    );
+    assert!(render_eval_doc(&r_transient, "article.md", None).contains("Transient body."));
 
-    // Transient render with a compile error must also leave session clean.
+    // Transient evaluate with a compile error must also leave session clean.
     let r_err = lsp.request(
         32,
-        "notist/renderDocument",
+        "notist/evaluateDocument",
         json!({ "uri": doc_uri, "text": "#unknown_fn_xyz()\n" }),
     );
     assert!(r_err["result"]["error"].is_string());
     assert!(r_err["result"]["version"].is_null());
 
-    // Subsequent render without `text` must still render the real open buffer with version 7.
-    let r_after = lsp.request(33, "notist/renderDocument", json!({ "uri": doc_uri }));
+    // Subsequent evaluate without `text` must still evaluate the real open buffer with version 7.
+    let r_after = lsp.request(33, "notist/evaluateDocument", json!({ "uri": doc_uri }));
     assert_eq!(r_after["result"]["version"], json!(7));
     assert_eq!(r_after["result"]["title"], json!("Typed Meta Title"));
-    assert!(
-        r_after["result"]["html"]
-            .as_str()
-            .unwrap()
-            .contains("Real open buffer body.")
-    );
+    assert!(render_eval_doc(&r_after, "article.md", None).contains("Real open buffer body."));
 
     // Legacy anonymous `@!{ title }` alone falls back to first heading (matching SSG `extract_page_metadata`).
     let legacy_path = root.join("legacy.md");
@@ -792,7 +781,7 @@ fn l3_transient_render_does_not_pollute_session_and_d5_typed_page_title() {
     write_file(&legacy_path, legacy_text);
     let legacy_uri = file_uri(&legacy_path);
     lsp.open(&legacy_uri, 1, legacy_text);
-    let r_legacy = lsp.request(34, "notist/renderDocument", json!({ "uri": legacy_uri }));
+    let r_legacy = lsp.request(34, "notist/evaluateDocument", json!({ "uri": legacy_uri }));
     assert_eq!(r_legacy["result"]["title"], json!("Real Heading"));
 
     lsp.shutdown();
@@ -871,7 +860,14 @@ fn l4_preview_package_assets_allowlist_fallback_and_asset_base_url_safety() {
     let doc_uri = file_uri(&doc_path);
     lsp.open(&doc_uri, 1, doc_text);
 
-    // 1. D4.5: Reject unsafe `assetBaseUrl` schemes at request entry.
+    // 1. Evaluate document (authorizes L4 package assets & returns lossless IR + manifest).
+    let evaluated = lsp.request(41, "notist/evaluateDocument", json!({ "uri": doc_uri }));
+    assert!(evaluated["error"].is_null(), "evaluate failed: {evaluated}");
+    let res = &evaluated["result"];
+    let manifest = &res["manifest"];
+    let ir_json = serde_json::to_string(&res["ir"]).unwrap();
+
+    // 2. D4.5: Reject unsafe `assetBaseUrl` schemes in `notist-html-wasm`.
     for bad_base in [
         "javascript:alert(1)",
         "data:text/html,evil",
@@ -879,26 +875,22 @@ fn l4_preview_package_assets_allowlist_fallback_and_asset_base_url_safety() {
         "file:///etc/passwd",
         "evil-scheme://host/",
     ] {
-        let resp = lsp.request(
-            40,
-            "notist/renderDocument",
-            json!({ "uri": doc_uri, "render": { "assetBaseUrl": bad_base } }),
-        );
+        let opts = json!({
+            "preset": "preview",
+            "docPath": "page.md",
+            "assetBaseUrl": bad_base,
+            "manifest": manifest,
+        })
+        .to_string();
+        let err = notist_html_wasm::render_document_core(&ir_json, &opts);
         assert!(
-            !resp["error"].is_null(),
-            "expected unsafe assetBaseUrl `{bad_base}` to be rejected, got: {resp}"
+            err.is_err(),
+            "expected unsafe assetBaseUrl `{bad_base}` to be rejected, got: {err:?}"
         );
     }
 
-    // 2. Render with valid `assetBaseUrl`.
-    let rendered = lsp.request(
-        41,
-        "notist/renderDocument",
-        json!({ "uri": doc_uri, "render": { "assetBaseUrl": "celestite-file://workspace/" } }),
-    );
-    assert!(rendered["error"].is_null(), "render failed: {rendered}");
-    let res = &rendered["result"];
-    let html = res["html"].as_str().unwrap();
+    // Render with valid `assetBaseUrl`.
+    let html = render_eval_doc(&evaluated, "page.md", Some("celestite-file://workspace/"));
 
     // Missing JS component MUST emit unified semantic fallback (not a custom element tag).
     assert!(
@@ -913,7 +905,7 @@ fn l4_preview_package_assets_allowlist_fallback_and_asset_base_url_safety() {
         !html.contains("does_not_exist.png"),
         "missing package asset must NOT fabricate broken URL in HTML: {html}"
     );
-    let missing_assets = res["missingAssets"].as_array().unwrap();
+    let missing_assets = manifest["missingAssets"].as_array().unwrap();
     assert!(
         missing_assets
             .iter()
@@ -922,7 +914,7 @@ fn l4_preview_package_assets_allowlist_fallback_and_asset_base_url_safety() {
     );
 
     // Extract package slug from authorized `packageAssets`.
-    let pkg_assets: Vec<String> = res["packageAssets"]
+    let pkg_assets: Vec<String> = manifest["packageAssets"]
         .as_array()
         .unwrap()
         .iter()
@@ -1072,17 +1064,17 @@ fn d6_path_package_data_file_edit_immediately_reflected_in_lsp() {
     let doc_uri = file_uri(&doc_path);
     lsp.open(&doc_uri, 1, doc_text);
 
-    let r1 = lsp.request(50, "notist/renderDocument", json!({ "uri": doc_uri }));
-    assert!(r1["result"]["html"].as_str().unwrap().contains("wonderful"));
+    let r1 = lsp.request(50, "notist/evaluateDocument", json!({ "uri": doc_uri }));
+    assert!(render_eval_doc(&r1, "doc.md", None).contains("wonderful"));
 
     // Modify `pkg/greet.txt` on disk while session stays open (NO watcher event, NO reload).
     write_file(&greet_path, "newvalue");
 
-    let r2 = lsp.request(51, "notist/renderDocument", json!({ "uri": doc_uri }));
+    let r2 = lsp.request(51, "notist/evaluateDocument", json!({ "uri": doc_uri }));
+    let h2 = render_eval_doc(&r2, "doc.md", None);
     assert!(
-        r2["result"]["html"].as_str().unwrap().contains("newvalue"),
-        "expected updated path package data file to reflect immediately: {}",
-        r2["result"]
+        h2.contains("newvalue"),
+        "expected updated path package data file to reflect immediately: {h2}"
     );
 
     lsp.shutdown();
@@ -1183,14 +1175,14 @@ fn d7_ten_sequential_file_reads_succeed_on_first_render_document() {
     let doc_uri = file_uri(&doc_path);
     lsp.open(&doc_uri, 1, &doc_text);
 
-    // Must succeed on the VERY FIRST `renderDocument` call (no 8-round retry truncation)!
-    let r1 = lsp.request(60, "notist/renderDocument", json!({ "uri": doc_uri }));
+    // Must succeed on the VERY FIRST `evaluateDocument` call (no 8-round retry truncation)!
+    let r1 = lsp.request(60, "notist/evaluateDocument", json!({ "uri": doc_uri }));
     assert!(
         r1["result"]["error"].is_null(),
-        "10 sequential reads failed on first render: {}",
+        "10 sequential reads failed on first evaluate: {}",
         r1["result"]
     );
-    let html = r1["result"]["html"].as_str().unwrap();
+    let html = render_eval_doc(&r1, "ten.md", None);
     assert!(
         html.contains("v0-v1-v2-v3-v4-v5-v6-v7-v8-v9"),
         "expected all 10 file values in HTML: {html}"
@@ -1278,18 +1270,13 @@ broken = { path = "./missing_dir_does_not_exist" }
     lsp.open(&doc_uri, 1, doc_text);
 
     // Healthy sibling dependency `good` MUST still work despite `broken` edge!
-    let r = lsp.request(62, "notist/renderDocument", json!({ "uri": doc_uri }));
+    let r = lsp.request(62, "notist/evaluateDocument", json!({ "uri": doc_uri }));
     assert!(
         r["result"]["error"].is_null(),
-        "healthy sibling dep should still render cleanly: {}",
+        "healthy sibling dep should still evaluate cleanly: {}",
         r["result"]
     );
-    assert!(
-        r["result"]["html"]
-            .as_str()
-            .unwrap()
-            .contains("GOOD_DEP_ALIVE")
-    );
+    assert!(render_eval_doc(&r, "doc.md", None).contains("GOOD_DEP_ALIVE"));
 
     lsp.shutdown();
 }

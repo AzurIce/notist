@@ -1297,4 +1297,55 @@ mod tests {
         assert_eq!(parsed["headings"][0]["id"], "hello");
         assert_eq!(parsed["headings"][0]["line"], 0);
     }
+
+    #[test]
+    fn asset_base_url_allowlist_rejects_unsafe_and_unknown_schemes() {
+        assert!(is_safe_asset_base_url("https://webview.local/root"));
+        assert!(is_safe_asset_base_url("http://127.0.0.1:8080/preview"));
+        assert!(is_safe_asset_base_url("celestite-file://workspace/"));
+        assert!(is_safe_asset_base_url("vscode-webview-resource://authority/root"));
+        assert!(is_safe_asset_base_url("/preview"));
+        assert!(!is_safe_asset_base_url("javascript:alert(1)"));
+        assert!(!is_safe_asset_base_url("javascript://evil/"));
+        assert!(!is_safe_asset_base_url("data:text/html,hi"));
+        assert!(!is_safe_asset_base_url("vbscript://foo"));
+        assert!(!is_safe_asset_base_url("file:///etc/passwd"));
+        assert!(!is_safe_asset_base_url("custom-unknown://foo/bar"));
+        assert!(!is_safe_asset_base_url("//evil.example/root"));
+    }
+
+    #[test]
+    fn standard_preset_matches_native_notist_html_byte_for_byte() {
+        let source = "\
+# Title
+
+Paragraph with **bold**, *emph*, `code`, [link](https://example.com), and ![pic](./a.png).
+
+## Title
+
+> Quote
+
+| A | B | C |
+| :--- | :---: | ---: |
+| 1 | 2 | 3 |
+
+```plaintext
+line <1>
+```
+
+$$
+x^2 + y^2 = z^2
+$$
+";
+        let project = notist_core::check_project(&[("doc.md", source)]).expect("checks");
+        let block = project.eval_document("doc.md").expect("evals");
+
+        let native_html = notist_html::render_document(&block);
+        let ir_json = serde_json::to_string(&block.to_wire()).unwrap();
+        let wasm_out: serde_json::Value = serde_json::from_str(
+            &render_document_core(&ir_json, r#"{"preset":"standard"}"#).expect("wasm renders"),
+        )
+        .unwrap();
+        assert_eq!(wasm_out["html"].as_str().unwrap(), native_html);
+    }
 }

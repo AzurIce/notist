@@ -83,7 +83,6 @@ impl Lsp {
                 "evalWidgets": true,
                 "evalWidgetsIr": true,
                 "evaluateDocument": true,
-                "renderDocument": true,
                 "inspectDocument": true,
                 "readPackageAsset": true,
                 "readVirtualDocument": true
@@ -212,6 +211,80 @@ impl Drop for Lsp {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn render_eval_doc_full(
+    resp: &Value,
+    doc_path: &str,
+    asset_base_url: Option<&str>,
+    source: Option<&str>,
+    source_map: bool,
+    math_mode: Option<&str>,
+) -> Value {
+    let ir_json = serde_json::to_string(&resp["result"]["ir"]).expect("serialize ir");
+    let mut opts = json!({
+        "preset": "preview",
+        "docPath": doc_path,
+        "manifest": resp["result"]["manifest"],
+        "sourceMap": source_map,
+    });
+    if let Some(base) = asset_base_url {
+        opts["assetBaseUrl"] = json!(base);
+    }
+    if let Some(src) = source {
+        opts["source"] = json!(src);
+    }
+    if let Some(mode) = math_mode {
+        opts["mathMode"] = json!(mode);
+    }
+    let out = notist_html_wasm::render_document_core(&ir_json, &opts.to_string())
+        .expect("render_document_core");
+    serde_json::from_str(&out).expect("parse render_document_core output")
+}
+
+fn render_eval_doc_html(resp: &Value, doc_path: &str, asset_base_url: Option<&str>) -> String {
+    render_eval_doc_full(resp, doc_path, asset_base_url, None, false, None)["html"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn render_eval_widgets(
+    resp: &Value,
+    doc_path: &str,
+    asset_base_url: Option<&str>,
+    math_mode: Option<&str>,
+) -> Vec<Option<String>> {
+    let mut opts = json!({
+        "preset": "preview",
+        "docPath": doc_path,
+        "manifest": resp["result"]["manifest"],
+    });
+    if let Some(base) = asset_base_url {
+        opts["assetBaseUrl"] = json!(base);
+    }
+    if let Some(mode) = math_mode {
+        opts["mathMode"] = json!(mode);
+    }
+    let opts_json = opts.to_string();
+    resp["result"]["widgets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| {
+            let ir = w.get("ir").filter(|v| !v.is_null())?;
+            let level = ir["level"].as_str()?;
+            let val_json = serde_json::to_string(&ir["value"]).expect("serialize widget ir");
+            let html = match level {
+                "block" => notist_html_wasm::render_block_core(&val_json, &opts_json)
+                    .expect("render_block_core"),
+                "inline" => notist_html_wasm::render_inline_core(&val_json, &opts_json)
+                    .expect("render_inline_core"),
+                other => panic!("unexpected widget ir level: {other}"),
+            };
+            Some(html)
+        })
+        .collect()
 }
 
 fn read_message(reader: &mut impl BufRead) -> Option<Value> {
@@ -653,21 +726,24 @@ $$E = mc^2$$
         2,
         "notist/evalWidgets",
         json!({
-            "uri": doc_uri,
-            "render": {
-                "assetBaseUrl": "celestite-file://workspace/",
-                "mathMode": "raw"
-            }
+            "uri": doc_uri
         }),
     );
     let body = &res["result"];
     assert_eq!(body["version"], 1);
+    assert_eq!(body["irVersion"], 1);
 
     let widgets = body["widgets"].as_array().unwrap();
     assert_eq!(widgets.len(), 6);
+    let rendered_widgets = render_eval_widgets(
+        &res,
+        "notes/arch.md",
+        Some("celestite-file://workspace/"),
+        Some("raw"),
+    );
 
     // 1. Local image rewritten with assetBaseUrl + data-notist-asset
-    let img_html = widgets[0]["html"].as_str().unwrap();
+    let img_html = rendered_widgets[0].as_deref().unwrap();
     assert!(
         img_html.contains("src=\"celestite-file://workspace/assets/arch%20%E5%9B%BE.png\""),
         "img html: {img_html}"
@@ -676,24 +752,24 @@ $$E = mc^2$$
     assert!(img_html.contains("data-notist-src=\"../assets/arch 图.png\""));
 
     // 2. Inline function reading disk data file transparently
-    let ver_html = widgets[1]["html"].as_str().unwrap();
+    let ver_html = rendered_widgets[1].as_deref().unwrap();
     assert!(ver_html.contains("<strong>v1.0</strong>"), "ver html: {ver_html}");
 
     // 3. Block math in raw mode
-    let math_html = widgets[2]["html"].as_str().unwrap();
+    let math_html = rendered_widgets[2].as_deref().unwrap();
     assert!(math_html.contains("class=\"notist-math\""));
     assert!(math_html.contains("data-math-block=\"true\""));
     assert!(math_html.contains("E = mc^2"));
 
     // 4. Web Component with existing JS entry on disk
-    let diag_html = widgets[3]["html"].as_str().unwrap();
+    let diag_html = rendered_widgets[3].as_deref().unwrap();
     assert!(
         diag_html.contains("<notist-modules-pele-diagram"),
         "diag html: {diag_html}"
     );
 
     // 5. Web Component without JS entry on disk emits unified semantic fallback (aligned with HTML/SSG)
-    let missing_js_html = widgets[4]["html"].as_str().unwrap();
+    let missing_js_html = rendered_widgets[4].as_deref().unwrap();
     assert!(
         missing_js_html.contains("class=\"notist-component notist-missing_js\"")
             && missing_js_html.contains("data-component=\"modules/pele/lib.not::missing_js\"")
@@ -702,7 +778,8 @@ $$E = mc^2$$
     );
 
     // 6. Broken sibling call reports isolated error without breaking widgets 1..5
-    assert!(widgets[5]["html"].is_null());
+    assert!(widgets[5]["ir"].is_null());
+    assert!(rendered_widgets[5].is_none());
     assert!(widgets[5]["error"].as_str().unwrap().contains("unknown_fn"));
 
     // Components metadata reports canonical tags & disk entryPath discovery
@@ -730,13 +807,13 @@ $$E = mc^2$$
     // call (even without editing the document).
     std::fs::write(root.join("data/version.txt"), "v2.5-updated").unwrap();
     let res2 = server.request(3, "notist/evalWidgets", json!({ "uri": doc_uri }));
-    let widgets2 = res2["result"]["widgets"].as_array().unwrap();
+    let rendered_widgets2 = render_eval_widgets(&res2, "notes/arch.md", None, None);
     // Without `assetBaseUrl`, relative image keeps original target in `src`
-    let img2 = widgets2[0]["html"].as_str().unwrap();
+    let img2 = rendered_widgets2[0].as_deref().unwrap();
     assert!(img2.contains("src=\"../assets/arch 图.png\""), "img2: {img2}");
     assert!(img2.contains("data-notist-asset=\"assets/arch 图.png\""));
     // Updated data file is reflected
-    let ver2 = widgets2[1]["html"].as_str().unwrap();
+    let ver2 = rendered_widgets2[1].as_deref().unwrap();
     assert!(
         ver2.contains("<strong>v2.5-updated</strong>"),
         "ver2: {ver2}"
@@ -924,9 +1001,9 @@ where C == Inline || C == Block
     server.open(&doc_uri, 1, "# Math\n\nInline $a + b$.\n");
 
     let res = server.request(2, "notist/evalWidgets", json!({ "uri": doc_uri }));
-    let widgets = res["result"]["widgets"].as_array().unwrap();
-    assert_eq!(widgets.len(), 1);
-    let html = widgets[0]["html"].as_str().unwrap();
+    let rendered = render_eval_widgets(&res, "doc.md", None, None);
+    assert_eq!(rendered.len(), 1);
+    let html = rendered[0].as_deref().unwrap();
     assert!(
         html.contains("<strong>a + b</strong>"),
         "expected replaced math output, got: {html}"
@@ -1548,21 +1625,22 @@ fn banner() -> Block {
 
     let res = server.request(
         10,
-        "notist/renderDocument",
-        json!({
-            "uri": doc_uri,
-            "sourceMap": true,
-            "render": {
-                "assetBaseUrl": "https://webview.local/root",
-                "mathMode": "raw"
-            }
-        }),
+        "notist/evaluateDocument",
+        json!({ "uri": doc_uri }),
     );
     let result = &res["result"];
     assert_eq!(result["version"], 1);
     assert_eq!(result["title"], "中文标题");
     assert!(result["error"].is_null());
-    let html = result["html"].as_str().expect("rendered html");
+    let rendered = render_eval_doc_full(
+        &res,
+        "notes/doc.md",
+        Some("https://webview.local/root"),
+        Some(doc_src),
+        true,
+        Some("raw"),
+    );
+    let html = rendered["html"].as_str().expect("rendered html");
     assert!(html.contains("<h1"), "expected heading in {html}");
     assert!(html.contains("Version v1.0"), "expected data-driven banner in {html}");
     assert!(html.contains("data-notist-line=\"2\""), "expected 0-based heading line in {html}");
@@ -1576,13 +1654,13 @@ fn banner() -> Block {
         "expected custom web component tag in {html}"
     );
 
-    let headings = result["headings"].as_array().unwrap();
+    let headings = rendered["headings"].as_array().unwrap();
     assert_eq!(headings.len(), 1);
     assert_eq!(headings[0]["level"], 1);
     assert_eq!(headings[0]["text"], "中文标题");
     assert_eq!(headings[0]["line"], 2);
 
-    let components = result["components"].as_array().unwrap();
+    let components = result["manifest"]["components"].as_array().unwrap();
     assert_eq!(components.len(), 1);
     assert_eq!(components[0]["tag"], "notist-lib-card");
     assert_eq!(components[0]["entryPath"], "lib/card.js");
@@ -1598,29 +1676,30 @@ fn banner() -> Block {
     server.open(&ui_uri, 1, ui_updated);
     let res2 = server.request(
         11,
-        "notist/renderDocument",
-        json!({
-            "uri": doc_uri,
-            "sourceMap": true
-        }),
+        "notist/evaluateDocument",
+        json!({ "uri": doc_uri }),
     );
-    let html2 = res2["result"]["html"].as_str().expect("updated html");
+    let html2 = render_eval_doc_html(&res2, "notes/doc.md", None);
     assert!(html2.contains("Live updated banner!"), "expected live .not edit in {html2}");
 
     // Inline `text` payload works even for an unopened `.nmd` document.
     let nmd_uri = url::Url::from_file_path(root.join("notes/scratch.nmd"))
         .unwrap()
         .to_string();
+    let nmd_text = "# Scratch\n\nInline *preview*.";
     let res3 = server.request(
         12,
-        "notist/renderDocument",
+        "notist/evaluateDocument",
         json!({
             "uri": nmd_uri,
-            "text": "# Scratch\n\nInline *preview*.",
-            "sourceMap": true
+            "text": nmd_text
         }),
     );
-    let html3 = res3["result"]["html"].as_str().expect("nmd html");
+    let html3 = render_eval_doc_full(&res3, "notes/scratch.nmd", None, Some(nmd_text), true, None)
+        ["html"]
+        .as_str()
+        .expect("nmd html")
+        .to_string();
     assert!(html3.contains("<em>preview</em>"), "expected markdown html in {html3}");
     assert_eq!(res3["result"]["title"], "Scratch");
 }
@@ -1997,20 +2076,17 @@ fn lsp_builtin_packages_hover_definition_completion_and_cache_only_git() {
     let expected_tag = format!("notist-{cards_slug}-card");
     let expected_entry = format!("_notist/pkgs/{cards_slug}/components/card.js");
 
-    let rendered = lsp_cached.request(
+    let evaluated = lsp_cached.request(
         5,
-        "notist/renderDocument",
+        "notist/evaluateDocument",
         json!({ "uri": doc_uri }),
     );
-    let comps = rendered["result"]["components"].as_array().unwrap();
+    let comps = evaluated["result"]["manifest"]["components"].as_array().unwrap();
     assert_eq!(comps.len(), 1, "components: {comps:?}");
     assert_eq!(comps[0]["tag"], json!(expected_tag));
     assert_eq!(comps[0]["entryPath"], json!(expected_entry));
     assert!(
-        rendered["result"]["html"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("<{expected_tag} "))
+        render_eval_doc_html(&evaluated, "index.md", None).contains(&format!("<{expected_tag} "))
     );
 
     // `#import ""` completion after `notist fetch` includes cached dependency alias `cards`!
@@ -2088,20 +2164,20 @@ fn helper() -> Path {
         "valid path literals should have zero diagnostics: {initial_diags}"
     );
 
-    // 1. `notist/evalWidgets` rewrites Path props with `assetBaseUrl` (celestite-file://workspace/)
+    // 1. `notist/evalWidgets` + WASM rewrites Path props with `assetBaseUrl` (celestite-file://workspace/)
     let eval_res = server.request(
         10,
         "notist/evalWidgets",
-        json!({
-            "uri": doc_uri,
-            "render": {
-                "assetBaseUrl": "celestite-file://workspace/"
-            }
-        }),
+        json!({ "uri": doc_uri }),
     );
-    let widgets = eval_res["result"]["widgets"].as_array().unwrap();
+    let widgets = render_eval_widgets(
+        &eval_res,
+        "docs/render-inventory.md",
+        Some("celestite-file://workspace/"),
+        None,
+    );
     assert_eq!(widgets.len(), 2, "widgets: {widgets:?}");
-    let w0_html = widgets[0]["html"].as_str().unwrap();
+    let w0_html = widgets[0].as_deref().unwrap();
     assert!(
         w0_html.contains(r#"notist-source="celestite-file://workspace/docs/item-assembly.json.gz""#),
         "w0_html: {w0_html}"
@@ -2110,33 +2186,29 @@ fn helper() -> Path {
         w0_html.contains(r#"notist-extra="celestite-file://workspace/assets/default.json""#),
         "w0_html: {w0_html}"
     );
-    let w1_html = widgets[1]["html"].as_str().unwrap();
+    let w1_html = widgets[1].as_deref().unwrap();
     assert!(
         w1_html.contains(r#"notist-source="celestite-file://workspace/docs/%E6%95%B0%E6%8D%AE%20%231%3Fv%3D2%20100%25.json""#),
         "w1_html: {w1_html}"
     );
 
-    // 2. `notist/renderDocument` with `assetBaseUrl` rewrites Path props; without it omits them.
-    let render_with_base = server.request(
+    // 2. `notist/evaluateDocument` + WASM with `assetBaseUrl` rewrites Path props; without it omits them.
+    let eval_doc = server.request(
         11,
-        "notist/renderDocument",
-        json!({
-            "uri": doc_uri,
-            "render": { "assetBaseUrl": "celestite-file://workspace/" }
-        }),
+        "notist/evaluateDocument",
+        json!({ "uri": doc_uri }),
     );
-    let rendered_html = render_with_base["result"]["html"].as_str().unwrap();
+    let rendered_html = render_eval_doc_html(
+        &eval_doc,
+        "docs/render-inventory.md",
+        Some("celestite-file://workspace/"),
+    );
     assert!(
         rendered_html.contains(r#"notist-source="celestite-file://workspace/docs/item-assembly.json.gz""#),
         "rendered_html: {rendered_html}"
     );
 
-    let render_without_base = server.request(
-        12,
-        "notist/renderDocument",
-        json!({ "uri": doc_uri }),
-    );
-    let no_base_html = render_without_base["result"]["html"].as_str().unwrap();
+    let no_base_html = render_eval_doc_html(&eval_doc, "docs/render-inventory.md", None);
     assert!(!no_base_html.contains("notist-source="), "no_base_html: {no_base_html}");
     assert!(!no_base_html.contains("item-assembly.json.gz"), "no_base_html: {no_base_html}");
 
@@ -2367,17 +2439,12 @@ fn render_card() -> Block {
     let foo_id = notist::PackageId::path("vendor/foo");
     let slug = notist::package_slug(&foo_id, "foo");
 
-    let rendered = server.request(
+    let evaluated = server.request(
         30,
-        "notist/renderDocument",
-        json!({
-            "uri": doc_uri,
-            "render": {
-                "assetBaseUrl": "celestite-file://workspace/"
-            }
-        }),
+        "notist/evaluateDocument",
+        json!({ "uri": doc_uri }),
     );
-    let html = rendered["result"]["html"].as_str().unwrap();
+    let html = render_eval_doc_html(&evaluated, "docs/page.md", Some("celestite-file://workspace/"));
     assert!(html.contains("LSP Foo|InMemory"), "html: {html}");
     assert!(
         html.contains(&format!(
@@ -2399,12 +2466,7 @@ fn render_card() -> Block {
     );
 
     // Without `assetBaseUrl`, raw package paths are never leaked into HTML.
-    let rendered_no_base = server.request(
-        31,
-        "notist/renderDocument",
-        json!({ "uri": doc_uri }),
-    );
-    let no_base_html = rendered_no_base["result"]["html"].as_str().unwrap();
+    let no_base_html = render_eval_doc_html(&evaluated, "docs/page.md", None);
     assert!(!no_base_html.contains("logo.png"), "no_base_html: {no_base_html}");
     assert!(!no_base_html.contains("asset.bin"), "no_base_html: {no_base_html}");
     assert!(!no_base_html.contains("doc.pdf"), "no_base_html: {no_base_html}");
@@ -2857,13 +2919,13 @@ fn wikilink_resolution_disambiguation_quickfixes_preview_and_completions_in_lsp(
         "expected a/README & b/README quick fixes, got: {action_arr:?}"
     );
 
-    // 4. `notist/renderDocument` resolves WikiLink href instead of leaving raw `href="毕设Draft#..."`
-    let rendered = server.request(
+    // 4. `notist/evaluateDocument` + WASM resolves WikiLink href instead of leaving raw `href="毕设Draft#..."`
+    let evaluated = server.request(
         13,
-        "notist/renderDocument",
+        "notist/evaluateDocument",
         json!({ "uri": index_uri }),
     );
-    let html = rendered["result"]["html"].as_str().expect("rendered html");
+    let html = render_eval_doc_html(&evaluated, "notes/index.md", None);
     assert!(
         html.contains("../scopes/学校/研究生毕设/history/2026-06 开题/Rua/毕设Draft.md#三个关键问题"),
         "expected resolved relative href for wikilink in preview HTML: {html}"
@@ -3111,12 +3173,15 @@ pele = { path = "./__Notist/pele" }
 
     let fetch_hashes = |server: &mut Lsp, base_id: u64| -> (Value, Value) {
         let eval = server.request(base_id, "notist/evalWidgets", json!({ "uri": doc_uri }));
-        let render = server.request(
+        let doc = server.request(
             base_id + 1,
-            "notist/renderDocument",
+            "notist/evaluateDocument",
             json!({ "uri": doc_uri }),
         );
-        (eval["result"]["components"].clone(), render["result"]["components"].clone())
+        (
+            eval["result"]["components"].clone(),
+            doc["result"]["manifest"]["components"].clone(),
+        )
     };
     let hash_of = |comps: &Value, name: &str| -> Option<String> {
         comps
@@ -3274,12 +3339,13 @@ fn did_change_watched_files_sync_barrier_eliminates_stale_eval_and_render_race()
             { "uri": local_lib_uri, "type": 2 }
         ]));
         let eval = server.request(next_id, "notist/evalWidgets", json!({ "uri": doc_uri }));
-        let render = server.request(next_id + 1, "notist/renderDocument", json!({ "uri": doc_uri }));
+        let doc = server.request(next_id + 1, "notist/evaluateDocument", json!({ "uri": doc_uri }));
         next_id += 2;
 
-        let eval_pkg_html = eval["result"]["widgets"][0]["html"].as_str().unwrap();
-        let eval_local_html = eval["result"]["widgets"][1]["html"].as_str().unwrap();
-        let render_html = render["result"]["html"].as_str().unwrap();
+        let eval_htmls = render_eval_widgets(&eval, "notes/main.md", None, None);
+        let eval_pkg_html = eval_htmls[0].as_deref().unwrap();
+        let eval_local_html = eval_htmls[1].as_deref().unwrap();
+        let render_html = render_eval_doc_html(&doc, "notes/main.md", None);
         assert!(
             eval_pkg_html.contains(&pkg_marker),
             "iteration {i}: evalWidgets read stale pkg/lib.not: {eval_pkg_html}"
@@ -3290,12 +3356,12 @@ fn did_change_watched_files_sync_barrier_eliminates_stale_eval_and_render_race()
         );
         assert!(
             render_html.contains(&pkg_marker) && render_html.contains(&local_marker),
-            "iteration {i}: renderDocument read stale module: {render_html}"
+            "iteration {i}: evaluateDocument read stale module: {render_html}"
         );
     }
 
     // 2. Broad `didChangeWatchedFiles` (`changes: []`, triggering full `sync_vault_from_disk`)
-    //    followed immediately (0ms) by `evalWidgets` and `renderDocument` must still wait
+    //    followed immediately (0ms) by `evalWidgets` and `evaluateDocument` must still wait
     //    for disk sync completion rather than returning stale snapshots.
     for i in 1..=5 {
         let local_marker = format!("local-full-{i}");
@@ -3312,12 +3378,13 @@ fn did_change_watched_files_sync_barrier_eliminates_stale_eval_and_render_race()
         .unwrap();
         server.watched_files_changed();
         let eval = server.request(next_id, "notist/evalWidgets", json!({ "uri": doc_uri }));
-        let render = server.request(next_id + 1, "notist/renderDocument", json!({ "uri": doc_uri }));
+        let doc = server.request(next_id + 1, "notist/evaluateDocument", json!({ "uri": doc_uri }));
         next_id += 2;
 
-        let badge_html = eval["result"]["widgets"][0]["html"].as_str().unwrap();
-        let local_html = eval["result"]["widgets"][1]["html"].as_str().unwrap();
-        let render_html = render["result"]["html"].as_str().unwrap();
+        let eval_htmls = render_eval_widgets(&eval, "notes/main.md", None, None);
+        let badge_html = eval_htmls[0].as_deref().unwrap();
+        let local_html = eval_htmls[1].as_deref().unwrap();
+        let render_html = render_eval_doc_html(&doc, "notes/main.md", None);
         assert!(
             badge_html.contains(&pkg_marker),
             "full sync iter {i}: evalWidgets stale pkg/lib.not: {badge_html}"
@@ -3328,7 +3395,7 @@ fn did_change_watched_files_sync_barrier_eliminates_stale_eval_and_render_race()
         );
         assert!(
             render_html.contains(&pkg_marker) && render_html.contains(&local_marker),
-            "full sync iter {i}: renderDocument stale output: {render_html}"
+            "full sync iter {i}: evaluateDocument stale output: {render_html}"
         );
     }
 
@@ -3349,7 +3416,7 @@ fn did_change_watched_files_sync_barrier_eliminates_stale_eval_and_render_race()
         { "uri": fresh_uri, "type": 1 }
     ]));
     let eval_created = server.request(next_id, "notist/evalWidgets", json!({ "uri": doc_uri }));
-    let render_created = server.request(next_id + 1, "notist/renderDocument", json!({ "uri": doc_uri }));
+    let doc_created = server.request(next_id + 1, "notist/evaluateDocument", json!({ "uri": doc_uri }));
     next_id += 2;
 
     let fresh_comp = eval_created["result"]["components"]
@@ -3369,19 +3436,18 @@ fn did_change_watched_files_sync_barrier_eliminates_stale_eval_and_render_race()
         "expected fresh assetHash: {fresh_comp}"
     );
     let fresh_tag = fresh_comp["tag"].as_str().unwrap();
+    let eval_created_htmls = render_eval_widgets(&eval_created, "notes/main.md", None, None);
     assert!(
-        eval_created["result"]["widgets"][2]["html"]
-            .as_str()
+        eval_created_htmls[2]
+            .as_deref()
             .unwrap()
             .contains(&format!("<{fresh_tag}")),
-        "expected custom element tag after creation: {eval_created}"
+        "expected custom element tag after creation: {eval_created_htmls:?}"
     );
+    let doc_created_html = render_eval_doc_html(&doc_created, "notes/main.md", None);
     assert!(
-        render_created["result"]["html"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("<{fresh_tag}")),
-        "expected custom element tag in renderDocument after creation: {render_created}"
+        doc_created_html.contains(&format!("<{fresh_tag}")),
+        "expected custom element tag in evaluateDocument after creation: {doc_created_html}"
     );
 
     // Deleting the component entry immediately falls back to semantic component HTML and omits `assetHash`.
@@ -3428,15 +3494,24 @@ fn annotations_reach_widget_and_document_previews() {
         1,
         "#import \"grid\" as g\n\n@g.Center\n@g.Columns {}\n#[\n    A\n\n    B\n]\n",
     );
-    for (id, method) in [(2, "notist/evalWidgets"), (3, "notist/renderDocument")] {
-        let response = server.request(id, method, json!({"uri":uri}));
-        let value = response["result"].to_string();
-        assert!(
-            value.contains("notist-center notist-columns")
-                && value.contains("minmax(0,1fr) minmax(0,1fr)"),
-            "{method}: {response}"
-        );
-    }
+    let w_resp = server.request(2, "notist/evalWidgets", json!({"uri": uri}));
+    let w_html = render_eval_widgets(&w_resp, "preview.md", None, None)
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        w_html.contains("notist-center notist-columns")
+            && w_html.contains("minmax(0,1fr) minmax(0,1fr)"),
+        "notist/evalWidgets: {w_html}"
+    );
+    let d_resp = server.request(3, "notist/evaluateDocument", json!({"uri": uri}));
+    let d_html = render_eval_doc_html(&d_resp, "preview.md", None);
+    assert!(
+        d_html.contains("notist-center notist-columns")
+            && d_html.contains("minmax(0,1fr) minmax(0,1fr)"),
+        "notist/evaluateDocument: {d_html}"
+    );
 }
 
 #[test]
@@ -4125,17 +4200,17 @@ fn lsp_eval_widgets_and_render_document_render_video_embeds() {
     let eval_resp = server.request(
         10,
         "notist/evalWidgets",
-        json!({
-            "uri": doc_uri,
-            "render": {
-                "assetBaseUrl": "celestite-file://workspace/"
-            }
-        }),
+        json!({ "uri": doc_uri }),
     );
-    let widgets = eval_resp["result"]["widgets"].as_array().unwrap();
+    let widgets = render_eval_widgets(
+        &eval_resp,
+        "docs/note.md",
+        Some("celestite-file://workspace/"),
+        None,
+    );
     assert_eq!(widgets.len(), 4, "widgets: {widgets:?}");
 
-    let w0 = widgets[0]["html"].as_str().unwrap();
+    let w0 = widgets[0].as_deref().unwrap();
     assert_eq!(
         w0,
         r#"<video controls preload="metadata" playsinline src="celestite-file://workspace/docs/video/demo.mp4" data-notist-src="video/demo.mp4" data-notist-asset="docs/video/demo.mp4"></video>"#
@@ -4144,40 +4219,35 @@ fn lsp_eval_widgets_and_render_document_render_video_embeds() {
     assert!(!w0.contains("decoding="));
     assert!(!w0.contains("aria-label="));
 
-    let w1 = widgets[1]["html"].as_str().unwrap();
+    let w1 = widgets[1].as_deref().unwrap();
     assert_eq!(
         w1,
         r#"<video controls preload="metadata" playsinline src="celestite-file://workspace/docs/video/clip.WEBM" data-notist-src="video/clip.WEBM?v=1#t=2" data-notist-asset="docs/video/clip.WEBM" aria-label="Demo &quot;A&quot; &amp; B"></video>"#
     );
 
-    let w2 = widgets[2]["html"].as_str().unwrap();
+    let w2 = widgets[2].as_deref().unwrap();
     assert_eq!(
         w2,
         r#"<video controls preload="metadata" playsinline src="https://example.com/reel.mp4#t=3" data-notist-src="https://example.com/reel.mp4#t=3" aria-label="Remote"></video>"#
     );
     assert!(!w2.contains("data-notist-asset="));
 
-    let w3 = widgets[3]["html"].as_str().unwrap();
+    let w3 = widgets[3].as_deref().unwrap();
     assert_eq!(
         w3,
         r#"<img src="celestite-file://workspace/docs/images/pic.png" alt="Pic" data-notist-src="images/pic.png" data-notist-asset="docs/images/pic.png" loading="lazy" decoding="async">"#
     );
 
-    let render_resp = server.request(
+    let doc_resp = server.request(
         11,
-        "notist/renderDocument",
-        json!({
-            "uri": doc_uri,
-            "render": {
-                "assetBaseUrl": "celestite-file://workspace/"
-            }
-        }),
+        "notist/evaluateDocument",
+        json!({ "uri": doc_uri }),
     );
-    let html = render_resp["result"]["html"].as_str().unwrap();
-    assert!(html.contains(w0), "renderDocument missing w0: {html}");
-    assert!(html.contains(w1), "renderDocument missing w1: {html}");
-    assert!(html.contains(w2), "renderDocument missing w2: {html}");
-    assert!(html.contains(w3), "renderDocument missing w3: {html}");
+    let html = render_eval_doc_html(&doc_resp, "docs/note.md", Some("celestite-file://workspace/"));
+    assert!(html.contains(w0), "evaluateDocument missing w0: {html}");
+    assert!(html.contains(w1), "evaluateDocument missing w1: {html}");
+    assert!(html.contains(w2), "evaluateDocument missing w2: {html}");
+    assert!(html.contains(w3), "evaluateDocument missing w3: {html}");
 }
 
 #[test]
@@ -4289,17 +4359,17 @@ fn missing(name: String) -> Block;
         let diags = server.open(&doc_uri, 1, doc_src);
         assert_eq!(diags["params"]["diagnostics"], json!([]));
 
-        let render_req = json!({
-            "uri": doc_uri,
-            "render": { "assetBaseUrl": "celestite-file://workspace/" }
-        });
-        let eval_resp = server.request(10, "notist/evalWidgets", render_req.clone());
-        let render_resp = server.request(11, "notist/renderDocument", render_req);
+        let eval_req = json!({ "uri": doc_uri });
+        let eval_resp = server.request(10, "notist/evalWidgets", eval_req.clone());
+        let doc_resp = server.request(11, "notist/evaluateDocument", eval_req);
 
-        for (label, resp) in [("evalWidgets", &eval_resp), ("renderDocument", &render_resp)] {
-            let comps = resp["result"]["components"]
+        for (label, comps_val) in [
+            ("evalWidgets", &eval_resp["result"]["components"]),
+            ("evaluateDocument", &doc_resp["result"]["manifest"]["components"]),
+        ] {
+            let comps = comps_val
                 .as_array()
-                .unwrap_or_else(|| panic!("{label}: missing components: {resp}"));
+                .unwrap_or_else(|| panic!("{label}: missing components"));
 
             // Local relative component: `entryPath` and `scriptCandidates` carry `book/` prefix.
             let example = comps
@@ -4351,7 +4421,7 @@ fn missing(name: String) -> Block;
             );
         }
 
-        // Verify `assetHash` matches between evalWidgets and renderDocument, and updates on helper edit.
+        // Verify `assetHash` matches between evalWidgets and evaluateDocument, and updates on helper edit.
         let initial_hash = eval_resp["result"]["components"]
             .as_array()
             .unwrap()
@@ -4361,7 +4431,7 @@ fn missing(name: String) -> Block;
             .as_str()
             .unwrap()
             .to_owned();
-        let render_hash = render_resp["result"]["components"]
+        let doc_hash = doc_resp["result"]["manifest"]["components"]
             .as_array()
             .unwrap()
             .iter()
@@ -4369,55 +4439,62 @@ fn missing(name: String) -> Block;
             .unwrap()["assetHash"]
             .as_str()
             .unwrap();
-        assert_eq!(initial_hash, render_hash);
+        assert_eq!(initial_hash, doc_hash);
 
-        // Verify rendered HTML in both `renderDocument` and `evalWidgets` has `book/` prefix for
+        // Verify rendered HTML in both `evaluateDocument` and `evalWidgets` has `book/` prefix for
         // markdown image, markdown video, `ImagePath`, and component `Path` prop.
-        let html = render_resp["result"]["html"].as_str().unwrap();
+        let html = render_eval_doc_html(
+            &doc_resp,
+            "understand/demo.md",
+            Some("celestite-file://workspace/"),
+        );
         assert!(
             html.contains(
                 r#"src="celestite-file://workspace/book/understand/assets/diagram.png""#
             ),
-            "renderDocument image missing book/ prefix: {html}"
+            "evaluateDocument image missing book/ prefix: {html}"
         );
         assert!(
             html.contains(r#"data-notist-asset="book/understand/assets/diagram.png""#),
-            "renderDocument image data-notist-asset missing book/ prefix: {html}"
+            "evaluateDocument image data-notist-asset missing book/ prefix: {html}"
         );
         assert!(
             html.contains(
                 r#"src="celestite-file://workspace/book/understand/assets/clip.mp4""#
             ),
-            "renderDocument video missing book/ prefix: {html}"
+            "evaluateDocument video missing book/ prefix: {html}"
         );
         assert!(
             html.contains(r#"data-notist-asset="book/understand/assets/clip.mp4""#),
-            "renderDocument video data-notist-asset missing book/ prefix: {html}"
+            "evaluateDocument video data-notist-asset missing book/ prefix: {html}"
         );
         assert!(
             html.contains(r#"notist-data="celestite-file://workspace/book/shared/data.json""#),
-            "renderDocument Path prop missing book/ prefix: {html}"
+            "evaluateDocument Path prop missing book/ prefix: {html}"
         );
         assert!(
             html.contains(
                 r#"<img src="celestite-file://workspace/book/understand/assets/diagram.png" alt="Typed""#
             ),
-            "renderDocument ImagePath missing book/ prefix: {html}"
+            "evaluateDocument ImagePath missing book/ prefix: {html}"
         );
         assert!(
             html.contains(
                 r#"href="celestite-file://workspace/book/shared/data.json""#
             ),
-            "renderDocument LinkPath missing book/ prefix: {html}"
+            "evaluateDocument LinkPath missing book/ prefix: {html}"
         );
 
-        let widgets_html: String = eval_resp["result"]["widgets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|w| w["html"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let widgets_html = render_eval_widgets(
+            &eval_resp,
+            "understand/demo.md",
+            Some("celestite-file://workspace/"),
+            None,
+        )
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
         assert!(
             widgets_html.contains(
                 r#"src="celestite-file://workspace/book/understand/assets/diagram.png""#
@@ -4437,7 +4514,7 @@ fn missing(name: String) -> Block;
         );
 
         // Verify package asset still reads cleanly via `notist/readPackageAsset`.
-        let tree_entry = render_resp["result"]["components"]
+        let tree_entry = doc_resp["result"]["manifest"]["components"]
             .as_array()
             .unwrap()
             .iter()
@@ -4461,13 +4538,10 @@ fn missing(name: String) -> Block;
         .unwrap();
         let updated = server.request(
             13,
-            "notist/renderDocument",
-            json!({
-                "uri": doc_uri,
-                "render": { "assetBaseUrl": "celestite-file://workspace/" }
-            }),
+            "notist/evaluateDocument",
+            json!({ "uri": doc_uri }),
         );
-        let updated_hash = updated["result"]["components"]
+        let updated_hash = updated["result"]["manifest"]["components"]
             .as_array()
             .unwrap()
             .iter()
@@ -4488,15 +4562,12 @@ fn missing(name: String) -> Block;
         let diags = server.open(&doc_uri, 1, doc_src);
         assert_eq!(diags["params"]["diagnostics"], json!([]));
 
-        let render_resp = server.request(
+        let doc_resp = server.request(
             20,
-            "notist/renderDocument",
-            json!({
-                "uri": doc_uri,
-                "render": { "assetBaseUrl": "celestite-file://workspace/" }
-            }),
+            "notist/evaluateDocument",
+            json!({ "uri": doc_uri }),
         );
-        let comps = render_resp["result"]["components"].as_array().unwrap();
+        let comps = doc_resp["result"]["manifest"]["components"].as_array().unwrap();
         let example = comps.iter().find(|c| c["name"] == "example").unwrap();
         assert_eq!(example["entryPath"], "_components/ranim/example/index.js");
         assert_eq!(
@@ -4513,7 +4584,11 @@ fn missing(name: String) -> Block;
                 && tree_entry.ends_with("/components/item_tree/index.js")
         );
 
-        let html = render_resp["result"]["html"].as_str().unwrap();
+        let html = render_eval_doc_html(
+            &doc_resp,
+            "understand/demo.md",
+            Some("celestite-file://workspace/"),
+        );
         assert!(
             html.contains(r#"src="celestite-file://workspace/understand/assets/diagram.png""#),
             "single-package image should not have book/ prefix: {html}"
@@ -4615,17 +4690,17 @@ fn lsp_eval_widgets_and_render_document_render_audio_embeds() {
     let eval_resp = server.request(
         10,
         "notist/evalWidgets",
-        json!({
-            "uri": doc_uri,
-            "render": {
-                "assetBaseUrl": "celestite-file://workspace/"
-            }
-        }),
+        json!({ "uri": doc_uri }),
     );
-    let widgets = eval_resp["result"]["widgets"].as_array().unwrap();
+    let widgets = render_eval_widgets(
+        &eval_resp,
+        "docs/note.md",
+        Some("celestite-file://workspace/"),
+        None,
+    );
     assert_eq!(widgets.len(), 5, "widgets: {widgets:?}");
 
-    let w0 = widgets[0]["html"].as_str().unwrap();
+    let w0 = widgets[0].as_deref().unwrap();
     assert_eq!(
         w0,
         r#"<audio controls preload="metadata" src="celestite-file://workspace/docs/audio/voice.wav" data-notist-src="audio/voice.wav" data-notist-asset="docs/audio/voice.wav"></audio>"#
@@ -4635,7 +4710,7 @@ fn lsp_eval_widgets_and_render_document_render_audio_embeds() {
     assert!(!w0.contains("playsinline"));
     assert!(!w0.contains("aria-label="));
 
-    let w1 = widgets[1]["html"].as_str().unwrap();
+    let w1 = widgets[1].as_deref().unwrap();
     assert_eq!(
         w1,
         r#"<audio controls preload="metadata" src="celestite-file://workspace/docs/audio/CLIP.MP3" data-notist-src="audio/CLIP.MP3?v=1#t=2" data-notist-asset="docs/audio/CLIP.MP3" aria-label="Track &quot;A&quot; &amp; B"></audio>"#
@@ -4643,41 +4718,36 @@ fn lsp_eval_widgets_and_render_document_render_audio_embeds() {
     assert!(!w1.contains("loading="));
     assert!(!w1.contains("decoding="));
 
-    let w2 = widgets[2]["html"].as_str().unwrap();
+    let w2 = widgets[2].as_deref().unwrap();
     assert_eq!(
         w2,
         r#"<audio controls preload="metadata" src="https://example.com/podcast.opus#t=3" data-notist-src="https://example.com/podcast.opus#t=3" aria-label="Remote"></audio>"#
     );
     assert!(!w2.contains("data-notist-asset="));
 
-    let w3 = widgets[3]["html"].as_str().unwrap();
+    let w3 = widgets[3].as_deref().unwrap();
     assert_eq!(
         w3,
         r#"<video controls preload="metadata" playsinline src="celestite-file://workspace/docs/video/demo.mp4" data-notist-src="video/demo.mp4" data-notist-asset="docs/video/demo.mp4" aria-label="Video"></video>"#
     );
 
-    let w4 = widgets[4]["html"].as_str().unwrap();
+    let w4 = widgets[4].as_deref().unwrap();
     assert_eq!(
         w4,
         r#"<img src="celestite-file://workspace/docs/images/pic.png" alt="Pic" data-notist-src="images/pic.png" data-notist-asset="docs/images/pic.png" loading="lazy" decoding="async">"#
     );
 
-    let render_resp = server.request(
+    let doc_resp = server.request(
         11,
-        "notist/renderDocument",
-        json!({
-            "uri": doc_uri,
-            "render": {
-                "assetBaseUrl": "celestite-file://workspace/"
-            }
-        }),
+        "notist/evaluateDocument",
+        json!({ "uri": doc_uri }),
     );
-    let html = render_resp["result"]["html"].as_str().unwrap();
-    assert!(html.contains(w0), "renderDocument missing w0: {html}");
-    assert!(html.contains(w1), "renderDocument missing w1: {html}");
-    assert!(html.contains(w2), "renderDocument missing w2: {html}");
-    assert!(html.contains(w3), "renderDocument missing w3: {html}");
-    assert!(html.contains(w4), "renderDocument missing w4: {html}");
+    let html = render_eval_doc_html(&doc_resp, "docs/note.md", Some("celestite-file://workspace/"));
+    assert!(html.contains(w0), "evaluateDocument missing w0: {html}");
+    assert!(html.contains(w1), "evaluateDocument missing w1: {html}");
+    assert!(html.contains(w2), "evaluateDocument missing w2: {html}");
+    assert!(html.contains(w3), "evaluateDocument missing w3: {html}");
+    assert!(html.contains(w4), "evaluateDocument missing w4: {html}");
 }
 
 #[test]
@@ -4730,34 +4800,34 @@ fn lsp_workspace_member_audio_embed_keeps_prefix_and_package_audio_mime() {
     let diags = server.open(&doc_uri, 1, doc_src);
     assert_eq!(diags["params"]["diagnostics"], json!([]));
 
-    let req = json!({
-        "uri": doc_uri,
-        "render": { "assetBaseUrl": "celestite-file://workspace/" }
-    });
+    let req = json!({ "uri": doc_uri });
     let eval_resp = server.request(10, "notist/evalWidgets", req.clone());
-    let render_resp = server.request(11, "notist/renderDocument", req);
+    let doc_resp = server.request(11, "notist/evaluateDocument", req);
 
     let expected_local = r#"<audio controls preload="metadata" src="celestite-file://workspace/book/notes/audio/VOICE.WAV" data-notist-src="audio/VOICE.WAV?v=1#t=2" data-notist-asset="book/notes/audio/VOICE.WAV" aria-label="Voice"></audio>"#;
-    let widgets_html: String = eval_resp["result"]["widgets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|w| w["html"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let widgets_html = render_eval_widgets(
+        &eval_resp,
+        "notes/demo.md",
+        Some("celestite-file://workspace/"),
+        None,
+    )
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
     assert!(
         widgets_html.contains(expected_local),
         "evalWidgets missing prefixed audio: {widgets_html}"
     );
-    let html = render_resp["result"]["html"].as_str().unwrap();
+    let html = render_eval_doc_html(&doc_resp, "notes/demo.md", Some("celestite-file://workspace/"));
     assert!(
         html.contains(expected_local),
-        "renderDocument missing prefixed audio: {html}"
+        "evaluateDocument missing prefixed audio: {html}"
     );
     assert!(
         html.contains(r#"<audio controls preload="metadata" src="celestite-file://workspace/_notist/pkgs/"#)
             && html.contains(r#"/assets/jingle.opus" aria-label="Jingle"></audio>"#),
-        "renderDocument missing package ImagePath audio: {html}"
+        "evaluateDocument missing package ImagePath audio: {html}"
     );
 
     // Extract the package asset path and verify `notist/readPackageAsset` reports `audio/opus`.
@@ -4917,50 +4987,52 @@ See [[target#custom-anchor|Target Anchor]] and #ui.logo().
     assert!(transient["result"]["version"].is_null());
     assert_eq!(transient["result"]["title"], json!("Transient Title"));
 
-    // 4. `notist/evalWidgets` with `format: "ir"` returns per-slot wire IR + merged manifest,
-    //    while default `format: "html"` stays 100% compatible.
-    let widgets_ir = server.request(
-        24,
-        "notist/evalWidgets",
-        json!({ "uri": doc_uri, "format": "ir" }),
-    );
-    let wir = &widgets_ir["result"];
-    assert_eq!(wir["version"], json!(1));
-    assert_eq!(wir["irVersion"], json!(1));
-    assert!(wir["manifest"].is_object(), "{wir}");
-    let ir_slots = wir["widgets"].as_array().unwrap();
-    assert!(!ir_slots.is_empty());
-    assert!(ir_slots.iter().all(|w| w["html"].is_null()));
-    assert!(
-        ir_slots
-            .iter()
-            .any(|w| w["ir"]["level"] == "inline" && w["ir"]["value"]["kind"] == "imagePath"),
-        "ir_slots: {ir_slots:?}"
-    );
-    assert!(
-        ir_slots
-            .iter()
-            .any(|w| w["ir"]["level"] == "block" && w["ir"]["value"]["kind"] == "custom"),
-        "ir_slots: {ir_slots:?}"
-    );
+    // 4. `notist/evalWidgets` always returns per-slot wire IR + merged manifest,
+    //    both with no extra fields and when legacy clients pass optional `format: "ir"`.
+    for (req_id, params) in [
+        (24, json!({ "uri": doc_uri, "format": "ir" })),
+        (25, json!({ "uri": doc_uri })),
+    ] {
+        let widgets_ir = server.request(req_id, "notist/evalWidgets", params);
+        let wir = &widgets_ir["result"];
+        assert_eq!(wir["version"], json!(1));
+        assert_eq!(wir["irVersion"], json!(1));
+        assert!(wir["manifest"].is_object(), "{wir}");
+        let ir_slots = wir["widgets"].as_array().unwrap();
+        assert!(!ir_slots.is_empty());
+        assert!(ir_slots.iter().all(|w| w.get("html").is_none()));
+        assert!(
+            ir_slots
+                .iter()
+                .any(|w| w["ir"]["level"] == "inline" && w["ir"]["value"]["kind"] == "imagePath"),
+            "ir_slots: {ir_slots:?}"
+        );
+        assert!(
+            ir_slots
+                .iter()
+                .any(|w| w["ir"]["level"] == "block" && w["ir"]["value"]["kind"] == "custom"),
+            "ir_slots: {ir_slots:?}"
+        );
+        let rendered_slots = render_eval_widgets(
+            &widgets_ir,
+            "docs/page.md",
+            Some("celestite-file:///ws"),
+            None,
+        );
+        assert!(
+            rendered_slots
+                .iter()
+                .flatten()
+                .any(|h| h.contains("<img") && h.contains("assets/logo.svg")),
+            "rendered_slots: {rendered_slots:?}"
+        );
+    }
 
-    let widgets_html = server.request(
-        25,
-        "notist/evalWidgets",
-        json!({
-            "uri": doc_uri,
-            "render": { "assetBaseUrl": "celestite-file:///ws" }
-        }),
-    );
-    let whtml = &widgets_html["result"];
-    assert!(whtml["irVersion"].is_null());
-    assert!(whtml["manifest"].is_null());
-    assert!(
-        whtml["widgets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["html"].as_str().is_some_and(|h| h.contains("<img"))),
-        "whtml: {whtml}"
+    // 5. Removed `notist/renderDocument` returns JSON-RPC Method Not Found (-32601).
+    let removed = server.request(26, "notist/renderDocument", json!({ "uri": doc_uri }));
+    assert_eq!(
+        removed["error"]["code"],
+        json!(-32601),
+        "expected Method Not Found for removed notist/renderDocument: {removed}"
     );
 }

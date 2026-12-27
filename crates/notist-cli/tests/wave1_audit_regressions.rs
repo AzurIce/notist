@@ -417,7 +417,7 @@ to = "pb.target_p2p"
     let site_body = std::fs::read_to_string(site_out.path().join("index.html")).unwrap();
     assert!(site_body.contains(expected), "site body: {site_body}");
 
-    // 4. `notist lsp` (`notist/renderDocument`)
+    // 4. `notist lsp` (`notist/evaluateDocument` + `notist-html-wasm`)
     let mut child = Command::new(env!("CARGO_BIN_EXE_notist"))
         .current_dir(root)
         .args(["lsp"])
@@ -470,20 +470,30 @@ to = "pb.target_p2p"
         &serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,
-            "method": "notist/renderDocument",
+            "method": "notist/evaluateDocument",
             "params": { "uri": doc_uri }
         }),
     );
-    let render_resp = loop {
+    let eval_resp = loop {
         let msg = lsp_recv(&mut stdout);
         if msg.get("id") == Some(&serde_json::json!(2)) {
             break msg;
         }
     };
-    let lsp_html = render_resp["result"]["html"].as_str().unwrap_or("");
+    let ir_json = serde_json::to_string(&eval_resp["result"]["ir"]).unwrap();
+    let opts_json = serde_json::json!({
+        "preset": "preview",
+        "docPath": "content/index.md",
+        "manifest": eval_resp["result"]["manifest"],
+    })
+    .to_string();
+    let rendered: serde_json::Value =
+        serde_json::from_str(&notist_html_wasm::render_document_core(&ir_json, &opts_json).unwrap())
+            .unwrap();
+    let lsp_html = rendered["html"].as_str().unwrap_or("");
     assert!(
         lsp_html.contains(expected),
-        "LSP renderDocument must apply all 4 replacement directions, got: {render_resp}"
+        "LSP evaluateDocument + notist-html-wasm must apply all 4 replacement directions, got: {eval_resp} -> {lsp_html}"
     );
     let _ = child.kill();
     let _ = child.wait();

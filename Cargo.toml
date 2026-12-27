@@ -12,9 +12,17 @@ members = [
     "crates/notist-core",
     "crates/notist-observe",
     "crates/notist-html",
+    "crates/notist-html-wasm",
     "crates/notist-ssg",
     "crates/notist-cli",
 ]
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
 
 [features]
 default = ["fs", "parallel"]

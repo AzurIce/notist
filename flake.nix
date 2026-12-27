@@ -94,6 +94,9 @@
           };
           devShells.default = craneLib.devShell {
             packages = with pkgs; [
+              binaryen
+              brotli
+              bun
               cargo-edit
               just
               samply

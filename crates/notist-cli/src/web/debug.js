@@ -655,8 +655,15 @@
       };
     }
     if (variant === "List") {
-      const items = (body.items || []).map((blocks, i) => {
-        if (blocks.length === 1) {
+      const items = (body.items || []).map((item, i) => {
+        const blocks = Array.isArray(item) ? item : item?.blocks || [];
+        const itemAttrs = Array.isArray(item?.attrs) ? item.attrs : [];
+        const itemAttrBadges = itemAttrs.map(astAttrBadge);
+        const itemAttrChildren = itemAttrs.length
+          ? [{ kind: "@attrs", kindStyle: "muted", summary: [{ text: `${itemAttrs.length}`, cls: "ir-meta" }], children: itemAttrs.map(adaptAstAttrNode) }]
+          : [];
+        const itemSpan = item?.span || null;
+        if (blocks.length === 1 && itemAttrs.length === 0) {
           const single = adaptAstBlock(blocks[0]);
           single.key = `[${i}]`;
           return single;
@@ -664,7 +671,9 @@
         return {
           kind: `Item[${i}]`,
           kindStyle: "muted",
-          children: blocks.map((b) => adaptAstBlock(b)),
+          attrs: itemAttrBadges,
+          span: itemSpan,
+          children: [...itemAttrChildren, ...blocks.map((b) => adaptAstBlock(b))],
         };
       });
       return {
@@ -1747,6 +1756,17 @@
           ...attrChildren,
           ...(items || []).map((it, i) => adaptEvalBlock(it, undefined, `[${i}]`)),
         ],
+      };
+    }
+    if ("ListItem" in k) {
+      return {
+        key,
+        kind: "ListItem",
+        kindStyle: "block",
+        attrs: attrBadges,
+        span,
+        blockIndex,
+        children: [...attrChildren, ...adaptEvalChildren(k.ListItem)],
       };
     }
     if ("Table" in k) {

@@ -31,6 +31,7 @@ pub enum BuiltinFn {
     Quote,
     Divider,
     List,
+    ListItem,
     Table,
     Div,
     Section,
@@ -108,6 +109,7 @@ impl DeclId {
     pub(crate) const NOTIST_READ_TEXT: Self = Self { module: ModuleId::NOTIST, index: 23 };
     pub(crate) const NOTIST_PANIC: Self = Self { module: ModuleId::NOTIST, index: 24 };
     pub(crate) const NOTIST_DATA: Self = Self { module: ModuleId::NOTIST, index: 25 };
+    pub(crate) const NOTIST_LIST_ITEM: Self = Self { module: ModuleId::NOTIST, index: 26 };
 }
 
 pub(crate) struct NotistBuiltins {
@@ -166,6 +168,7 @@ pub(crate) fn notist_direct_builtin(index: usize, type_args: &[Type]) -> Option<
         23 => BuiltinFn::ReadText,
         24 => BuiltinFn::Panic,
         25 => return None,
+        26 => BuiltinFn::ListItem,
         _ => return None,
     })
 }
@@ -592,6 +595,18 @@ fn build_notist_builtins() -> NotistBuiltins {
                 Param("T".into()),
                 Span::DUMMY,
             ),
+        },
+        Spec {
+            id: DeclId::NOTIST_LIST_ITEM,
+            name: "list_item",
+            display_sig: "fn list_item[body: Block] -> Block",
+            type_params: vec![],
+            type_param_defaults: vec![],
+            params: vec![],
+            default_slot: Some(Block),
+            returns: Block,
+            where_clause: None,
+            body: mono_body(BuiltinFn::ListItem, 1),
         },
     ];
 

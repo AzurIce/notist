@@ -76,3 +76,54 @@ fn native_highlighter_covers_struct_data_and_nextgen_annotations() {
     assert!(highlighted_doc.contains("z-support z-type\">Tag<"), "{highlighted_doc}");
     assert!(highlighted_doc.contains("z-support z-type\">Agent<"), "{highlighted_doc}");
 }
+
+#[test]
+fn html_list_item_attrs_project_directly_onto_li_and_sync_visible_ids() {
+    let doc = r#"
+@{ id: "li-single", class: "hi", data-role: "step" }
+- Single item
+@{ id: "li-multi", class: "group" }
+- Multi lead
+  - Child item
+- @{ id: "inner-compact-p" }
+  Compact inner paragraph
+
+# li-single
+"#;
+    let project = check_project(&[("index.md", doc)]).expect("checks");
+    let block = project.eval_document("index.md").expect("evaluates").sectionize();
+    let html = render_document(&block);
+
+    // Single-block and multi-block ListItem attrs both project directly onto `<li>`
+    // without inserting a wrapper `<div>` inside `<li>`.
+    assert!(
+        html.contains(r#"<li id="li-single" class="hi" data-role="step">Single item</li>"#),
+        "unexpected single li HTML: {html}"
+    );
+    assert!(
+        html.contains(r#"<li id="li-multi" class="group"><p>Multi lead</p><ul><li>Child item</li></ul></li>"#),
+        "unexpected multi li HTML (must not wrap in extra div): {html}"
+    );
+    assert!(
+        !html.contains("inner-compact-p"),
+        "compact inner Paragraph id must stay transparent: {html}"
+    );
+
+    // Visible anchor collection matches HTML output and disambiguates `# li-single` to `li-single-2`.
+    let visible = notist_html::collect_visible_anchors(&block);
+    assert!(visible.all_ids.contains("li-single"));
+    assert!(visible.all_ids.contains("li-multi"));
+    assert!(!visible.all_ids.contains("inner-compact-p"));
+    assert_eq!(visible.headings[0].id, "li-single-2");
+
+    // IDE static anchor analysis also recognizes `ListItem` explicit ids consistently.
+    let analysis = notist_core::ide::WorkspaceAnalysis::analyze(&[("index.md", doc)]);
+    let summary = notist_core::ide::extract_document_summary(
+        "index.md",
+        &notist_core::parse_markdown_document(doc).program.root,
+    );
+    assert!(analysis.diagnostics().is_empty(), "{:?}", analysis.diagnostics());
+    assert!(summary.anchors.contains_key("li-single"));
+    assert!(summary.anchors.contains_key("li-multi"));
+    assert!(!summary.anchors.contains_key("inner-compact-p"));
+}

@@ -212,8 +212,12 @@ fn chapter_list(list: &Block, errors: &mut Vec<Diagnostic>) -> Vec<Entry> {
 
 fn entry(item: &Block, errors: &mut Vec<Diagnostic>) -> Option<Entry> {
     let item_span = to_range(item.node().span);
+    let body = match &item.node().kind {
+        BlockKind::ListItem(body) => body,
+        _ => item,
+    };
     let mut parts: Vec<&Block> = Vec::new();
-    flatten(item, &mut parts);
+    flatten(body, &mut parts);
 
     let mut label_block: Option<&Block> = None;
     let mut nested: Option<&Block> = None;
@@ -243,6 +247,7 @@ fn entry(item: &Block, errors: &mut Vec<Diagnostic>) -> Option<Entry> {
         .find(|child| !is_blank_inline(child));
     let collapsed_id = crate::book_collapsed_type_id();
     let collapsed = item.node().attrs.has_typed(&collapsed_id)
+        || body.node().attrs.has_typed(&collapsed_id)
         || label_node.node().attrs.has_typed(&collapsed_id)
         || first_non_blank
             .as_ref()

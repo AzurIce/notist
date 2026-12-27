@@ -814,6 +814,7 @@ pub enum BlockKind {
     Callout { kind: Arc<str>, body: Block },
     CodeBlock { lang: Arc<str>, text: Arc<str> },
     List { ordered: bool, start: u64, items: Arc<[Block]> },
+    ListItem(Block),
     Quote(Block),
     Divider,
     Table {
@@ -934,6 +935,7 @@ impl Block {
             }
             BlockKind::Document(body)
             | BlockKind::Callout { body, .. }
+            | BlockKind::ListItem(body)
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => {
@@ -989,6 +991,7 @@ impl Block {
             BlockKind::Heading { level, title } => out.push((*level, title.plain_text())),
             BlockKind::Document(body)
             | BlockKind::Callout { body, .. }
+            | BlockKind::ListItem(body)
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => body.collect_headings(out),
@@ -1035,6 +1038,7 @@ impl Block {
             }
             BlockKind::Document(body)
             | BlockKind::Callout { body, .. }
+            | BlockKind::ListItem(body)
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => body.collect_links(out),
@@ -1087,6 +1091,7 @@ impl Block {
             }
             BlockKind::Document(body)
             | BlockKind::Callout { body, .. }
+            | BlockKind::ListItem(body)
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => body.collect_images(out),
@@ -1142,6 +1147,7 @@ impl Block {
                 inline.collect_ids(out);
             }
             BlockKind::Callout { body, .. }
+            | BlockKind::ListItem(body)
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => body.collect_ids(out),
@@ -1367,6 +1373,18 @@ impl Block {
                     self.clone()
                 }
             }
+            BlockKind::ListItem(body) => {
+                let rewritten = body.rewrite_inlines(f)?;
+                if rewritten.ptr_eq(body) {
+                    self.clone()
+                } else {
+                    Block::new(
+                        BlockKind::ListItem(rewritten),
+                        self.0.attrs.clone(),
+                        self.0.span,
+                    )
+                }
+            }
             BlockKind::Quote(body) => {
                 let rewritten = body.rewrite_inlines(f)?;
                 if rewritten.ptr_eq(body) {
@@ -1559,6 +1577,18 @@ impl Block {
                     self.clone()
                 }
             }
+            BlockKind::ListItem(body) => {
+                let rewritten = body.rewrite_blocks(f)?;
+                if rewritten.ptr_eq(body) {
+                    self.clone()
+                } else {
+                    Block::new(
+                        BlockKind::ListItem(rewritten),
+                        self.0.attrs.clone(),
+                        self.0.span,
+                    )
+                }
+            }
             BlockKind::Quote(body) => {
                 let rewritten = body.rewrite_blocks(f)?;
                 if rewritten.ptr_eq(body) {
@@ -1729,6 +1759,7 @@ impl fmt::Display for Block {
                 }
                 write!(f, "]")
             }
+            BlockKind::ListItem(body) => write!(f, "ListItem({body})"),
             BlockKind::Quote(body) => write!(f, "Quote({body})"),
             BlockKind::Divider => write!(f, "Divider"),
             BlockKind::Table { headers, rows, .. } => {

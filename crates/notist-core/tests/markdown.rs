@@ -103,7 +103,10 @@ fn markdown_supports_inline_and_block_attrs_plus_mid_doc_import_and_ide_analysis
     let BlockKind::List { items, .. } = &children[1].node().kind else {
         panic!("expected list");
     };
-    let BlockKind::Fragment(item_blocks) = &items[0].node().kind else {
+    let BlockKind::ListItem(item_body) = &items[0].node().kind else {
+        panic!("expected list item");
+    };
+    let BlockKind::Fragment(item_blocks) = &item_body.node().kind else {
         panic!("expected item fragment");
     };
     let BlockKind::Paragraph(label) = &item_blocks[0].node().kind else {
@@ -587,4 +590,247 @@ fn markdown_obsidian_comments_unclosed_behavior() {
     let proj = notist_core::check_parsed_modules(&[("c.md", &parsed.program.root)]).unwrap();
     let doc = proj.eval_document("c.md").unwrap();
     assert!(!doc.plain_text().contains("%%"));
+}
+
+#[test]
+fn markdown_list_item_attrs_leading_interleaved_nested_and_distinguished_from_inner_block() {
+    let timeline = r#"
+struct Stack;
+struct Time {
+    at: String = "",
+    duration: String = "",
+}
+"#;
+    let md = r#"
+#import "./tl.not": Stack, Time
+
+@Stack
+- a
+- b
+
+---
+
+- first
+@Time { at: "+0.6s" }
+- second
+
+---
+
+@Stack
+- parent
+  - c1
+  @Time { at: "+0.6s" }
+  - c2
+
+---
+
+@Stack
+- item-level
+  - sub1
+
+---
+
+- @Time { duration: "2s" }
+  inner-block
+  - sub2
+
+---
+
+- parent-ambig
+  @Stack
+  - child-gets-stack
+  - child-sibling
+"#;
+
+    let project = notist_core::check_project(&[("tl.not", timeline), ("doc.md", md)])
+        .expect("list item attrs document should check");
+    let doc = project.eval_document("doc.md").expect("evaluates");
+    let stack_id = notist_core::TypeId::new("tl.not", "Stack");
+    let time_id = notist_core::TypeId::new("tl.not", "Time");
+
+    let BlockKind::Fragment(raw_children) = &doc.doc_body().node().kind else {
+        panic!("expected root fragment");
+    };
+    let children: Vec<_> = raw_children
+        .iter()
+        .filter(|b| !matches!(b.node().kind, BlockKind::Divider))
+        .collect();
+    assert_eq!(children.len(), 6, "expected 6 top-level lists: {children:?}");
+
+    // 1. Leading `@Stack` before `- a\n- b` attaches to items[0], leaving List.attrs empty.
+    let BlockKind::List { items, .. } = &children[0].node().kind else {
+        panic!("expected list 0");
+    };
+    assert!(children[0].node().attrs.is_empty(), "List.attrs must be empty");
+    assert_eq!(items.len(), 2);
+    assert!(matches!(items[0].node().kind, BlockKind::ListItem(_)));
+    assert!(items[0].node().attrs.has_typed(&stack_id));
+    assert!(items[1].node().attrs.is_empty());
+    // List span covers leading `@Stack`.
+    let list0_src = &md[children[0].node().span.start as usize..children[0].node().span.end as usize];
+    assert!(list0_src.starts_with("@Stack"), "list0 span should cover leading @Stack: {list0_src:?}");
+
+    // 2. Interleaved `@Time` merges into a single List and attaches to items[1].
+    let BlockKind::List { items, .. } = &children[1].node().kind else {
+        panic!("expected list 1");
+    };
+    assert!(children[1].node().attrs.is_empty());
+    assert_eq!(items.len(), 2, "interleaved @Time must not split same-marker list");
+    assert!(items[0].node().attrs.is_empty());
+    assert!(items[1].node().attrs.has_typed(&time_id));
+
+    // 3. Nested list: outer item has `@Stack`, inner list merges `- c1` and `@Time\n- c2`.
+    let BlockKind::List { items, .. } = &children[2].node().kind else {
+        panic!("expected list 2");
+    };
+    assert_eq!(items.len(), 1);
+    assert!(items[0].node().attrs.has_typed(&stack_id));
+    let BlockKind::ListItem(parent_body) = &items[0].node().kind else {
+        panic!("expected list item");
+    };
+    let BlockKind::Fragment(parent_parts) = &parent_body.node().kind else {
+        panic!("expected parent fragment");
+    };
+    assert_eq!(parent_parts.len(), 2);
+    let BlockKind::List { items: inner_items, .. } = &parent_parts[1].node().kind else {
+        panic!("expected nested list");
+    };
+    assert_eq!(inner_items.len(), 2);
+    assert!(inner_items[0].node().attrs.is_empty());
+    assert!(inner_items[1].node().attrs.has_typed(&time_id));
+
+    // 4 vs 5. Item-level `@Stack\n- item-level\n  - sub1` vs inner-block `- @Time\n  inner-block\n  - sub2`.
+    let BlockKind::List { items: l4, .. } = &children[3].node().kind else {
+        panic!("expected list 3");
+    };
+    assert!(l4[0].node().attrs.has_typed(&stack_id));
+    let BlockKind::ListItem(l4_body) = &l4[0].node().kind else {
+        panic!("expected list item");
+    };
+    let BlockKind::Fragment(l4_parts) = &l4_body.node().kind else {
+        panic!("expected fragment");
+    };
+    assert!(l4_parts[0].node().attrs.is_empty(), "inner paragraph must not inherit item-level @Stack");
+
+    let BlockKind::List { items: l5, .. } = &children[4].node().kind else {
+        panic!("expected list 4");
+    };
+    assert!(l5[0].node().attrs.is_empty(), "inner-block @Time must not attach to ListItem");
+    let BlockKind::ListItem(l5_body) = &l5[0].node().kind else {
+        panic!("expected list item");
+    };
+    let BlockKind::Fragment(l5_parts) = &l5_body.node().kind else {
+        panic!("expected fragment");
+    };
+    assert!(l5_parts[0].node().attrs.has_typed(&time_id), "inner-block @Time attaches to first Paragraph");
+
+    // 6. Indented `@Stack` inside parent above first child list item attaches to that child item.
+    let BlockKind::List { items: l6, .. } = &children[5].node().kind else {
+        panic!("expected list 5");
+    };
+    assert!(l6[0].node().attrs.is_empty(), "parent item must not get indented @Stack");
+    let BlockKind::ListItem(l6_body) = &l6[0].node().kind else {
+        panic!("expected list item");
+    };
+    let BlockKind::Fragment(l6_parts) = &l6_body.node().kind else {
+        panic!("expected fragment");
+    };
+    let BlockKind::List { items: l6_children, .. } = &l6_parts[1].node().kind else {
+        panic!("expected child list");
+    };
+    assert!(l6_parts[1].node().attrs.is_empty(), "child List must not get @Stack");
+    assert_eq!(l6_children.len(), 2);
+    assert!(l6_children[0].node().attrs.has_typed(&stack_id));
+    assert!(l6_children[1].node().attrs.is_empty());
+}
+
+#[test]
+fn markdown_list_merging_handles_loose_comments_stacked_multiline_markers_and_ordered_start() {
+    let defs = r#"
+struct Stack;
+struct Time {
+    at: String = "",
+    duration: String = "",
+}
+"#;
+    let md = r#"
+#import "./defs.not": Stack, Time
+
+- loose1
+
+%% comment before attr %%
+@Stack
+@Time {
+  at: "+0.5s",
+  duration: "2s",
+}
+%% comment after attr %%
+
+- loose2
+
+---
+
+- dash-item
+@Stack
+* star-item
+@Time { at: "+1s" }
+* star-item-2
+
+5. fifth
+@Time { at: "+2s" }
+6. sixth
+7. seventh
+"#;
+
+    let project = notist_core::check_project(&[("defs.not", defs), ("doc.md", md)])
+        .expect("edge cases should check");
+    let doc = project.eval_document("doc.md").expect("evaluates");
+    let stack_id = notist_core::TypeId::new("defs.not", "Stack");
+    let time_id = notist_core::TypeId::new("defs.not", "Time");
+
+    let BlockKind::Fragment(raw_children) = &doc.doc_body().node().kind else {
+        panic!("expected root fragment");
+    };
+    let children: Vec<_> = raw_children
+        .iter()
+        .filter(|b| !matches!(b.node().kind, BlockKind::Divider))
+        .collect();
+    // Expect 4 lists:
+    // 0: merged loose `-` list (2 items)
+    // 1: `- dash-item` (1 item)
+    // 2: merged `*` list (2 items)
+    // 3: merged ordered `5.` list (3 items, start = 5)
+    assert_eq!(children.len(), 4, "unexpected block count: {children:?}");
+
+    // 0: loose list + comments + stacked + multiline attrs
+    let BlockKind::List { ordered: false, items: l0, .. } = &children[0].node().kind else {
+        panic!("expected list 0");
+    };
+    assert_eq!(l0.len(), 2);
+    assert!(l0[1].node().attrs.has_typed(&stack_id));
+    assert!(l0[1].node().attrs.has_typed(&time_id));
+
+    // 1 & 2: `-` and `*` do NOT merge; `@Stack` attaches to first `*` item, `@Time` merges second `*` item
+    let BlockKind::List { ordered: false, items: l1, .. } = &children[1].node().kind else {
+        panic!("expected list 1");
+    };
+    assert_eq!(l1.len(), 1);
+    assert!(l1[0].node().attrs.is_empty());
+
+    let BlockKind::List { ordered: false, items: l2, .. } = &children[2].node().kind else {
+        panic!("expected list 2");
+    };
+    assert_eq!(l2.len(), 2);
+    assert!(l2[0].node().attrs.has_typed(&stack_id));
+    assert!(l2[1].node().attrs.has_typed(&time_id));
+
+    // 3: ordered list preserves `start = 5` across merge
+    let BlockKind::List { ordered: true, start, items: l3 } = &children[3].node().kind else {
+        panic!("expected ordered list 3");
+    };
+    assert_eq!(*start, 5);
+    assert_eq!(l3.len(), 3);
+    assert!(l3[0].node().attrs.is_empty());
+    assert!(l3[1].node().attrs.has_typed(&time_id));
+    assert!(l3[2].node().attrs.is_empty());
 }

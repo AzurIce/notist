@@ -1877,6 +1877,10 @@ fn eval_builtin(
                 span,
             ))
         }
+        BuiltinFn::ListItem => {
+            let body = take_block(&mut args);
+            Value::Block(Block::new(BlockKind::ListItem(body), Attrs::empty(), span))
+        }
         BuiltinFn::Table => {
             let raw_headers = take_list(&mut args);
             let raw_rows = take_list(&mut args);

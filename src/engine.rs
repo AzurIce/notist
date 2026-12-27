@@ -2250,7 +2250,7 @@ fn collect_block_link_paths(block: &BlockPiece, out: &mut Vec<String>) {
         }
         BlockPiece::List { items, .. } => {
             for item in items {
-                for b in item {
+                for b in &item.blocks {
                     collect_block_link_paths(b, out);
                 }
             }

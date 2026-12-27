@@ -4522,3 +4522,57 @@ fn missing(name: String) -> Block;
         );
     }
 }
+
+#[test]
+fn inspect_document_line_range_includes_leading_list_item_attr_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("tl.not"), "struct Stack;\nstruct Time { at: String = \"\" }\n").unwrap();
+    let doc_path = root.join("plan.md");
+    let uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+    let mut server = Lsp::initialized(root);
+
+    let source = concat!(
+        "#import \"./tl.not\": Stack, Time\n",  // L1
+        "\n",                                    // L2
+        "# Title\n",                             // L3
+        "\n",                                    // L4
+        "@Stack\n",                              // L5
+        "- first\n",                             // L6
+        "@Time { at: \"+1s\" }\n",               // L7
+        "- second\n",                            // L8
+    );
+    server.open(&uri, 1, source);
+
+    // Selecting ONLY L5 (`@Stack`) must still include the list in ast, lowered, and evaluated stages.
+    let resp = server.request(
+        2,
+        "notist/inspectDocument",
+        json!({
+            "uri": uri,
+            "stages": ["ast", "lowered", "evaluated"],
+            "lineRange": { "startLine": 5, "endLine": 5 }
+        }),
+    );
+    let result = &resp["result"];
+    assert_eq!(result["diagnostics"], json!([]));
+    assert_eq!(
+        result["stages"]["ast"]["blocks"].as_array().unwrap().len(),
+        1,
+        "ast should include list on L5: {result}"
+    );
+    assert_eq!(
+        result["stages"]["lowered"]["blocks"].as_array().unwrap().len(),
+        1,
+        "lowered should include list on L5: {result}"
+    );
+    let eval_blocks = result["stages"]["evaluated"]["blocks"].as_array().unwrap();
+    assert_eq!(eval_blocks.len(), 1, "evaluated should include list on L5: {result}");
+    assert_eq!(eval_blocks[0]["ctor"], "list");
+    let list_children = eval_blocks[0]["children"].as_array().unwrap();
+    assert_eq!(list_children.len(), 2);
+    assert_eq!(list_children[0]["ctor"], "list_item");
+    assert_eq!(list_children[0]["annotations"][0]["$type"], "tl.not::Stack");
+    assert_eq!(list_children[1]["ctor"], "list_item");
+    assert_eq!(list_children[1]["annotations"][0]["$type"], "tl.not::Time");
+}

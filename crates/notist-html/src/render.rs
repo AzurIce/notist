@@ -307,6 +307,7 @@ pub fn collect_custom_nodes(block: &Block) -> BTreeSet<(String, String)> {
             }
             BlockKind::Document(body)
             | BlockKind::Callout { body, .. }
+            | BlockKind::ListItem(body)
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => walk_block(body, out),
@@ -453,6 +454,7 @@ pub fn collect_resource_paths_with_spans(block: &Block) -> Vec<(ResourcePath, Sp
             }
             BlockKind::Document(body)
             | BlockKind::Callout { body, .. }
+            | BlockKind::ListItem(body)
             | BlockKind::Quote(body)
             | BlockKind::Div(body)
             | BlockKind::SectionBox(body) => walk_block(body, out),
@@ -657,6 +659,16 @@ fn collect_visible_ids_block(block: &Block, out: &mut Vec<(String, Span)>) {
                 }
             }
         }
+        BlockKind::ListItem(body) => {
+            if let Some(Data::String(id)) = node.attrs.get("id") {
+                out.push((id.to_string(), node.span));
+            }
+            if let BlockKind::Paragraph(inline) = &body.node().kind {
+                collect_visible_ids_inline(inline, out);
+            } else {
+                collect_visible_ids_block(body, out);
+            }
+        }
         BlockKind::Quote(body)
         | BlockKind::Div(body)
         | BlockKind::SectionBox(body)
@@ -838,6 +850,7 @@ fn collect_headings_inner(
         }
         BlockKind::Document(body)
         | BlockKind::Callout { body, .. }
+        | BlockKind::ListItem(body)
         | BlockKind::Quote(body)
         | BlockKind::Div(body)
         | BlockKind::SectionBox(body) => collect_headings_inner(body, used, out),
@@ -1257,25 +1270,51 @@ fn render_block_element(
             out.push('>');
             for item in items.iter() {
                 out.push_str("<li");
-                if matches!(item.node().kind, BlockKind::Paragraph(_)) {
-                    let mut item_attrs = HtmlAttrBuilder::new();
-                    item_attrs.apply_annotations(
-                        RenderNode::Block(item),
-                        &item.node().attrs,
-                        hooks,
-                    );
-                    item_attrs.write_to(out);
-                }
-                hooks.write_block_span_attrs(item.node().span, out);
-                out.push('>');
-                if let BlockKind::Paragraph(inline) = &item.node().kind {
-                    render_inline_to(inline, hooks, out);
-                } else {
-                    render_block_to(item, hooks, out);
+                match &item.node().kind {
+                    BlockKind::ListItem(inner) => {
+                        let item_attrs = HtmlAttrBuilder::project(RenderNode::Block(item), hooks);
+                        item_attrs.write_to(out);
+                        hooks.write_block_span_attrs(item.node().span, out);
+                        out.push('>');
+                        if let BlockKind::Paragraph(inline) = &inner.node().kind {
+                            render_inline_to(inline, hooks, out);
+                        } else {
+                            render_block_to(inner, hooks, out);
+                        }
+                    }
+                    BlockKind::Paragraph(inline) => {
+                        let mut item_attrs = HtmlAttrBuilder::new();
+                        item_attrs.apply_annotations(
+                            RenderNode::Block(item),
+                            &item.node().attrs,
+                            hooks,
+                        );
+                        item_attrs.write_to(out);
+                        hooks.write_block_span_attrs(item.node().span, out);
+                        out.push('>');
+                        render_inline_to(inline, hooks, out);
+                    }
+                    _ => {
+                        hooks.write_block_span_attrs(item.node().span, out);
+                        out.push('>');
+                        render_block_to(item, hooks, out);
+                    }
                 }
                 out.push_str("</li>");
             }
             let _ = write!(out, "</{tag}>");
+        }
+        BlockKind::ListItem(inner) => {
+            out.push_str("<li");
+            attrs.write_to(out);
+            hooks.write_block_span_attrs(node.span, out);
+            out.push('>');
+            if let BlockKind::Paragraph(inline) = &inner.node().kind {
+                render_inline_to(inline, hooks, out);
+            } else {
+                render_block_to(inner, hooks, out);
+            }
+            out.push_str("</li>");
         }
         BlockKind::Quote(body) => {
             out.push_str("<blockquote");

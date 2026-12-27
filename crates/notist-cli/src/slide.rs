@@ -750,21 +750,28 @@ fn build_source_block(
 }
 
 fn block_piece_first_offset(piece: &notist_core::BlockPiece) -> usize {
-    let (attrs, span) = match piece {
+    let (attrs, span, first_item_attrs) = match piece {
+        notist_core::BlockPiece::List {
+            items, attrs, span, ..
+        } => (
+            attrs.as_slice(),
+            *span,
+            items.first().map_or(&[][..], |it| it.attrs.as_slice()),
+        ),
         notist_core::BlockPiece::Attr { attrs, span }
         | notist_core::BlockPiece::Paragraph { attrs, span, .. }
         | notist_core::BlockPiece::Heading { attrs, span, .. }
         | notist_core::BlockPiece::CodeBlock { attrs, span, .. }
-        | notist_core::BlockPiece::List { attrs, span, .. }
         | notist_core::BlockPiece::Quote { attrs, span, .. }
         | notist_core::BlockPiece::Divider { attrs, span }
         | notist_core::BlockPiece::Table { attrs, span, .. }
         | notist_core::BlockPiece::Math { attrs, span, .. }
-        | notist_core::BlockPiece::Expr { attrs, span, .. } => (attrs, *span),
+        | notist_core::BlockPiece::Expr { attrs, span, .. } => (attrs.as_slice(), *span, &[][..]),
     };
     attrs
-        .first()
-        .map_or(span.start, |attr| attr.span.start.min(span.start)) as usize
+        .iter()
+        .chain(first_item_attrs.iter())
+        .fold(span.start, |acc, attr| acc.min(attr.span.start)) as usize
 }
 
 fn rendered_pages(items: &[notist::Block]) -> impl Iterator<Item = &[notist::Block]> {

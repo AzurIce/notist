@@ -544,8 +544,10 @@ fn typed_notes_extract_rich_text_variants_and_isolate_from_canvas() {
 ## 第二页
 
 @Note
-- 列表要点一
-- 列表要点二
+#[
+  - 列表要点一
+  - 列表要点二
+]
 
 @Note
 > 口头引用提示

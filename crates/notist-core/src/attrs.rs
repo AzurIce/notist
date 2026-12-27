@@ -1,6 +1,6 @@
 //! Frontend-agnostic attribute attachment pass over `BlockPiece` / `InlinePiece`.
 
-use crate::ast::{AttrExpr, BlockPiece, InlinePiece, Span};
+use crate::ast::{AttrExpr, BlockPiece, InlinePiece, ListItemPiece, Span};
 use crate::lexer::ParseDiagnostic;
 
 /// Frontend-agnostic AST pass that attaches `BlockPiece::Attr` and `InlinePiece::Attr`
@@ -55,7 +55,11 @@ pub(crate) fn attach_block_attrs(
                         start,
                         items: items
                             .into_iter()
-                            .map(|item| attach_block_attrs(item, diagnostics))
+                            .map(|item| ListItemPiece {
+                                attrs: item.attrs,
+                                blocks: attach_block_attrs(item.blocks, diagnostics),
+                                span: item.span,
+                            })
                             .collect(),
                         attrs,
                         span,
@@ -93,12 +97,25 @@ pub(crate) fn attach_block_attrs(
 
                 if !pending_attrs.is_empty() {
                     let mut combined = std::mem::take(&mut pending_attrs);
-                    pending_span = None;
+                    let attr_span = pending_span.take();
                     match &mut piece {
+                        BlockPiece::List {
+                            items, attrs, span, ..
+                        } => {
+                            if let Some(first) = items.first_mut() {
+                                combined.append(&mut first.attrs);
+                                first.attrs = combined;
+                                if let Some(a_span) = attr_span {
+                                    *span = a_span.merge(*span);
+                                }
+                            } else {
+                                combined.append(attrs);
+                                *attrs = combined;
+                            }
+                        }
                         BlockPiece::Paragraph { attrs, .. }
                         | BlockPiece::Heading { attrs, .. }
                         | BlockPiece::CodeBlock { attrs, .. }
-                        | BlockPiece::List { attrs, .. }
                         | BlockPiece::Quote { attrs, .. }
                         | BlockPiece::Divider { attrs, .. }
                         | BlockPiece::Table { attrs, .. }

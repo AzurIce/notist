@@ -545,7 +545,10 @@ fn plain_text_inline_attrs_and_single_line_block_attr_expr() {
     let BlockKind::List { items, .. } = &children[0].node().kind else {
         panic!("expected list");
     };
-    let BlockKind::Fragment(item_blocks) = &items[0].node().kind else {
+    let BlockKind::ListItem(item_body) = &items[0].node().kind else {
+        panic!("expected list item");
+    };
+    let BlockKind::Fragment(item_blocks) = &item_body.node().kind else {
         panic!("expected list item fragment");
     };
     let BlockKind::Paragraph(label) = &item_blocks[0].node().kind else {
@@ -606,7 +609,10 @@ wrapped
     let BlockKind::List { items, .. } = &children[0].node().kind else {
         panic!("expected list");
     };
-    let BlockKind::Fragment(item_blocks) = &items[0].node().kind else {
+    let BlockKind::ListItem(item_body) = &items[0].node().kind else {
+        panic!("expected list item");
+    };
+    let BlockKind::Fragment(item_blocks) = &item_body.node().kind else {
         panic!("expected item fragment");
     };
     assert_eq!(

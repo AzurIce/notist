@@ -155,6 +155,7 @@ pub fn block_ctor_name(kind: &BlockKind) -> &str {
         BlockKind::CodeBlock { .. } => "code_block",
         BlockKind::Math(_) => "math",
         BlockKind::List { .. } => "list",
+        BlockKind::ListItem(_) => "list_item",
         BlockKind::Quote(_) => "quote",
         BlockKind::Divider => "divider",
         BlockKind::Table { .. } => "table",
@@ -276,7 +277,10 @@ pub fn serialize_block(block: &Block, source: &str) -> Value {
                 Value::Array(items.iter().map(|b| serialize_block(b, source)).collect()),
             );
         }
-        BlockKind::Quote(body) | BlockKind::Div(body) | BlockKind::SectionBox(body) => {
+        BlockKind::ListItem(body)
+        | BlockKind::Quote(body)
+        | BlockKind::Div(body)
+        | BlockKind::SectionBox(body) => {
             obj.insert("children".into(), Value::Array(vec![serialize_block(body, source)]));
         }
         BlockKind::Divider => {}
@@ -434,6 +438,7 @@ fn collect_block_matches(
         }
         BlockKind::Document(body)
         | BlockKind::Callout { body, .. }
+        | BlockKind::ListItem(body)
         | BlockKind::Quote(body)
         | BlockKind::Div(body)
         | BlockKind::SectionBox(body) => {
@@ -523,6 +528,31 @@ mod tests {
         let by_ctor: Value = serde_json::from_str(&select_json(&block, "ctor:strong", source).unwrap()).unwrap();
         assert_eq!(by_ctor.as_array().unwrap().len(), 1);
         assert_eq!(by_ctor[0]["level"], "inline");
+    }
+
+    #[test]
+    fn query_selects_list_item_ctor_with_attrs_and_annotations() {
+        let defs = "struct Stack;\nstruct Time { at: String = \"\" }\n";
+        let source = "#import \"./defs.not\": Stack, Time\n\n@Stack\n@{ id: \"first\" }\n- One\n@Time { at: \"+1s\" }\n- Two\n";
+        let project =
+            notist_core::check_project(&[("defs.not", defs), ("test.md", source)]).expect("checks");
+        let block = project.eval_document("test.md").expect("evaluates");
+
+        let items: Value =
+            serde_json::from_str(&select_json(&block, "ctor:list_item", source).unwrap()).unwrap();
+        let arr = items.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "expected 2 list_item nodes: {items}");
+        assert_eq!(arr[0]["ctor"], "list_item");
+        assert_eq!(arr[0]["attrs"]["id"], "first");
+        assert_eq!(arr[0]["annotations"][0]["$type"], "defs.not::Stack");
+        assert_eq!(arr[1]["ctor"], "list_item");
+        assert_eq!(arr[1]["annotations"][0]["$type"], "defs.not::Time");
+        assert_eq!(arr[1]["annotations"][0]["fields"]["at"], "+1s");
+
+        let by_id: Value =
+            serde_json::from_str(&select_json(&block, "id:first", source).unwrap()).unwrap();
+        assert_eq!(by_id.as_array().unwrap().len(), 1);
+        assert_eq!(by_id[0]["ctor"], "list_item");
     }
 
     #[test]

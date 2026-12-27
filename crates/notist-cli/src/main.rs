@@ -1427,6 +1427,7 @@ fn collect_local_images_with_spans(
         }
         notist_core::BlockKind::Document(body)
         | notist_core::BlockKind::Callout { body, .. }
+        | notist_core::BlockKind::ListItem(body)
         | notist_core::BlockKind::Quote(body)
         | notist_core::BlockKind::Div(body)
         | notist_core::BlockKind::SectionBox(body) => collect_local_images_with_spans(body, out),

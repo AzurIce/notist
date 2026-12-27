@@ -202,10 +202,13 @@ $ \sum_{i=1}^n i = \frac{n(n+1)}{2} $
         panic!("expected List, got {}", children[4]);
     };
     assert_eq!(items.len(), 2);
-    let BlockKind::Fragment(parent_parts) = &items[0].node().kind else {
+    let BlockKind::ListItem(parent_item) = &items[0].node().kind else {
+        panic!("expected ListItem, got {}", items[0]);
+    };
+    let BlockKind::Fragment(parent_parts) = &parent_item.node().kind else {
         panic!(
             "expected nested list inside first list item, got {}",
-            items[0]
+            parent_item
         );
     };
     assert!(matches!(

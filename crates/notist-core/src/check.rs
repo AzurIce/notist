@@ -6500,7 +6500,21 @@ impl<'a> Checker<'a> {
             } => {
                 let mut checked_items = Vec::with_capacity(items.len());
                 for item in items {
-                    checked_items.push(self.check_block_pieces(item, *span)?);
+                    let body = self.check_block_pieces(&item.blocks, item.span)?;
+                    let list_item = Self::call_notist_slot(
+                        DeclId::NOTIST_LIST_ITEM,
+                        Vec::new(),
+                        Vec::new(),
+                        body,
+                        item.span,
+                    );
+                    let checked_item_attrs = self.check_attr_exprs(&item.attrs)?;
+                    let item_expr = if checked_item_attrs.is_empty() {
+                        list_item
+                    } else {
+                        M::AttachAttrs(Box::new(list_item), checked_item_attrs)
+                    };
+                    checked_items.push(item_expr);
                 }
                 let list = Self::call_notist(
                     DeclId::NOTIST_LIST,

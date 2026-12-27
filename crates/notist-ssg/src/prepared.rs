@@ -408,6 +408,7 @@ fn collect_block_references(
         }
         BlockKind::Document(body)
         | BlockKind::Callout { body, .. }
+        | BlockKind::ListItem(body)
         | BlockKind::Quote(body)
         | BlockKind::Div(body)
         | BlockKind::SectionBox(body) => {

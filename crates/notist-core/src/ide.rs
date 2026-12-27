@@ -3712,12 +3712,13 @@ fn collect_explicit_ids(
         BlockPiece::List { items, attrs, span, .. } => {
             record_attr_id(attrs, *span, anchors, explicit_anchor_spans);
             for item in items {
+                record_attr_id(&item.attrs, item.span, anchors, explicit_anchor_spans);
                 // Compact single-paragraph list items unwrap `<p>` in `notist-html`,
                 // so a `Paragraph`'s `id` is not emitted onto a DOM element.
-                if item.len() == 1 && matches!(item[0], BlockPiece::Paragraph { .. }) {
+                if item.blocks.len() == 1 && matches!(item.blocks[0], BlockPiece::Paragraph { .. }) {
                     continue;
                 }
-                for child in item {
+                for child in &item.blocks {
                     collect_explicit_ids(child, anchors, explicit_anchor_spans);
                 }
             }
@@ -3749,7 +3750,7 @@ fn collect_block_outline_and_links(
         }
         BlockPiece::List { items, .. } => {
             for item in items {
-                for child in item {
+                for child in &item.blocks {
                     collect_block_outline_and_links(child, headings, anchors, links, images);
                 }
             }
@@ -3992,7 +3993,10 @@ fn collect_block_paths(pieces: &[BlockPiece], out: &mut Vec<StaticPath>) {
                     collect_expr_paths(&attr.expr, out);
                 }
                 for item in items {
-                    collect_block_paths(item, out);
+                    for attr in &item.attrs {
+                        collect_expr_paths(&attr.expr, out);
+                    }
+                    collect_block_paths(&item.blocks, out);
                 }
             }
             BlockPiece::Quote { body, attrs, .. } => {

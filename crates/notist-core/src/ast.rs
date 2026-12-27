@@ -370,6 +370,14 @@ pub enum InlinePiece {
 
 #[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ListItemPiece {
+    pub attrs: Vec<AttrExpr>,
+    pub blocks: Vec<BlockPiece>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum BlockPiece {
     /// Unattached block-level attribute annotation waiting for the
     /// unified AST-level attribute attachment pass.
@@ -397,7 +405,7 @@ pub enum BlockPiece {
     List {
         ordered: bool,
         start: u64,
-        items: Vec<Vec<BlockPiece>>,
+        items: Vec<ListItemPiece>,
         attrs: Vec<AttrExpr>,
         span: Span,
     },

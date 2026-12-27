@@ -1035,22 +1035,27 @@ fn builtin_notist_ssg_book_collapsed_annotation_works_in_summary_and_rejects_leg
 
 [Home](README.md)
 
+@Collapsed
+- [Prefixed](_prefixed/)
 - @Collapsed[History](_logs/)
 - @b.Collapsed[Notes](_notes/)
 - @{ collapsed: true }[Archive](_archive/)
 ";
     let site = render(&[
         ("README.md", "# Home"),
+        ("_prefixed/entry1.md", "# Zero"),
         ("_logs/entry1.md", "# One"),
         ("_notes/note1.md", "# Note One"),
         ("_archive/old.md", "# Old"),
         ("SUMMARY.md", summary),
     ]);
     let index = html(&site, "index.html");
+    assert!(!branch_open(&index, "Prefixed"));
     assert!(!branch_open(&index, "History"));
     assert!(!branch_open(&index, "Notes"));
     // Legacy anonymous `@{ collapsed: true }` is ignored by SSG book protocol.
     assert!(branch_open(&index, "Archive"));
+    assert!(branch_open(&html(&site, "_prefixed/entry1/index.html"), "Prefixed"));
     assert!(branch_open(&html(&site, "_logs/entry1/index.html"), "History"));
     assert!(branch_open(&html(&site, "_notes/note1/index.html"), "Notes"));
     assert!(branch_open(&html(&site, "_archive/old/index.html"), "Archive"));

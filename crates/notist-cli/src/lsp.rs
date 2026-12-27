@@ -4147,20 +4147,27 @@ fn merge_non_empty_span(a: Span, b: Span) -> Span {
 }
 
 fn block_piece_span(piece: &notist_core::BlockPiece) -> Span {
-    let (attrs, span) = match piece {
-        notist_core::BlockPiece::Attr { attrs, span } => (attrs.as_slice(), *span),
+    let (attrs, span, first_item_attrs) = match piece {
+        notist_core::BlockPiece::Attr { attrs, span } => (attrs.as_slice(), *span, &[][..]),
+        notist_core::BlockPiece::List {
+            items, attrs, span, ..
+        } => (
+            attrs.as_slice(),
+            *span,
+            items.first().map_or(&[][..], |it| it.attrs.as_slice()),
+        ),
         notist_core::BlockPiece::Paragraph { attrs, span, .. }
         | notist_core::BlockPiece::Heading { attrs, span, .. }
         | notist_core::BlockPiece::CodeBlock { attrs, span, .. }
-        | notist_core::BlockPiece::List { attrs, span, .. }
         | notist_core::BlockPiece::Quote { attrs, span, .. }
         | notist_core::BlockPiece::Divider { attrs, span }
         | notist_core::BlockPiece::Table { attrs, span, .. }
         | notist_core::BlockPiece::Math { attrs, span, .. }
-        | notist_core::BlockPiece::Expr { attrs, span, .. } => (attrs.as_slice(), *span),
+        | notist_core::BlockPiece::Expr { attrs, span, .. } => (attrs.as_slice(), *span, &[][..]),
     };
     attrs
         .iter()
+        .chain(first_item_attrs.iter())
         .fold(span, |acc, attr| merge_non_empty_span(acc, attr.span))
 }
 
@@ -5377,6 +5384,7 @@ fn collect_block_wikilink_targets(block: &Block, out: &mut Vec<String>) {
         }
         BlockKind::Document(body)
         | BlockKind::Callout { body, .. }
+        | BlockKind::ListItem(body)
         | BlockKind::Quote(body)
         | BlockKind::Div(body)
         | BlockKind::SectionBox(body) => collect_block_wikilink_targets(body, out),

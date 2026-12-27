@@ -21,7 +21,8 @@ use rushdown::text::BasicReader;
 use rushdown::util::{resolve_entity_references, resolve_numeric_references};
 
 use crate::ast::{
-    AttrExpr, BlockPiece, Decl, Expr, ExprKind, InlinePiece, LinkKind, Program, Span, TableAlign,
+    AttrExpr, BlockPiece, Decl, Expr, ExprKind, InlinePiece, LinkKind, ListItemPiece, Program,
+    Span, TableAlign,
 };
 use crate::attrs::{attach_block_attrs, attach_inline_attrs};
 use crate::editor::{EditorDocument, EditorFrontend};
@@ -399,6 +400,11 @@ impl<'a> Lowerer<'a> {
 
     fn lower_blocks(&mut self, parent: NodeRef) -> Vec<BlockPiece> {
         let mut blocks = Vec::new();
+        // Track the immediately preceding `BlockPiece::List` (index in `blocks`,
+        // CommonMark marker byte, ordered flag) across transparent `CommentBlock`s
+        // and intervening `BlockAttr` runs so `@Attr` between same-marker list
+        // items merges back into one `List` and attaches to the next `ListItem`.
+        let mut last_list_meta: Option<(usize, u8, bool)> = None;
         let mut child = self.node(parent).first_child();
 
         while let Some(c) = child {
@@ -415,6 +421,7 @@ impl<'a> Lowerer<'a> {
                         let mapped_start = self.span_map.map_offset(nb_start);
                         match nb.kind {
                             NotistBlockKind::DocAttr => {
+                                last_list_meta = None;
                                 if let Some(attr) = embedded::parse_doc_attr_expr(
                                     &text,
                                     0,
@@ -449,6 +456,7 @@ impl<'a> Lowerer<'a> {
                                 }
                             }
                             NotistBlockKind::Import => {
+                                last_list_meta = None;
                                 let stmt = text.strip_prefix('#').unwrap_or(&text);
                                 if let Some(import) = embedded::parse_import(
                                     stmt,
@@ -466,6 +474,7 @@ impl<'a> Lowerer<'a> {
                                 }
                             }
                             NotistBlockKind::Call => {
+                                last_list_meta = None;
                                 let slice = text.strip_prefix('#').unwrap_or(&text);
                                 if let Some(expr) = self.parse_hash_expr_slice(slice, nb_start + 1)
                                 {
@@ -477,6 +486,7 @@ impl<'a> Lowerer<'a> {
                                 }
                             }
                             NotistBlockKind::AttributedCall => {
+                                last_list_meta = None;
                                 let bytes = text.as_bytes();
                                 if let AttrScan::Complete(attr_end) =
                                     scan_attr_end(bytes, 0, false, true)
@@ -521,6 +531,7 @@ impl<'a> Lowerer<'a> {
                             }
                         }
                     } else if let Some(mb) = data.as_any().downcast_ref::<MathBlock>() {
+                        last_list_meta = None;
                         let content = mb.lines.borrow().join("\n").trim().to_owned();
                         blocks.push(BlockPiece::Math {
                             text: content,
@@ -528,10 +539,12 @@ impl<'a> Lowerer<'a> {
                             span: self.span_map.map_span(mb.start, *mb.end.borrow()),
                         });
                     } else if data.as_any().downcast_ref::<CommentBlock>().is_some() {
-                        // Obsidian `%% ... %%` block comments do not enter Content IR.
+                        // Obsidian `%% ... %%` block comments do not enter Content IR
+                        // and stay transparent between list items / annotations.
                     }
                 }
                 KindData::Heading(h) => {
+                    last_list_meta = None;
                     let level = h.level();
                     let title = self.lower_inlines(c);
                     blocks.push(BlockPiece::Heading {
@@ -549,6 +562,7 @@ impl<'a> Lowerer<'a> {
                         && let Some(m) = data.as_any().downcast_ref::<MathInline>()
                         && m.block
                     {
+                        last_list_meta = None;
                         blocks.push(BlockPiece::Math {
                             text: m.text.clone(),
                             attrs: Vec::new(),
@@ -561,6 +575,7 @@ impl<'a> Lowerer<'a> {
                                 .iter()
                                 .all(|p| matches!(p, InlinePiece::Text(t, _) if t.trim().is_empty()));
                         if !inlines.is_empty() && !only_ws_after_comment {
+                            last_list_meta = None;
                             blocks.push(BlockPiece::Paragraph {
                                 inlines,
                                 attrs: Vec::new(),
@@ -570,12 +585,14 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 KindData::ThematicBreak(_) => {
+                    last_list_meta = None;
                     blocks.push(BlockPiece::Divider {
                         attrs: Vec::new(),
                         span,
                     });
                 }
                 KindData::CodeBlock(cb) => {
+                    last_list_meta = None;
                     let lang = cb
                         .info()
                         .map(|info| info.str(self.src).trim().to_owned())
@@ -593,6 +610,7 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 KindData::Blockquote(_) => {
+                    last_list_meta = None;
                     let body = self.lower_blocks(c);
                     blocks.push(BlockPiece::Quote {
                         body,
@@ -602,26 +620,90 @@ impl<'a> Lowerer<'a> {
                 }
                 KindData::List(list) => {
                     let ordered = list.is_ordered();
+                    let marker = list.marker();
                     let start = if ordered {
                         u64::from(list.start())
                     } else {
                         1
                     };
+
+                    // Drain any immediately preceding `BlockPiece::Attr` run targeting
+                    // this list's first item (skipping transparent `CommentBlock`s which
+                    // emitted nothing into `blocks`).
+                    let first_attr_idx = blocks
+                        .iter()
+                        .rposition(|b| !matches!(b, BlockPiece::Attr { .. }))
+                        .map_or(0, |idx| idx + 1);
+                    let mut pending_attrs: Vec<AttrExpr> = Vec::new();
+                    let mut pending_span: Option<Span> = None;
+                    if first_attr_idx < blocks.len() {
+                        for piece in blocks.drain(first_attr_idx..) {
+                            if let BlockPiece::Attr { attrs, span: a_span } = piece {
+                                pending_attrs.extend(attrs);
+                                pending_span = Some(match pending_span {
+                                    Some(prev) => prev.merge(a_span),
+                                    None => a_span,
+                                });
+                            }
+                        }
+                    }
+
                     let mut items = Vec::new();
                     let mut item = self.node(c).first_child();
                     while let Some(it) = item {
-                        items.push(self.lower_blocks(it));
+                        let item_span = self.span_of(it);
+                        let item_blocks = self.lower_blocks(it);
+                        items.push(ListItemPiece {
+                            attrs: Vec::new(),
+                            blocks: item_blocks,
+                            span: item_span,
+                        });
                         item = self.node(it).next_sibling();
                     }
-                    blocks.push(BlockPiece::List {
-                        ordered,
-                        start,
-                        items,
-                        attrs: Vec::new(),
-                        span,
-                    });
+
+                    let had_pending = !pending_attrs.is_empty();
+                    if had_pending && let Some(first_item) = items.first_mut() {
+                        first_item.attrs = pending_attrs;
+                    }
+
+                    // Merge into the preceding same-marker list when split only by
+                    // intervening `BlockAttr+` (and transparent `CommentBlock`s).
+                    let can_merge = had_pending
+                        && matches!(
+                            last_list_meta,
+                            Some((prev_idx, prev_marker, prev_ordered))
+                                if prev_idx + 1 == blocks.len()
+                                    && prev_marker == marker
+                                    && prev_ordered == ordered
+                        );
+
+                    if can_merge
+                        && let Some(BlockPiece::List {
+                            items: prev_items,
+                            span: prev_span,
+                            ..
+                        }) = blocks.last_mut()
+                    {
+                        prev_items.extend(items);
+                        *prev_span = prev_span.merge(span);
+                    } else {
+                        let list_span = match pending_span {
+                            Some(a_span) if had_pending => a_span.merge(span),
+                            _ => span,
+                        };
+                        let idx = blocks.len();
+                        blocks.push(BlockPiece::List {
+                            ordered,
+                            start,
+                            items,
+                            attrs: Vec::new(),
+                            span: list_span,
+                        });
+                        last_list_meta = Some((idx, marker, ordered));
+                    }
                 }
                 KindData::Table(_) => {
+                    last_list_meta = None;
                     let mut headers: Vec<Vec<InlinePiece>> = Vec::new();
                     let mut alignments: Vec<TableAlign> = Vec::new();
                     let mut rows: Vec<Vec<Vec<InlinePiece>>> = Vec::new();
@@ -667,8 +749,11 @@ impl<'a> Lowerer<'a> {
                         span,
                     });
                 }
-                KindData::HtmlBlock(_) | KindData::LinkReferenceDefinition(_) => {}
+                KindData::HtmlBlock(_) | KindData::LinkReferenceDefinition(_) => {
+                    last_list_meta = None;
+                }
                 _ => {
+                    last_list_meta = None;
                     let inner = self.lower_blocks(c);
                     blocks.extend(inner);
                 }

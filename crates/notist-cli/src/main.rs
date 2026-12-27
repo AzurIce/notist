@@ -77,7 +77,12 @@ enum Command {
     /// Print the desugared core tree
     Core { file: PathBuf },
     /// Print the JSON analysis (tree + ast + core + diagnostics)
-    Json { file: PathBuf },
+    Json {
+        file: PathBuf,
+        /// Evaluated content IR format (`query` for compact projection, `wire` for lossless wire IR)
+        #[arg(long, value_enum, default_value_t = JsonIrFormat::Query)]
+        format: JsonIrFormat,
+    },
     /// Select elements by id, tag, ctor, function or level, JSON out
     Query { file: PathBuf, selector: String },
     /// Present a document or export a standalone slide deck
@@ -106,6 +111,12 @@ enum Command {
     /// Run the language server over stdio
     #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
     Lsp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum JsonIrFormat {
+    Query,
+    Wire,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -474,7 +485,7 @@ fn run(cli: Cli) -> ExitCode {
         }
         Command::Cst { file } => cmd_cst(&file),
         Command::Core { file } => cmd_core(&file, config, evaluate, cli.offline),
-        Command::Json { file } => cmd_json(&file, config, evaluate, cli.offline),
+        Command::Json { file, format } => cmd_json(&file, config, evaluate, format, cli.offline),
         Command::Query { file, selector } => cmd_query(&file, config, &selector, cli.offline),
         Command::Slide(command) => match slide::run(command, config) {
             Ok(()) => ExitCode::SUCCESS,
@@ -703,7 +714,13 @@ fn cmd_core(file: &Path, config: Option<&Path>, evaluate: bool, offline: bool) -
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool, offline: bool) -> ExitCode {
+fn cmd_json(
+    file: &Path,
+    config: Option<&Path>,
+    evaluate: bool,
+    format: JsonIrFormat,
+    offline: bool,
+) -> ExitCode {
     let Ok((engine, _)) = engine_for_file(file, config, offline) else {
         return ExitCode::FAILURE;
     };
@@ -760,9 +777,16 @@ fn cmd_json(file: &Path, config: Option<&Path>, evaluate: bool, offline: bool) -
     if !is_module(file) && analysis.diagnostics().is_empty() {
         match engine.compile_file(file) {
             Ok(compiled) => match compiled.eval_entry_doc() {
-                Ok(block) => {
-                    data["core"] = notist::query::serialize_block(&block, entry_src);
-                }
+                Ok(block) => match format {
+                    JsonIrFormat::Query => {
+                        data["core"] = notist::query::serialize_block(&block, entry_src);
+                    }
+                    JsonIrFormat::Wire => {
+                        data["irVersion"] = serde_json::json!(notist::wire::WIRE_IR_VERSION);
+                        data["core"] = serde_json::to_value(notist::wire::BlockWire::from(&block))
+                            .expect("serialize BlockWire");
+                    }
+                },
                 Err(err) => {
                     data["evaluation_error"] = serde_json::json!(format!("{err:?}"));
                 }

@@ -57,6 +57,7 @@ pub use session::{
     WorkspaceDiagnosticKind, WorkspaceSession, WorkspaceSymbolItem, is_inside_path_literal,
     is_inside_path_or_link_completion,
 };
+pub use notist_core::wire;
 pub use notist_core::{
     Attrs, Block, BlockKind, BlockNode, ComponentOverride, CoreDiagnostic, CustomNode, CustomValue,
     DOCUMENT_FRONTEND_EXTENSIONS, Data, DataHost, DiagnosticPhase, DocumentFrontend,

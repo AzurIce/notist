@@ -154,3 +154,32 @@ fn html_portable_bundles_components_into_classic_iife_script() {
     assert!(!js.contains("export default"), "{js}");
     assert!(!out.path().join("_notist/components").exists());
 }
+
+#[test]
+fn json_format_wire_emits_lossless_round_trippable_ir() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("doc.md"),
+        "# Hello\n\nSee [[guide#intro|Guide]] and ![pic](./a.png).\n",
+    )
+    .unwrap();
+    let res = Command::new(env!("CARGO_BIN_EXE_notist"))
+        .current_dir(root.path())
+        .args(["json", "--eval", "--format=wire", "doc.md"])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(parsed["irVersion"], notist::wire::WIRE_IR_VERSION);
+    let wire: notist::wire::BlockWire =
+        serde_json::from_value(parsed["core"].clone()).expect("valid BlockWire JSON");
+    let block = notist::Block::from_wire(wire).expect("valid reconstructed Block");
+    assert_eq!(block.to_wire(), serde_json::from_value(parsed["core"].clone()).unwrap());
+    // WikiLink stays distinct from plain Link in wire format.
+    let raw_json = parsed["core"].to_string();
+    assert!(raw_json.contains("\"kind\":\"wikiLink\""), "{raw_json}");
+}

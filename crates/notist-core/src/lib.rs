@@ -23,6 +23,8 @@ mod parser;
 pub mod path;
 pub mod text;
 pub mod wikilink;
+#[cfg(feature = "serde")]
+pub mod wire;
 
 pub use ast::{
     AttrExpr, BinaryOp, BlockPiece, Constant, DOC_ENTRY, Decl, Expr, ExprKind, Function, Import,

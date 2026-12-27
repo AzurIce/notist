@@ -81,6 +81,8 @@ impl Lsp {
                 "protocolVersion": 1,
                 "editorDecor": true,
                 "evalWidgets": true,
+                "evalWidgetsIr": true,
+                "evaluateDocument": true,
                 "renderDocument": true,
                 "inspectDocument": true,
                 "readPackageAsset": true,
@@ -4771,4 +4773,194 @@ fn lsp_workspace_member_audio_embed_keeps_prefix_and_package_audio_mime() {
     );
     assert_eq!(asset_resp["result"]["mimeType"], json!("audio/opus"));
     assert_eq!(asset_resp["result"]["encoding"], json!("base64"));
+}
+
+#[test]
+fn lsp_evaluate_document_and_eval_widgets_ir_authorize_assets_and_preserve_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+
+    // Workspace with a path dependency exposing a component, a package asset, and an unauthorized secret.
+    let ui_pkg = ws.join("packages/ui");
+    std::fs::create_dir_all(ui_pkg.join("assets")).unwrap();
+    std::fs::write(
+        ui_pkg.join("Notist.toml"),
+        "[package]\nname = \"ui\"\n\n[[component]]\nname = \"badge\"\npath = \"badge.js\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ui_pkg.join("lib.not"),
+        "fn badge(icon: Path) -> Block;\nfn logo() -> Inline { image(p\"./assets/logo.svg\", \"Logo\") }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ui_pkg.join("badge.js"),
+        "export default class Badge extends HTMLElement {}\n",
+    )
+    .unwrap();
+    std::fs::write(ui_pkg.join("assets/logo.svg"), "<svg/>").unwrap();
+    std::fs::write(ui_pkg.join("assets/secret.txt"), "TOP SECRET").unwrap();
+
+    std::fs::write(
+        ws.join("Notist.toml"),
+        "[package]\nname = \"demo\"\n\n[dependencies]\nui = { path = \"packages/ui\" }\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(ws.join("docs")).unwrap();
+    std::fs::write(ws.join("docs/slides.js"), "export default {};\n").unwrap();
+    std::fs::write(ws.join("docs/cover.png"), "png").unwrap();
+    let target_path = ws.join("docs/target.md");
+    std::fs::write(
+        &target_path,
+        "# Target\n\n@{ id: \"custom-anchor\" }\n## Anchored Section\n",
+    )
+    .unwrap();
+
+    let doc_path = ws.join("docs/page.md");
+    let doc_src = "\
+#import \"notist/ssg\": Page
+#import \"notist/view\": View
+#import \"ui\" as ui
+@!Page { title: \"Eval Parity\" }
+@!View { title: \"Slides\", entry: p\"./slides.js\" }
+
+# Intro
+
+See [[target#custom-anchor|Target Anchor]] and #ui.logo().
+
+#ui.badge(p\"./cover.png\")
+";
+    std::fs::write(&doc_path, doc_src).unwrap();
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized_with_capabilities(
+        ws,
+        json!({ "window": { "workDoneProgress": true } }),
+    );
+    loop {
+        let msg = server.until(|m| m["method"] == "$/progress");
+        if msg["params"]["value"]["kind"] == "end" {
+            break;
+        }
+    }
+    let diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(diags["params"]["diagnostics"], json!([]));
+
+    // 1. Call ONLY `notist/evaluateDocument` (never `renderDocument`) first.
+    let eval_doc = server.request(
+        20,
+        "notist/evaluateDocument",
+        json!({ "uri": doc_uri }),
+    );
+    let res = &eval_doc["result"];
+    assert!(res["error"].is_null(), "{res}");
+    assert_eq!(res["version"], json!(1));
+    assert_eq!(res["irVersion"], json!(1));
+    assert_eq!(res["title"], json!("Eval Parity"));
+
+    // Round-trip the wire IR back into `notist::Block`.
+    let wire: notist::wire::BlockWire =
+        serde_json::from_value(res["ir"].clone()).expect("valid BlockWire");
+    let block = notist::Block::from_wire(wire).expect("reconstructed Block");
+    assert!(
+        block
+            .doc_attrs()
+            .unwrap()
+            .has_typed(&notist::view_type_id()),
+        "expected @!View annotation preserved in wire IR"
+    );
+
+    let manifest = &res["manifest"];
+    assert_eq!(
+        manifest["wikilinkHrefs"]["target#custom-anchor"],
+        json!("./target.md#custom-anchor")
+    );
+    assert!(
+        manifest["componentTags"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|v| v.as_str().unwrap().contains("badge")),
+        "manifest: {manifest}"
+    );
+    let mounts = manifest["verifiedPackageMounts"].as_array().unwrap();
+    let logo_mount = mounts
+        .iter()
+        .find(|m| m["rel"] == "assets/logo.svg")
+        .expect("logo.svg verified mount");
+    let logo_mount_rel = logo_mount["mountRel"].as_str().unwrap().to_owned();
+
+    // 2. Verify `notist/readPackageAsset` L4 authorization works directly after `evaluateDocument`
+    //    and rejects unauthorized sibling package files.
+    let allowed = server.request(
+        21,
+        "notist/readPackageAsset",
+        json!({ "uri": doc_uri, "assetPath": logo_mount_rel }),
+    );
+    assert_eq!(allowed["result"]["mimeType"], json!("image/svg+xml"));
+
+    let secret_mount_rel = logo_mount_rel.replace("assets/logo.svg", "assets/secret.txt");
+    let denied = server.request(
+        22,
+        "notist/readPackageAsset",
+        json!({ "uri": doc_uri, "assetPath": secret_mount_rel }),
+    );
+    assert!(denied["error"].is_object(), "expected L4 denial: {denied}");
+
+    // 3. Layer 3 transient `text` isolation on `evaluateDocument` does not clobber open version.
+    let transient = server.request(
+        23,
+        "notist/evaluateDocument",
+        json!({ "uri": doc_uri, "text": "# Transient Title\n\nBody.\n" }),
+    );
+    assert!(transient["result"]["version"].is_null());
+    assert_eq!(transient["result"]["title"], json!("Transient Title"));
+
+    // 4. `notist/evalWidgets` with `format: "ir"` returns per-slot wire IR + merged manifest,
+    //    while default `format: "html"` stays 100% compatible.
+    let widgets_ir = server.request(
+        24,
+        "notist/evalWidgets",
+        json!({ "uri": doc_uri, "format": "ir" }),
+    );
+    let wir = &widgets_ir["result"];
+    assert_eq!(wir["version"], json!(1));
+    assert_eq!(wir["irVersion"], json!(1));
+    assert!(wir["manifest"].is_object(), "{wir}");
+    let ir_slots = wir["widgets"].as_array().unwrap();
+    assert!(!ir_slots.is_empty());
+    assert!(ir_slots.iter().all(|w| w["html"].is_null()));
+    assert!(
+        ir_slots
+            .iter()
+            .any(|w| w["ir"]["level"] == "inline" && w["ir"]["value"]["kind"] == "imagePath"),
+        "ir_slots: {ir_slots:?}"
+    );
+    assert!(
+        ir_slots
+            .iter()
+            .any(|w| w["ir"]["level"] == "block" && w["ir"]["value"]["kind"] == "custom"),
+        "ir_slots: {ir_slots:?}"
+    );
+
+    let widgets_html = server.request(
+        25,
+        "notist/evalWidgets",
+        json!({
+            "uri": doc_uri,
+            "render": { "assetBaseUrl": "celestite-file:///ws" }
+        }),
+    );
+    let whtml = &widgets_html["result"];
+    assert!(whtml["irVersion"].is_null());
+    assert!(whtml["manifest"].is_null());
+    assert!(
+        whtml["widgets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["html"].as_str().is_some_and(|h| h.contains("<img"))),
+        "whtml: {whtml}"
+    );
 }

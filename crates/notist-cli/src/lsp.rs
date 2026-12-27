@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use notist::{
     Attrs, Block, BlockKind, CustomNode, CustomValue, DOCUMENT_FRONTEND_EXTENSIONS,
-    DiagnosticSeverity as CoreSeverity, DiscoverOptions, EditorDocument, FileTree, Inline,
+    DiagnosticSeverity as CoreSeverity, DiscoverOptions, EditorDocument, EvaluatedDocument,
+    FileTree, Inline,
     InlineKind, InspectDiagnostic, InspectOptions, LineIndex, LinkKind, MAX_READ_BYTES, PackageId,
     ProjectContext, ProjectKey, PublishOwner, PublishPlan, ResourcePath, ResourceRoot, RootedDir,
     Span, Utf16OffsetMap, Utf16Position, Utf16Range, WidgetSlotKind, WidgetValue,
@@ -64,6 +65,7 @@ pub async fn serve(config_path: Option<PathBuf>) {
         LspService::build(move |client| Backend::new(client, config_path.clone()))
             .custom_method("notist/editorDecor", Backend::editor_decor)
             .custom_method("notist/evalWidgets", Backend::eval_widgets)
+            .custom_method("notist/evaluateDocument", Backend::evaluate_document)
             .custom_method("notist/renderDocument", Backend::render_document)
             .custom_method("notist/inspectDocument", Backend::inspect_document)
             .custom_method("notist/readPackageAsset", Backend::read_package_asset)
@@ -1363,10 +1365,20 @@ struct EditorDecorResponse {
     document: EditorDocument<Utf16Range>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum EvalWidgetsFormat {
+    #[default]
+    Html,
+    Ir,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EvalWidgetsParams {
     uri: Url,
+    #[serde(default)]
+    format: EvalWidgetsFormat,
     #[serde(default)]
     render: WidgetRenderOptions,
 }
@@ -1389,6 +1401,13 @@ enum MathRenderMode {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(tag = "level", rename_all = "camelCase")]
+enum WidgetIrPayload {
+    Block { value: notist::wire::BlockWire },
+    Inline { value: notist::wire::InlineWire },
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PreviewWidgetItem {
     slot_id: u32,
@@ -1397,7 +1416,31 @@ struct PreviewWidgetItem {
     from: u32,
     to: u32,
     html: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ir: Option<WidgetIrPayload>,
     error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackageMountEntry {
+    package_id: String,
+    rel: String,
+    mount_rel: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderManifest {
+    components: Vec<RequiredComponent>,
+    component_tags: BTreeMap<String, String>,
+    package_assets: Vec<String>,
+    verified_package_mounts: Vec<PackageMountEntry>,
+    wikilink_hrefs: BTreeMap<String, String>,
+    vroot_prefix: Option<String>,
+    dependencies: BTreeMap<String, String>,
+    layout_module_key: Option<String>,
+    missing_assets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1416,8 +1459,33 @@ struct RequiredComponent {
 #[serde(rename_all = "camelCase")]
 struct EvalWidgetsResponse {
     version: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ir_version: Option<u32>,
     widgets: Vec<PreviewWidgetItem>,
     components: Vec<RequiredComponent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest: Option<RenderManifest>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvaluateDocumentParams {
+    uri: Url,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EvaluateDocumentResponse {
+    version: Option<i32>,
+    ir_version: u32,
+    ir: Option<notist::wire::BlockWire>,
+    title: Option<String>,
+    manifest: RenderManifest,
+    error: Option<String>,
+    missing_imports: Vec<String>,
+    missing_data: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1654,6 +1722,8 @@ impl LanguageServer for Backend {
                         "protocolVersion": 1,
                         "editorDecor": true,
                         "evalWidgets": true,
+                        "evalWidgetsIr": true,
+                        "evaluateDocument": true,
                         "renderDocument": true,
                         "inspectDocument": true,
                         "readPackageAsset": true,
@@ -2642,6 +2712,239 @@ impl Backend {
         }))
     }
 
+    /// Shared evaluation core for `notist/evaluateDocument` and `notist/renderDocument`
+    /// with Layer 1/2/3 precedence and tracked data refresh.
+    async fn evaluate_document_core(
+        &self,
+        uri: &Url,
+        text: Option<String>,
+        need_source_map: bool,
+    ) -> Option<EvaluatedDocCore> {
+        self.watched_sync.wait_for_pending().await;
+
+        let open_docs = self.documents.lock().await.clone();
+        let open_doc = open_docs.get(uri).cloned();
+
+        // Layer 3 (`L3`): transient `text` MUST NEVER mutate the shared project
+        // session and MUST NOT falsely claim `open_version` when differing from
+        // the open buffer!
+        let (response_version, is_transient) = match (&text, &open_doc) {
+            (None, Some(doc)) => (Some(doc.version), false),
+            (None, None) => (None, false),
+            (Some(inline), Some(doc)) if doc.source.as_ref() == inline.as_str() => {
+                (Some(doc.version), false)
+            }
+            (Some(_), _) => (None, true),
+        };
+
+        let mut state = self.state.lock().await;
+        let workspace_root = state.workspace_root.clone();
+        let fs_path = uri.to_file_path().ok();
+        let (key, _) = state.ensure_project_for_uri(uri, &open_docs);
+        let project = state.projects.get_mut(&key)?;
+        let rel = if is_transient {
+            // Compute logical relative key WITHOUT registering/mutating `project.session`!
+            if let Some(existing) = project.uri_to_rel.get(uri) {
+                existing.clone()
+            } else {
+                match fs_path.as_deref() {
+                    Some(p) => path_to_rel_under_vroot(&project.vroot, p),
+                    None => normalize_rel(uri.path().trim_start_matches('/')),
+                }
+            }
+        } else {
+            project.register_uri(uri, fs_path.as_deref())?
+        };
+        if rel.is_empty() || rel.ends_with(".not") {
+            return None;
+        }
+
+        project.refresh_tracked_data();
+        let vroot_prefix = vroot_prefix_under_workspace(workspace_root.as_deref(), &project.vroot);
+
+        if let Some(inline_text) = text {
+            // Isolated transient evaluation (`L3`): never mutates `project.session`!
+            let inline_arc: Arc<str> = Arc::from(inline_text);
+            load_transient_disk_not_deps(project, &rel, &inline_arc, &open_docs);
+            let loader = project.make_on_demand_loader();
+            let evaluated = project
+                .session
+                .eval_transient_document_with_loader(&rel, &inline_arc, &loader);
+            let line_index = Some(Arc::new(LineIndex::new(&inline_arc)));
+            let utf16_map = if need_source_map {
+                Some(Arc::new(Utf16OffsetMap::new(&inline_arc)))
+            } else {
+                None
+            };
+            Some(EvaluatedDocCore {
+                response_version,
+                project_key: key,
+                rel,
+                vroot: project.vroot.clone(),
+                vroot_prefix,
+                package_env: project.package_env().cloned(),
+                evaluated,
+                source_text: Some(inline_arc),
+                line_index,
+                utf16_map,
+            })
+        } else {
+            if !project.session.has_file(&rel) {
+                let path = fs_path.as_deref()?;
+                let disk_text = std::fs::read_to_string(path).ok()?;
+                let disk_arc: Arc<str> = Arc::from(disk_text);
+                project
+                    .disk_sources
+                    .insert(rel.clone(), Arc::clone(&disk_arc));
+                project.session.set_file(&rel, disk_arc);
+                project.load_reachable_disk_deps(&rel, &open_docs);
+            }
+            let loader = project.make_on_demand_loader();
+            let evaluated = project.session.eval_document_with_loader(&rel, &loader)?;
+            project.track_observed_reads(
+                &evaluated.observed_workspace_reads,
+                &evaluated.observed_package_reads,
+            );
+            let source_text = project.session.get_file(&rel);
+            let line_index = project.session.line_index(&rel);
+            let utf16_map = if need_source_map {
+                project.session.utf16_map(&rel)
+            } else {
+                None
+            };
+            Some(EvaluatedDocCore {
+                response_version,
+                project_key: key,
+                rel,
+                vroot: project.vroot.clone(),
+                vroot_prefix,
+                package_env: project.package_env().cloned(),
+                evaluated,
+                source_text,
+                line_index,
+                utf16_map,
+            })
+        }
+    }
+
+    /// Build a [`RenderManifest`], authorize referenced package assets in the
+    /// document's `PublishPlan` allowlist (`L4`), and pre-resolve WikiLink hrefs
+    /// (including cross-document anchor targets).
+    #[allow(clippy::too_many_arguments)]
+    async fn build_render_manifest(
+        &self,
+        uri: &Url,
+        project_key: &ProjectKey,
+        rel: &str,
+        vroot: &Path,
+        vroot_prefix: Option<String>,
+        package_env: Option<&ResolvedPackageEnv>,
+        custom_nodes: BTreeSet<(String, String)>,
+        resource_paths: &[ResourcePath],
+        wikilink_targets: Vec<String>,
+    ) -> BuiltRenderManifest {
+        let planned = plan_preview_assets(
+            custom_nodes,
+            resource_paths,
+            vroot,
+            vroot_prefix.as_deref(),
+            package_env,
+        );
+        let mut package_assets: Vec<String> = planned.authorized_assets.keys().cloned().collect();
+        package_assets.sort();
+
+        let component_tags: BTreeMap<String, String> = planned
+            .tags
+            .iter()
+            .map(|((module, name), tag)| (format!("{module}::{name}"), tag.clone()))
+            .collect();
+
+        let verified_package_mounts: Vec<PackageMountEntry> = planned
+            .verified_pkg_mounts
+            .iter()
+            .filter_map(|(res_path, mount_rel)| {
+                let ResourceRoot::Package(pkg_id) = res_path.root() else {
+                    return None;
+                };
+                Some(PackageMountEntry {
+                    package_id: pkg_id.as_str().to_owned(),
+                    rel: res_path.rel().to_owned(),
+                    mount_rel: mount_rel.clone(),
+                })
+            })
+            .collect();
+
+        let (workspace_files, wikilink_hrefs_map) = {
+            let mut state = self.state.lock().await;
+            if let Some(project) = state.projects.get_mut(project_key) {
+                project
+                    .doc_authorized_assets
+                    .insert(uri.clone(), planned.authorized_assets);
+                let ws_files = project.session.workspace_files();
+                let mut resolved_map = HashMap::new();
+                for raw in wikilink_targets {
+                    if resolved_map.contains_key(&raw) {
+                        continue;
+                    }
+                    if let WikiLinkResolution::Resolved { target, anchor } =
+                        resolve_wikilink_target(rel, &raw, &ws_files)
+                    {
+                        let mut href = if target == rel && anchor.is_some() {
+                            String::new()
+                        } else {
+                            relative_posix_path(rel, &target)
+                        };
+                        if let Some(a) = anchor {
+                            let canonical = project
+                                .session
+                                .document_summary(&target)
+                                .and_then(|s| {
+                                    resolve_document_anchor(&s.anchors, &a)
+                                        .map(|(k, _)| k.to_owned())
+                                })
+                                .unwrap_or_else(|| heading_slug(&a));
+                            href.push('#');
+                            href.push_str(&canonical);
+                        }
+                        resolved_map.insert(raw, href);
+                    }
+                }
+                (ws_files, resolved_map)
+            } else {
+                (Vec::new(), HashMap::new())
+            }
+        };
+
+        let wikilink_hrefs: BTreeMap<String, String> = wikilink_hrefs_map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let dependencies = package_env
+            .map(ResolvedPackageEnv::dependency_entries)
+            .unwrap_or_default();
+        let layout_module_key = package_env.and_then(|e| e.dependency_entry("layout"));
+
+        let manifest = RenderManifest {
+            components: planned.components,
+            component_tags,
+            package_assets,
+            verified_package_mounts,
+            wikilink_hrefs,
+            vroot_prefix,
+            dependencies,
+            layout_module_key,
+            missing_assets: planned.missing_assets,
+        };
+
+        BuiltRenderManifest {
+            manifest,
+            tags: planned.tags,
+            verified_pkg_mounts: planned.verified_pkg_mounts,
+            workspace_files,
+            wikilink_hrefs_map,
+        }
+    }
+
     /// Custom LSP request `notist/evalWidgets` (Lane 1 warm path).
     async fn eval_widgets(
         &self,
@@ -2656,15 +2959,7 @@ impl Backend {
         let open_docs = self.documents.lock().await.clone();
         let version = open_docs.get(&params.uri).map(|doc| doc.version);
 
-        let (
-            project_key,
-            rel,
-            vroot,
-            vroot_prefix,
-            package_env,
-            workspace_files,
-            doc_widgets,
-        ) = {
+        let (project_key, rel, vroot, vroot_prefix, package_env, doc_widgets) = {
             let mut state = self.state.lock().await;
             let workspace_root = state.workspace_root.clone();
             let (key, _) = state.ensure_project_for_uri(&params.uri, &open_docs);
@@ -2686,65 +2981,113 @@ impl Backend {
             let vroot = project.vroot.clone();
             let vroot_prefix = vroot_prefix_under_workspace(workspace_root.as_deref(), &vroot);
             let package_env = project.package_env().cloned();
-            let workspace_files = project.session.workspace_files();
-            (
-                key,
-                rel,
-                vroot,
-                vroot_prefix,
-                package_env,
-                workspace_files,
-                evaluated,
-            )
+            (key, rel, vroot, vroot_prefix, package_env, evaluated)
         };
 
         let mut custom_nodes: BTreeSet<(String, String)> = BTreeSet::new();
         let mut resource_paths: Vec<ResourcePath> = Vec::new();
+        let mut wikilink_targets: Vec<String> = Vec::new();
         for w in &doc_widgets.widgets {
             if let Ok(val) = &w.value {
                 match val {
                     WidgetValue::Block(b) => {
                         custom_nodes.extend(collect_custom_nodes(b));
                         resource_paths.extend(collect_resource_paths(b));
+                        if params.format == EvalWidgetsFormat::Ir {
+                            collect_block_wikilink_targets(b, &mut wikilink_targets);
+                        }
                     }
                     WidgetValue::Inline(i) => {
                         let tmp =
                             Block::new(BlockKind::Paragraph(i.clone()), Attrs::empty(), Span::DUMMY);
                         custom_nodes.extend(collect_custom_nodes(&tmp));
                         resource_paths.extend(collect_resource_paths(&tmp));
+                        if params.format == EvalWidgetsFormat::Ir {
+                            collect_block_wikilink_targets(&tmp, &mut wikilink_targets);
+                        }
                     }
                 }
             }
         }
 
-        let planned = plan_preview_assets(
-            custom_nodes,
-            &resource_paths,
-            &vroot,
-            vroot_prefix.as_deref(),
-            package_env.as_deref(),
-        );
-        {
-            let mut state = self.state.lock().await;
-            if let Some(project) = state.projects.get_mut(&project_key) {
-                project
-                    .doc_authorized_assets
-                    .insert(params.uri.clone(), planned.authorized_assets);
+        let built = self
+            .build_render_manifest(
+                &params.uri,
+                &project_key,
+                &rel,
+                &vroot,
+                vroot_prefix,
+                package_env.as_deref(),
+                custom_nodes,
+                &resource_paths,
+                wikilink_targets,
+            )
+            .await;
+
+        if params.format == EvalWidgetsFormat::Ir {
+            let mut widgets = Vec::with_capacity(doc_widgets.widgets.len());
+            for w in doc_widgets.widgets {
+                match w.value {
+                    Ok(WidgetValue::Block(block)) => {
+                        widgets.push(PreviewWidgetItem {
+                            slot_id: w.slot_id,
+                            kind: w.kind,
+                            is_block: w.is_block,
+                            from: w.range.from,
+                            to: w.range.to,
+                            html: None,
+                            ir: Some(WidgetIrPayload::Block {
+                                value: block.to_wire(),
+                            }),
+                            error: None,
+                        });
+                    }
+                    Ok(WidgetValue::Inline(inline)) => {
+                        widgets.push(PreviewWidgetItem {
+                            slot_id: w.slot_id,
+                            kind: w.kind,
+                            is_block: w.is_block,
+                            from: w.range.from,
+                            to: w.range.to,
+                            html: None,
+                            ir: Some(WidgetIrPayload::Inline {
+                                value: inline.to_wire(),
+                            }),
+                            error: None,
+                        });
+                    }
+                    Err(error) => {
+                        widgets.push(PreviewWidgetItem {
+                            slot_id: w.slot_id,
+                            kind: w.kind,
+                            is_block: w.is_block,
+                            from: w.range.from,
+                            to: w.range.to,
+                            html: None,
+                            ir: None,
+                            error: Some(error),
+                        });
+                    }
+                }
             }
+            let components = built.manifest.components.clone();
+            return Ok(Some(EvalWidgetsResponse {
+                version,
+                ir_version: Some(notist::wire::WIRE_IR_VERSION),
+                widgets,
+                components,
+                manifest: Some(built.manifest),
+            }));
         }
 
         let mut hooks = LspRenderHooks {
-            annotations: notist_html::Annotations::layout(
-                package_env
-                    .as_deref()
-                    .and_then(|e| e.dependency_entry("layout")),
-            ),
+            annotations: notist_html::Annotations::layout(built.manifest.layout_module_key),
             doc_path: rel,
-            vroot_prefix,
-            workspace_files,
+            vroot_prefix: built.manifest.vroot_prefix,
+            workspace_files: built.workspace_files,
             wikilink_hrefs: HashMap::new(),
-            tags: planned.tags,
-            verified_pkg_mounts: planned.verified_pkg_mounts,
+            tags: built.tags,
+            verified_pkg_mounts: built.verified_pkg_mounts,
             asset_base_url,
             math_mode: params.render.math_mode,
             heading_ids: Vec::new(),
@@ -2765,6 +3108,7 @@ impl Backend {
                         from: w.range.from,
                         to: w.range.to,
                         html: Some(html),
+                        ir: None,
                         error: None,
                     });
                 }
@@ -2778,6 +3122,7 @@ impl Backend {
                         from: w.range.from,
                         to: w.range.to,
                         html: Some(html),
+                        ir: None,
                         error: None,
                     });
                 }
@@ -2789,6 +3134,7 @@ impl Backend {
                         from: w.range.from,
                         to: w.range.to,
                         html: None,
+                        ir: None,
                         error: Some(error),
                     });
                 }
@@ -2797,8 +3143,99 @@ impl Backend {
 
         Ok(Some(EvalWidgetsResponse {
             version,
+            ir_version: None,
             widgets,
-            components: planned.components,
+            components: built.manifest.components,
+            manifest: None,
+        }))
+    }
+
+    /// Custom LSP request `notist/evaluateDocument` (lossless wire IR + workspace
+    /// render manifest for consumer-side WASM rendering).
+    async fn evaluate_document(
+        &self,
+        params: EvaluateDocumentParams,
+    ) -> Result<Option<EvaluateDocumentResponse>> {
+        let Some(core) = self
+            .evaluate_document_core(&params.uri, params.text, false)
+            .await
+        else {
+            return Ok(None);
+        };
+
+        let missing_imports = core.evaluated.missing_imports;
+        let missing_data = core.evaluated.missing_data;
+        let block = match core.evaluated.value {
+            Ok(block) => block,
+            Err(error) => {
+                let dependencies = core
+                    .package_env
+                    .as_deref()
+                    .map(ResolvedPackageEnv::dependency_entries)
+                    .unwrap_or_default();
+                let layout_module_key = core
+                    .package_env
+                    .as_deref()
+                    .and_then(|e| e.dependency_entry("layout"));
+                return Ok(Some(EvaluateDocumentResponse {
+                    version: core.response_version,
+                    ir_version: notist::wire::WIRE_IR_VERSION,
+                    ir: None,
+                    title: None,
+                    manifest: RenderManifest {
+                        vroot_prefix: core.vroot_prefix,
+                        dependencies,
+                        layout_module_key,
+                        ..RenderManifest::default()
+                    },
+                    error: Some(error),
+                    missing_imports,
+                    missing_data,
+                }));
+            }
+        };
+
+        #[cfg(feature = "ssg")]
+        let explicit_title = notist_ssg::extract_page_metadata(&block).title;
+        #[cfg(not(feature = "ssg"))]
+        let explicit_title: Option<String> = None;
+
+        let title = explicit_title.or_else(|| {
+            collect_document_headings(&block)
+                .into_iter()
+                .next()
+                .map(|h| h.text)
+        });
+
+        let custom_nodes = collect_custom_nodes(&block);
+        let resource_paths: Vec<ResourcePath> =
+            collect_resource_paths(&block).into_iter().collect();
+        let mut wikilink_targets = Vec::new();
+        collect_block_wikilink_targets(&block, &mut wikilink_targets);
+
+        let built = self
+            .build_render_manifest(
+                &params.uri,
+                &core.project_key,
+                &core.rel,
+                &core.vroot,
+                core.vroot_prefix,
+                core.package_env.as_deref(),
+                custom_nodes,
+                &resource_paths,
+                wikilink_targets,
+            )
+            .await;
+
+        Ok(Some(EvaluateDocumentResponse {
+            version: core.response_version,
+            ir_version: notist::wire::WIRE_IR_VERSION,
+            ir: Some(block.to_wire()),
+            title,
+            manifest: built.manifest,
+            error: None,
+            missing_imports,
+            missing_data,
         }))
     }
 
@@ -2811,144 +3248,20 @@ impl Backend {
         let asset_base_url = validate_asset_base_url_opt(params.render.asset_base_url)
             .map_err(RpcError::invalid_params)?;
 
-        self.watched_sync.wait_for_pending().await;
-
-        let open_docs = self.documents.lock().await.clone();
-        let open_doc = open_docs.get(&params.uri).cloned();
-
-        // Layer 3 (`L3`): transient `text` MUST NEVER mutate the shared project
-        // session and MUST NOT falsely claim `open_version` when differing from
-        // the open buffer!
-        let (response_version, is_transient) = match (&params.text, &open_doc) {
-            (None, Some(doc)) => (Some(doc.version), false),
-            (None, None) => (None, false),
-            (Some(inline), Some(doc)) if doc.source.as_ref() == inline.as_str() => {
-                (Some(doc.version), false)
-            }
-            (Some(_), _) => (None, true),
+        let Some(core) = self
+            .evaluate_document_core(&params.uri, params.text, params.source_map)
+            .await
+        else {
+            return Ok(None);
         };
 
-        let (
-            project_key,
-            rel,
-            vroot,
-            vroot_prefix,
-            package_env,
-            evaluated,
-            source_text,
-            line_index,
-            utf16_map,
-        ) = {
-            let mut state = self.state.lock().await;
-            let workspace_root = state.workspace_root.clone();
-            let fs_path = params.uri.to_file_path().ok();
-            let (key, _) = state.ensure_project_for_uri(&params.uri, &open_docs);
-            let Some(project) = state.projects.get_mut(&key) else {
-                return Ok(None);
-            };
-            let rel = if is_transient {
-                // Compute logical relative key WITHOUT registering/mutating `project.session`!
-                if let Some(existing) = project.uri_to_rel.get(&params.uri) {
-                    existing.clone()
-                } else {
-                    match fs_path.as_deref() {
-                        Some(p) => path_to_rel_under_vroot(&project.vroot, p),
-                        None => normalize_rel(params.uri.path().trim_start_matches('/')),
-                    }
-                }
-            } else {
-                let Some(r) = project.register_uri(&params.uri, fs_path.as_deref()) else {
-                    return Ok(None);
-                };
-                r
-            };
-            if rel.is_empty() || rel.ends_with(".not") {
-                return Ok(None);
-            }
-
-            project.refresh_tracked_data();
-            let vroot_prefix =
-                vroot_prefix_under_workspace(workspace_root.as_deref(), &project.vroot);
-
-            if let Some(inline_text) = params.text {
-                // Isolated transient evaluation (`L3`): never mutates `project.session`!
-                let inline_arc: Arc<str> = Arc::from(inline_text);
-                // Load any missing disk `.not` imports referenced by `inline_text`
-                // into Layer 1 without mutating `rel` itself.
-                load_transient_disk_not_deps(project, &rel, &inline_arc, &open_docs);
-                let loader = project.make_on_demand_loader();
-                let evaluated = project
-                    .session
-                    .eval_transient_document_with_loader(&rel, &inline_arc, &loader);
-                let line_index = Some(Arc::new(LineIndex::new(&inline_arc)));
-                let utf16_map = if params.source_map {
-                    Some(Arc::new(Utf16OffsetMap::new(&inline_arc)))
-                } else {
-                    None
-                };
-                (
-                    key,
-                    rel,
-                    project.vroot.clone(),
-                    vroot_prefix,
-                    project.package_env().cloned(),
-                    evaluated,
-                    Some(inline_arc),
-                    line_index,
-                    utf16_map,
-                )
-            } else {
-                if !project.session.has_file(&rel) {
-                    let Some(path) = fs_path.as_deref() else {
-                        return Ok(None);
-                    };
-                    let Ok(disk_text) = std::fs::read_to_string(path) else {
-                        return Ok(None);
-                    };
-                    let disk_arc: Arc<str> = Arc::from(disk_text);
-                    project
-                        .disk_sources
-                        .insert(rel.clone(), Arc::clone(&disk_arc));
-                    project.session.set_file(&rel, disk_arc);
-                    project.load_reachable_disk_deps(&rel, &open_docs);
-                }
-                let loader = project.make_on_demand_loader();
-                let Some(evaluated) = project.session.eval_document_with_loader(&rel, &loader)
-                else {
-                    return Ok(None);
-                };
-                project.track_observed_reads(
-                    &evaluated.observed_workspace_reads,
-                    &evaluated.observed_package_reads,
-                );
-                let source_text = project.session.get_file(&rel);
-                let line_index = project.session.line_index(&rel);
-                let utf16_map = if params.source_map {
-                    project.session.utf16_map(&rel)
-                } else {
-                    None
-                };
-                (
-                    key,
-                    rel,
-                    project.vroot.clone(),
-                    vroot_prefix,
-                    project.package_env().cloned(),
-                    evaluated,
-                    source_text,
-                    line_index,
-                    utf16_map,
-                )
-            }
-        };
-
-        let missing_imports = evaluated.missing_imports;
-        let missing_data = evaluated.missing_data;
-        let block = match evaluated.value {
+        let missing_imports = core.evaluated.missing_imports;
+        let missing_data = core.evaluated.missing_data;
+        let block = match core.evaluated.value {
             Ok(block) => block,
             Err(error) => {
                 return Ok(Some(RenderDocumentResponse {
-                    version: response_version,
+                    version: core.response_version,
                     html: None,
                     title: None,
                     headings: Vec::new(),
@@ -2979,7 +3292,8 @@ impl Backend {
             .into_iter()
             .map(|h| {
                 let line = if !h.span.is_empty()
-                    && let (Some(src), Some(idx)) = (source_text.as_deref(), line_index.as_deref())
+                    && let (Some(src), Some(idx)) =
+                        (core.source_text.as_deref(), core.line_index.as_deref())
                 {
                     Some(idx.position(src, h.span.start as usize).line)
                 } else {
@@ -2997,65 +3311,26 @@ impl Backend {
         let custom_nodes = collect_custom_nodes(&sectioned);
         let resource_paths: Vec<ResourcePath> =
             collect_resource_paths(&sectioned).into_iter().collect();
-
-        let planned = plan_preview_assets(
-            custom_nodes,
-            &resource_paths,
-            &vroot,
-            vroot_prefix.as_deref(),
-            package_env.as_deref(),
-        );
-        let mut package_assets: Vec<String> = planned.authorized_assets.keys().cloned().collect();
-        package_assets.sort();
-
-        // Update this document's `PublishPlan`-authorized allowlist for `notist/readPackageAsset` (`L4`),
-        // and pre-resolve any WikiLinks appearing in `sectioned` using exact workspace & anchor metadata.
         let mut wikilink_targets = Vec::new();
         collect_block_wikilink_targets(&sectioned, &mut wikilink_targets);
-        let (workspace_files, wikilink_hrefs) = {
-            let mut state = self.state.lock().await;
-            if let Some(project) = state.projects.get_mut(&project_key) {
-                project
-                    .doc_authorized_assets
-                    .insert(params.uri.clone(), planned.authorized_assets);
-                let ws_files = project.session.workspace_files();
-                let mut resolved_map = HashMap::new();
-                for raw in wikilink_targets {
-                    if resolved_map.contains_key(&raw) {
-                        continue;
-                    }
-                    if let WikiLinkResolution::Resolved { target, anchor } =
-                        resolve_wikilink_target(&rel, &raw, &ws_files)
-                    {
-                        let mut href = if target == rel && anchor.is_some() {
-                            String::new()
-                        } else {
-                            relative_posix_path(&rel, &target)
-                        };
-                        if let Some(a) = anchor {
-                            let canonical = project
-                                .session
-                                .document_summary(&target)
-                                .and_then(|s| {
-                                    resolve_document_anchor(&s.anchors, &a)
-                                        .map(|(k, _)| k.to_owned())
-                                })
-                                .unwrap_or_else(|| heading_slug(&a));
-                            href.push('#');
-                            href.push_str(&canonical);
-                        }
-                        resolved_map.insert(raw, href);
-                    }
-                }
-                (ws_files, resolved_map)
-            } else {
-                (Vec::new(), HashMap::new())
-            }
-        };
+
+        let built = self
+            .build_render_manifest(
+                &params.uri,
+                &core.project_key,
+                &core.rel,
+                &core.vroot,
+                core.vroot_prefix,
+                core.package_env.as_deref(),
+                custom_nodes,
+                &resource_paths,
+                wikilink_targets,
+            )
+            .await;
 
         let source_map = if params.source_map
             && let (Some(source), Some(line_index), Some(utf16_map)) =
-                (source_text, line_index, utf16_map)
+                (core.source_text, core.line_index, core.utf16_map)
         {
             Some(LspSourceMap {
                 source,
@@ -3067,17 +3342,13 @@ impl Backend {
         };
 
         let mut hooks = LspRenderHooks {
-            annotations: notist_html::Annotations::layout(
-                package_env
-                    .as_deref()
-                    .and_then(|e| e.dependency_entry("layout")),
-            ),
-            doc_path: rel,
-            vroot_prefix,
-            workspace_files,
-            wikilink_hrefs,
-            tags: planned.tags,
-            verified_pkg_mounts: planned.verified_pkg_mounts,
+            annotations: notist_html::Annotations::layout(built.manifest.layout_module_key),
+            doc_path: core.rel,
+            vroot_prefix: built.manifest.vroot_prefix,
+            workspace_files: built.workspace_files,
+            wikilink_hrefs: built.wikilink_hrefs_map,
+            tags: built.tags,
+            verified_pkg_mounts: built.verified_pkg_mounts,
             asset_base_url,
             math_mode: params.render.math_mode,
             heading_ids,
@@ -3088,16 +3359,16 @@ impl Backend {
         render_block_to(&sectioned, &mut hooks, &mut html);
 
         Ok(Some(RenderDocumentResponse {
-            version: response_version,
+            version: core.response_version,
             html: Some(html),
             title,
             headings,
-            components: planned.components,
+            components: built.manifest.components,
             error: None,
             missing_imports,
             missing_data,
-            missing_assets: planned.missing_assets,
-            package_assets,
+            missing_assets: built.manifest.missing_assets,
+            package_assets: built.manifest.package_assets,
         }))
     }
 
@@ -5135,6 +5406,27 @@ fn compute_local_component_asset_hash(
         hashed_any = true;
     }
     hashed_any.then(|| hasher.finish_hex())
+}
+
+struct EvaluatedDocCore {
+    response_version: Option<i32>,
+    project_key: ProjectKey,
+    rel: String,
+    vroot: PathBuf,
+    vroot_prefix: Option<String>,
+    package_env: Option<Arc<ResolvedPackageEnv>>,
+    evaluated: EvaluatedDocument,
+    source_text: Option<Arc<str>>,
+    line_index: Option<Arc<LineIndex>>,
+    utf16_map: Option<Arc<Utf16OffsetMap>>,
+}
+
+struct BuiltRenderManifest {
+    manifest: RenderManifest,
+    tags: BTreeMap<(String, String), String>,
+    verified_pkg_mounts: BTreeMap<ResourcePath, String>,
+    workspace_files: Vec<String>,
+    wikilink_hrefs_map: HashMap<String, String>,
 }
 
 struct PlannedPreviewAssets {

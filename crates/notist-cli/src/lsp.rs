@@ -87,6 +87,17 @@ struct Backend {
     watched_sync: Arc<WatchedSyncBarrier>,
 }
 
+/// Controls how `build_render_manifest` updates `project.doc_authorized_assets[uri]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthorizedAssetsUpdate {
+    /// Full-document evaluation (`notist/evaluateDocument`): replace the document's
+    /// allowlist with the latest full-document asset set.
+    Replace,
+    /// Partial widget-subset evaluation (`notist/evalWidgets`): merge widget assets
+    /// into the existing document allowlist so document-level authorized assets are kept.
+    Merge,
+}
+
 impl Backend {
     fn new(client: Client, config_path: Option<PathBuf>) -> Self {
         Self {
@@ -2747,6 +2758,7 @@ impl Backend {
         custom_nodes: BTreeSet<(String, String)>,
         resource_paths: &[ResourcePath],
         wikilink_targets: Vec<String>,
+        assets_update: AuthorizedAssetsUpdate,
     ) -> RenderManifest {
         let planned = plan_preview_assets(
             custom_nodes,
@@ -2782,9 +2794,20 @@ impl Backend {
         let wikilink_hrefs = {
             let mut state = self.state.lock().await;
             if let Some(project) = state.projects.get_mut(project_key) {
-                project
-                    .doc_authorized_assets
-                    .insert(uri.clone(), planned.authorized_assets);
+                match assets_update {
+                    AuthorizedAssetsUpdate::Replace => {
+                        project
+                            .doc_authorized_assets
+                            .insert(uri.clone(), planned.authorized_assets);
+                    }
+                    AuthorizedAssetsUpdate::Merge => {
+                        project
+                            .doc_authorized_assets
+                            .entry(uri.clone())
+                            .or_default()
+                            .extend(planned.authorized_assets);
+                    }
+                }
                 let ws_files = project.session.workspace_files();
                 let mut resolved_map = BTreeMap::new();
                 for raw in wikilink_targets {
@@ -2907,6 +2930,7 @@ impl Backend {
                 custom_nodes,
                 &resource_paths,
                 wikilink_targets,
+                AuthorizedAssetsUpdate::Merge,
             )
             .await;
 
@@ -3036,6 +3060,7 @@ impl Backend {
                 custom_nodes,
                 &resource_paths,
                 wikilink_targets,
+                AuthorizedAssetsUpdate::Replace,
             )
             .await;
 

@@ -5036,3 +5036,148 @@ See [[target#custom-anchor|Target Anchor]] and #ui.logo().
         "expected Method Not Found for removed notist/renderDocument: {removed}"
     );
 }
+
+#[test]
+fn eval_widgets_merges_authorized_assets_without_clobbering_document_level_assets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+
+    let deck_pkg = ws.join("packages/deck");
+    std::fs::create_dir_all(deck_pkg.join("assets")).unwrap();
+    std::fs::write(
+        deck_pkg.join("Notist.toml"),
+        "[package]\nname = \"deck\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        deck_pkg.join("lib.not"),
+        "\
+struct DeckMeta { cover: Path = p\"./assets/cover.svg\" }
+fn badge() -> Inline { image(p\"./assets/badge.svg\", \"Badge\") }
+",
+    )
+    .unwrap();
+    std::fs::write(deck_pkg.join("assets/cover.svg"), "<svg id=\"cover\"/>").unwrap();
+    std::fs::write(deck_pkg.join("assets/badge.svg"), "<svg id=\"badge\"/>").unwrap();
+    std::fs::write(deck_pkg.join("assets/secret.txt"), "TOP SECRET").unwrap();
+
+    std::fs::write(
+        ws.join("Notist.toml"),
+        "[package]\nname = \"demo\"\n\n[dependencies]\ndeck = { path = \"packages/deck\" }\n",
+    )
+    .unwrap();
+
+    let doc_path = ws.join("slides.md");
+    let doc_src = "\
+#import \"deck\" as deck
+@!deck.DeckMeta {}
+
+# Slides
+
+$$E = mc^2$$
+
+Badge: #deck.badge()
+";
+    std::fs::write(&doc_path, doc_src).unwrap();
+    let doc_uri = url::Url::from_file_path(&doc_path).unwrap().to_string();
+
+    let mut server = Lsp::initialized(ws);
+    let diags = server.open(&doc_uri, 1, doc_src);
+    assert_eq!(diags["params"]["diagnostics"], json!([]));
+
+    // 1. `notist/evaluateDocument` authorizes document-level asset A (`assets/cover.svg`).
+    let eval_doc = server.request(10, "notist/evaluateDocument", json!({ "uri": doc_uri }));
+    assert!(eval_doc["result"]["error"].is_null(), "{eval_doc}");
+    let mounts = eval_doc["result"]["manifest"]["verifiedPackageMounts"]
+        .as_array()
+        .unwrap();
+    let cover_mount = mounts
+        .iter()
+        .find(|m| m["rel"] == "assets/cover.svg")
+        .expect("document-level assets/cover.svg must be authorized")
+        ["mountRel"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let badge_mount = mounts
+        .iter()
+        .find(|m| m["rel"] == "assets/badge.svg")
+        .expect("widget-level assets/badge.svg must be authorized")
+        ["mountRel"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Follow immediately with `notist/evalWidgets` (which evaluates only local widget slots
+    //    and does NOT include document-level `@!deck.DeckMeta` asset A).
+    let eval_widgets = server.request(11, "notist/evalWidgets", json!({ "uri": doc_uri }));
+    let widget_pkg_assets: Vec<&str> = eval_widgets["result"]["manifest"]["packageAssets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !widget_pkg_assets.contains(&cover_mount.as_str()),
+        "evalWidgets subset should not itself include cover.svg: {widget_pkg_assets:?}"
+    );
+    assert!(
+        widget_pkg_assets.contains(&badge_mount.as_str()),
+        "evalWidgets subset should include badge.svg: {widget_pkg_assets:?}"
+    );
+
+    // 3. Reading document-level asset A via `notist/readPackageAsset` MUST still succeed!
+    let cover_resp = server.request(
+        12,
+        "notist/readPackageAsset",
+        json!({ "uri": doc_uri, "assetPath": cover_mount }),
+    );
+    assert_eq!(
+        cover_resp["result"]["mimeType"],
+        json!("image/svg+xml"),
+        "evalWidgets must not clobber document-level authorized asset: {cover_resp}"
+    );
+
+    // Widget asset B is also readable.
+    let badge_resp = server.request(
+        13,
+        "notist/readPackageAsset",
+        json!({ "uri": doc_uri, "assetPath": badge_mount }),
+    );
+    assert_eq!(badge_resp["result"]["mimeType"], json!("image/svg+xml"));
+
+    // 4. Unauthorized sibling file in the exact same directory is still rejected by L4.
+    let secret_mount = cover_mount.replace("assets/cover.svg", "assets/secret.txt");
+    let secret_resp = server.request(
+        14,
+        "notist/readPackageAsset",
+        json!({ "uri": doc_uri, "assetPath": secret_mount }),
+    );
+    assert!(
+        secret_resp["error"].is_object(),
+        "unauthorized sibling file must still be rejected by L4: {secret_resp}"
+    );
+
+    // 5. Removing `@!deck.DeckMeta` and re-running `notist/evaluateDocument` replaces the
+    //    allowlist and revokes `assets/cover.svg`.
+    let updated_src = "\
+#import \"deck\" as deck
+
+# Slides
+
+#deck.badge()
+";
+    let diags2 = server.change(&doc_uri, 2, updated_src);
+    assert_eq!(diags2["params"]["diagnostics"], json!([]));
+    let eval_doc2 = server.request(15, "notist/evaluateDocument", json!({ "uri": doc_uri }));
+    assert!(eval_doc2["result"]["error"].is_null(), "{eval_doc2}");
+    let revoked_resp = server.request(
+        16,
+        "notist/readPackageAsset",
+        json!({ "uri": doc_uri, "assetPath": cover_mount }),
+    );
+    assert!(
+        revoked_resp["error"].is_object(),
+        "evaluateDocument must replace allowlist and revoke removed cover.svg: {revoked_resp}"
+    );
+}

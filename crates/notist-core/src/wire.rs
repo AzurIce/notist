@@ -116,6 +116,20 @@ impl<'de> Deserialize<'de> for WireInt {
                     .map(WireInt)
                     .map_err(|err| E::custom(format!("invalid i64 string {v:?}: {err}")))
             }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                if let Some((key, val)) = map.next_entry::<String, String>()?
+                    && key == "$serde_json::private::Number"
+                {
+                    return val
+                        .parse::<i64>()
+                        .map(WireInt)
+                        .map_err(|err| de::Error::custom(format!("invalid i64 number {val:?}: {err}")));
+                }
+                Err(de::Error::custom(
+                    "expected a 64-bit integer or decimal integer string",
+                ))
+            }
         }
 
         deserializer.deserialize_any(WireIntVisitor)
@@ -187,6 +201,20 @@ impl<'de> Deserialize<'de> for WireFloat {
                     "-Infinity" => Ok(WireFloat(f64::NEG_INFINITY)),
                     other => Err(E::custom(format!("invalid float sentinel {other:?}"))),
                 }
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                if let Some((key, val)) = map.next_entry::<String, String>()?
+                    && key == "$serde_json::private::Number"
+                {
+                    return val
+                        .parse::<f64>()
+                        .map(WireFloat)
+                        .map_err(|err| de::Error::custom(format!("invalid f64 number {val:?}: {err}")));
+                }
+                Err(de::Error::custom(
+                    "expected a finite JSON number or \"NaN\" / \"Infinity\" / \"-Infinity\"",
+                ))
             }
         }
 

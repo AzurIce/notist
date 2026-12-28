@@ -4,6 +4,8 @@ mod bundler;
 mod components;
 #[cfg(not(target_arch = "wasm32"))]
 mod config;
+#[cfg(not(target_arch = "wasm32"))]
+mod eval;
 #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
 mod lsp;
 #[cfg(not(target_arch = "wasm32"))]
@@ -83,6 +85,9 @@ enum Command {
         #[arg(long, value_enum, default_value_t = JsonIrFormat::Query)]
         format: JsonIrFormat,
     },
+    /// Evaluate a document into lossless wire IR, render manifest, and disk path map (JSON)
+    #[cfg(not(target_arch = "wasm32"))]
+    Eval { file: PathBuf },
     /// Select elements by id, tag, ctor, function or level, JSON out
     Query { file: PathBuf, selector: String },
     /// Present a document or export a standalone slide deck
@@ -264,6 +269,8 @@ mod jobs_tests {
         assert!(Cli::try_parse_from(["notist", "-D", "a=1", "check"]).is_err());
         assert!(Cli::try_parse_from(["notist", "slide", "build", "talk.md"]).is_ok());
         assert!(Cli::try_parse_from(["notist", "slides", "build", "talk.md"]).is_ok());
+        assert!(Cli::try_parse_from(["notist", "eval", "doc.md"]).is_ok());
+        assert!(Cli::try_parse_from(["notist", "eval", "--config", "Notist.toml", "--offline", "doc.md"]).is_ok());
     }
 
     #[test]
@@ -486,6 +493,7 @@ fn run(cli: Cli) -> ExitCode {
         Command::Cst { file } => cmd_cst(&file),
         Command::Core { file } => cmd_core(&file, config, evaluate, cli.offline),
         Command::Json { file, format } => cmd_json(&file, config, evaluate, format, cli.offline),
+        Command::Eval { file } => cmd_eval(&file, config, cli.offline),
         Command::Query { file, selector } => cmd_query(&file, config, &selector, cli.offline),
         Command::Slide(command) => match slide::run(command, config) {
             Ok(()) => ExitCode::SUCCESS,
@@ -818,6 +826,24 @@ fn cmd_json(
 
     println!("{data}");
     ExitCode::SUCCESS
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cmd_eval(file: &Path, config: Option<&Path>, offline: bool) -> ExitCode {
+    let response = eval::evaluate_file(file, config, resolve_mode(offline));
+    let is_ok = response.error.is_none();
+    match serde_json::to_string(&response) {
+        Ok(json) => println!("{json}"),
+        Err(err) => {
+            eprintln!("failed to serialize eval output: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if is_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

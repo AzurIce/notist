@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -13,6 +13,7 @@ import {
   renderDocument,
   renderInline,
   type BlockWire,
+  type CliEvaluateDocumentResponse,
   type InlineWire,
   type RenderManifest,
 } from "../dist/index.js";
@@ -591,6 +592,89 @@ describe("Golden parity: LSP evaluateDocument + @notist/html-wasm vs native Rust
       });
 
       expect(wasmStandard.html).toBe(nativeMainHtml);
+    } finally {
+      await evalClient.close();
+    }
+  });
+
+  test("CLI `notist eval` feeds { ir, manifest } directly into @notist/html-wasm renderDocument with LSP parity", async () => {
+    const assetBaseUrl = "celestite-file:///vault";
+
+    const evalProc = Bun.spawnSync(
+      [notistBin, "eval", "--offline", docPath],
+      { cwd: tmpDir, stderr: "pipe", stdout: "pipe" },
+    );
+    expect(evalProc.exitCode).toBe(0);
+
+    const cliEval = JSON.parse(
+      new TextDecoder().decode(evalProc.stdout),
+    ) as CliEvaluateDocumentResponse;
+
+    expect(cliEval.error).toBeNull();
+    expect(cliEval.irVersion).toBe(1);
+    expect(cliEval.ir).not.toBeNull();
+    expect(cliEval.title).toBe("Golden Parity Doc");
+    expect(cliEval.files.docRelPath).toBe("docs/full.md");
+
+    // Verify all mapped disk files exist and are readable
+    for (const [mountRel, diskPath] of Object.entries(cliEval.files.packageMounts)) {
+      expect(existsSync(diskPath)).toBe(true);
+      expect(readFileSync(diskPath).length).toBeGreaterThan(0);
+      expect(mountRel.startsWith("_notist/pkgs/")).toBe(true);
+    }
+    for (const [, diskPath] of Object.entries(cliEval.files.componentEntries)) {
+      expect(existsSync(diskPath)).toBe(true);
+      expect(readFileSync(diskPath, "utf8").length).toBeGreaterThan(0);
+    }
+
+    const cliRender = renderDocument(cliEval.ir!, {
+      preset: "preview",
+      docPath: cliEval.files.docRelPath,
+      assetBaseUrl,
+      manifest: cliEval.manifest,
+      source: docSource,
+      sourceMap: true,
+      mathMode: "raw",
+      collectCodeBlocks: true,
+    });
+
+    expect(cliRender.html).toContain('href="../notes/target.md#deep-anchor"');
+    expect(cliRender.html).toContain('href="#章节"');
+    expect(cliRender.html).toContain("notist-center");
+    expect(cliRender.html).toContain("notist-columns");
+    expect(cliRender.html).toContain('class="notist-component notist-ghost"');
+    expect(cliRender.headings).toHaveLength(2);
+
+    // Compare rendered HTML & manifest directly against LSP `notist/evaluateDocument`.
+    const evalClient = new BunLspClient(tmpDir);
+    try {
+      await evalClient.initialize(tmpDir);
+      evalClient.notify("textDocument/didOpen", {
+        textDocument: { uri: docUri, languageId: "markdown", version: 1, text: docSource },
+      });
+      const lspResp = await evalClient.request("notist/evaluateDocument", {
+        uri: docUri,
+      });
+      const lspEval = lspResp.result as {
+        ir: BlockWire;
+        manifest: RenderManifest;
+        title: string | null;
+      };
+      expect(cliEval.title).toBe(lspEval.title);
+      expect(cliEval.manifest).toEqual(lspEval.manifest);
+      expect(cliEval.ir).toEqual(lspEval.ir);
+
+      const lspRender = renderDocument(lspEval.ir, {
+        preset: "preview",
+        docPath: "docs/full.md",
+        assetBaseUrl,
+        manifest: lspEval.manifest,
+        source: docSource,
+        sourceMap: true,
+        mathMode: "raw",
+        collectCodeBlocks: true,
+      });
+      expect(cliRender).toEqual(lspRender);
     } finally {
       await evalClient.close();
     }

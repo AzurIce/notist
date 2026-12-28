@@ -9,6 +9,8 @@ mod escape;
 pub mod highlight;
 pub mod render;
 mod url;
+#[cfg(feature = "wasm")]
+pub mod wasm;
 
 pub use escape::{escape_attribute, escape_text};
 pub use render::{

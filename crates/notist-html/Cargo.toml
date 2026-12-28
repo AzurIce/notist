@@ -5,8 +5,15 @@ edition = "2024"
 
 [features]
 highlight = ["dep:syntect", "dep:two-face"]
+wasm = ["dep:wasm-bindgen", "dep:js-sys", "dep:serde", "dep:serde_json", "notist-core/serde"]
 
 [dependencies]
 notist-core = { path = "../notist-core" }
 syntect = { version = "5", default-features = false, features = ["html", "regex-fancy"], optional = true }
 two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+wasm-bindgen = { version = "=0.2.130", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { version = "0.3", optional = true }

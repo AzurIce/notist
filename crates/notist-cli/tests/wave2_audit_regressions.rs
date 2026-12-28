@@ -173,7 +173,7 @@ fn render_eval_doc(resp: &Value, doc_path: &str, asset_base_url: Option<&str>) -
     if let Some(base) = asset_base_url {
         opts["assetBaseUrl"] = json!(base);
     }
-    let out = notist_html_wasm::render_document_core(&ir_json, &opts.to_string())
+    let out = notist_html::wasm::render_document_core(&ir_json, &opts.to_string())
         .expect("render_document_core");
     let val: Value = serde_json::from_str(&out).expect("parse render output");
     val["html"].as_str().unwrap().to_string()
@@ -867,7 +867,7 @@ fn l4_preview_package_assets_allowlist_fallback_and_asset_base_url_safety() {
     let manifest = &res["manifest"];
     let ir_json = serde_json::to_string(&res["ir"]).unwrap();
 
-    // 2. D4.5: Reject unsafe `assetBaseUrl` schemes in `notist-html-wasm`.
+    // 2. D4.5: Reject unsafe `assetBaseUrl` schemes in `notist_html::wasm`.
     for bad_base in [
         "javascript:alert(1)",
         "data:text/html,evil",
@@ -882,7 +882,7 @@ fn l4_preview_package_assets_allowlist_fallback_and_asset_base_url_safety() {
             "manifest": manifest,
         })
         .to_string();
-        let err = notist_html_wasm::render_document_core(&ir_json, &opts);
+        let err = notist_html::wasm::render_document_core(&ir_json, &opts);
         assert!(
             err.is_err(),
             "expected unsafe assetBaseUrl `{bad_base}` to be rejected, got: {err:?}"

@@ -2,16 +2,16 @@
 import { mkdir, copyFile, stat, rm, writeFile } from "node:fs/promises";
 import { resolve, dirname } from "node:path";
 
-const crateDir = resolve(dirname(import.meta.path), "..");
-const repoRoot = resolve(crateDir, "..", "..");
-const pkgDir = resolve(crateDir, "pkg");
-const distDir = resolve(crateDir, "dist");
+const bindingDir = resolve(dirname(import.meta.path), "..");
+const repoRoot = resolve(bindingDir, "..", "..");
+const pkgDir = resolve(bindingDir, "pkg");
+const distDir = resolve(bindingDir, "dist");
 const targetWasm = resolve(
   repoRoot,
   "target",
   "wasm32-unknown-unknown",
   "wasm-release",
-  "notist_html_wasm.wasm",
+  "notist_html.wasm",
 );
 
 function run(cmd: string[], cwd: string): void {
@@ -25,18 +25,25 @@ function run(cmd: string[], cwd: string): void {
   }
 }
 
-console.log("[1/4] Building notist-html-wasm (wasm32-unknown-unknown, wasm-release, no default features)...");
+console.log(
+  "[1/4] Building notist-html cdylib (wasm32-unknown-unknown, wasm-release, --no-default-features --features wasm)...",
+);
 run(
   [
     "cargo",
-    "build",
+    "rustc",
     "-p",
-    "notist-html-wasm",
+    "notist-html",
+    "--lib",
+    "--crate-type",
+    "cdylib",
     "--target",
     "wasm32-unknown-unknown",
     "--profile",
     "wasm-release",
     "--no-default-features",
+    "--features",
+    "wasm",
   ],
   repoRoot,
 );
@@ -53,6 +60,8 @@ run(
     targetWasm,
     "--out-dir",
     pkgDir,
+    "--out-name",
+    "notist_html_wasm",
     "--target",
     "web",
     "--typescript",
@@ -81,7 +90,7 @@ run(
 
 console.log("[4/4] Bundling TypeScript ESM wrapper into dist/...");
 const buildResult = await Bun.build({
-  entrypoints: [resolve(crateDir, "ts", "index.ts")],
+  entrypoints: [resolve(bindingDir, "src", "index.ts")],
   outdir: distDir,
   target: "browser",
   format: "esm",
@@ -98,7 +107,7 @@ if (!buildResult.success) {
 
 await copyFile(bgWasm, resolve(distDir, "notist_html_wasm_bg.wasm"));
 await copyFile(
-  resolve(crateDir, "ts", "types.ts"),
+  resolve(bindingDir, "src", "types.ts"),
   resolve(distDir, "types.d.ts"),
 );
 

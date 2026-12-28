@@ -1632,7 +1632,6 @@ dependencies = [
  "notist",
  "notist-core",
  "notist-html",
- "notist-html-wasm",
  "notist-ssg",
  "oxc",
  "percent-encoding",
@@ -1662,20 +1661,12 @@ dependencies = [
 name = "notist-html"
 version = "0.1.0"
 dependencies = [
- "notist-core",
- "syntect",
- "two-face",
-]
-
-[[package]]
-name = "notist-html-wasm"
-version = "0.1.0"
-dependencies = [
  "js-sys",
  "notist-core",
- "notist-html",
  "serde",
  "serde_json",
+ "syntect",
+ "two-face",
  "wasm-bindgen",
 ]
 

@@ -36,7 +36,7 @@ let initialized = false;
 let initPromise: Promise<void> | null = null;
 
 /**
- * Initialize the underlying `notist-html-wasm` module (idempotent).
+ * Initialize the underlying `notist-html` WASM module (idempotent).
  *
  * Accepts an explicit URL, `Response`, `BufferSource`, or `WebAssembly.Module`.
  * When omitted, resolves the bundled `notist_html_wasm_bg.wasm` next to this

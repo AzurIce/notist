@@ -1439,7 +1439,6 @@ struct EvalWidgetsResponse {
     version: Option<i32>,
     ir_version: u32,
     widgets: Vec<PreviewWidgetItem>,
-    components: Vec<RequiredComponent>,
     manifest: RenderManifest,
 }
 
@@ -1659,7 +1658,6 @@ impl LanguageServer for Backend {
                         "protocolVersion": 1,
                         "editorDecor": true,
                         "evalWidgets": true,
-                        "evalWidgetsIr": true,
                         "evaluateDocument": true,
                         "inspectDocument": true,
                         "readPackageAsset": true,
@@ -2976,12 +2974,10 @@ impl Backend {
                 }
             }
         }
-        let components = manifest.components.clone();
         Ok(Some(EvalWidgetsResponse {
             version,
             ir_version: notist::wire::WIRE_IR_VERSION,
             widgets,
-            components,
             manifest,
         }))
     }

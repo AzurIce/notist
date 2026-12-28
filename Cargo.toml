@@ -12,7 +12,6 @@ members = [
     "crates/notist-core",
     "crates/notist-observe",
     "crates/notist-html",
-    "crates/notist-html-wasm",
     "crates/notist-ssg",
     "crates/notist-cli",
 ]

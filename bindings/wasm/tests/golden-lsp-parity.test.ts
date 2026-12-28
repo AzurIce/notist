@@ -340,7 +340,7 @@ describe("Golden parity: LSP evaluateDocument + @notist/html-wasm vs native Rust
         .capabilities.experimental.notist;
       expect(notistCaps.evaluateDocument).toBe(true);
       expect(notistCaps.evalWidgets).toBe(true);
-      expect(notistCaps.evalWidgetsIr).toBe(true);
+      expect(notistCaps.evalWidgetsIr).toBeUndefined();
       expect(notistCaps.renderDocument).toBeUndefined();
 
       evalClient.notify("textDocument/didOpen", {
@@ -486,50 +486,52 @@ describe("Golden parity: LSP evaluateDocument + @notist/html-wasm vs native Rust
       expect(withMatch.html).toContain('data-match="hero"');
       expect(withMatch.html).toContain("notist-center");
 
-      // Verify `notist/evalWidgets` always returns per-slot wire IR + merged manifest
-      // (both without `format` and when legacy clients pass `format: "ir"`).
-      for (const params of [{ uri: docUri }, { uri: docUri, format: "ir" }]) {
-        const widgetsIrResp = await evalClient.request("notist/evalWidgets", params);
-        const widgetsIr = widgetsIrResp.result as {
-          irVersion: number;
-          widgets: Array<{
-            slotId: number;
-            from: number;
-            to: number;
-            html?: unknown;
-            ir?: { level: "block"; value: BlockWire } | { level: "inline"; value: InlineWire };
-            error: string | null;
-          }>;
-          manifest: RenderManifest;
+      // Verify `notist/evalWidgets` returns per-slot wire IR + merged manifest
+      // (without legacy top-level `components` mirror or `html` fields).
+      const widgetsIrResp = await evalClient.request("notist/evalWidgets", {
+        uri: docUri,
+      });
+      const widgetsIr = widgetsIrResp.result as {
+        irVersion: number;
+        components?: unknown;
+        widgets: Array<{
+          slotId: number;
+          from: number;
+          to: number;
+          html?: unknown;
+          ir?: { level: "block"; value: BlockWire } | { level: "inline"; value: InlineWire };
+          error: string | null;
+        }>;
+        manifest: RenderManifest;
+      };
+      expect(widgetsIr.irVersion).toBe(1);
+      expect(widgetsIr.components).toBeUndefined();
+      expect(widgetsIr.widgets.length).toBeGreaterThan(0);
+      const renderedSlots: string[] = [];
+      for (const slot of widgetsIr.widgets) {
+        expect(slot.html).toBeUndefined();
+        expect(slot.error).toBeNull();
+        expect(slot.ir).toBeDefined();
+        const opts = {
+          preset: "preview" as const,
+          docPath: "docs/full.md",
+          assetBaseUrl,
+          manifest: widgetsIr.manifest,
+          mathMode: "raw" as const,
         };
-        expect(widgetsIr.irVersion).toBe(1);
-        expect(widgetsIr.widgets.length).toBeGreaterThan(0);
-        const renderedSlots: string[] = [];
-        for (const slot of widgetsIr.widgets) {
-          expect(slot.html).toBeUndefined();
-          expect(slot.error).toBeNull();
-          expect(slot.ir).toBeDefined();
-          const opts = {
-            preset: "preview" as const,
-            docPath: "docs/full.md",
-            assetBaseUrl,
-            manifest: widgetsIr.manifest,
-            mathMode: "raw" as const,
-          };
-          renderedSlots.push(
-            slot.ir!.level === "block"
-              ? renderBlock(slot.ir!.value, opts)
-              : renderInline(slot.ir!.value, opts),
-          );
-        }
-        const joined = renderedSlots.join("\n");
-        expect(joined).toContain(`<${cardComp.tag} `);
-        expect(joined).toContain('class="notist-component notist-ghost"');
-        expect(joined).toContain(`<${badgeComp.tag} `);
-        expect(joined).toContain(`<video controls preload="metadata" playsinline src="${assetBaseUrl}/docs/clip.mp4"`);
-        expect(joined).toContain(`<audio controls preload="metadata" src="${assetBaseUrl}/docs/voice.mp3"`);
-        expect(joined).toContain('data-math-block="true"');
+        renderedSlots.push(
+          slot.ir!.level === "block"
+            ? renderBlock(slot.ir!.value, opts)
+            : renderInline(slot.ir!.value, opts),
+        );
       }
+      const joined = renderedSlots.join("\n");
+      expect(joined).toContain(`<${cardComp.tag} `);
+      expect(joined).toContain('class="notist-component notist-ghost"');
+      expect(joined).toContain(`<${badgeComp.tag} `);
+      expect(joined).toContain(`<video controls preload="metadata" playsinline src="${assetBaseUrl}/docs/clip.mp4"`);
+      expect(joined).toContain(`<audio controls preload="metadata" src="${assetBaseUrl}/docs/voice.mp3"`);
+      expect(joined).toContain('data-math-block="true"');
     } finally {
       await evalClient.close();
     }

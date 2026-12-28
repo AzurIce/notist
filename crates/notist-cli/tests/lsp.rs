@@ -81,7 +81,6 @@ impl Lsp {
                 "protocolVersion": 1,
                 "editorDecor": true,
                 "evalWidgets": true,
-                "evalWidgetsIr": true,
                 "evaluateDocument": true,
                 "inspectDocument": true,
                 "readPackageAsset": true,
@@ -237,7 +236,7 @@ fn render_eval_doc_full(
     if let Some(mode) = math_mode {
         opts["mathMode"] = json!(mode);
     }
-    let out = notist_html_wasm::render_document_core(&ir_json, &opts.to_string())
+    let out = notist_html::wasm::render_document_core(&ir_json, &opts.to_string())
         .expect("render_document_core");
     serde_json::from_str(&out).expect("parse render_document_core output")
 }
@@ -276,9 +275,9 @@ fn render_eval_widgets(
             let level = ir["level"].as_str()?;
             let val_json = serde_json::to_string(&ir["value"]).expect("serialize widget ir");
             let html = match level {
-                "block" => notist_html_wasm::render_block_core(&val_json, &opts_json)
+                "block" => notist_html::wasm::render_block_core(&val_json, &opts_json)
                     .expect("render_block_core"),
-                "inline" => notist_html_wasm::render_inline_core(&val_json, &opts_json)
+                "inline" => notist_html::wasm::render_inline_core(&val_json, &opts_json)
                     .expect("render_inline_core"),
                 other => panic!("unexpected widget ir level: {other}"),
             };
@@ -782,8 +781,9 @@ $$E = mc^2$$
     assert!(rendered_widgets[5].is_none());
     assert!(widgets[5]["error"].as_str().unwrap().contains("unknown_fn"));
 
-    // Components metadata reports canonical tags & disk entryPath discovery
-    let components = body["components"].as_array().unwrap();
+    // Components metadata reports canonical tags & disk entryPath discovery under manifest
+    assert!(body.get("components").is_none());
+    let components = body["manifest"]["components"].as_array().unwrap();
     assert_eq!(components.len(), 2);
     let diagram_comp = components
         .iter()
@@ -3179,7 +3179,7 @@ pele = { path = "./__Notist/pele" }
             json!({ "uri": doc_uri }),
         );
         (
-            eval["result"]["components"].clone(),
+            eval["result"]["manifest"]["components"].clone(),
             doc["result"]["manifest"]["components"].clone(),
         )
     };
@@ -3419,7 +3419,7 @@ fn did_change_watched_files_sync_barrier_eliminates_stale_eval_and_render_race()
     let doc_created = server.request(next_id + 1, "notist/evaluateDocument", json!({ "uri": doc_uri }));
     next_id += 2;
 
-    let fresh_comp = eval_created["result"]["components"]
+    let fresh_comp = eval_created["result"]["manifest"]["components"]
         .as_array()
         .unwrap()
         .iter()
@@ -3456,7 +3456,7 @@ fn did_change_watched_files_sync_barrier_eliminates_stale_eval_and_render_race()
         { "uri": fresh_uri, "type": 3 }
     ]));
     let eval_deleted = server.request(next_id, "notist/evalWidgets", json!({ "uri": doc_uri }));
-    let fresh_after_del = eval_deleted["result"]["components"]
+    let fresh_after_del = eval_deleted["result"]["manifest"]["components"]
         .as_array()
         .unwrap()
         .iter()
@@ -4364,7 +4364,7 @@ fn missing(name: String) -> Block;
         let doc_resp = server.request(11, "notist/evaluateDocument", eval_req);
 
         for (label, comps_val) in [
-            ("evalWidgets", &eval_resp["result"]["components"]),
+            ("evalWidgets", &eval_resp["result"]["manifest"]["components"]),
             ("evaluateDocument", &doc_resp["result"]["manifest"]["components"]),
         ] {
             let comps = comps_val
@@ -4422,7 +4422,7 @@ fn missing(name: String) -> Block;
         }
 
         // Verify `assetHash` matches between evalWidgets and evaluateDocument, and updates on helper edit.
-        let initial_hash = eval_resp["result"]["components"]
+        let initial_hash = eval_resp["result"]["manifest"]["components"]
             .as_array()
             .unwrap()
             .iter()
@@ -4987,46 +4987,42 @@ See [[target#custom-anchor|Target Anchor]] and #ui.logo().
     assert!(transient["result"]["version"].is_null());
     assert_eq!(transient["result"]["title"], json!("Transient Title"));
 
-    // 4. `notist/evalWidgets` always returns per-slot wire IR + merged manifest,
-    //    both with no extra fields and when legacy clients pass optional `format: "ir"`.
-    for (req_id, params) in [
-        (24, json!({ "uri": doc_uri, "format": "ir" })),
-        (25, json!({ "uri": doc_uri })),
-    ] {
-        let widgets_ir = server.request(req_id, "notist/evalWidgets", params);
-        let wir = &widgets_ir["result"];
-        assert_eq!(wir["version"], json!(1));
-        assert_eq!(wir["irVersion"], json!(1));
-        assert!(wir["manifest"].is_object(), "{wir}");
-        let ir_slots = wir["widgets"].as_array().unwrap();
-        assert!(!ir_slots.is_empty());
-        assert!(ir_slots.iter().all(|w| w.get("html").is_none()));
-        assert!(
-            ir_slots
-                .iter()
-                .any(|w| w["ir"]["level"] == "inline" && w["ir"]["value"]["kind"] == "imagePath"),
-            "ir_slots: {ir_slots:?}"
-        );
-        assert!(
-            ir_slots
-                .iter()
-                .any(|w| w["ir"]["level"] == "block" && w["ir"]["value"]["kind"] == "custom"),
-            "ir_slots: {ir_slots:?}"
-        );
-        let rendered_slots = render_eval_widgets(
-            &widgets_ir,
-            "docs/page.md",
-            Some("celestite-file:///ws"),
-            None,
-        );
-        assert!(
-            rendered_slots
-                .iter()
-                .flatten()
-                .any(|h| h.contains("<img") && h.contains("assets/logo.svg")),
-            "rendered_slots: {rendered_slots:?}"
-        );
-    }
+    // 4. `notist/evalWidgets` returns per-slot wire IR + merged manifest
+    //    (no legacy top-level `components` mirror or `html` fields).
+    let widgets_ir = server.request(24, "notist/evalWidgets", json!({ "uri": doc_uri }));
+    let wir = &widgets_ir["result"];
+    assert_eq!(wir["version"], json!(1));
+    assert_eq!(wir["irVersion"], json!(1));
+    assert!(wir.get("components").is_none(), "{wir}");
+    assert!(wir["manifest"].is_object(), "{wir}");
+    let ir_slots = wir["widgets"].as_array().unwrap();
+    assert!(!ir_slots.is_empty());
+    assert!(ir_slots.iter().all(|w| w.get("html").is_none()));
+    assert!(
+        ir_slots
+            .iter()
+            .any(|w| w["ir"]["level"] == "inline" && w["ir"]["value"]["kind"] == "imagePath"),
+        "ir_slots: {ir_slots:?}"
+    );
+    assert!(
+        ir_slots
+            .iter()
+            .any(|w| w["ir"]["level"] == "block" && w["ir"]["value"]["kind"] == "custom"),
+        "ir_slots: {ir_slots:?}"
+    );
+    let rendered_slots = render_eval_widgets(
+        &widgets_ir,
+        "docs/page.md",
+        Some("celestite-file:///ws"),
+        None,
+    );
+    assert!(
+        rendered_slots
+            .iter()
+            .flatten()
+            .any(|h| h.contains("<img") && h.contains("assets/logo.svg")),
+        "rendered_slots: {rendered_slots:?}"
+    );
 
     // 5. Removed `notist/renderDocument` returns JSON-RPC Method Not Found (-32601).
     let removed = server.request(26, "notist/renderDocument", json!({ "uri": doc_uri }));

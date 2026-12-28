@@ -14,8 +14,8 @@ use notist_core::{
     Utf16OffsetMap,
 };
 #[cfg(target_arch = "wasm32")]
-use notist_html::{HtmlAttrPatch, RenderNode};
-use notist_html::{
+use crate::{HtmlAttrPatch, RenderNode};
+use crate::{
     Annotations, DefaultRenderHooks, HtmlAttrBuilder, RenderHooks, collect_code_blocks,
     collect_document_headings, collect_visible_anchors, escape_attribute, escape_text, is_safe_url,
     render_block_to, render_inline_to,
@@ -429,7 +429,7 @@ impl WasmRenderHooks {
         let Some(func) = self.callbacks.web_component_tag.as_ref() else {
             return;
         };
-        for (module, name) in notist_html::collect_custom_nodes(block) {
+        for (module, name) in crate::collect_custom_nodes(block) {
             if let Ok(val) = func.call2(
                 &JsValue::NULL,
                 &JsValue::from_str(&module),
@@ -704,7 +704,7 @@ impl RenderHooks for WasmRenderHooks {
             (Some(rel), Some(base)) => join_asset_base_url(base, rel),
             _ => target.to_owned(),
         };
-        if notist_html::is_video_url(target) {
+        if crate::is_video_url(target) {
             let _ = write!(
                 out,
                 "<video controls preload=\"metadata\" playsinline src=\"{}\" data-notist-src=\"{}\"",
@@ -721,7 +721,7 @@ impl RenderHooks for WasmRenderHooks {
             out.push_str("></video>");
             return;
         }
-        if notist_html::is_audio_url(target) {
+        if crate::is_audio_url(target) {
             let _ = write!(
                 out,
                 "<audio controls preload=\"metadata\" src=\"{}\" data-notist-src=\"{}\"",
@@ -791,7 +791,7 @@ impl RenderHooks for WasmRenderHooks {
         }
         #[cfg(feature = "highlight")]
         {
-            notist_html::highlight::highlight_str(lang, text)
+            crate::highlight::highlight_str(lang, text)
         }
         #[cfg(not(feature = "highlight"))]
         {
@@ -1105,7 +1105,7 @@ pub fn render_inline_json(
 
 #[wasm_bindgen]
 pub fn get_status_css() -> String {
-    notist_html::STATUS_CSS.to_owned()
+    crate::STATUS_CSS.to_owned()
 }
 
 #[wasm_bindgen]
@@ -1115,12 +1115,12 @@ pub fn heading_slug(text: &str) -> String {
 
 #[wasm_bindgen]
 pub fn web_component_tag(module_rel: &str, name: &str) -> String {
-    notist_html::web_component_tag(module_rel, name)
+    crate::web_component_tag(module_rel, name)
 }
 
 #[wasm_bindgen]
 pub fn package_component_tag(pkg_slug: &str, name: &str) -> String {
-    notist_html::package_component_tag(pkg_slug, name)
+    crate::package_component_tag(pkg_slug, name)
 }
 
 #[wasm_bindgen]
@@ -1340,7 +1340,7 @@ $$
         let project = notist_core::check_project(&[("doc.md", source)]).expect("checks");
         let block = project.eval_document("doc.md").expect("evals");
 
-        let native_html = notist_html::render_document(&block);
+        let native_html = crate::render_document(&block);
         let ir_json = serde_json::to_string(&block.to_wire()).unwrap();
         let wasm_out: serde_json::Value = serde_json::from_str(
             &render_document_core(&ir_json, r#"{"preset":"standard"}"#).expect("wasm renders"),

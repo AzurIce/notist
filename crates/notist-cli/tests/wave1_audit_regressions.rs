@@ -417,7 +417,7 @@ to = "pb.target_p2p"
     let site_body = std::fs::read_to_string(site_out.path().join("index.html")).unwrap();
     assert!(site_body.contains(expected), "site body: {site_body}");
 
-    // 4. `notist lsp` (`notist/evaluateDocument` + `notist-html-wasm`)
+    // 4. `notist lsp` (`notist/evaluateDocument` + `notist-html` wasm)
     let mut child = Command::new(env!("CARGO_BIN_EXE_notist"))
         .current_dir(root)
         .args(["lsp"])
@@ -488,12 +488,12 @@ to = "pb.target_p2p"
     })
     .to_string();
     let rendered: serde_json::Value =
-        serde_json::from_str(&notist_html_wasm::render_document_core(&ir_json, &opts_json).unwrap())
+        serde_json::from_str(&notist_html::wasm::render_document_core(&ir_json, &opts_json).unwrap())
             .unwrap();
     let lsp_html = rendered["html"].as_str().unwrap_or("");
     assert!(
         lsp_html.contains(expected),
-        "LSP evaluateDocument + notist-html-wasm must apply all 4 replacement directions, got: {eval_resp} -> {lsp_html}"
+        "LSP evaluateDocument + notist-html wasm must apply all 4 replacement directions, got: {eval_resp} -> {lsp_html}"
     );
     let _ = child.kill();
     let _ = child.wait();

@@ -4,7 +4,7 @@
 
 Notist 求值 `.md` 文档或 `.not` 内容函数后，产出的不是 HTML 字符串，而是一棵**前后端无关、强类型、不可变、基于 `Arc` 结构共享的内容树**（定义在 `crates/notist-core/src/content.rs` 与 `crates/notist-core/src/data.rs`）。
 
-所有上层能力——HTML 渲染（`notist-html`）、结构化查询（`notist query`）、静态站构建（`notist-ssg`）、幻灯片放映（`notist slide`）以及外部宿主嵌入——都直接消费这棵树。
+所有上层能力——HTML 渲染（`notist-html`）、结构化查询（`notist query`）、静态站构建（`notist-ssg`）、独立幻灯片工具（`notist-slides`）以及外部宿主嵌入——都直接消费这棵树。
 
 ---
 

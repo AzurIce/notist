@@ -28,7 +28,7 @@ notist update pele        # 仅更新指定依赖别名
 notist --offline check    # 严格离线模式，仅使用本地缓存与锁文件
 ```
 
-> `notist lsp` 与 `notist slide` 始终采用离线解析，新增或修改 Git 依赖后请先运行 `notist fetch`。
+> `notist lsp` 始终采用离线解析，新增或修改 Git 依赖后请先运行 `notist fetch`。
 
 ## 导入包与子模块
 
@@ -68,7 +68,7 @@ path = "dist/card.js"
 
 ## 编译期声明替换（`[[extensions]]`）
 
-在 `Notist.toml` 中通过 `[[extensions]]`（`kind = "replace"`）可将内置 `notist.*`（例如数学公式 `notist.math`）或任意模块的同签名函数重绑定为自定义实现，作用于 `check`、`html`、`ssg`、`slide` 与 `lsp` 全链路：
+在 `Notist.toml` 中通过 `[[extensions]]`（`kind = "replace"`）可将内置 `notist.*`（例如数学公式 `notist.math`）或任意模块的同签名函数重绑定为自定义实现，作用于 `check`、`eval`、`html`、`ssg` 与 `lsp` 全链路：
 
 ```toml
 [dependencies]

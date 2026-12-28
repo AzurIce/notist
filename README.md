@@ -2,7 +2,7 @@
 
 # Notist
 
-Notist 是一个以静态类型内容树 IR 为核心的文档工具链：用扩展后的 Markdown（`.md`）写正文，用纯声明式的 `.not` 模块定义类型化注解、组合内容函数与原子组件，再统一输出为单页 HTML、静态站点（SSG）或离线幻灯片（Slides）。
+Notist 是一个以静态类型内容树 IR 为核心的文档工具链：用扩展后的 Markdown（`.md`）写正文，用纯声明式的 `.not` 模块定义类型化注解、组合内容函数与原子组件，再统一输出为单页 HTML、静态站点（SSG），或通过 `notist eval` 交由独立包 `notist-slides` 等下游工具消费。
 
 ## 最小闭环：`.not` → `.md` → HTML → Web Component
 
@@ -61,7 +61,7 @@ export default class Card extends HTMLElement {
 | :--- | :--- | :--- |
 | **Core（核心语言与工具链）** | Markdown 扩展（数学、WikiLink、`%%` 注释、`#[...]`）、静态类型 `.not` 模块、类型化元数据 `@` / `@!`、通用 `layout` 排版、去中心化 `path`/`git` 包与 `Notist.lock`、编译期 IR 声明替换 `[[extensions]]`、单页 HTML + 内嵌 Rust Rolldown 离线组件打包、多项目隔离 `notist lsp` | [手册首页](docs/index.md) · [快速开始](docs/getting-started.md) · [CLI 与 LSP](docs/core/cli.md) |
 | **SSG（静态站点生成）** | `notist ssg build` / `notist ssg serve`、正交构建原语（`base_url` / `directory_urls` / `bundle`）与 `--portable` 离线直开模式、Workspace 多站点、内置 `builtins.book` 主题与 `SUMMARY.md`、`@!Page` 元数据、Tera 模板与 Sass、`before_compile` / `before_template` 外部命令扩展、全站链接与 `#anchor` 校验 | [SSG 概览与 CLI](docs/ssg/README.md) · [站点配置](docs/ssg/configuration.md) |
-| **Slides（幻灯片）** | `notist slide dev` / `notist slide build`、顶层 `---` 分页、六种布局常量与可复用主题包、`@Note` 演讲备注、字素级 Morph 转场、单文件离线 HTML（支持 `file://` 直接打开）、与 Celestite 编辑器双向源码同步 | [Slides 概览](docs/slides/README.md) · [转场与 Morph](docs/slides/morph.md) |
+| **Slides（幻灯片）** | 由独立包 `notist-slides` 提供（消费 `notist eval` 与 `notist-html`，支持本地开发预览与单文件离线导出） | — |
 
 > 官方富交互组件包（`pele`、`grammar`、`katex`、`mermaid`、`shader`、`typst` 等）托管在 [`AzurIce/notist-components`](https://github.com/AzurIce/notist-components)，通过 `Notist.toml` 按需引入。
 
@@ -73,18 +73,15 @@ export default class Card extends HTMLElement {
 # 准备工作区 Git 依赖
 notist fetch
 
-# Core：静态检查与单页 HTML 导出
+# Core：静态检查、求值与单页 HTML 导出
 notist check docs/
-notist html examples/slide/talk.md --out-dir dist/page
+notist eval examples/structured-data/page.md
+notist html examples/structured-data/page.md --out-dir dist/page
 
 # SSG：构建 Web 站点、离线直开便携版或热重载预览（支持 -p <package> 与 --workspace）
 notist ssg build
 notist ssg build --portable --out-dir notist-output/notist-docs-portable
 notist ssg serve
-
-# Slides：预览或导出单文件离线幻灯片
-notist slide dev examples/slide/river.md 0
-notist slide build examples/slide/river.md dist/river.html
 
 # LSP：通过 stdio 启动语言服务器
 notist lsp

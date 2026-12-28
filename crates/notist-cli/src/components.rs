@@ -30,7 +30,6 @@ pub struct Component {
     pub tag: String,
     pub output: PathBuf,
     pub entry: PathBuf,
-    pub hash: String,
     pub code: String,
     pub inputs: BTreeSet<PathBuf>,
 }
@@ -123,8 +122,7 @@ pub fn build_with(
     Ok(Some(Component {
         tag: target.tag,
         output: target.output,
-        entry: bundled.entry.unwrap_or(target.entry),
-        hash: bundled.hash,
+        entry: bundled.entry,
         code: bundled.code,
         inputs: bundled.inputs,
     }))

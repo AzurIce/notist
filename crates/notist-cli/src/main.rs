@@ -10,8 +10,6 @@ mod eval;
 mod lsp;
 #[cfg(not(target_arch = "wasm32"))]
 mod progress;
-#[cfg(not(target_arch = "wasm32"))]
-mod slide;
 mod timings;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -90,10 +88,6 @@ enum Command {
     Eval { file: PathBuf },
     /// Select elements by id, tag, ctor, function or level, JSON out
     Query { file: PathBuf, selector: String },
-    /// Present a document or export a standalone slide deck
-    #[cfg(not(target_arch = "wasm32"))]
-    #[command(subcommand, alias = "slides")]
-    Slide(slide::Command),
     /// Build HTML and the used component resources
     Html {
         file: PathBuf,
@@ -267,8 +261,8 @@ mod jobs_tests {
         assert!(Cli::try_parse_from(["notist", "build"]).is_err());
         assert!(Cli::try_parse_from(["notist", "serve"]).is_err());
         assert!(Cli::try_parse_from(["notist", "-D", "a=1", "check"]).is_err());
-        assert!(Cli::try_parse_from(["notist", "slide", "build", "talk.md"]).is_ok());
-        assert!(Cli::try_parse_from(["notist", "slides", "build", "talk.md"]).is_ok());
+        assert!(Cli::try_parse_from(["notist", "slide", "build", "talk.md"]).is_err());
+        assert!(Cli::try_parse_from(["notist", "slides", "build", "talk.md"]).is_err());
         assert!(Cli::try_parse_from(["notist", "eval", "doc.md"]).is_ok());
         assert!(Cli::try_parse_from(["notist", "eval", "--config", "Notist.toml", "--offline", "doc.md"]).is_ok());
     }
@@ -495,13 +489,6 @@ fn run(cli: Cli) -> ExitCode {
         Command::Json { file, format } => cmd_json(&file, config, evaluate, format, cli.offline),
         Command::Eval { file } => cmd_eval(&file, config, cli.offline),
         Command::Query { file, selector } => cmd_query(&file, config, &selector, cli.offline),
-        Command::Slide(command) => match slide::run(command, config) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("{err:#}");
-                ExitCode::FAILURE
-            }
-        },
         Command::Html {
             file,
             out_dir,
@@ -1865,7 +1852,6 @@ fn render_html_notc(
                     tag,
                     entry,
                     output: entry_out,
-                    hash: _,
                     inputs,
                     code,
                 } = component;

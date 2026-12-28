@@ -1,6 +1,6 @@
 # CLI、单页 HTML 与 LSP
 
-`notist` 单一可执行文件聚合了核心语言工具链、单页 HTML 导出、包管理、LSP，以及 `notist ssg` 与 `notist slide` 两个子命令域。
+`notist` 单一可执行文件聚合了核心语言工具链、单页 HTML 导出、求值接口、包管理、LSP，以及 `notist ssg` 子命令域（幻灯片功能由独立包 `notist-slides` 提供）。
 
 ## 顶层核心命令
 
@@ -14,9 +14,9 @@
 | `notist cst <file>` | 打印无损 CST |
 | `notist core <file>` | 打印诊断与符号；加 `--eval` 求值文档或 `.not` 的 `main` |
 | `notist json <file>` | 输出包含诊断、符号与求值内容树的 JSON |
+| `notist eval <file>` | 输出无损 Wire IR、渲染清单与宿主机路径映射 JSON（供 `notist-slides` 等下游工具消费） |
 | `notist query <file> <selector>` | 按 `id:` / `tag:` / `ctor:` / `function:` / `level:` 查询求值后的内容节点 |
 | `notist ssg <build\|serve>` | 静态站点构建与本地热重载预览，见[SSG 概览与 CLI](../ssg/README.md) |
-| `notist slide <dev\|build>` | 幻灯片实时预览与单文件离线导出（别名 `slides`），见[Slides 概览](../slides/README.md) |
 
 ## 全局选项与构建计时
 
@@ -28,13 +28,13 @@
 ## 单页 HTML 与离线组件打包
 
 ```sh
-notist html examples/slide/talk.md --out-dir dist/page
-notist --offline html examples/slide/talk.md --out-dir dist/page --portable
+notist html examples/structured-data/page.md --out-dir dist/page
+notist --offline html examples/structured-data/page.md --out-dir dist/page --portable
 ```
 
 - 输出目录包含 `index.html`、按需引用的图片/包资源、`_notist/page.js`（仅当页面使用了组件时生成）与 `_notist/html-manifest.json`（用于重复构建时安全清理过期托管产物，不误删无关文件）。
 - 默认 `--bundle esm` 输出原生 ES Module（需通过静态 HTTP 服务访问）；加上 `--portable`（等价于 `--bundle iife`）时会将组件打包为单个经典 IIFE 脚本并输出 `<script defer src="./_notist/page.js"></script>`，可直接通过 `file://` 打开。
-- `notist html`、`notist slide` 与 `notist ssg build --bundle esm|iife` 共用 CLI 内嵌的 Rust Rolldown 打包器，无需安装 Node.js 或 Bun：
+- `notist html` 与 `notist ssg build --bundle esm|iife` 共用 CLI 内嵌的 Rust Rolldown 打包器，无需安装 Node.js 或 Bun：
   - 仅打包实际用到的组件入口与依赖，支持静态导入、字面量动态导入及相对模块解析的 `new URL("./asset", import.meta.url)`；
   - JS Worker 入口递归打包，Wasm 与二进制资产转为 data URL；包组件导入应位于 `components/` 或 `[[component]]` 入口的资产目录内；
   - 打包器不联网拉取远端 JS；内置了 `https://cdn.jsdelivr.net/npm/pele@1.9.0/dist/pele.js` 对应的 Pele 1.9.0；其他 HTTP(S) 模块可通过环境变量 `NOTIST_IMPORT_MAP` 指定本地 JSON 映射文件（形如 `{"https://example.org/widget.js":"./widget.js"}`，显式映射优先于内置项）。

@@ -15,12 +15,12 @@ Notist 采用“纯语言内核 → 统一 `notist` 门面 → 渲染与宿主�
   - **`WorkspaceSession`**：支持增量依赖跟踪（含工作区与包数据读取）、按需数据加载、三层源码覆写、跨模块重构权限校验与 IDE 查询的增量会话；
   - **`RootedDir` & `PublishPlan`**：有界（64 MiB 上限、不跟随符号链接越界）受限文件读写，以及 `notist html`、`notist-ssg` 与 `notist lsp` 共用的包资产与组件发布规划（含标签与目标路径冲突检查）。
 - `notist-html`：将 `notist_core` 的内容树渲染为安全 HTML，负责基于最终可见节点的 DOM 锚点收集、选择性白名单属性投影与严格属性名校验、统一 `class` 合并、代码高亮与自定义组件节点的 Web Component / 回退标签映射。
-- 上层消费方：`notist-cli`（核心命令、`notist ssg`、`notist slide`）、`notist lsp`、`notist-ssg`、`bindings/node`（`@notist/node`）以及外部 Rust/WASM 嵌入方——原生宿主统一以 `ProjectContext` 装配后分别驱动 `Engine` 或 `WorkspaceSession`。
+- 上层消费方：`notist-cli`（核心命令、`notist eval`、`notist ssg`）、`notist lsp`、`notist-ssg`、独立下游工具（如 `notist-slides`）、`bindings/node`（`@notist/node`）以及外部 Rust/WASM 嵌入方——原生宿主统一以 `ProjectContext` 装配后分别驱动 `Engine` 或 `WorkspaceSession`。
 
 #pele.diagram(r#"""
 flowchart TB
     subgraph apps["上层消费方 / 宿主"]
-        cli["notist-cli\ncheck / core / json / query / html / slide / fetch / update"]
+        cli["notist-cli\ncheck / core / json / eval / query / html / fetch / update"]
         lsp["notist lsp\n多项目隔离 Language Server"]
         ssg["notist ssg (notist-ssg)\n静态站构建与预览"]
         embed["Rust / WASM / Node-API 嵌入方"]
@@ -100,7 +100,7 @@ flowchart LR
   - 扫描目标目录中的所有 `.not` / `.md` 文件，按所属 `ProjectKey`（最近祖先 `[package]` 清单或独立目录）自动分组；
   - 对每个项目组单独解析一份 `ProjectContext` 并创建独立的 `WorkspaceSession`，自动跳过已被本组作为规范包依赖加载的嵌入式 `path` 包源文件（避免双重检查和误报）；
   - 统一验证替换规则、模块图、类型与路径存在性，并跨组去重输出 `Diagnostic`。
-- **幻灯片放映与离线导出（`slide dev` / `slide build`）**：始终以 `ResolveMode::Offline` 装配 `ProjectContext`，按顶层 `Divider` 拆页并解析 `slides` / `layout` 包注解（`Presentation` / `Scene` / `Note` / `Morph` / `Columns`），通过 CLI 内嵌 Rust Rolldown 打包组件；`slide dev` 经本地 SSE 增量刷新并支持与 Celestite 双向源码定位，`slide build` 内联输出单文件离线 HTML。
+- **求值与下游集成（`eval`）**：按 `ProjectContext` 求值文档并输出无损 Wire IR、渲染清单与宿主机路径映射 JSON，供独立包 `notist-slides` 等下游工具消费。
 - **包同步与语法调试（`fetch` / `update` / `cst`）**：`fetch` 与 `update` 维护 Workspace 共享 `Notist.lock`（原子写入）与全局 Git 缓存；`cst` 单文件调用 `notist_core::parse_file`。
 - **静态站点子命令（`ssg build` / `ssg serve`）**：在启用 `ssg` feature 时直接委托路径 C 的 `notist-ssg::host` 执行。
 

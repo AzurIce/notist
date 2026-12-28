@@ -18,14 +18,6 @@
 - [Book 主题与目录](ssg/book.md)
 - [模板、样式与站点扩展](ssg/templates-and-extensions.md)
 
-# 幻灯片（Slides）
-
-- [Slides 概览与快速体验](slides/README.md)
-- [分页、场景与备注](slides/pages.md)
-- [转场与 Morph](slides/morph.md)
-- [布局与主题](slides/styles.md)
-- [预览、放映与导出](slides/player.md)
-
 # 参考与内部原理
 
 - [`.not` 语法与类型系统参考](reference/not-syntax.md)

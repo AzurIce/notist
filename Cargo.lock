@@ -1628,7 +1628,6 @@ dependencies = [
  "clap",
  "codespan-reporting",
  "indicatif",
- "notify",
  "notist",
  "notist-core",
  "notist-html",
@@ -1641,9 +1640,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "tiny_http",
  "tokio",
- "toml",
  "tower-lsp",
  "url",
 ]

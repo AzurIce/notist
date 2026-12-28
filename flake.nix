@@ -53,9 +53,8 @@
               || path == "${toString ./.}/crates/notist-html/src/highlight/highlight.css"
               || path == "${toString ./.}/crates/notist-html/src/status.css"
               || path == "${toString ./.}/crates/notist-observe/src/timings.html"
-              || pkgs.lib.hasPrefix "${toString ./.}/crates/notist-cli/src/web" path
+              || pkgs.lib.hasPrefix "${toString ./.}/crates/notist-cli/src/bundler_assets" path
               || pkgs.lib.hasPrefix "${toString ./.}/crates/notist-html/runtime" path
-              || pkgs.lib.hasPrefix "${toString ./.}/packages/slides/transitions" path
               || path == "${toString ./.}/crates/notist-ssg/src/host/serve.js";
           };
           commonArgs = {

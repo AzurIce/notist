@@ -1,6 +1,6 @@
 # 快速开始
 
-本页带你安装 `notist` CLI，写出第一份结合 Markdown 与 `.not` 模块的文档，并分别体验静态检查、单页 HTML、静态站点（SSG）与幻灯片（Slides）。
+本页带你安装 `notist` CLI，写出第一份结合 Markdown 与 `.not` 模块的文档，并分别体验静态检查、单页 HTML 与静态站点（SSG）。
 
 ## 安装与运行
 
@@ -66,7 +66,7 @@ fn note(title: String)[body: Block] -> Block {
 ]
 ```
 
-## 2. 静态检查与三种出口
+## 2. 静态检查与常用出口
 
 在 `demo/` 目录下运行：
 
@@ -80,19 +80,14 @@ notist html content/index.md --out-dir dist/page
 # 3. 构建或热重载预览静态站点（SSG）
 notist ssg build
 notist ssg serve
-
-# 4. 预览或导出单文件离线幻灯片（Slides）
-notist slide dev content/index.md 0
-notist slide build content/index.md dist/slides.html
 ```
 
-- `notist html` 输出 `dist/page/index.html` 与所需组件资源目录，通过任意静态 HTTP 服务打开。
+- `notist html` 输出 `dist/page/index.html` 与所需组件资源目录，通过任意静态 HTTP 服务打开（加 `--portable` 可直接 `file://` 打开）。
 - `notist ssg build` 默认输出到 `notist-output/demo/`；`notist ssg serve` 在终端打印本地预览地址并监听文件变更。
-- `notist slide build` 默认输出自包含单文件 HTML，可直接用浏览器 `file://` 离线打开。
+- 幻灯片实时预览与单文件离线导出由独立包 `notist-slides` 提供。
 
 ## 下一步
 
 - 深入正文语法与注解：[Markdown 文档写作](core/markdown.md)
 - 编写模块、结构体与组件：[`.not` 模块入门](core/not.md)、[包、组件与声明替换](core/packages.md)
 - 搭建多页文档或书籍站点：[SSG 概览与 CLI](ssg/README.md)
-- 制作带转场与备注的演示文稿：[Slides 概览与快速体验](slides/README.md)

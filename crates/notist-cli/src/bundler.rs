@@ -1,9 +1,7 @@
-//! Shared, offline ES module bundling via Rolldown for Web Components,
-//! slide transitions, and package/workspace scripts.
+//! Shared, offline ES module bundling via Rolldown for Web Components
+//! and package/workspace scripts.
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use notist::{ResourcePath, ResourceRoot};
-use notist_core::{FileTree, PackageId};
 use oxc::{
     allocator::Allocator,
     ast::ast::{Argument, CallExpression, Expression, ImportMeta, NewExpression},
@@ -58,37 +56,11 @@ impl FileStamp {
 }
 
 #[derive(Clone)]
-pub enum ModuleSource {
-    Disk {
-        root: PathBuf,
-        entry: PathBuf,
-    },
-    Virtual {
-        pkg_id: PackageId,
-        rel: String,
-        tree: Arc<dyn FileTree>,
-    },
-}
-
-impl ModuleSource {
-    fn identity(&self) -> String {
-        match self {
-            Self::Disk { root, entry } => {
-                format!("disk:{}|{}", root.display(), entry.display())
-            }
-            Self::Virtual { pkg_id, rel, tree } => {
-                let tree_id = tree.tree_identity().unwrap_or_default();
-                format!("virtual:{pkg_id}/{rel}|{tree_id}")
-            }
-        }
-    }
-}
-
-#[derive(Clone)]
 pub struct ModuleEntry {
     pub key: String,
     pub label: String,
-    pub source: ModuleSource,
+    pub root: PathBuf,
+    pub entry: PathBuf,
 }
 
 impl ModuleEntry {
@@ -99,37 +71,19 @@ impl ModuleEntry {
         Self {
             key,
             label: label.into(),
-            source: ModuleSource::Disk { root, entry },
+            root,
+            entry,
         }
     }
 
-    pub fn virtual_pkg(
-        pkg_id: PackageId,
-        rel: String,
-        tree: Arc<dyn FileTree>,
-        label: impl Into<String>,
-    ) -> Self {
-        let key = format!("pkg:{pkg_id}/{rel}");
-        Self {
-            key,
-            label: label.into(),
-            source: ModuleSource::Virtual { pkg_id, rel, tree },
-        }
-    }
-
-    pub fn entry_path(&self) -> Option<&Path> {
-        match &self.source {
-            ModuleSource::Disk { entry, .. } => Some(entry),
-            ModuleSource::Virtual { .. } => None,
-        }
+    fn source_id(&self) -> String {
+        format!("disk:{}|{}", self.root.display(), self.entry.display())
     }
 }
 
 #[derive(Clone)]
 pub struct BundledModule {
-    pub key: String,
-    pub hash: String,
-    pub entry: Option<PathBuf>,
+    pub entry: PathBuf,
     pub code: String,
     pub inputs: BTreeSet<PathBuf>,
 }
@@ -228,7 +182,6 @@ pub fn bundle_virtual_entry(
     let files = Arc::new(Files {
         roots,
         imports,
-        virtual_tree: None,
         inputs: Mutex::new(inputs),
     });
     let mut warnings = Vec::new();
@@ -266,51 +219,10 @@ impl ModuleBundler {
         })
     }
 
-    /// Resolve any Notist `ResourcePath` (workspace, path package, git package,
-    /// or builtin/in-memory package) into a bundleable ES module entry.
-    pub fn resolve_resource(
-        compiled: &notist::Compiled,
-        packages: Option<&notist::packages::ResolvedPackageEnv>,
-        path: &ResourcePath,
-        label: impl Into<String>,
-    ) -> Result<ModuleEntry> {
-        ensure!(!path.is_root(), "module path cannot be a directory: {path}");
-        let label = label.into();
-        match path.root() {
-            ResourceRoot::Workspace => {
-                let root = compiled.vroot().to_owned();
-                let entry = root.join(path.rel());
-                Ok(ModuleEntry::disk(root, entry, label))
-            }
-            ResourceRoot::Package(pkg_id) => {
-                let env =
-                    packages.with_context(|| format!("missing package environment for {path}"))?;
-                if let Some(root) = env.package_fs_root(pkg_id) {
-                    let entry = root.join(path.rel());
-                    Ok(ModuleEntry::disk(root.to_owned(), entry, label))
-                } else if let Some(tree) = env
-                    .package_components
-                    .get(pkg_id)
-                    .and_then(|c| c.files.clone())
-                    .or_else(|| env.import_context.package_trees.get(pkg_id).cloned())
-                {
-                    Ok(ModuleEntry::virtual_pkg(
-                        pkg_id.clone(),
-                        path.rel().to_owned(),
-                        tree,
-                        label,
-                    ))
-                } else {
-                    bail!("missing package files for {path}")
-                }
-            }
-        }
-    }
-
     /// Bundle a single ES module entry (reusing the cached output when inputs are unchanged).
     pub fn bundle(&mut self, target: &ModuleEntry) -> Result<BundledModule> {
         let import_map = std::env::var_os("NOTIST_IMPORT_MAP");
-        let source_id = target.source.identity();
+        let source_id = target.source_id();
         if let Some(cached) = self.entries.get(&target.key)
             && cached.source_id == source_id
             && cached.import_map == import_map
@@ -327,11 +239,9 @@ impl ModuleBundler {
         for path in &module.inputs {
             input_stamps.insert(path.clone(), FileStamp::of(path));
         }
-        if let Some(entry) = &module.entry {
-            input_stamps
-                .entry(entry.clone())
-                .or_insert_with(|| FileStamp::of(entry));
-        }
+        input_stamps
+            .entry(module.entry.clone())
+            .or_insert_with(|| FileStamp::of(&module.entry));
         self.entries.insert(
             target.key.clone(),
             CachedBundle {
@@ -343,19 +253,6 @@ impl ModuleBundler {
         );
         Ok(module)
     }
-
-    /// Bundle a set of entries, deduplicating by canonical entry key while
-    /// preserving first-seen order.
-    pub fn bundle_many(&mut self, targets: &[ModuleEntry]) -> Result<Vec<BundledModule>> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for target in targets {
-            if seen.insert(target.key.clone()) {
-                out.push(self.bundle(target)?);
-            }
-        }
-        Ok(out)
-    }
 }
 
 fn bundle_with_runtime(
@@ -365,31 +262,15 @@ fn bundle_with_runtime(
     let mut imports = BTreeMap::new();
     let mut roots = Vec::new();
     let mut inputs = BTreeSet::new();
-    let (entry_id, virtual_tree, disk_entry, cwd) = match &target.source {
-        ModuleSource::Disk { root, entry } => {
-            let (canon_root, canon_entry) = resolve_entry_under_root(root, entry)?;
-            roots.push(canon_root.clone());
-            (
-                canon_entry.display().to_string(),
-                None,
-                Some(canon_entry),
-                Some(canon_root),
-            )
-        }
-        ModuleSource::Virtual { rel, tree, .. } => (
-            format!("{VIRTUAL_PREFIX}{rel}"),
-            Some(tree.clone()),
-            None,
-            None,
-        ),
-    };
+    let (canon_root, canon_entry) = resolve_entry_under_root(&target.root, &target.entry)?;
+    roots.push(canon_root.clone());
+    let entry_id = canon_entry.display().to_string();
 
     load_import_map(&mut roots, &mut imports, &mut inputs)?;
 
     let files = Arc::new(Files {
         roots,
         imports,
-        virtual_tree,
         inputs: Mutex::new(inputs),
     });
     let mut warnings = Vec::new();
@@ -398,17 +279,14 @@ fn bundle_with_runtime(
         files.clone(),
         BundleInput::Id(&entry_id),
         BundleFormat::Esm,
-        cwd.as_deref(),
+        Some(canon_root.as_path()),
         &mut Vec::new(),
         &mut warnings,
     )
     .with_context(|| target.label.clone())?;
-    let hash = format!("{:x}", Sha256::digest(code.as_bytes()));
     let inputs = files.inputs.lock().unwrap().clone();
     Ok(BundledModule {
-        key: target.key.clone(),
-        hash,
-        entry: disk_entry,
+        entry: canon_entry,
         code,
         inputs,
     })
@@ -418,7 +296,6 @@ fn bundle_with_runtime(
 struct Files {
     roots: Vec<PathBuf>,
     imports: BTreeMap<String, PathBuf>,
-    virtual_tree: Option<Arc<dyn FileTree>>,
     inputs: Mutex<BTreeSet<PathBuf>>,
 }
 
@@ -440,31 +317,6 @@ impl Files {
         self.inputs.lock().unwrap().insert(path);
         Ok(bytes)
     }
-
-    fn read_virtual(&self, rel: &str) -> Result<Vec<u8>> {
-        let tree = self
-            .virtual_tree
-            .as_ref()
-            .context("missing virtual package file tree")?;
-        let bytes = tree
-            .read(rel)
-            .map_err(|err| anyhow::anyhow!("{rel}: {err}"))?;
-        Ok(bytes.to_vec())
-    }
-}
-
-fn resolve_virtual_rel(importer_rel: &str, specifier: &str) -> Result<String> {
-    let base_dir = importer_rel
-        .rsplit_once('/')
-        .map(|(dir, _)| dir)
-        .unwrap_or("");
-    let joined = if base_dir.is_empty() {
-        specifier.to_owned()
-    } else {
-        format!("{base_dir}/{specifier}")
-    };
-    notist_core::normalize_relative_path(&joined)
-        .map_err(|err| anyhow::anyhow!("invalid virtual import `{specifier}` from `{importer_rel}`: {err}"))
 }
 
 enum BundleInput<'a> {
@@ -487,7 +339,6 @@ struct Offline {
 
 const PELE: &str = "https://cdn.jsdelivr.net/npm/pele@1.9.0/dist/pele.js";
 const BUILTIN: &str = "\0notist:pele.js";
-const VIRTUAL_PREFIX: &str = "\0notist-virtual:";
 const VIRTUAL_ENTRY: &str = "\0notist:components-entry.js";
 
 impl Plugin for Offline {
@@ -524,18 +375,6 @@ impl Plugin for Offline {
         if id.starts_with("https:") || id.starts_with("http:") || id.starts_with("//") {
             bail!("map remote module {id} in NOTIST_IMPORT_MAP")
         }
-        if id.starts_with(VIRTUAL_PREFIX) {
-            return Ok(Some(HookResolveIdOutput::from_id(id)));
-        }
-        if let Some(importer) = args.importer
-            && let Some(importer_rel) = importer.strip_prefix(VIRTUAL_PREFIX)
-            && (id.starts_with("./") || id.starts_with("../"))
-        {
-            let resolved = resolve_virtual_rel(importer_rel, id)?;
-            return Ok(Some(HookResolveIdOutput::from_id(format!(
-                "{VIRTUAL_PREFIX}{resolved}"
-            ))));
-        }
         Ok(None)
     }
 
@@ -549,35 +388,7 @@ impl Plugin for Offline {
             }));
         }
         let code = if args.id == BUILTIN {
-            include_str!("web/pele-1.9.0.js").to_owned()
-        } else if let Some(rel) = args.id.strip_prefix(VIRTUAL_PREFIX) {
-            let mut code = String::from_utf8(self.files.read_virtual(rel)?)?;
-            if code.contains("import.meta") {
-                for (range, file) in asset_urls(&code).into_iter().rev() {
-                    let asset_rel = resolve_virtual_rel(rel, &file)?;
-                    let url = match Path::new(&asset_rel).extension().and_then(|s| s.to_str()) {
-                        Some("js" | "mjs" | "cjs") => {
-                            let worker_id = format!("{VIRTUAL_PREFIX}{asset_rel}");
-                            let key = format!("notist-worker-{:x}", Sha256::digest(worker_id.as_bytes()));
-                            self.workers.lock().unwrap().insert(key.clone(), worker_id);
-                            key
-                        }
-                        ext => {
-                            let mime = if ext == Some("wasm") {
-                                "application/wasm"
-                            } else {
-                                "application/octet-stream"
-                            };
-                            format!(
-                                "data:{mime};base64,{}",
-                                STANDARD.encode(self.files.read_virtual(&asset_rel)?)
-                            )
-                        }
-                    };
-                    code.replace_range(range, &format!("new URL(\"{url}\")"));
-                }
-            }
-            code
+            include_str!("bundler_assets/pele-1.9.0.js").to_owned()
         } else {
             let path = Path::new(args.id);
             let mut code = String::from_utf8(self.files.read_disk(path)?)?;
@@ -733,13 +544,9 @@ fn bundle_target(
 ) -> Result<String> {
     let (input_spec, display_name, stack_entry, virtual_entry_code, virtual_entries) = match input {
         BundleInput::Id(entry_id) => {
-            let normalized = if entry_id.starts_with(VIRTUAL_PREFIX) {
-                entry_id.to_owned()
-            } else {
-                notist::resources::normalize(Path::new(entry_id))
-                    .display()
-                    .to_string()
-            };
+            let normalized = notist::resources::normalize(Path::new(entry_id))
+                .display()
+                .to_string();
             ensure!(
                 !stack.contains(&normalized),
                 "circular Worker URL: {normalized}"
@@ -773,7 +580,7 @@ fn bundle_target(
     // For IIFE bundles, inject the file:// module Worker shim via Rolldown's `intro`
     // so `class Worker` stays scoped inside the IIFE wrapper instead of polluting global scope.
     let intro = (stack.is_empty() && format == BundleFormat::Iife)
-        .then(|| AddonOutputOption::String(Some(include_str!("web/file-worker.js").to_owned())));
+        .then(|| AddonOutputOption::String(Some(include_str!("bundler_assets/file-worker.js").to_owned())));
     // Keep the original path so RootedDir can reject symlinks before reading.
     let options = BundlerOptions {
         resolve: Some(rolldown::ResolveOptions {
@@ -809,11 +616,11 @@ fn bundle_target(
     if chunk.module_ids.iter().any(|id| id.as_str() == BUILTIN) {
         code.insert_str(
             0,
-            concat!("/*! Pele 1.9.0\n", include_str!("web/pele-LICENSE"), "*/\n"),
+            concat!("/*! Pele 1.9.0\n", include_str!("bundler_assets/pele-LICENSE"), "*/\n"),
         );
     }
     if stack.is_empty() && format == BundleFormat::Esm && code.contains("Worker") {
-        code.insert_str(0, include_str!("web/file-worker.js"));
+        code.insert_str(0, include_str!("bundler_assets/file-worker.js"));
     }
     let pushed = stack_entry.is_some();
     if let Some(entry) = stack_entry {
@@ -848,80 +655,38 @@ fn bundle_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notist_core::{FileTree, PackageId, ResolveError};
-
-    #[derive(Debug)]
-    struct MemoryTree {
-        id: String,
-        files: BTreeMap<String, Arc<[u8]>>,
-    }
-
-    impl FileTree for MemoryTree {
-        fn read(&self, rel_path: &str) -> Result<Arc<[u8]>, ResolveError> {
-            self.files
-                .get(rel_path)
-                .cloned()
-                .ok_or_else(|| ResolveError::Io(format!("missing {rel_path}")))
-        }
-
-        fn exists(&self, rel_path: &str) -> bool {
-            self.files.contains_key(rel_path)
-        }
-
-        fn dir_exists(&self, rel_dir: &str) -> bool {
-            let prefix = format!("{rel_dir}/");
-            self.files.keys().any(|k| k.starts_with(&prefix))
-        }
-
-        fn tree_identity(&self) -> Option<String> {
-            Some(self.id.clone())
-        }
-
-        fn list_files(&self) -> Vec<String> {
-            self.files.keys().cloned().collect()
-        }
-    }
 
     #[test]
-    fn virtual_package_bundle_resolves_relative_imports_and_assets_and_deduplicates() {
-        let mut files: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
-        files.insert(
-            "transitions/shared.js".into(),
-            Arc::from(b"export const TAG = 'VIRTUAL_SHARED';\n".as_slice()),
-        );
-        files.insert(
-            "transitions/data.wasm".into(),
-            Arc::from(b"\0asm\x01\0\0\0".as_slice()),
-        );
-        files.insert(
-            "transitions/entry.js".into(),
-            Arc::from(
-                b"import { TAG } from './shared.js';\nexport default () => [TAG, new URL('./data.wasm', import.meta.url).href];\n"
-                    .as_slice(),
-            ),
-        );
-        let tree: Arc<dyn FileTree> = Arc::new(MemoryTree {
-            id: "mem:v1".into(),
-            files,
-        });
+    fn disk_bundle_resolves_relative_imports_assets_and_reuses_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("components")).unwrap();
+        std::fs::write(
+            root.join("components/shared.js"),
+            "export const TAG = 'DISK_SHARED';\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("components/data.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let entry_path = root.join("components/entry.js");
+        std::fs::write(
+            &entry_path,
+            "import { TAG } from './shared.js';\nexport default () => [TAG, new URL('./data.wasm', import.meta.url).href];\n",
+        )
+        .unwrap();
 
-        let entry = ModuleEntry::virtual_pkg(
-            PackageId::notist(),
-            "transitions/entry.js".into(),
-            tree,
-            "virtual transition",
-        );
+        let entry = ModuleEntry::disk(root.to_path_buf(), entry_path, "disk component");
         let mut bundler = ModuleBundler::new().unwrap();
-        let bundled = bundler.bundle_many(&[entry.clone(), entry]).unwrap();
-        assert_eq!(bundled.len(), 1, "duplicate entries must be deduplicated");
-        assert!(bundled[0].code.contains("VIRTUAL_SHARED"));
+        let first = bundler.bundle(&entry).unwrap();
+        let second = bundler.bundle(&entry).unwrap();
+        assert_eq!(first.code, second.code);
+        assert!(first.code.contains("DISK_SHARED"));
         assert!(
-            bundled[0]
+            first
                 .code
                 .contains("data:application/wasm;base64,AGFzbQEAAAA=")
         );
         assert!(
-            !bundled[0].code.contains("class Worker extends"),
+            !first.code.contains("class Worker extends"),
             "non-worker modules should omit file-worker wrapper"
         );
     }

@@ -2,7 +2,7 @@
 
 # Notist
 
-Notist is a document toolchain built around a statically typed, frontend-agnostic Content IR. Write prose in extended Markdown (`.md`), define typed metadata, composable content functions, and atomic components in declarative `.not` modules, and emit single-page HTML, static sites (SSG), or self-contained offline slide decks (Slides).
+Notist is a document toolchain built around a statically typed, frontend-agnostic Content IR. Write prose in extended Markdown (`.md`), define typed metadata, composable content functions, and atomic components in declarative `.not` modules, and emit single-page HTML, static sites (SSG), or evaluated wire IR for downstream tools such as the standalone `notist-slides` package.
 
 ## Minimal End-to-End Loop: `.not` → `.md` → HTML → Web Component
 
@@ -61,7 +61,7 @@ export default class Card extends HTMLElement {
 | :--- | :--- | :--- |
 | **Core (Language & Toolchain)** | Extended Markdown (math, WikiLinks, `%%` comments, `#[...]`), statically typed `.not` modules, typed `@` / `@!` annotations, cross-target `layout` package, decentralized `path`/`git` packages with `Notist.lock`, compile-time IR replacements (`[[extensions]]`), single-page HTML with embedded Rust Rolldown component bundling, multi-project `notist lsp` | [Manual Home](docs/index.md) · [Getting Started](docs/getting-started.md) · [CLI & LSP](docs/core/cli.md) |
 | **SSG (Static Site Generator)** | `notist ssg build` / `notist ssg serve`, orthogonal build primitives (`base_url` / `directory_urls` / `bundle`) & `--portable` offline `file://` mode, multi-site workspaces, built-in `builtins.book` theme & `SUMMARY.md`, `@!Page` metadata, Tera templates & Sass, `before_compile` / `before_template` command extensions, site-wide link & `#anchor` validation | [SSG Overview & CLI](docs/ssg/README.md) · [Site Configuration](docs/ssg/configuration.md) |
-| **Slides (Presentations)** | `notist slide dev` / `notist slide build`, top-level `---` pagination, six built-in layout constants & reusable theme packages, `@Note` speaker notes, grapheme-level Morph transitions, single-file offline HTML (`file://`-ready), bidirectional source sync with Celestite | [Slides Overview](docs/slides/README.md) · [Transitions & Morph](docs/slides/morph.md) |
+| **Slides (Presentations)** | Provided by the standalone `notist-slides` package (consuming `notist eval` and `notist-html` for live preview and single-file offline builds) | — |
 
 > Official interactive component packages (`pele`, `grammar`, `katex`, `mermaid`, `shader`, `typst`, etc.) live in [`AzurIce/notist-components`](https://github.com/AzurIce/notist-components) and are imported via `Notist.toml`.
 
@@ -73,18 +73,15 @@ Download a prebuilt binary from the GitHub `dev` pre-release, or build and run f
 # Fetch workspace Git dependencies
 notist fetch
 
-# Core: static check and single-page HTML export
+# Core: static check, IR evaluation, and single-page HTML export
 notist check docs/
-notist html examples/slide/talk.md --out-dir dist/page
+notist eval examples/structured-data/page.md
+notist html examples/structured-data/page.md --out-dir dist/page
 
 # SSG: build web sites, file://-ready portable sites, or live-preview (supports -p <package> and --workspace)
 notist ssg build
 notist ssg build --portable --out-dir notist-output/notist-docs-portable
 notist ssg serve
-
-# Slides: live-preview or export a standalone offline slide deck
-notist slide dev examples/slide/river.md 0
-notist slide build examples/slide/river.md dist/river.html
 
 # LSP: start the language server over stdio
 notist lsp

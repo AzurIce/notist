@@ -51,7 +51,7 @@ struct CardMeta {
 let DefaultMeta: CardMeta = CardMeta { title: "未命名" };
 ```
 
-模块级 `let` 常量自动导出，适合预置可复用的配置值（例如 `slides` 包导出的 `Cover`、`Center` 等布局常量）。
+模块级 `let` 常量自动导出，适合预置可复用的配置值（例如独立包 `notist-slides` 导出的布局常量）。
 
 ## 4. 外部原子组件声明
 

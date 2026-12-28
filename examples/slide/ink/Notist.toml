@@ -1,5 +1,0 @@
-[package]
-name = "ink"
-
-[dependencies]
-slides = { path = "../../../packages/slides" }

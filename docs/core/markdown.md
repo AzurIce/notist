@@ -10,9 +10,9 @@
 
 | 语法 | 写法示例 | 说明 |
 | :--- | :--- | :--- |
-| **模块导入** | `#import "slides": Scene, Cover` | 支持相对路径、依赖包名与内置子模块，行尾分号可选 |
+| **模块导入** | `#import "layout" as layout` | 支持相对路径、依赖包名与内置子模块，行尾分号可选 |
 | **文档级注解** | `@!Page { title: "手册" }` | 写在文档顶层，挂载在文档根 `BlockKind::Document` 上 |
-| **元素级注解** | `@Scene { transition: Fade }` | 写在块前或行内元素前，支持多条叠加与同类型重复 |
+| **元素级注解** | `@layout.Columns { widths: "1fr 2fr" }` | 写在块前或行内元素前，支持多条叠加与同类型重复 |
 | **匿名属性糖** | `@{ id: "intro", class: "hero" }` | 等价于 `@Data { ... }`，仅白名单键会投影到 HTML |
 | **内容函数调用** | `#ui.card("标题")[ 正文 ]` | 尾随 `[...]` 绑定默认内容槽；行内/块级由首尾空白区分 |
 | **匿名内容分组** | `#[ ... ]` | 把多段内容包成一个块组，便于统一挂载 `@...` 注解 |
@@ -46,7 +46,7 @@
 正文中可以为行内元素挂载注解：@{ class: "key" }**关键词**。
 ```
 
-- **类型化注解优先**：优先导入具体 `struct`（如 `notist/ssg` 的 `Page`、`slides` 的 `Scene`、`layout` 的 `Columns`、`notist/exp/agents` 的 `Human` / `Readonly` / `Note`），可享受完整静态类型检查与 LSP 补全。
+- **类型化注解优先**：优先导入具体 `struct`（如 `notist/ssg` 的 `Page`、`layout` 的 `Columns`、`notist/exp/agents` 的 `Human` / `Readonly` / `Note`，或独立包 `notist-slides` 提供的 `Scene`），可享受完整静态类型检查与 LSP 补全。
 - **匿名 `@{ ... }` 白名单**：`notist-html` 只会将匿名 `Data::Dict` 中值为 `String` 的 `id`、`class`、`aria-*`、`data-*` 投影到 DOM（禁止覆盖 `data-notist-*`）；类型化结构体字段永远不会泄漏成 HTML 属性。
 - **首尾空白规则**：`[inline]` 首尾无空白解析为 `Inline`；`[ block ]` 首尾有空格或换行解析为 `Block`。
 

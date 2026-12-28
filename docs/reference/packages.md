@@ -281,8 +281,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | `notist fetch` | 在线（支持 `--offline` 校验） | 从远端拉取并检出到缓存 | 缺失或需补全时原子写入 | 不涉及浏览器 |
 | `notist update` | 仅在线（`--offline` 直接拒绝） | 重新解析远端引用并拉取 | 全部成功后原子重写 | 不涉及浏览器 |
-| `notist check` / `query` / `html` / `ssg build` / `ssg serve` | 默认在线按需拉取；`--offline` 严格只读缓存 | 在线模式下自动拉取；`--offline` 下报错提示 `notist fetch` | 仅在线补全缺失锁项时原子写入；`--offline` 绝不写入 | **离线构建成功仅保证 Notist 自身零网络**：部分外部组件（如 `mermaid`、`pele`、`katex`、`typst`）的浏览器端 JS/CSS 可能自行请求远程 CDN；纯本地 WASM 组件（如 `grammar`）或纯 JS 组件（如 `shader`）可完全离线运行 |
-| `notist slide dev` / `slide build` | 始终 `Offline`（零网络） | 缓存或锁项缺失时报错提示 `notist fetch` | 永不写入 | `slide build` 通过内置 Rolldown 内联组件模块与本地资源，支持 `file://` 离线打开；外部 HTTP(S) 模块需经 `NOTIST_IMPORT_MAP` 或内置 Pele 映射 |
+| `notist check` / `query` / `eval` / `html` / `ssg build` / `ssg serve` | 默认在线按需拉取；`--offline` 严格只读缓存 | 在线模式下自动拉取；`--offline` 下报错提示 `notist fetch` | 仅在线补全缺失锁项时原子写入；`--offline` 绝不写入 | **离线构建成功仅保证 Notist 自身零网络**：部分外部组件（如 `mermaid`、`pele`、`katex`、`typst`）的浏览器端 JS/CSS 可能自行请求远程 CDN；纯本地 WASM 组件（如 `grammar`）或纯 JS 组件（如 `shader`）可完全离线运行 |
 | `notist lsp`（含预览） | 始终 `CacheOnly`（零网络、单边隔离） | 对缺失边报诊断提示 `notist fetch`，其余依赖照常可用 | 永不写入 | LSP 服务端零网络，通过 `notist/readPackageAsset` 提供已授权本地/缓存包资产；浏览器 WebView 内组件自身的外链/CDN 行为由 WebView CSP 决定 |
 
 ---
@@ -342,7 +341,7 @@ V1 刻意将 `[[component]]` 限制为**仅 `name` 与 `path` 两个字段**（�
    ```
    - 例如 `pele` 包的 `components/diagram/index.js` 挂载在 `/_notist/pkgs/<pele-slug>/components/diagram/index.js`，SSG 和 LSP 的同目录共享模块挂载在 `/_notist/pkgs/<pele-slug>/components/shared.js`。
    - `<pkg-slug>` 由规范 `PackageId` 确定性派生（可读包名 + 8 位短哈希后缀，如 `pele-7f717205`）；`PublishPlan` 在落盘前统一校验自定义元素标签冲突与不同所有者写入同一输出路径的冲突，拒绝静默覆盖。
-   - `notist html` 在上述 JS 入口路径输出包含实际依赖的 Rolldown 模块，`notist slide` 将相同模块内联到单文件，详见[单页 HTML 与离线组件打包](../core/cli.md#单页-html-与离线组件打包)与[预览、放映与导出](../slides/player.md)。`notist ssg` 按发布计划落盘。在 `notist lsp` 中，`PublishPlan` 产出授权白名单，编辑器预览端通过 **`notist/readPackageAsset`** 读取真实字节（含相对 ESM 导入、WASM 与图片），未引用文件与越界路径一律拒绝。
+   - `notist html` 在上述 JS 入口路径输出包含实际依赖的 Rolldown 模块，详见[单页 HTML 与离线组件打包](../core/cli.md#单页-html-与离线组件打包)。`notist ssg` 按发布计划落盘。在 `notist lsp` 中，`PublishPlan` 产出授权白名单，编辑器预览端通过 **`notist/readPackageAsset`** 读取真实字节（含相对 ESM 导入、WASM 与图片），未引用文件与越界路径一律拒绝。
 2. **确定性 Custom Element 标签名与统一回退**：
    - 标签名由 **`PackageId + name`** 确定性派生（格式形如 `notist-<pkg-slug>-<kebab-name>`，满足 HTML Custom Elements 必须包含连字符且仅含小写 ASCII / 数字 / `-` 的规范）；
    - 当某组件未提供 JS 入口（`entry_path == None`）时，三端均不注册自定义元素标签，统一回退为 `<div|span class="notist-component notist-{name}" data-component="{module}::{name}">`。
@@ -353,7 +352,7 @@ V1 刻意将 `[[component]]` 限制为**仅 `name` 与 `path` 两个字段**（�
 
 | 能力模块 | V1 当前状态 | 说明与后续演进边界 |
 | :--- | :--- | :--- |
-| **清单与 `ProjectContext`** | 已落地 | 统一 `Notist.toml` 解析、`ManifestCache` 单遍解析、`ProjectContext` 共享于 `check` / `html` / `ssg` / `slide` / `lsp` |
+| **清单与 `ProjectContext`** | 已落地 | 统一 `Notist.toml` 解析、`ManifestCache` 单遍解析、`ProjectContext` 共享于 `check` / `eval` / `html` / `ssg` / `lsp` |
 | **内置包与 `path` 依赖** | 已落地 | `notist` 根 prelude + 默认内置 `notist/exp/agents` + 宿主可注入 `notist/ssg` & `notist/ssg/book`；`RootedDir` 有界不跟随符号链接读写；`path` 依赖源码与数据纳入增量依赖跟踪 |
 | **`git` 依赖与 `Notist.lock`** | 已落地 | 系统 `git` 拉取、Workspace 成员发现、40 位 SHA 校验、旁路 `.meta.toml` 缓存、原子 `Notist.lock`、`CacheOnly` 单边隔离；V1 显式拒绝同包多版本冲突 |
 | **组件发现、共享 `PublishPlan` 与 LSP 预览闭环** | 已落地 | `components/` 自动发现、`[[component]]` 覆写校验、统一回退标签、`notist-ssg` / `notist html` / `notist lsp`（`notist/readPackageAsset` + `notist/readVirtualDocument`）全链路闭环 |

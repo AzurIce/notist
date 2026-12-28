@@ -2,7 +2,7 @@
 
 #import "layout" as layout
 
-`layout` 是跨输出形态的通用排版包，在单页 HTML（`notist html`）、静态站点（`notist ssg`）与幻灯片（`notist slide`）中均可独立使用。
+`layout` 是跨输出形态的通用排版包，在单页 HTML（`notist html`）、静态站点（`notist ssg`）与独立幻灯片包（`notist-slides`）中均可独立使用。
 
 ## 分栏与合并列
 
@@ -28,7 +28,7 @@
 - `@layout.Columns {}` 默认等宽，列间距 `1em`，支持任意嵌套，单块也可作为一列。同节点重复标注时以最后一次为准。
 - `widths` 按空白分隔，全部有效且数量与列数一致时优先采用；否则逐列读取最后一个 `@layout.Column { width: "2fr" }`，无效或省略时回退为 `1fr`。
 - 尺寸接受非负十进制数加 `px`、`em`、`rem`、`%`、`vw`、`vh`、`ch`（零可省略单位），列宽还接受 `fr`。无效间距回退到 `1em`。分数列使用 `minmax(0, …fr)`，避免长内容撑开列。
-- 分栏输出原生 HTML 与内联 Grid 样式；幻灯片缩略图和打印沿用同一套列宽规则。完整演示见仓库 `examples/slide/layouts.md`。
+- 分栏输出原生 HTML 与内联 Grid 样式，在各类输出目标与打印样式中沿用同一套列宽规则。
 
 ## 同一段源码在本页的效果
 
@@ -59,7 +59,7 @@
 @layout.Center
 两岸相望
 
-> 如果需要在幻灯片中让整页内容在水平和垂直两个方向居中，使用 `slides` 包提供的 `Center` 布局常量，见[布局与主题](../slides/styles.md)。
+> 如果需要在幻灯片中让整页内容在水平和垂直两个方向居中，使用独立包 `notist-slides` 提供的居中布局常量。
 
 ## 项目依赖与接口参考
 

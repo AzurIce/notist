@@ -136,7 +136,7 @@ pub(crate) fn parse_embedded_expr(
     diagnostics: &mut Vec<ParseDiagnostic>,
 ) -> Option<(Expr, usize)> {
     let end = scan_balanced_delims(slice.as_bytes(), 0, b'(', b')')?;
-    let sub = &slice[..end];
+    let sub = slice.get(..end)?;
     let (mut tokens, mut lex_diags) = lex(sub);
     offset_tokens(&mut tokens, base_offset as u32);
     offset_diagnostics(&mut lex_diags, base_offset as u32);
@@ -165,7 +165,7 @@ pub(crate) fn parse_embedded_postfix(
     if end == 0 {
         return None;
     }
-    let sub = &slice[..end];
+    let sub = slice.get(..end)?;
     let (mut tokens, mut lex_diags) = lex(sub);
     offset_tokens(&mut tokens, base_offset as u32);
     offset_diagnostics(&mut lex_diags, base_offset as u32);
@@ -479,9 +479,9 @@ impl<'a> Parser<'a> {
     }
 
     fn text(&self, span: Span) -> &'a str {
-        let start = span.start as usize - self.base_offset;
-        let end = span.end as usize - self.base_offset;
-        &self.source[start..end]
+        let start = (span.start as usize).saturating_sub(self.base_offset);
+        let end = (span.end as usize).saturating_sub(self.base_offset);
+        self.source.get(start..end).unwrap_or("")
     }
 
     fn error(&mut self, span: Span, message: impl Into<String>) {

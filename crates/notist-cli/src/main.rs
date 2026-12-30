@@ -884,8 +884,10 @@ fn emit_diagnostics(diagnostics: &[notist::Diagnostic]) {
         let simple = SimpleFile::new(display_path, src);
         let phase = if d.is_parse() { "syntax" } else { "type" };
         let span = d.span();
-        let start = (span.start as usize).min(src.len());
-        let end = (span.end as usize).min(src.len()).max(start);
+        let start = src.floor_char_boundary((span.start as usize).min(src.len()));
+        let end = src
+            .ceil_char_boundary((span.end as usize).min(src.len()))
+            .max(start);
         let diag = Diagnostic::error()
             .with_code(phase)
             .with_message(d.message())
@@ -981,8 +983,10 @@ fn emit_workspace_diagnostics(
             };
 
         let simple = SimpleFile::new(display_path, src_owned.as_str());
-        let start = (d.span.start as usize).min(src_owned.len());
-        let end = (d.span.end as usize).min(src_owned.len()).max(start);
+        let start = src_owned.floor_char_boundary((d.span.start as usize).min(src_owned.len()));
+        let end = src_owned
+            .ceil_char_boundary((d.span.end as usize).min(src_owned.len()))
+            .max(start);
         let base = match d.severity {
             notist::DiagnosticSeverity::Error => Diagnostic::error(),
             notist::DiagnosticSeverity::Warning => Diagnostic::warning(),
@@ -1517,8 +1521,10 @@ fn emit_html_source_error(path: &Path, source: &str, span: notist_core::Span, me
     let mut writer = StandardStream::stderr(stderr_color_choice());
     let file = SimpleFile::new(path.display().to_string(), source);
     let len = source.len();
-    let start = (span.start as usize).min(len);
-    let end = (span.end as usize).clamp(start, len);
+    let start = source.floor_char_boundary((span.start as usize).min(len));
+    let end = source
+        .ceil_char_boundary((span.end as usize).min(len))
+        .max(start);
     let diag = Diagnostic::error()
         .with_message(message)
         .with_labels(vec![Label::primary((), start..end)]);

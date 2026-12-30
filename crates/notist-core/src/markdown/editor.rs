@@ -139,27 +139,34 @@ impl<'a> EditorExtractor<'a> {
                             self.push_widget_slot(WidgetSlotKind::NotistBlockExpr, span, true);
                         }
                         NotistBlockKind::AttributedCall => {
-                            let raw = &self.src[start..end];
-                            let bytes = raw.as_bytes();
-                            if let AttrScan::Complete(attr_end) =
-                                scan_attr_end(bytes, 0, false, true)
-                            {
-                                let attr_span = mk_span(start, start + attr_end);
-                                self.decors.push(EditorDecor {
-                                    kind: EditorDecorKind::NotistAttr { is_doc: false },
-                                    span: attr_span,
-                                    markers: vec![attr_span],
-                                    content: None,
-                                });
-                                let mut pos = attr_end;
-                                while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
-                                    pos += 1;
-                                }
-                                if pos < bytes.len() {
-                                    let call_span = mk_span(start + pos, end);
+                            if let Some(raw) = self.src.get(start..end) {
+                                let bytes = raw.as_bytes();
+                                if let AttrScan::Complete(attr_end) =
+                                    scan_attr_end(bytes, 0, false, true)
+                                {
+                                    let attr_span = mk_span(start, start + attr_end);
+                                    self.decors.push(EditorDecor {
+                                        kind: EditorDecorKind::NotistAttr { is_doc: false },
+                                        span: attr_span,
+                                        markers: vec![attr_span],
+                                        content: None,
+                                    });
+                                    let mut pos = attr_end;
+                                    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                                        pos += 1;
+                                    }
+                                    if pos < bytes.len() {
+                                        let call_span = mk_span(start + pos, end);
+                                        self.push_widget_slot(
+                                            WidgetSlotKind::NotistBlockExpr,
+                                            call_span,
+                                            true,
+                                        );
+                                    }
+                                } else {
                                     self.push_widget_slot(
                                         WidgetSlotKind::NotistBlockExpr,
-                                        call_span,
+                                        span,
                                         true,
                                     );
                                 }
@@ -589,7 +596,7 @@ impl<'a> EditorExtractor<'a> {
                         Some(mk_span(s, e))
                     }
                     _ => node.pos().map(|p| {
-                        let s = p.min(self.src.len());
+                        let s = self.src.floor_char_boundary(p.min(self.src.len()));
                         let e = self.src[s..]
                             .find('>')
                             .map(|rel| s + rel + 1)
@@ -601,8 +608,9 @@ impl<'a> EditorExtractor<'a> {
                     let s = sp.start as usize;
                     let e = sp.end as usize;
                     if e >= s + 7
-                        && self.src[s..e].starts_with("<!--")
-                        && self.src[s..e].ends_with("-->")
+                        && let Some(raw_html) = self.src.get(s..e)
+                        && raw_html.starts_with("<!--")
+                        && raw_html.ends_with("-->")
                     {
                         let open = mk_span(s, s + 4);
                         let close = mk_span(e - 3, e);
@@ -637,13 +645,19 @@ impl<'a> EditorExtractor<'a> {
         {
             let raw_s = raw.start as usize;
             let raw_e = raw.end as usize;
-            let slice = &self.src[raw_s..raw_e];
+            let Some(slice) = self.src.get(raw_s..raw_e) else {
+                return raw_span;
+            };
             let lead_ws = slice.len() - slice.trim_start_matches([' ', '\t']).len();
             let start = raw_s + lead_ws;
-            if self.src[start..raw_e].starts_with("<!--") {
+            if self
+                .src
+                .get(start..raw_e)
+                .is_some_and(|s| s.starts_with("<!--"))
+            {
                 let open = mk_span(start, start + 4);
                 let (span, markers, content) =
-                    if let Some(rel) = self.src[start + 4..raw_e].find("-->") {
+                    if let Some(rel) = self.src.get(start + 4..raw_e).and_then(|s| s.find("-->")) {
                         let close_start = start + 4 + rel;
                         let close_end = close_start + 3;
                         let close = mk_span(close_start, close_end);
@@ -1161,7 +1175,7 @@ fn scan_inline_link_dest_end(bytes: &[u8], open_paren: usize) -> Option<usize> {
 fn extract_wikilink_markers(src: &str, start: usize, end: usize) -> (Vec<Span>, Span) {
     let inner_start = (start + 2).min(end);
     let inner_end = end.saturating_sub(2).max(inner_start);
-    let inner = &src[inner_start..inner_end];
+    let inner = src.get(inner_start..inner_end).unwrap_or("");
     if let Some(pipe_rel) = inner.find('|') {
         let label_start = inner_start + pipe_rel + 1;
         (

@@ -6956,15 +6956,15 @@ pub(crate) fn validate_replacement_signatures(
 }
 
 fn find_member_span(source: &str, after_offset: u32, member: &str) -> Option<Span> {
-    let start_search = (after_offset as usize).min(source.len());
-    let rest = &source[start_search..];
+    let start_search = after_offset as usize;
+    let rest = source.get(start_search..)?;
     let dot_rel = rest.find('.')?;
-    let after_dot = &rest[dot_rel + 1..];
+    let after_dot = rest.get(dot_rel + 1..)?;
     let ws = after_dot
         .bytes()
         .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         .count();
-    if after_dot[ws..].starts_with(member) {
+    if after_dot.get(ws..).is_some_and(|s| s.starts_with(member)) {
         let start = start_search + dot_rel + 1 + ws;
         let end = start + member.len();
         Some(Span::new(start as u32, end as u32))
@@ -6974,13 +6974,13 @@ fn find_member_span(source: &str, after_offset: u32, member: &str) -> Option<Spa
 }
 
 fn find_let_name_span(source: &str, let_start: u32, name: &str) -> Option<Span> {
-    let start_search = (let_start as usize).min(source.len());
-    let rest = source[start_search..].strip_prefix("let")?;
+    let start_search = let_start as usize;
+    let rest = source.get(start_search..)?.strip_prefix("let")?;
     let ws = rest
         .bytes()
         .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         .count();
-    if rest[ws..].starts_with(name) {
+    if rest.get(ws..).is_some_and(|s| s.starts_with(name)) {
         let start = start_search + 3 + ws;
         let end = start + name.len();
         Some(Span::new(start as u32, end as u32))
@@ -6991,7 +6991,7 @@ fn find_let_name_span(source: &str, let_start: u32, name: &str) -> Option<Span> 
 
 #[cfg(test)]
 mod tests {
-    use super::short_module_name;
+    use super::{Span, find_let_name_span, find_member_span, short_module_name};
 
     #[test]
     fn short_module_name_formats_package_and_relative_paths() {
@@ -7005,5 +7005,45 @@ mod tests {
         assert_eq!(short_module_name("slides.not"), Some("slides"));
         assert_eq!(short_module_name("pair.not"), Some("pair"));
         assert_eq!(short_module_name("<root>"), None);
+    }
+
+    #[test]
+    fn find_member_and_let_name_span_never_panic_on_non_char_boundaries() {
+        // Contains 3-byte full-width paren `（`, 3-byte CJK `汉`, and 4-byte emoji `🦀`.
+        let member_src = "（中文🦀）#ui.label()";
+        let paren_start = member_src.find('（').unwrap();
+        let cjk_start = member_src.find('中').unwrap();
+        let emoji_start = member_src.find('🦀').unwrap();
+
+        // Interior bytes of multi-byte UTF-8 chars and out-of-bounds offsets must return None.
+        assert_eq!(find_member_span(member_src, (paren_start + 1) as u32, "label"), None);
+        assert_eq!(find_member_span(member_src, (paren_start + 2) as u32, "label"), None);
+        assert_eq!(find_member_span(member_src, (cjk_start + 1) as u32, "label"), None);
+        assert_eq!(find_member_span(member_src, (emoji_start + 1) as u32, "label"), None);
+        assert_eq!(find_member_span(member_src, (emoji_start + 2) as u32, "label"), None);
+        assert_eq!(find_member_span(member_src, (emoji_start + 3) as u32, "label"), None);
+        assert_eq!(find_member_span(member_src, (member_src.len() + 10) as u32, "label"), None);
+
+        // Exact char boundary right after `ui` finds `label`.
+        let after_ui = (member_src.find("ui").unwrap() + 2) as u32;
+        let label_start = member_src.find("label").unwrap() as u32;
+        assert_eq!(
+            find_member_span(member_src, after_ui, "label"),
+            Some(Span::new(label_start, label_start + 5))
+        );
+
+        let let_src = "/* （注释🦀） */ let x = 1;";
+        let lparen = let_src.find('（').unwrap();
+        let lemoji = let_src.find('🦀').unwrap();
+        assert_eq!(find_let_name_span(let_src, (lparen + 1) as u32, "x"), None);
+        assert_eq!(find_let_name_span(let_src, (lemoji + 2) as u32, "x"), None);
+        assert_eq!(find_let_name_span(let_src, (let_src.len() + 5) as u32, "x"), None);
+
+        let let_start = let_src.find("let").unwrap() as u32;
+        let x_start = let_src.find(" x").unwrap() as u32 + 1;
+        assert_eq!(
+            find_let_name_span(let_src, let_start, "x"),
+            Some(Span::new(x_start, x_start + 1))
+        );
     }
 }

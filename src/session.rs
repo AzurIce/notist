@@ -1958,7 +1958,7 @@ impl WorkspaceSession {
         offset: usize,
         extra_paths: &[String],
     ) -> Option<Vec<CompletionCandidate>> {
-        let offset = offset.min(source.len());
+        let offset = source.floor_char_boundary(offset.min(source.len()));
         let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
         let line_end = source[offset..]
             .find('\n')
@@ -3304,7 +3304,7 @@ impl CachedEditorDecor {
                 start = d.span.start as usize;
             }
         }
-        &source[start..end]
+        source.get(start..end).unwrap_or("")
     }
 }
 
@@ -4278,7 +4278,7 @@ fn memo_workspace_analysis(
 /// Return `true` when UTF-8 byte `offset` in `source` lies inside a single-line
 /// `p"..."` path literal (after `p"` and before any closing `"` or newline).
 pub fn is_inside_path_literal(source: &str, offset: usize) -> bool {
-    let offset = offset.min(source.len());
+    let offset = source.floor_char_boundary(offset.min(source.len()));
     let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
     find_active_path_literal(&source[line_start..offset]).is_some()
 }
@@ -4287,7 +4287,7 @@ pub fn is_inside_path_literal(source: &str, offset: usize) -> bool {
 /// `p"..."` path literal, Markdown link destination `](...)`, or WikiLink target `[[...]]`
 /// (before `|` / `]]`) so callers (e.g. `notist lsp`) know to supply workspace asset paths.
 pub fn is_inside_path_or_link_completion(source: &str, offset: usize, is_not: bool) -> bool {
-    let offset = offset.min(source.len());
+    let offset = source.floor_char_boundary(offset.min(source.len()));
     let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
     let before = &source[line_start..offset];
     if find_active_path_literal(before).is_some() {
@@ -4955,6 +4955,16 @@ fn card() -> Block {
                 got.is_empty(),
                 "expected empty completions for Markdown prose `{prose}`, got: {got:?}"
             );
+        }
+
+        // 7. Non-char-boundary offsets inside multi-byte UTF-8 (`（`, CJK, emoji) must never panic.
+        let utf8_doc = "参考（中文🦀）[[毕设Draft#三个]] 与 [图](../assets/arch.png) 与 p\"../assets/\"\n";
+        session.set_file("notes/index.md", utf8_doc);
+        for off in 0..=(utf8_doc.len() + 2) {
+            let _ = is_inside_path_literal(utf8_doc, off);
+            let _ = is_inside_path_or_link_completion(utf8_doc, off, false);
+            let _ = is_inside_path_or_link_completion(utf8_doc, off, true);
+            let _ = session.file_completions_with_extra_paths("notes/index.md", off as u32, &extra);
         }
     }
 }

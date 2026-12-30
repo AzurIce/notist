@@ -124,9 +124,9 @@ impl BlockParser for MathBlockParser {
     ) -> Option<(NodeRef, State)> {
         let (line, segment) = reader.peek_line()?;
         let offset = ctx.block_offset()?;
-        let rest = line[offset..].trim_end_matches(['\r', '\n']);
+        let rest = line.get(offset..)?.trim_end_matches(['\r', '\n']);
         let trimmed = rest.trim_end();
-        let start = segment.start() + offset;
+        let start = segment.start() + offset.saturating_sub(segment.padding());
 
         // Single-line `$$expr$$`
         if trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() >= 4 {
@@ -174,7 +174,8 @@ impl BlockParser for MathBlockParser {
         }
         let (line, segment) = reader.peek_line()?;
         let stripped = line.trim_end_matches(['\r', '\n']);
-        *math.end.borrow_mut() = segment.start() + stripped.len();
+        *math.end.borrow_mut() =
+            segment.start() + stripped.len().saturating_sub(segment.padding());
         if stripped.trim() == "$$" {
             *math.closed.borrow_mut() = true;
             reader.advance_to_eol();

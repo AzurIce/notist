@@ -21,8 +21,8 @@ use rushdown::text::BasicReader;
 use rushdown::util::{resolve_entity_references, resolve_numeric_references};
 
 use crate::ast::{
-    AttrExpr, BlockPiece, Decl, Expr, ExprKind, InlinePiece, LinkKind, ListItemPiece, Program,
-    Span, TableAlign,
+    AttrExpr, BlockPiece, Decl, Expr, ExprKind, Import, ImportKind, InlinePiece, LinkKind,
+    ListItemPiece, Program, Span, TableAlign,
 };
 use crate::attrs::{attach_block_attrs, attach_inline_attrs};
 use crate::editor::{EditorDocument, EditorFrontend};
@@ -236,11 +236,11 @@ fn dedent_block_literal(inner: &str, base: usize) -> (String, Vec<(usize, usize)
         if idx > 0 {
             out.push('\n');
         }
-        let strip = if raw_line.trim().is_empty() {
-            raw_line.len().min(min_indent)
-        } else {
-            min_indent
-        };
+        let ascii_indent = raw_line
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        let strip = ascii_indent.min(min_indent);
         let ded_start = out.len();
         let orig_start = slice_base + orig_offset + strip;
         line_map.push((ded_start, orig_start));
@@ -389,13 +389,69 @@ impl<'a> Lowerer<'a> {
         self.span_map.map_span(start, end.max(start))
     }
 
-    fn parse_hash_expr_slice(&mut self, slice: &str, raw_offset: usize) -> Option<Expr> {
-        let mapped = self.span_map.map_offset(raw_offset);
-        if slice.starts_with('(') {
-            parse_embedded_expr(slice, mapped, self.depth, &mut self.diagnostics).map(|(e, _)| e)
+    fn parse_hash_expr_with_map(
+        &mut self,
+        slice: &str,
+        local_to_src: impl Fn(usize) -> usize,
+    ) -> Option<Expr> {
+        let diag_start = self.diagnostics.len();
+        let res = if slice.starts_with('(') {
+            parse_embedded_expr(slice, 0, self.depth, &mut self.diagnostics).map(|(e, _)| e)
         } else {
-            parse_embedded_postfix(slice, mapped, self.depth, &mut self.diagnostics).map(|(e, _)| e)
-        }
+            parse_embedded_postfix(slice, 0, self.depth, &mut self.diagnostics).map(|(e, _)| e)
+        };
+        let map = |pos: usize| self.span_map.map_offset(local_to_src(pos));
+        remap_diagnostics_from(&mut self.diagnostics, diag_start, &map);
+        let mut expr = res?;
+        remap_expr_spans(&mut expr, &map);
+        Some(expr)
+    }
+
+    fn parse_attr_with_map(
+        &mut self,
+        text: &str,
+        is_doc: bool,
+        local_to_src: impl Fn(usize) -> usize,
+    ) -> Option<AttrExpr> {
+        let diag_start = self.diagnostics.len();
+        let res = if is_doc {
+            embedded::parse_doc_attr_expr(
+                text,
+                0,
+                0,
+                self.declarative,
+                self.depth,
+                &mut self.diagnostics,
+            )
+        } else {
+            embedded::parse_attr_expr(
+                text,
+                0,
+                0,
+                self.declarative,
+                self.depth,
+                &mut self.diagnostics,
+            )
+        };
+        let map = |pos: usize| self.span_map.map_offset(local_to_src(pos));
+        remap_diagnostics_from(&mut self.diagnostics, diag_start, &map);
+        let mut attr = res?;
+        remap_attr_spans(&mut attr, &map);
+        Some(attr)
+    }
+
+    fn parse_import_with_map(
+        &mut self,
+        stmt: &str,
+        local_to_src: impl Fn(usize) -> usize,
+    ) -> Option<Import> {
+        let diag_start = self.diagnostics.len();
+        let res = embedded::parse_import(stmt, 0, &mut self.diagnostics);
+        let map = |pos: usize| self.span_map.map_offset(local_to_src(pos));
+        remap_diagnostics_from(&mut self.diagnostics, diag_start, &map);
+        let mut import = res?;
+        remap_import_spans(&mut import, &map);
+        Some(import)
     }
 
     fn lower_blocks(&mut self, parent: NodeRef) -> Vec<BlockPiece> {
@@ -418,18 +474,12 @@ impl<'a> Lowerer<'a> {
                         let nb_start = nb.start;
                         let nb_end = *nb.end.borrow();
                         let nb_span = self.span_map.map_span(nb_start, nb_end);
-                        let mapped_start = self.span_map.map_offset(nb_start);
                         match nb.kind {
                             NotistBlockKind::DocAttr => {
                                 last_list_meta = None;
-                                if let Some(attr) = embedded::parse_doc_attr_expr(
-                                    &text,
-                                    0,
-                                    mapped_start,
-                                    self.declarative,
-                                    self.depth,
-                                    &mut self.diagnostics,
-                                ) {
+                                if let Some(attr) = self.parse_attr_with_map(&text, true, |pos| {
+                                    nb.map_text_offset(pos)
+                                }) {
                                     if parent == self.root {
                                         self.doc_attrs.push(attr);
                                     } else {
@@ -441,14 +491,9 @@ impl<'a> Lowerer<'a> {
                                 }
                             }
                             NotistBlockKind::BlockAttr => {
-                                if let Some(attr) = embedded::parse_attr_expr(
-                                    &text,
-                                    0,
-                                    mapped_start,
-                                    self.declarative,
-                                    self.depth,
-                                    &mut self.diagnostics,
-                                ) {
+                                if let Some(attr) = self.parse_attr_with_map(&text, false, |pos| {
+                                    nb.map_text_offset(pos)
+                                }) {
                                     blocks.push(BlockPiece::Attr {
                                         attrs: vec![attr],
                                         span: nb_span,
@@ -457,12 +502,13 @@ impl<'a> Lowerer<'a> {
                             }
                             NotistBlockKind::Import => {
                                 last_list_meta = None;
-                                let stmt = text.strip_prefix('#').unwrap_or(&text);
-                                if let Some(import) = embedded::parse_import(
-                                    stmt,
-                                    self.span_map.map_offset(nb_start + 1),
-                                    &mut self.diagnostics,
-                                ) {
+                                let (stmt, skip) = match text.strip_prefix('#') {
+                                    Some(rest) => (rest, 1usize),
+                                    None => (text.as_str(), 0usize),
+                                };
+                                if let Some(import) = self.parse_import_with_map(stmt, |pos| {
+                                    nb.map_text_offset(skip + pos)
+                                }) {
                                     if parent == self.root {
                                         self.declarations.push(Decl::Import(import));
                                     } else {
@@ -475,9 +521,13 @@ impl<'a> Lowerer<'a> {
                             }
                             NotistBlockKind::Call => {
                                 last_list_meta = None;
-                                let slice = text.strip_prefix('#').unwrap_or(&text);
-                                if let Some(expr) = self.parse_hash_expr_slice(slice, nb_start + 1)
-                                {
+                                let (slice, skip) = match text.strip_prefix('#') {
+                                    Some(rest) => (rest, 1usize),
+                                    None => (text.as_str(), 0usize),
+                                };
+                                if let Some(expr) = self.parse_hash_expr_with_map(slice, |pos| {
+                                    nb.map_text_offset(skip + pos)
+                                }) {
                                     blocks.push(BlockPiece::Expr {
                                         expr: Box::new(expr),
                                         attrs: Vec::new(),
@@ -490,16 +540,13 @@ impl<'a> Lowerer<'a> {
                                 let bytes = text.as_bytes();
                                 if let AttrScan::Complete(attr_end) =
                                     scan_attr_end(bytes, 0, false, true)
+                                    && let Some(attr_text) = text.get(..attr_end)
                                 {
-                                    let attr_text = &text[..attr_end];
-                                    if let Some(attr) = embedded::parse_attr_expr(
-                                        attr_text,
-                                        0,
-                                        mapped_start,
-                                        self.declarative,
-                                        self.depth,
-                                        &mut self.diagnostics,
-                                    ) {
+                                    if let Some(attr) =
+                                        self.parse_attr_with_map(attr_text, false, |pos| {
+                                            nb.map_text_offset(pos)
+                                        })
+                                    {
                                         let mut pos = attr_end;
                                         while pos < bytes.len()
                                             && matches!(bytes[pos], b' ' | b'\t')
@@ -507,23 +554,25 @@ impl<'a> Lowerer<'a> {
                                             pos += 1;
                                         }
                                         if bytes.get(pos) == Some(&b'#')
-                                            && let Some(expr) = self.parse_hash_expr_slice(
-                                                &text[pos + 1..],
-                                                nb_start + pos + 1,
-                                            )
+                                            && let Some(call_slice) = text.get(pos + 1..)
+                                            && let Some(expr) =
+                                                self.parse_hash_expr_with_map(call_slice, |local| {
+                                                    nb.map_text_offset(pos + 1 + local)
+                                                })
                                         {
                                             blocks.push(BlockPiece::Attr {
                                                 attrs: vec![attr],
-                                                span: self
-                                                    .span_map
-                                                    .map_span(nb_start, nb_start + attr_end),
+                                                span: self.span_map.map_span(
+                                                    nb.map_text_offset(0),
+                                                    nb.map_text_offset(attr_end),
+                                                ),
                                             });
                                             blocks.push(BlockPiece::Expr {
                                                 expr: Box::new(expr),
                                                 attrs: Vec::new(),
                                                 span: self
                                                     .span_map
-                                                    .map_span(nb_start + pos, nb_end),
+                                                    .map_span(nb.map_text_offset(pos), nb_end),
                                             });
                                         }
                                     }
@@ -823,25 +872,26 @@ impl<'a> Lowerer<'a> {
                         );
                         match ni {
                             NotistInline::Attr { text, start } => {
-                                let mapped = self.span_map.map_offset(*start);
-                                if let Some(attr) = embedded::parse_attr_expr(
-                                    text,
-                                    0,
-                                    mapped,
-                                    self.declarative,
-                                    self.depth,
-                                    &mut self.diagnostics,
-                                ) {
+                                let start = *start;
+                                if let Some(attr) =
+                                    self.parse_attr_with_map(text, false, |pos| start + pos)
+                                {
                                     pieces.push(InlinePiece::Attr {
                                         attrs: vec![attr],
-                                        span: self.span_map.map_span(*start, *start + text.len()),
+                                        span: self.span_map.map_span(start, start + text.len()),
                                     });
                                 }
                             }
                             NotistInline::Call { text, start, end } => {
-                                let slice = text.strip_prefix('#').unwrap_or(text);
-                                if let Some(expr) = self.parse_hash_expr_slice(slice, start + 1) {
-                                    let call_span = self.span_map.map_span(*start, *end);
+                                let start = *start;
+                                let (slice, skip) = match text.strip_prefix('#') {
+                                    Some(rest) => (rest, 1usize),
+                                    None => (text.as_str(), 0usize),
+                                };
+                                if let Some(expr) =
+                                    self.parse_hash_expr_with_map(slice, |pos| start + skip + pos)
+                                {
+                                    let call_span = self.span_map.map_span(start, *end);
                                     pieces.push(InlinePiece::Expr(Box::new(expr), call_span));
                                 }
                             }
@@ -1030,4 +1080,283 @@ pub(super) fn decode_md_text(src: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+fn remap_span(span: Span, map: &impl Fn(usize) -> usize) -> Span {
+    let s = map(span.start as usize) as u32;
+    let e = map(span.end as usize) as u32;
+    Span::new(s, e.max(s))
+}
+
+fn remap_diagnostics_from(
+    diagnostics: &mut [ParseDiagnostic],
+    start_idx: usize,
+    map: &impl Fn(usize) -> usize,
+) {
+    for diag in &mut diagnostics[start_idx..] {
+        diag.span = remap_span(diag.span, map);
+    }
+}
+
+fn remap_import_spans(import: &mut Import, map: &impl Fn(usize) -> usize) {
+    import.path_span = remap_span(import.path_span, map);
+    import.span = remap_span(import.span, map);
+    match &mut import.kind {
+        ImportKind::Default => {}
+        ImportKind::Alias { span, .. } | ImportKind::Wildcard { span } => {
+            *span = remap_span(*span, map);
+        }
+        ImportKind::Members(members) => {
+            for m in members {
+                m.name_span = remap_span(m.name_span, map);
+                m.alias_span = remap_span(m.alias_span, map);
+            }
+        }
+    }
+}
+
+fn remap_attr_spans(attr: &mut AttrExpr, map: &impl Fn(usize) -> usize) {
+    attr.span = remap_span(attr.span, map);
+    remap_expr_spans(&mut attr.expr, map);
+}
+
+fn remap_inline_piece_spans(piece: &mut InlinePiece, map: &impl Fn(usize) -> usize) {
+    match piece {
+        InlinePiece::Attr { attrs, span } => {
+            *span = remap_span(*span, map);
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+        }
+        InlinePiece::Text(_, span)
+        | InlinePiece::Raw(_, span)
+        | InlinePiece::Image { span, .. }
+        | InlinePiece::Math(_, span) => {
+            *span = remap_span(*span, map);
+        }
+        InlinePiece::Strong(inner, span)
+        | InlinePiece::Emph(inner, span)
+        | InlinePiece::Strike(inner, span)
+        | InlinePiece::Link {
+            label: inner, span, ..
+        } => {
+            *span = remap_span(*span, map);
+            for p in inner {
+                remap_inline_piece_spans(p, map);
+            }
+        }
+        InlinePiece::Expr(expr, span) => {
+            *span = remap_span(*span, map);
+            remap_expr_spans(expr, map);
+        }
+        InlinePiece::Attributed {
+            attrs,
+            target,
+            span,
+        } => {
+            *span = remap_span(*span, map);
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+            remap_inline_piece_spans(target, map);
+        }
+    }
+}
+
+fn remap_block_piece_spans(piece: &mut BlockPiece, map: &impl Fn(usize) -> usize) {
+    match piece {
+        BlockPiece::Attr { attrs, span } => {
+            *span = remap_span(*span, map);
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+        }
+        BlockPiece::Paragraph {
+            inlines,
+            attrs,
+            span,
+        } => {
+            *span = remap_span(*span, map);
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+            for p in inlines {
+                remap_inline_piece_spans(p, map);
+            }
+        }
+        BlockPiece::Heading {
+            title, attrs, span, ..
+        } => {
+            *span = remap_span(*span, map);
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+            for p in title {
+                remap_inline_piece_spans(p, map);
+            }
+        }
+        BlockPiece::CodeBlock { attrs, span, .. }
+        | BlockPiece::Divider { attrs, span }
+        | BlockPiece::Math { attrs, span, .. } => {
+            *span = remap_span(*span, map);
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+        }
+        BlockPiece::List {
+            items, attrs, span, ..
+        } => {
+            *span = remap_span(*span, map);
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+            for item in items {
+                item.span = remap_span(item.span, map);
+                for a in &mut item.attrs {
+                    remap_attr_spans(a, map);
+                }
+                for b in &mut item.blocks {
+                    remap_block_piece_spans(b, map);
+                }
+            }
+        }
+        BlockPiece::Quote { body, attrs, span } => {
+            *span = remap_span(*span, map);
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+            for b in body {
+                remap_block_piece_spans(b, map);
+            }
+        }
+        BlockPiece::Table {
+            headers,
+            rows,
+            attrs,
+            span,
+            ..
+        } => {
+            *span = remap_span(*span, map);
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+            for cell in headers {
+                for p in cell {
+                    remap_inline_piece_spans(p, map);
+                }
+            }
+            for row in rows {
+                for cell in row {
+                    for p in cell {
+                        remap_inline_piece_spans(p, map);
+                    }
+                }
+            }
+        }
+        BlockPiece::Expr { expr, attrs, span } => {
+            *span = remap_span(*span, map);
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+            remap_expr_spans(expr, map);
+        }
+    }
+}
+
+fn remap_expr_spans(expr: &mut Expr, map: &impl Fn(usize) -> usize) {
+    expr.span = remap_span(expr.span, map);
+    match &mut expr.kind {
+        ExprKind::Unit
+        | ExprKind::EmptyParen
+        | ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::String(_)
+        | ExprKind::Path(_)
+        | ExprKind::Name(_)
+        | ExprKind::CompileError(_) => {}
+        ExprKind::InlineLiteral(pieces) => {
+            for p in pieces {
+                remap_inline_piece_spans(p, map);
+            }
+        }
+        ExprKind::BlockLiteral(pieces) => {
+            for b in pieces {
+                remap_block_piece_spans(b, map);
+            }
+        }
+        ExprKind::Document { attrs, body } => {
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+            remap_expr_spans(body, map);
+        }
+        ExprKind::ListLiteral(items) => {
+            for item in items {
+                remap_expr_spans(item, map);
+            }
+        }
+        ExprKind::StructLiteral { target, fields } => {
+            remap_expr_spans(target, map);
+            for f in fields {
+                f.name_span = remap_span(f.name_span, map);
+                f.span = remap_span(f.span, map);
+                remap_expr_spans(&mut f.value, map);
+            }
+        }
+        ExprKind::For {
+            binding_span,
+            iterable,
+            body,
+            ..
+        } => {
+            *binding_span = remap_span(*binding_span, map);
+            remap_expr_spans(iterable, map);
+            remap_expr_spans(body, map);
+        }
+        ExprKind::AttachAttrs(attrs, target) => {
+            for a in attrs {
+                remap_attr_spans(a, map);
+            }
+            remap_expr_spans(target, map);
+        }
+        ExprKind::Member(base, _)
+        | ExprKind::Instantiate(base, _)
+        | ExprKind::Unary(_, base) => {
+            remap_expr_spans(base, map);
+        }
+        ExprKind::TupleIndex(base, _, idx_span) => {
+            remap_expr_spans(base, map);
+            *idx_span = remap_span(*idx_span, map);
+        }
+        ExprKind::Let(_, init, body)
+        | ExprKind::Seq(init, body)
+        | ExprKind::Binary(_, init, body) => {
+            remap_expr_spans(init, map);
+            remap_expr_spans(body, map);
+        }
+        ExprKind::If(cond, then_br, else_br) => {
+            remap_expr_spans(cond, map);
+            remap_expr_spans(then_br, map);
+            remap_expr_spans(else_br, map);
+        }
+        ExprKind::TypeMatch {
+            param_span, arms, ..
+        } => {
+            *param_span = remap_span(*param_span, map);
+            for arm in arms {
+                arm.span = remap_span(arm.span, map);
+                remap_expr_spans(&mut arm.body, map);
+            }
+        }
+        ExprKind::Call(callee, args, slot) | ExprKind::MethodCall(callee, _, args, slot) => {
+            remap_expr_spans(callee, map);
+            for arg in args {
+                remap_expr_spans(arg, map);
+            }
+            if let Some(s) = slot {
+                remap_expr_spans(s, map);
+            }
+        }
+    }
 }

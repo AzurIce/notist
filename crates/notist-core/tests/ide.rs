@@ -123,3 +123,99 @@ fn test(doc: Block) -> Block {
     );
     assert!(!methods.iter().any(|c| c.label == "rewrite"));
 }
+
+#[test]
+fn utf8_multibyte_nested_block_literal_and_blockquote_do_not_panic() {
+    let ui = r#"
+fn outer[body: Block] -> Block { body }
+fn inner[body: Block] -> Block { body }
+fn label() -> Inline { text("ok") }
+fn box_args(a: String, b: String, c: String, d: Inline) -> Block {
+    [ #d ]
+}
+"#;
+    // 1. Nested `[ ... ]` block literal where outer dedent previously shifted inner line
+    //    offsets so `ui.span.end` landed inside `'（'` (triggering panic at check.rs:6960).
+    let nested_doc = concat!(
+        "#import \"./ui.not\" as ui\n\n",
+        "#ui.outer[\n",
+        "    #ui.inner[\n",
+        "        （#ui.label()\n",
+        "        汉字🦀#ui.label()\n",
+        "    ]\n",
+        "]\n",
+    );
+    let analysis = WorkspaceAnalysis::analyze(&[("ui.not", ui), ("doc.md", nested_doc)]);
+    assert!(
+        analysis.diagnostics().is_empty(),
+        "unexpected diagnostics for nested_doc: {:?}",
+        analysis.diagnostics()
+    );
+    // Spans inside nested `[ ... ]` must map back to exact source offsets.
+    let first_label = nested_doc.find("label").unwrap() as u32;
+    let second_label = nested_doc.rfind("label").unwrap() as u32;
+    for offset in [first_label, second_label] {
+        let def = analysis
+            .goto_definition("doc.md", offset)
+            .expect("goto def on nested inner label");
+        assert_eq!(def.module, "ui.not");
+        assert_eq!(&ui[def.span.start as usize..def.span.end as usize], "label");
+    }
+
+    // 2. Multiline block call inside a blockquote and list item where container prefixes are stripped.
+    let quote_doc = concat!(
+        "#import \"./ui.not\" as ui\n\n",
+        "> #ui.box_args(\n",
+        ">   \"a\",\n",
+        ">   \"b\",\n",
+        ">   \"（中文🦀）\", ui.label()\n",
+        "> )\n\n",
+        "- #ui.box_args(\n",
+        "    \"a\",\n",
+        "    \"b\",\n",
+        "    \"（列表）\", ui.label()\n",
+        "  )\n",
+    );
+    let quote_analysis = WorkspaceAnalysis::analyze(&[("ui.not", ui), ("quote.md", quote_doc)]);
+    assert!(
+        quote_analysis.diagnostics().is_empty(),
+        "unexpected diagnostics for quote_doc: {:?}",
+        quote_analysis.diagnostics()
+    );
+    let quote_label = quote_doc.find("label").unwrap() as u32;
+    let list_label = quote_doc.rfind("label").unwrap() as u32;
+    for offset in [quote_label, list_label] {
+        let def = quote_analysis
+            .goto_definition("quote.md", offset)
+            .expect("goto def on container-nested label");
+        assert_eq!(def.module, "ui.not");
+        assert_eq!(&ui[def.span.start as usize..def.span.end as usize], "label");
+    }
+
+    // 3. `dedent_block_literal` with Unicode whitespace-only lines (`　` U+3000, NBSP) and tabs.
+    let unicode_ws_doc = "#import \"./ui.not\" as ui\n\n#ui.outer[\n    \u{3000}\u{3000}\n    \u{00A0}\n    （中文）#ui.label()\n]\n";
+    let ws_analysis = WorkspaceAnalysis::analyze(&[("ui.not", ui), ("ws.md", unicode_ws_doc)]);
+    assert!(
+        ws_analysis.diagnostics().is_empty(),
+        "unexpected diagnostics for unicode_ws_doc: {:?}",
+        ws_analysis.diagnostics()
+    );
+
+    // 4. IDE queries (`hover`, `goto_definition`, `completions`, `signature_help`) must never
+    //    panic when called at any byte offset, including interior bytes of `（`, CJK, and emoji.
+    let code_doc = "import \"./ui.not\" as ui;\nfn demo() -> Block {\n    // （注释🦀）\n    let x = ui.label();\n    ui.box_args(\"（\", \"汉\", \"🦀\", x)\n}\n";
+    let full = WorkspaceAnalysis::analyze(&[
+        ("ui.not", ui),
+        ("doc.md", nested_doc),
+        ("main.not", code_doc),
+    ]);
+    for (file, src) in [("doc.md", nested_doc), ("main.not", code_doc)] {
+        for byte_offset in 0..=(src.len() + 2) {
+            let off = byte_offset as u32;
+            let _ = full.hover(file, off);
+            let _ = full.goto_definition(file, off);
+            let _ = full.completions(file, off);
+            let _ = full.signature_help(file, off);
+        }
+    }
+}

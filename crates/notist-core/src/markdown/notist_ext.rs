@@ -15,6 +15,24 @@ pub(crate) struct NotistBlock {
     pub start: usize,
     pub end: RefCell<usize>,
     pub complete: RefCell<bool>,
+    /// Per-line `(text_offset, src_offset, padding)` mapping for `text` back into `source`,
+    /// preserving exact byte offsets when container prefixes (`> `, list indentation) or
+    /// expanded tabs are stripped across continuation lines.
+    pub line_map: RefCell<Vec<(usize, usize, usize)>>,
+}
+
+impl NotistBlock {
+    pub(crate) fn map_text_offset(&self, pos: usize) -> usize {
+        let map = self.line_map.borrow();
+        if map.is_empty() {
+            return self.start + pos;
+        }
+        let idx = map
+            .partition_point(|&(text_start, _, _)| text_start <= pos)
+            .saturating_sub(1);
+        let (text_start, src_start, padding) = map[idx];
+        src_start + pos.saturating_sub(text_start).saturating_sub(padding)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,10 +80,11 @@ impl BlockParser for NotistBlockParser {
     ) -> Option<(NodeRef, State)> {
         let (line, segment) = reader.peek_line()?;
         let offset = ctx.block_offset()?;
-        let raw = &line[offset..];
+        let raw = line.get(offset..)?;
         let trimmed = raw.trim_end_matches(['\r', '\n']);
         let bytes = trimmed.as_bytes();
-        let start = segment.start() + offset;
+        let start = segment.start() + offset.saturating_sub(segment.padding());
+        let src_tail = self.source.as_bytes().get(start..).unwrap_or(&[]);
 
         // 1. Document attribute line(s): `@!{ ... }`, `@!Data { ... }`, `@!Agent { ... }`, `@!Tag(...)`, `@!Wide`
         if self.allow_top_level_directives && bytes.starts_with(b"@!") {
@@ -89,8 +108,8 @@ impl BlockParser for NotistBlockParser {
                 }
                 AttrScan::Incomplete => {
                     if let AttrScan::Complete(full_end) =
-                        scan_attr_end(&self.source.as_bytes()[start..], 0, true, true)
-                        && rest_of_line_is_blank(&self.source.as_bytes()[start..], full_end)
+                        scan_attr_end(src_tail, 0, true, true)
+                        && rest_of_line_is_blank(src_tail, full_end)
                     {
                         reader.advance_to_eol();
                         return Some((
@@ -146,7 +165,7 @@ impl BlockParser for NotistBlockParser {
                             CallScan::Incomplete => {
                                 let closes_later = matches!(
                                     scan_call_end(
-                                        &self.source.as_bytes()[start..],
+                                        src_tail,
                                         hash_rel,
                                         self.allow_bare_ident,
                                     ),
@@ -171,8 +190,8 @@ impl BlockParser for NotistBlockParser {
                 }
                 AttrScan::Incomplete => {
                     if let AttrScan::Complete(full_end) =
-                        scan_attr_end(&self.source.as_bytes()[start..], 0, false, true)
-                        && rest_of_line_is_blank(&self.source.as_bytes()[start..], full_end)
+                        scan_attr_end(src_tail, 0, false, true)
+                        && rest_of_line_is_blank(src_tail, full_end)
                     {
                         reader.advance_to_eol();
                         return Some((
@@ -211,7 +230,7 @@ impl BlockParser for NotistBlockParser {
                 CallScan::Incomplete => {
                     let closes_later = matches!(
                         scan_call_end(
-                            &self.source.as_bytes()[start..],
+                            src_tail,
                             0,
                             self.allow_bare_ident,
                         ),
@@ -251,9 +270,15 @@ impl BlockParser for NotistBlockParser {
             return None;
         }
         let (line, segment) = reader.peek_line()?;
+        let padding = segment.padding();
         let mut text = block.text.borrow_mut();
+        block
+            .line_map
+            .borrow_mut()
+            .push((text.len(), segment.start(), padding));
         text.push_str(&line);
-        *block.end.borrow_mut() = segment.start() + line.trim_end_matches(['\r', '\n']).len();
+        *block.end.borrow_mut() =
+            segment.start() + line.trim_end_matches(['\r', '\n']).len().saturating_sub(padding);
         reader.advance_to_eol();
 
         let bytes = text.as_bytes();
@@ -329,6 +354,7 @@ fn make_block(
         start,
         end: RefCell::new(end),
         complete: RefCell::new(complete),
+        line_map: RefCell::new(vec![(0, start, 0)]),
     })))
 }
 
@@ -399,14 +425,14 @@ impl InlineParser for NotistInlineParser {
                 )
             });
             if !preceded_by_attr && start > 0 {
-                if let Some(prev_char) = self.source[..start].chars().next_back()
+                if let Some(prev_char) = self.source.get(..start).and_then(|s| s.chars().next_back())
                     && (prev_char.is_alphanumeric() || prev_char == '_')
                 {
                     return None;
                 }
             }
             if let AttrScan::Complete(consumed) = scan_attr_end(bytes, 0, false, false) {
-                let raw = line[..consumed].to_owned();
+                let raw = line.get(..consumed)?.to_owned();
                 reader.advance(consumed);
                 return Some(arena.new_node(KindData::Extension(Box::new(
                     NotistInline::Attr { text: raw, start },
@@ -415,7 +441,7 @@ impl InlineParser for NotistInlineParser {
             if let AttrScan::Complete(consumed) = scan_attr_end(bytes, 0, false, true)
                 && inline_bare_unit_followed_by_target(bytes, consumed)
             {
-                let raw = line[..consumed].to_owned();
+                let raw = line.get(..consumed)?.to_owned();
                 reader.advance(consumed);
                 return Some(arena.new_node(KindData::Extension(Box::new(
                     NotistInline::Attr { text: raw, start },
@@ -428,7 +454,12 @@ impl InlineParser for NotistInlineParser {
         if bytes.first() == Some(&b'#') {
             if !self.allow_bare_ident
                 && start > 0
-                && is_url_or_ident_byte(self.source.as_bytes()[start - 1])
+                && self
+                    .source
+                    .as_bytes()
+                    .get(start - 1)
+                    .copied()
+                    .is_some_and(is_url_or_ident_byte)
             {
                 return None;
             }
@@ -438,7 +469,7 @@ impl InlineParser for NotistInlineParser {
             let CallScan::Complete(end_rel) = scan_call_end(bytes, 0, self.allow_bare_ident) else {
                 return None;
             };
-            let raw = line[..end_rel].to_owned();
+            let raw = line.get(..end_rel)?.to_owned();
             reader.advance(end_rel);
             return Some(arena.new_node(KindData::Extension(Box::new(
                 NotistInline::Call {

@@ -1849,7 +1849,7 @@ struct ActiveCall {
 /// nested `()` / `[]` / `{}`.
 fn find_active_call(source: &str, offset: usize, is_document: bool) -> Option<ActiveCall> {
     let bytes = source.as_bytes();
-    let limit = offset.min(bytes.len());
+    let limit = source.floor_char_boundary(offset.min(bytes.len()));
     // Stack entries: (delimiter_byte, open_pos, comma_count)
     let mut stack: Vec<(u8, usize, u32)> = Vec::new();
     let mut i = 0usize;
@@ -1960,14 +1960,19 @@ fn find_active_call(source: &str, offset: usize, is_document: bool) -> Option<Ac
             }
         }
         let callee_start = scan_receiver_start(bytes, callee_end);
-        let callee_text = source[callee_start..callee_end].trim();
+        let Some(callee_slice) = source.get(callee_start..callee_end) else {
+            continue;
+        };
+        let callee_text = callee_slice.trim();
         if callee_text.is_empty() {
             continue;
         }
         // In Markdown documents, only trigger for `#call(...)` or calls inside `#(...)`.
         if is_document
             && !preceded_by_hash(bytes, callee_start)
-            && !inside_hash_parens(&source[..callee_start])
+            && !source
+                .get(..callee_start)
+                .is_some_and(inside_hash_parens)
         {
             continue;
         }
@@ -2586,7 +2591,7 @@ struct CompletionCtx {
 
 fn completion_context(source: &str, offset: usize, is_document: bool) -> Option<CompletionCtx> {
     let bytes = source.as_bytes();
-    let offset = offset.min(bytes.len());
+    let offset = source.floor_char_boundary(offset.min(bytes.len()));
 
     // Don't complete inside single-line comments in `.not` files.
     if !is_document {
@@ -2623,7 +2628,7 @@ fn completion_context(source: &str, offset: usize, is_document: bool) -> Option<
             recv_end -= 1;
         }
         let recv_start = scan_receiver_start(bytes, recv_end);
-        let receiver = source[recv_start..recv_end].to_owned();
+        let receiver = source.get(recv_start..recv_end)?.to_owned();
         let after_hash = preceded_by_hash(bytes, recv_start);
         let after_at = preceded_by_at(bytes, recv_start);
         if is_document && !after_hash && !after_at && !in_annotation {
@@ -3160,7 +3165,10 @@ fn build_module_semantic_index(
                     modifiers: 0,
                 }),
                 TokenKind::Ident => {
-                    let text = &source[tok.span.start as usize..tok.span.end as usize];
+                    let Some(text) = source.get(tok.span.start as usize..tok.span.end as usize)
+                    else {
+                        continue;
+                    };
                     if matches!(
                         text,
                         "Unit"
